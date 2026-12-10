@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from backend.api_server import create_app
+from backend.api_server import create_app, encode_preview_image
 from backend.core.drivers.android_adb import (
     build_cdp_forward_cmd,
     build_cdp_remove_cmd,
@@ -139,6 +139,32 @@ def test_android_cdp_forward_commands() -> None:
     assert resolve_adb_bin("adb")
     assert parse_thermal_headroom("Headroom in 10 seconds: 0.29790002\n") == 0.2979
     assert parse_thermal_headroom("") == 1.0
+
+
+def test_screenshot_preview_resize_and_cache(tmp_path: Path) -> None:
+    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
+    client = TestClient(app)
+
+    webp_resp = client.get("/api/devices/mock-android-01/screenshot")
+    assert webp_resp.status_code == 200
+    assert webp_resp.headers["content-type"] == "image/webp"
+    with Image.open(io.BytesIO(webp_resp.content)) as im:
+        assert im.format == "WEBP"
+        assert max(im.width, im.height) <= 480
+
+    raw_resp = client.get("/api/devices/mock-android-01/screenshot?max_edge=0&format=png")
+    assert raw_resp.status_code == 200
+    assert raw_resp.headers["content-type"] == "image/png"
+    assert len(webp_resp.content) < len(raw_resp.content)
+
+    # Large 1200x2670 synthetic PNG shrinks to max edge 480 WebP
+    large = Image.new("RGB", (1200, 2670), color=(24, 48, 96))
+    buf = io.BytesIO()
+    large.save(buf, format="PNG")
+    encoded, mime = encode_preview_image(buf.getvalue(), max_edge=480, fmt="webp", quality=75)
+    assert mime == "image/webp"
+    with Image.open(io.BytesIO(encoded)) as thumb:
+        assert max(thumb.width, thumb.height) == 480
 
 
 def test_static_repo_hygiene() -> None:
