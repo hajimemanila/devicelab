@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import time
 import zipfile
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+import backend.api_server as api_server
 from backend.api_server import create_app, encode_preview_image
 from backend.core.drivers.android_adb import (
     build_cdp_forward_cmd,
@@ -166,6 +168,131 @@ def test_screenshot_preview_resize_and_cache(tmp_path: Path) -> None:
     assert mime == "image/webp"
     with Image.open(io.BytesIO(encoded)) as thumb:
         assert max(thumb.width, thumb.height) == 480
+
+
+def _make_solid_png(color: tuple[int, int, int]) -> bytes:
+    img = Image.new("RGB", (240, 460), color=color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_live_screenshot_decoupled_from_inspect_cache_after_qa_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer test-secret-token"}
+    serial = "mock-android-01"
+
+    driver = app.state.runtime.fleet.driver
+    screenshot_calls: list[str] = []
+    live_colors = [
+        (220, 40, 40),
+        (40, 200, 80),
+        (40, 120, 220),
+        (220, 180, 40),
+        (180, 60, 220),
+        (40, 200, 200),
+        (240, 120, 60),
+    ]
+
+    async def fake_take_screenshot(target_serial: str) -> bytes:
+        screenshot_calls.append(target_serial)
+        color = live_colors[(len(screenshot_calls) - 1) % len(live_colors)]
+        return _make_solid_png(color)
+
+    monkeypatch.setattr(driver, "take_screenshot", fake_take_screenshot)
+
+    # 1. QA sync populates Fleet._inspect_cache and seeds preview_cache for default preview key
+    sync_resp = client.post(
+        "/api/qa/sync",
+        json={"url": "http://localhost:3000/checkout", "serials": [serial]},
+        headers=headers,
+    )
+    assert sync_resp.status_code == 200
+    assert len(screenshot_calls) == 0
+
+    # Immediate non-fresh screenshot inside TTL hits seeded preview_cache (no duplicate capture)
+    seeded_resp = client.get(f"/api/devices/{serial}/screenshot")
+    assert seeded_resp.status_code == 200
+    assert seeded_resp.headers["cache-control"] == "no-store"
+    assert len(screenshot_calls) == 0
+    sync_frame_bytes = seeded_resp.content
+
+    # 1b. Once PREVIEW_CACHE_TTL_SEC elapses after QA sync, fresh=false calls take_screenshot
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.05)
+    time.sleep(0.06)
+
+    post_ttl_resp = client.get(f"/api/devices/{serial}/screenshot")
+    assert post_ttl_resp.status_code == 200
+    assert post_ttl_resp.headers["cache-control"] == "no-store"
+    assert len(screenshot_calls) == 1
+    assert post_ttl_resp.content != sync_frame_bytes
+
+    # Restore 0.8s TTL to verify mutations invalidate cache even inside the TTL window
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.8)
+
+    # 2. Mutating device actions invalidate preview_cache immediately even inside 0.8s TTL
+    mutations = [
+        (f"/api/devices/{serial}/touch", {"x_pct": 50, "y_pct": 50}),
+        (
+            f"/api/devices/{serial}/swipe",
+            {"x1_pct": 50, "y1_pct": 70, "x2_pct": 50, "y2_pct": 30, "duration_ms": 200},
+        ),
+        (f"/api/devices/{serial}/keyevent", {"keycode": "KEYCODE_BACK"}),
+        (f"/api/devices/{serial}/input-text", {"text": "hello", "clear_first": False}),
+    ]
+    for path, payload in mutations:
+        before_calls = len(screenshot_calls)
+        mut_resp = client.post(path, json=payload, headers=headers)
+        assert mut_resp.status_code == 200
+        shot_resp = client.get(f"/api/devices/{serial}/screenshot")
+        assert shot_resp.status_code == 200
+        assert shot_resp.headers["cache-control"] == "no-store"
+        assert len(screenshot_calls) == before_calls + 1
+        assert shot_resp.content != sync_frame_bytes
+
+    # 3. After PREVIEW_CACHE_TTL_SEC elapses, fresh=false calls take_screenshot and never reverts
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.05)
+
+    fresh_calls_before = len(screenshot_calls)
+    fresh_resp = client.get(f"/api/devices/{serial}/screenshot?fresh=true")
+    assert fresh_resp.status_code == 200
+    assert len(screenshot_calls) == fresh_calls_before + 1
+    assert fresh_resp.content != sync_frame_bytes
+
+    time.sleep(0.06)
+
+    poll_resp = client.get(f"/api/devices/{serial}/screenshot")
+    assert poll_resp.status_code == 200
+    assert len(screenshot_calls) == fresh_calls_before + 2
+    assert poll_resp.content != sync_frame_bytes
+
+    # 4. Audit bundle still reads intact screenshot_b64 from Fleet._inspect_cache after touch
+    cached_inspect = app.state.runtime.fleet.get_cached_inspect(serial)
+    assert cached_inspect is not None
+    assert cached_inspect.screenshot_b64
+
+    bundle_resp = client.post(
+        "/api/audit-bundle",
+        json={
+            "url": "http://localhost:3000/checkout",
+            "scope": "all",
+            "sheet_mode": "single",
+            "serials": [serial],
+        },
+        headers=headers,
+    )
+    assert bundle_resp.status_code == 200
+    bundle_data = bundle_resp.json()
+    sheet_resp = client.get(
+        f"/api/audit-bundle/{bundle_data['bundle_id']}/file/{bundle_data['contact_sheet_files'][0]}"
+    )
+    assert sheet_resp.status_code == 200
+    assert sheet_resp.headers["content-type"] == "image/png"
+    with Image.open(io.BytesIO(sheet_resp.content)) as sheet_img:
+        assert sheet_img.width > 0 and sheet_img.height > 0
 
 
 def test_swipe_keyevent_and_health_embed_url(
