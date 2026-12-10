@@ -1,0 +1,318 @@
+"""Deterministic API, WebSocket, and MockFleetDriver Phase 2 interaction contract tests."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from backend.api_server import create_app
+from backend.core.drivers.android_adb import AndroidAdbDriver
+from backend.core.drivers.base import Phase2InteractionDriver
+from backend.core.drivers.ios_webkit import IosWebKitDriver
+from backend.core.drivers.mock_driver import MockFleetDriver
+from backend.core.fleet import Fleet
+
+TOKEN = "contract-test-token"
+AUTH_HEADERS = {"Authorization": f"Bearer {TOKEN}"}
+
+
+class _MinimalDriverWithoutPhase2:
+    """Stub driver implementing only core methods (no swipe or set_soft_keyboard)."""
+
+    async def list_devices(self) -> list[Any]:
+        return []
+
+    async def get_device(self, serial: str) -> Any:
+        raise KeyError(serial)
+
+
+def test_phase2_interaction_protocol_conformance() -> None:
+    mock_driver = MockFleetDriver()
+    assert isinstance(mock_driver, Phase2InteractionDriver)
+    assert not isinstance(AndroidAdbDriver(), Phase2InteractionDriver)
+    assert not isinstance(IosWebKitDriver(), Phase2InteractionDriver)
+    assert not isinstance(_MinimalDriverWithoutPhase2(), Phase2InteractionDriver)
+
+
+async def test_mock_driver_swipe_soft_keyboard_and_scroll_state() -> None:
+    driver = MockFleetDriver()
+    serial = "mock-android-01"
+
+    # Initial screenshot without soft keyboard
+    png_before = await driver.take_screenshot(serial)
+
+    # Swipe history is recorded per serial
+    swipe_res = await driver.swipe(serial, 50.0, 80.0, 50.0, 20.0, duration_ms=300)
+    assert swipe_res["status"] == "ok"
+    assert swipe_res["serial"] == serial
+    assert len(driver._swipe_history[serial]) == 1
+    assert driver._swipe_history[serial][0]["duration_ms"] == 300
+    assert driver._swipe_history["mock-ios-01"] == []
+
+    # Soft keyboard toggles per serial and updates rendered PNG bytes
+    kbd_on = await driver.set_soft_keyboard(serial)
+    assert kbd_on["status"] == "ok"
+    assert kbd_on["soft_keyboard_visible"] is True
+    assert kbd_on["occluded_height_px"] > 0
+    assert driver._soft_keyboard_visible[serial] is True
+    assert driver._soft_keyboard_visible["mock-ios-01"] is False
+
+    png_with_kbd = await driver.take_screenshot(serial)
+    assert png_with_kbd != png_before
+
+    # Explicit false restores screenshot bytes
+    kbd_off = await driver.set_soft_keyboard(serial, visible=False)
+    assert kbd_off["soft_keyboard_visible"] is False
+    assert kbd_off["occluded_height_px"] == 0
+    png_after = await driver.take_screenshot(serial)
+    assert png_after == png_before
+
+    # Scroll state persists per serial and updates screenshot
+    scroll_res = await driver.set_scroll(serial, 65)
+    assert scroll_res["scroll_percent"] == 65
+    assert driver._scroll_positions[serial] == 65
+    png_scrolled = await driver.take_screenshot(serial)
+    assert png_scrolled != png_before
+
+
+def test_touch_scroll_and_soft_keyboard_endpoints(tmp_path: Path) -> None:
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    client = TestClient(app)
+
+    # Unauthenticated calls must be rejected with 401
+    assert (
+        client.post(
+            "/api/devices/mock-android-01/touch", json={"x_pct": 50.0, "y_pct": 50.0}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post("/api/devices/mock-android-01/scroll", json={"percent": 40}).status_code == 401
+    )
+    assert client.post("/api/devices/mock-android-01/soft-keyboard", json={}).status_code == 401
+
+    # Touch endpoint returns pixel coordinates and handles unknown serials
+    touch = client.post(
+        "/api/devices/mock-android-01/touch",
+        json={"x_pct": 50.0, "y_pct": 25.0},
+        headers=AUTH_HEADERS,
+    )
+    assert touch.status_code == 200
+    t_body = touch.json()
+    assert t_body["status"] == "ok"
+    assert t_body["serial"] == "mock-android-01"
+    assert t_body["x"] == 206
+    assert t_body["y"] == 228
+    assert (
+        client.post(
+            "/api/devices/mock-unknown-99/touch",
+            json={"x_pct": 10.0, "y_pct": 10.0},
+            headers=AUTH_HEADERS,
+        ).status_code
+        == 404
+    )
+
+    # Scroll endpoint updates per-serial scroll_percent reflected in GET /api/devices
+    scroll = client.post(
+        "/api/devices/mock-android-01/scroll",
+        json={"percent": 72},
+        headers=AUTH_HEADERS,
+    )
+    assert scroll.status_code == 200
+    assert scroll.json() == {"status": "ok", "serial": "mock-android-01", "scroll_percent": 72}
+    devices = {d["serial"]: d for d in client.get("/api/devices").json()}
+    assert devices["mock-android-01"]["scroll_percent"] == 72
+    assert devices["mock-ios-01"]["scroll_percent"] == 0
+    assert (
+        client.post(
+            "/api/devices/mock-unknown-99/scroll",
+            json={"percent": 20},
+            headers=AUTH_HEADERS,
+        ).status_code
+        == 404
+    )
+
+    # Soft-keyboard endpoint toggles state, reflects in GET /api/devices, and updates screenshot
+    shot_off = client.get("/api/devices/mock-android-01/screenshot?format=png&max_edge=0&fresh=1")
+    kbd_on = client.post(
+        "/api/devices/mock-android-01/soft-keyboard", json={}, headers=AUTH_HEADERS
+    )
+    assert kbd_on.status_code == 200
+    assert kbd_on.json()["soft_keyboard_visible"] is True
+    shot_on = client.get("/api/devices/mock-android-01/screenshot?format=png&max_edge=0&fresh=1")
+    assert shot_on.content != shot_off.content
+
+    devices = {d["serial"]: d for d in client.get("/api/devices").json()}
+    assert devices["mock-android-01"]["soft_keyboard_visible"] is True
+
+    kbd_off = client.post(
+        "/api/devices/mock-android-01/soft-keyboard",
+        json={"visible": False},
+        headers=AUTH_HEADERS,
+    )
+    assert kbd_off.status_code == 200
+    assert kbd_off.json()["soft_keyboard_visible"] is False
+    assert (
+        client.post(
+            "/api/devices/mock-unknown-99/soft-keyboard",
+            json={},
+            headers=AUTH_HEADERS,
+        ).status_code
+        == 404
+    )
+
+
+def test_unsupported_driver_returns_http_501(tmp_path: Path) -> None:
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    app.state.runtime.fleet = Fleet(driver=_MinimalDriverWithoutPhase2(), power_driver=None)  # type: ignore[arg-type]
+    client = TestClient(app)
+
+    swipe_resp = client.post(
+        "/api/devices/mock-android-01/swipe",
+        json={"x1_pct": 50, "y1_pct": 70, "x2_pct": 50, "y2_pct": 30},
+        headers=AUTH_HEADERS,
+    )
+    assert swipe_resp.status_code == 501
+
+    kbd_resp = client.post(
+        "/api/devices/mock-android-01/soft-keyboard",
+        json={"visible": True},
+        headers=AUTH_HEADERS,
+    )
+    assert kbd_resp.status_code == 501
+
+
+def test_visual_qa_and_serials_scoped_audit_bundle_contracts(tmp_path: Path) -> None:
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    client = TestClient(app)
+
+    assert (
+        client.post("/api/qa/visual", json={"url": "http://localhost:3000/checkout"}).status_code
+        == 401
+    )
+
+    vqa = client.post(
+        "/api/qa/visual",
+        json={
+            "url": "http://localhost:3000/checkout",
+            "serials": ["mock-ios-01", "mock-android-02"],
+        },
+        headers=AUTH_HEADERS,
+    )
+    assert vqa.status_code == 200
+    vqa_data = vqa.json()
+    assert set(vqa_data.keys()) == {"mock-ios-01", "mock-android-02"}
+    assert vqa_data["mock-ios-01"][0]["label"] == "QA-01"
+    assert vqa_data["mock-android-02"][0]["label"] == "QA-02"
+
+    # Serials-scoped audit bundle restricts output strictly to requested serials
+    bundle = client.post(
+        "/api/audit-bundle",
+        json={
+            "url": "http://localhost:3000/checkout",
+            "scope": "all",
+            "sheet_mode": "single",
+            "serials": ["mock-android-01", "mock-ios-01"],
+        },
+        headers=AUTH_HEADERS,
+    )
+    assert bundle.status_code == 200
+    b_data = bundle.json()
+    bundled_serials = [d["serial"] for d in b_data["audit_json"]["devices"]]
+    assert bundled_serials == ["mock-android-01", "mock-ios-01"]
+
+
+def test_fleet_job_cancel_and_charge_limit_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    app.state.runtime.fleet.driver.simulated_delay_sec = 0.25
+    client = TestClient(app)
+
+    # Cancel requires auth and returns 404 when no job exists
+    assert client.post("/api/fleet/jobs/mock-android-01/cancel").status_code == 401
+    assert (
+        client.post("/api/fleet/jobs/mock-android-01/cancel", headers=AUTH_HEADERS).status_code
+        == 404
+    )
+
+    # Dispatch background jobs and cancel one deterministically
+    dispatch = client.post(
+        "/api/fleet/dispatch",
+        json={"instruction": "全端末で /checkout を並列検証", "wait": False},
+        headers=AUTH_HEADERS,
+    )
+    assert dispatch.status_code == 200
+    cancel = client.post("/api/fleet/jobs/mock-android-01/cancel", headers=AUTH_HEADERS)
+    assert cancel.status_code == 200
+    assert cancel.json()["serial"] == "mock-android-01"
+    assert cancel.json()["status"] == "cancelled"
+
+    # Charge-limit requires auth and DEVICELAB_ALLOW_WRITE=1
+    assert (
+        client.post(
+            "/api/hardware/mock-android-01/charge-limit", json={"enabled": False}
+        ).status_code
+        == 401
+    )
+
+    monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "0")
+    assert (
+        client.post(
+            "/api/hardware/mock-android-01/charge-limit",
+            json={"enabled": False},
+            headers=AUTH_HEADERS,
+        ).status_code
+        == 403
+    )
+
+    monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "1")
+    ok = client.post(
+        "/api/hardware/mock-android-01/charge-limit",
+        json={"enabled": False},
+        headers=AUTH_HEADERS,
+    )
+    assert ok.status_code == 200
+    assert ok.json()["charging_cutoff_80"] is False
+
+
+def test_websocket_events_auth_and_broadcast(tmp_path: Path) -> None:
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    client = TestClient(app)
+
+    # Missing or invalid token closes connection with policy violation code 1008
+    with pytest.raises(WebSocketDisconnect) as exc_info, client.websocket_connect("/ws/events"):
+        pass
+    assert exc_info.value.code == 1008
+
+    with (
+        pytest.raises(WebSocketDisconnect) as bad_exc,
+        client.websocket_connect("/ws/events?token=wrong-token"),
+    ):
+        pass
+    assert bad_exc.value.code == 1008
+
+    # Authenticated websocket receives lock_changed and soft_keyboard_changed broadcasts
+    with client.websocket_connect(f"/ws/events?token={TOKEN}") as ws:
+        res = client.post(
+            "/api/devices/mock-android-01/soft-keyboard",
+            json={"visible": True},
+            headers=AUTH_HEADERS,
+        )
+        assert res.status_code == 200
+
+        received_types: list[str] = []
+        for _ in range(3):
+            msg = ws.receive_json()
+            received_types.append(msg["type"])
+            if msg["type"] == "soft_keyboard_changed":
+                assert msg["payload"]["serial"] == "mock-android-01"
+                assert msg["payload"]["soft_keyboard_visible"] is True
+                break
+
+        assert "lock_changed" in received_types
+        assert "soft_keyboard_changed" in received_types

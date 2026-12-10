@@ -111,6 +111,10 @@ class ScrollRequest(BaseModel):
     percent: int = Field(ge=0, le=100)
 
 
+class SoftKeyboardRequest(BaseModel):
+    visible: bool | None = None
+
+
 class VbusCycleRequest(BaseModel):
     delay_sec: int = Field(default=3, ge=3, le=10)
 
@@ -202,11 +206,11 @@ def create_app(
                 item["console_errors"] = sum(
                     1 for c in cached.console_logs if c.level == "error"
                 )
-                item["scroll_percent"] = cached.scroll_percent
             else:
                 item["qa_issues"] = []
                 item["console_errors"] = 0
-                item["scroll_percent"] = 0
+            item["scroll_percent"] = runtime.fleet.get_scroll_percent(dev.serial)
+            item["soft_keyboard_visible"] = runtime.fleet.get_soft_keyboard_visible(dev.serial)
             out.append(item)
         return out
 
@@ -415,6 +419,24 @@ def create_app(
             )
             _invalidate_preview_cache(clean)
             return res
+        except NotImplementedError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/devices/{serial}/soft-keyboard", dependencies=[Depends(require_auth)])
+    async def soft_keyboard_device(
+        serial: str, body: SoftKeyboardRequest | None = None
+    ) -> dict[str, Any]:
+        clean = _safe_serial(serial)
+        try:
+            res = await runtime.fleet.set_soft_keyboard(
+                clean, visible=body.visible if body is not None else None
+            )
+            _invalidate_preview_cache(clean)
+            return res
+        except NotImplementedError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

@@ -148,7 +148,14 @@ def _route_from_url(url: str) -> str:
     return parsed.path or "/"
 
 
-def _render_mock_png(device: DeviceInfo, url: str, scroll_pct: int, issues: list[QaIssue]) -> bytes:
+def _render_mock_png(
+    device: DeviceInfo,
+    url: str,
+    scroll_pct: int,
+    issues: list[QaIssue],
+    *,
+    soft_keyboard_visible: bool = False,
+) -> bytes:
     """Render a crisp synthetic device viewport PNG via Pillow."""
     route = _route_from_url(url)
     is_secure = "/secure-pay" in route or "/auth-pin" in route
@@ -206,6 +213,27 @@ def _render_mock_png(device: DeviceInfo, url: str, scroll_pct: int, issues: list
         bar_y = 40 + int((h - 90) * (scroll_pct / 100.0))
         draw.rectangle([w - 5, bar_y, w - 2, bar_y + 24], fill=(56, 189, 248))
 
+    # Synthetic soft-keyboard occlusion overlay (100dvh viewport check)
+    if soft_keyboard_visible:
+        kbd_top = int(h * 0.66)
+        draw.rectangle([0, kbd_top, w, h], fill=(28, 37, 54))
+        draw.line([(0, kbd_top), (w, kbd_top)], fill=(56, 189, 248), width=2)
+        draw.text((12, kbd_top + 6), "SOFT KBD · 100dvh", fill=(148, 163, 184))
+        row_h = max(14, int((h - kbd_top - 34) / 3))
+        for row_idx in range(3):
+            ry = kbd_top + 22 + row_idx * (row_h + 4)
+            cols = 8 if row_idx < 2 else 5
+            gap = 4
+            key_w = max(12, (w - 16 - gap * (cols - 1)) // cols)
+            for col_idx in range(cols):
+                kx = 8 + col_idx * (key_w + gap)
+                draw.rounded_rectangle(
+                    [kx, ry, min(w - 8, kx + key_w), min(h - 6, ry + row_h)],
+                    radius=3,
+                    fill=(51, 65, 85),
+                    outline=(71, 85, 105),
+                )
+
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
@@ -221,6 +249,12 @@ class MockFleetDriver:
         self._inputs: dict[str, dict[str, str]] = {serial: {} for serial in self._devices}
         self._tap_history: dict[str, list[dict[str, Any]]] = {
             serial: [] for serial in self._devices
+        }
+        self._swipe_history: dict[str, list[dict[str, Any]]] = {
+            serial: [] for serial in self._devices
+        }
+        self._soft_keyboard_visible: dict[str, bool] = {
+            serial: False for serial in self._devices
         }
         self._last_inspect: dict[str, WebInspectResult] = {}
 
@@ -293,7 +327,14 @@ class MockFleetDriver:
         dev = self._require_device(serial)
         issues = self._issues_for(serial, dev.current_url)
         scroll_pct = self._scroll_positions.get(serial, 0)
-        png = _render_mock_png(dev, dev.current_url, scroll_pct, issues)
+        kbd_visible = self._soft_keyboard_visible.get(serial, False)
+        png = _render_mock_png(
+            dev,
+            dev.current_url,
+            scroll_pct,
+            issues,
+            soft_keyboard_visible=kbd_visible,
+        )
         if is_black_screen(png):
             dev.status = DeviceStatus.HITL_REQUIRED
         return png
@@ -378,6 +419,18 @@ class MockFleetDriver:
         x2 = int(dev.width * (max(0.0, min(100.0, x2_pct)) / 100.0))
         y2 = int(dev.height * (max(0.0, min(100.0, y2_pct)) / 100.0))
         clamped_ms = max(50, min(3000, int(duration_ms)))
+        swipe_event = {
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
+            "x1_pct": x1_pct,
+            "y1_pct": y1_pct,
+            "x2_pct": x2_pct,
+            "y2_pct": y2_pct,
+            "duration_ms": clamped_ms,
+        }
+        self._swipe_history[serial].append(swipe_event)
         self._tap_history[serial].append(
             {"swipe": [x1, y1, x2, y2], "duration_ms": clamped_ms}
         )
@@ -389,6 +442,24 @@ class MockFleetDriver:
             "x2": x2,
             "y2": y2,
             "duration_ms": clamped_ms,
+        }
+
+    async def set_soft_keyboard(
+        self, serial: str, visible: bool | None = None
+    ) -> dict[str, Any]:
+        await self._maybe_delay()
+        dev = self._require_device(serial)
+        next_visible = (
+            not self._soft_keyboard_visible.get(serial, False)
+            if visible is None
+            else bool(visible)
+        )
+        self._soft_keyboard_visible[serial] = next_visible
+        return {
+            "status": "ok",
+            "serial": serial,
+            "soft_keyboard_visible": next_visible,
+            "occluded_height_px": int(dev.height * 0.34) if next_visible else 0,
         }
 
     async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
@@ -415,7 +486,13 @@ class MockFleetDriver:
 
         route = _route_from_url(clean_url)
         issues = self._issues_for(serial, clean_url)
-        png = _render_mock_png(dev, clean_url, self._scroll_positions.get(serial, 0), issues)
+        png = _render_mock_png(
+            dev,
+            clean_url,
+            self._scroll_positions.get(serial, 0),
+            issues,
+            soft_keyboard_visible=self._soft_keyboard_visible.get(serial, False),
+        )
         black = is_black_screen(png)
 
         console_logs: list[ConsoleEntry] = [

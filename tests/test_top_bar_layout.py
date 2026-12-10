@@ -14,6 +14,8 @@ import uvicorn
 
 sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
 
+pytestmark = pytest.mark.ui
+
 
 def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:

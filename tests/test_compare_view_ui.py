@@ -13,6 +13,8 @@ from typing import Any
 import pytest
 import uvicorn
 
+pytestmark = pytest.mark.ui
+
 sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
 
 
