@@ -8,8 +8,15 @@ const state = {
   drawerCollapsed: false,
   selectedSerial: null,
   compareSerials: [],
+  scrollPercents: {},
   devices: [],
   inspections: {},
+  inspectInFlight: {},
+  inspectHydratedUrl: {},
+  inspectSeq: {},
+  reverifyInFlight: {},
+  highlightedIssueId: null,
+  consoleFilter: 'all', // 'all' | 'errors'
   jobs: [],
   streamTransport: 'webcodecs', // 'webcodecs' | 'webrtc'
   auditScope: 'issues',
@@ -166,12 +173,138 @@ function renderBboxesHtml(issues) {
   return (issues || [])
     .map((issue) => {
       const errCls = issue.severity === 'error' ? ' is-error' : '';
+      let focusCls = '';
+      if (state.highlightedIssueId) {
+        focusCls = issue.id === state.highlightedIssueId ? ' is-highlighted' : ' is-dimmed';
+      }
       return `
-        <div class="qa-bbox${errCls}" style="left:${issue.bbox.left}%;top:${issue.bbox.top}%;width:${issue.bbox.width}%;height:${issue.bbox.height}%">
+        <div class="qa-bbox${errCls}${focusCls}" data-issue-id="${escapeHtml(issue.id)}" style="left:${issue.bbox.left}%;top:${issue.bbox.top}%;width:${issue.bbox.width}%;height:${issue.bbox.height}%">
           <span class="qa-bbox__tag mono">${escapeHtml(issue.label)}</span>
         </div>`;
     })
     .join('');
+}
+
+function getActiveTargetUrl(serial = null) {
+  const inputUrl = els.targetUrlInput?.value.trim();
+  if (inputUrl) return inputUrl;
+  const dev = serial ? state.devices.find((d) => d.serial === serial) : getSelectedDevice();
+  return dev?.current_url || 'http://localhost:3000/checkout';
+}
+
+function applyInspectionToDevice(serial, res) {
+  const dev = state.devices.find((d) => d.serial === serial);
+  if (!dev || !res) return;
+  dev.qa_issues = Array.isArray(res.qa_issues) ? res.qa_issues : [];
+  dev.console_errors = (res.console_logs || []).filter((c) => c.level === 'error').length;
+  dev.scroll_percent = res.scroll_percent ?? dev.scroll_percent ?? 0;
+  dev.current_url = res.url || dev.current_url;
+  if (res.black_screen_detected) {
+    dev.status = 'hitl_required';
+  } else if (dev.console_errors > 0 && dev.status !== 'running') {
+    dev.status = 'error';
+  } else if (dev.status === 'error' && dev.console_errors === 0) {
+    dev.status = 'idle';
+  }
+}
+
+async function ensureInspection(serial, { force = false } = {}) {
+  if (!serial) return null;
+  const url = getActiveTargetUrl(serial);
+
+  if (!force && state.inspections[serial] && state.inspectHydratedUrl[serial] === url) {
+    return state.inspections[serial];
+  }
+
+  const existing = state.inspectInFlight[serial];
+  if (!force && existing && existing.url === url) {
+    return existing.promise;
+  }
+
+  const seq = (state.inspectSeq[serial] || 0) + 1;
+  state.inspectSeq[serial] = seq;
+
+  const promise = (async () => {
+    try {
+      const qs = new URLSearchParams({ url });
+      const res = await apiGet(`/api/devices/${encodeURIComponent(serial)}/inspect?${qs.toString()}`);
+      if (state.inspectSeq[serial] !== seq) {
+        return null;
+      }
+      state.inspections[serial] = res;
+      state.inspectHydratedUrl[serial] = res.url || url;
+      applyInspectionToDevice(serial, res);
+
+      renderSummary();
+      if (state.view === 'grid') renderGrid();
+      else renderCompare();
+      if (state.selectedSerial === serial) {
+        renderInspector();
+      }
+      return res;
+    } catch {
+      if (state.inspectSeq[serial] === seq && state.selectedSerial === serial && state.activeTab === 'console-net') {
+        renderInspector();
+      }
+      return null;
+    } finally {
+      if (state.inspectInFlight[serial]?.seq === seq) {
+        delete state.inspectInFlight[serial];
+      }
+    }
+  })();
+
+  state.inspectInFlight[serial] = { url, seq, promise };
+  if (state.selectedSerial === serial && state.activeTab === 'console-net' && !state.inspections[serial]) {
+    renderInspector();
+  }
+  return promise;
+}
+
+async function reverifyDevice(dev) {
+  if (!dev || state.reverifyInFlight[dev.serial]) return;
+  const url = getActiveTargetUrl(dev.serial);
+  state.reverifyInFlight[dev.serial] = true;
+  renderInspector();
+  showToast(`${dev.name} をキャッシュクリアして再検証中...`, 'info');
+  try {
+    const syncResults = await apiPost('/api/qa/sync', {
+      url,
+      serials: [dev.serial],
+      clear_cache: true,
+    });
+    const visualMap = await apiPost('/api/qa/visual', {
+      url,
+      serials: [dev.serial],
+    });
+    const latestIssues = visualMap?.[dev.serial] || [];
+    const syncItem = Array.isArray(syncResults) ? syncResults[0] : null;
+    if (syncItem) {
+      syncItem.qa_issues = latestIssues;
+      state.inspectSeq[dev.serial] = (state.inspectSeq[dev.serial] || 0) + 1;
+      state.inspections[dev.serial] = syncItem;
+      state.inspectHydratedUrl[dev.serial] = syncItem.url || url;
+      applyInspectionToDevice(dev.serial, syncItem);
+    }
+    if (
+      state.highlightedIssueId &&
+      !latestIssues.some((issue) => issue.id === state.highlightedIssueId)
+    ) {
+      state.highlightedIssueId = null;
+    }
+    await refreshAll();
+    await loadPreviewFrame(dev.serial, { fresh: true });
+    const issueSummary =
+      latestIssues.length === 0
+        ? 'Visual QA 崩れなし'
+        : `${latestIssues.length}件のVisual QA項目を検知`;
+    showToast(`${dev.name} の再検証完了 (${issueSummary})`, latestIssues.length === 0 ? 'pass' : 'warn');
+  } catch (err) {
+    showToast(`${dev.name} の再検証失敗: ${err.message}`, 'fail');
+  } finally {
+    delete state.reverifyInFlight[dev.serial];
+    renderInspector();
+  }
 }
 
 function getPreviewSrc(serial) {
@@ -345,8 +478,13 @@ function renderGrid() {
 
   for (const card of els.gridView.querySelectorAll('.device-card')) {
     const choose = () => {
-      state.selectedSerial = card.getAttribute('data-serial');
+      const nextSerial = card.getAttribute('data-serial');
+      if (state.selectedSerial !== nextSerial) {
+        state.selectedSerial = nextSerial;
+        state.highlightedIssueId = null;
+      }
       renderAll();
+      ensureInspection(state.selectedSerial);
     };
     card.addEventListener('click', choose);
     card.addEventListener('keydown', (e) => {
@@ -379,6 +517,11 @@ function renderCompare() {
   if (!state.compareSerials.length && state.devices.length) {
     state.compareSerials = state.devices.slice(0, 3).map((d) => d.serial);
   }
+  const slotSerials = [0, 1, 2].map(
+    (slotIdx) => state.compareSerials[slotIdx] || state.devices[slotIdx]?.serial || ''
+  );
+  state.compareSerials = [...slotSerials];
+
   const optionsHtml = (selectedSerial) =>
     state.devices
       .map(
@@ -389,30 +532,91 @@ function renderCompare() {
 
   els.compareSlots.innerHTML = [0, 1, 2]
     .map((slotIdx) => {
-      const serial = state.compareSerials[slotIdx] || state.devices[slotIdx]?.serial || '';
+      const serial = slotSerials[slotIdx];
       const dev = state.devices.find((d) => d.serial === serial);
       const shotUrl = serial ? getPreviewSrc(serial) : '';
+      const selected = serial && serial === state.selectedSerial ? ' is-selected' : '';
+      const st = dev ? statusMeta(dev) : null;
+      const consoleErrors = dev?.console_errors || 0;
+      const qaIssues = dev?.qa_issues || [];
+      const hasQaError = qaIssues.some((issue) => issue.severity === 'error');
+      const consoleCls = consoleErrors > 0 ? ' is-fail' : '';
+      const layoutCls = hasQaError ? ' is-fail' : qaIssues.length > 0 ? ' is-warn' : '';
+      const metricsHtml = dev
+        ? `
+          <div class="metrics-grid">
+            <div class="metric-cell">
+              <span class="metric-label">${escapeHtml(dev.protocol)}</span>
+              <span class="metric-value mono">${dev.latency_ms}ms</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Console</span>
+              <span class="metric-value mono${consoleCls}">${consoleErrors} err</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Layout</span>
+              <span class="metric-value mono${layoutCls}">${qaIssues.length} issues</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">LCP</span>
+              <span class="metric-value mono">${dev.lcp_sec.toFixed(1)}s · ${state.scrollPercents[serial] ?? dev.scroll_percent ?? 0}%</span>
+            </div>
+          </div>`
+        : '';
       return `
-        <div class="compare-slot">
-          <select class="control-select compare-select" data-slot="${slotIdx}" aria-label="Compare device ${slotIdx + 1}">
-            ${optionsHtml(serial)}
-          </select>
+        <article class="compare-slot${selected}" data-slot="${slotIdx}" data-serial="${escapeHtml(serial)}" tabindex="0">
+          <div class="compare-slot__head">
+            <select class="control-select compare-select" data-slot="${slotIdx}" aria-label="Compare device ${slotIdx + 1}">
+              ${optionsHtml(serial)}
+            </select>
+            ${st ? `<span class="status-dot mono ${st.cls}">${st.label}</span>` : ''}
+          </div>
           <div class="compare-shot-wrap">
             ${serial ? `<img data-preview-serial="${escapeHtml(serial)}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev?.name || serial)}" />` : ''}
-            ${renderBboxesHtml(dev?.qa_issues || [])}
+            ${renderBboxesHtml(qaIssues)}
           </div>
-          <div class="mono device-sub">
-            ${dev ? `${escapeHtml(dev.protocol)} · LCP ${dev.lcp_sec.toFixed(1)}s · scroll ${dev.scroll_percent || 0}%` : ''}
-          </div>
-        </div>`;
+          ${metricsHtml}
+        </article>`;
     })
     .join('');
 
   for (const sel of els.compareSlots.querySelectorAll('.compare-select')) {
+    sel.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
     sel.addEventListener('change', (e) => {
       const idx = Number(e.target.getAttribute('data-slot'));
-      state.compareSerials[idx] = e.target.value;
+      const nextSerial = e.target.value;
+      const prevSerial = state.compareSerials[idx] || '';
+      const existingIdx = state.compareSerials.findIndex(
+        (serial, slotIndex) => slotIndex !== idx && serial === nextSerial
+      );
+      if (existingIdx !== -1) {
+        state.compareSerials[existingIdx] = prevSerial;
+      }
+      state.compareSerials[idx] = nextSerial;
       renderCompare();
+    });
+  }
+
+  for (const slot of els.compareSlots.querySelectorAll('.compare-slot')) {
+    const choose = () => {
+      const serial = slot.getAttribute('data-serial');
+      if (!serial) return;
+      state.selectedSerial = serial;
+      renderCompare();
+      renderInspector();
+    };
+    slot.addEventListener('click', (e) => {
+      if (e.target.closest('select')) return;
+      choose();
+    });
+    slot.addEventListener('keydown', (e) => {
+      if (e.target.closest('select')) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        choose();
+      }
     });
   }
 
@@ -440,21 +644,74 @@ function renderInspector() {
 
   if (state.activeTab === 'visual-qa') {
     const issues = dev.qa_issues || [];
-    els.inspectorBody.innerHTML = issues.length
-      ? issues
-          .map(
-            (i) => `
-          <div class="issue-item">
-            <div>
-              <strong class="mono">${escapeHtml(i.label)}</strong>
-              <span>${escapeHtml(i.title)}</span>
-              <div class="device-sub mono">selector: ${escapeHtml(i.selector)} · fix: ${escapeHtml(i.suggestion)}</div>
+    const isReverifying = Boolean(state.reverifyInFlight[dev.serial]);
+    const issueCountText = issues.length
+      ? `${issues.length} issue${issues.length === 1 ? '' : 's'} detected · Click row to highlight overlay`
+      : '0 issues detected';
+
+    const listHtml = issues.length
+      ? `<div class="issue-list" role="list">
+          ${issues
+            .map((i) => {
+              const isSelected = state.highlightedIssueId === i.id;
+              return `
+          <div class="issue-item${isSelected ? ' is-selected' : ''}" data-issue-id="${escapeHtml(i.id)}" role="button" tabindex="0" aria-pressed="${isSelected}">
+            <div class="issue-item__body">
+              <div class="issue-item__title">
+                <strong class="mono">${escapeHtml(i.label)}</strong>
+                <span>${escapeHtml(i.title)}</span>
+              </div>
+              <div class="device-sub mono issue-item__sub">selector: ${escapeHtml(i.selector)} · fix: ${escapeHtml(i.suggestion)}</div>
             </div>
-            <span class="status-dot mono ${i.severity === 'error' ? 'status-fail' : 'status-warn'}">conf ${i.confidence.toFixed(2)}</span>
-          </div>`
-          )
-          .join('')
+            <div class="issue-item__meta">
+              ${isSelected ? '<span class="issue-focus-pill mono">Focused</span>' : ''}
+              <span class="status-dot mono ${i.severity === 'error' ? 'status-fail' : 'status-warn'}">conf ${i.confidence.toFixed(2)}</span>
+            </div>
+          </div>`;
+            })
+            .join('')}
+        </div>`
       : '<div class="device-sub">Visual QA: 崩れ・safe-area干渉は検知されていません。</div>';
+
+    els.inspectorBody.innerHTML = `
+      <div class="inspector-toolbar">
+        <span class="device-sub mono">${escapeHtml(issueCountText)}</span>
+        <div class="inspector-toolbar__actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btnReverifyDevice" ${isReverifying ? 'disabled' : ''}>${isReverifying ? '再検証中...' : '修正を再検証'}</button>
+          <button type="button" class="btn btn-accent btn-sm" id="btnVisualQaAudit" title="この端末の監査バンドル出力">この端末を監査バンドル化</button>
+        </div>
+      </div>
+      ${listHtml}
+    `;
+
+    document.getElementById('btnReverifyDevice')?.addEventListener('click', () => {
+      reverifyDevice(dev);
+    });
+
+    document.getElementById('btnVisualQaAudit')?.addEventListener('click', () => {
+      generateAndShowAuditModal([dev.serial]);
+    });
+
+    for (const row of els.inspectorBody.querySelectorAll('.issue-item[data-issue-id]')) {
+      const toggleHighlight = (restoreFocus = false) => {
+        const issueId = row.getAttribute('data-issue-id');
+        state.highlightedIssueId = state.highlightedIssueId === issueId ? null : issueId;
+        renderAll();
+        if (restoreFocus && issueId) {
+          const updated = els.inspectorBody.querySelector(
+            `.issue-item[data-issue-id="${CSS.escape(issueId)}"]`
+          );
+          updated?.focus();
+        }
+      };
+      row.addEventListener('click', () => toggleHighlight(false));
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggleHighlight(true);
+        }
+      });
+    }
     return;
   }
 
@@ -480,14 +737,89 @@ function renderInspector() {
   if (state.activeTab === 'console-net') {
     const cLogs = inspect?.console_logs || [];
     const nLogs = inspect?.network_logs || [];
+    const isLoading = Boolean(state.inspectInFlight[dev.serial]) && !inspect;
+    const cErrCount = cLogs.filter((c) => c.level === 'error').length;
+    const nErrCount = nLogs.filter((n) => n.status >= 400).length;
+    const errorsOnly = state.consoleFilter === 'errors';
+    const filteredConsole = errorsOnly ? cLogs.filter((c) => c.level === 'error') : cLogs;
+    const filteredNetwork = errorsOnly ? nLogs.filter((n) => n.status >= 400) : nLogs;
+
+    const consoleSeverityCls = (level) => {
+      if (level === 'error') return ' is-error';
+      if (level === 'warn') return ' is-warn';
+      return '';
+    };
+
+    const networkSeverityCls = (status) => {
+      if (status >= 400) return ' is-error';
+      if (status >= 300) return ' is-warn';
+      if (status >= 200) return ' is-ok';
+      return '';
+    };
+
+    const consoleRowsHtml = isLoading
+      ? '<div class="device-sub mono">Loading console logs...</div>'
+      : filteredConsole.length
+        ? filteredConsole
+            .map(
+              (c) => `
+            <div class="log-row mono${consoleSeverityCls(c.level)}" data-log-level="${escapeHtml(c.level)}">
+              <span class="log-row__main">[${escapeHtml(c.level)}] ${escapeHtml(c.message)}</span>
+              <span class="log-row__meta">${escapeHtml(c.source)}</span>
+            </div>`
+            )
+            .join('')
+        : `<div class="device-sub mono">${errorsOnly ? 'No console errors.' : 'No console logs.'}</div>`;
+
+    const networkRowsHtml = isLoading
+      ? '<div class="device-sub mono">Loading network requests...</div>'
+      : filteredNetwork.length
+        ? filteredNetwork
+            .map(
+              (n) => `
+            <div class="log-row mono${networkSeverityCls(n.status)}" data-http-status="${n.status}">
+              <span class="log-row__main">${escapeHtml(n.method)} ${escapeHtml(n.url)}</span>
+              <span class="log-row__meta log-row__status">HTTP ${n.status} (${n.duration_ms}ms)</span>
+            </div>`
+            )
+            .join('')
+        : `<div class="device-sub mono">${errorsOnly ? 'No failed network requests (4xx/5xx).' : 'No network requests.'}</div>`;
+
     els.inspectorBody.innerHTML = `
-      <div class="kv-row" style="margin-bottom:8px;">
-        <span class="device-sub mono">Console (${cLogs.length})</span>
-        <span class="device-sub mono">Network (${nLogs.length})</span>
+      <div class="inspector-toolbar">
+        <div class="kv-row">
+          <span class="device-sub mono">Console: ${filteredConsole.length}/${cLogs.length} (${cErrCount} err)</span>
+          <span class="device-sub mono">Network: ${filteredNetwork.length}/${nLogs.length} (${nErrCount} err)</span>
+        </div>
+        <div class="seg-group" role="group" aria-label="Console and network filter">
+          <button type="button" class="seg-btn${!errorsOnly ? ' is-active' : ''}" data-console-filter="all" aria-pressed="${!errorsOnly}">All</button>
+          <button type="button" class="seg-btn${errorsOnly ? ' is-active' : ''}" data-console-filter="errors" aria-pressed="${errorsOnly}">Errors only</button>
+        </div>
       </div>
-      ${cLogs.map((c) => `<div class="log-row mono"><span>[${escapeHtml(c.level)}] ${escapeHtml(c.message)}</span><span>${escapeHtml(c.source)}</span></div>`).join('')}
-      ${nLogs.map((n) => `<div class="log-row mono"><span>${escapeHtml(n.method)} ${escapeHtml(n.url)}</span><span>HTTP ${n.status} (${n.duration_ms}ms)</span></div>`).join('')}
+      <div class="console-net-grid">
+        <div class="console-net-col" data-col="console">
+          <div class="console-net-col__head mono">
+            <span>Console Logs</span>
+            <span class="device-sub">${filteredConsole.length}</span>
+          </div>
+          ${consoleRowsHtml}
+        </div>
+        <div class="console-net-col" data-col="network">
+          <div class="console-net-col__head mono">
+            <span>Network Requests</span>
+            <span class="device-sub">${filteredNetwork.length}</span>
+          </div>
+          ${networkRowsHtml}
+        </div>
+      </div>
     `;
+
+    for (const btn of els.inspectorBody.querySelectorAll('[data-console-filter]')) {
+      btn.addEventListener('click', () => {
+        state.consoleFilter = btn.getAttribute('data-console-filter') || 'all';
+        renderInspector();
+      });
+    }
     return;
   }
 
@@ -601,10 +933,16 @@ function renderAuditFilterChip() {
   if (!els.auditFilterChip || !els.auditFilterChipLabel) return;
   const activeSerials = Array.isArray(state.auditSerials) ? state.auditSerials.filter(Boolean) : [];
   if (activeSerials.length > 0) {
+    const names = activeSerials.map((serial) => {
+      const dev = state.devices.find((d) => d.serial === serial);
+      return dev ? dev.name.replace(/\s*\(Mock\)\s*$/, '') : serial;
+    });
     els.auditFilterChip.hidden = false;
-    els.auditFilterChipLabel.textContent = `比較フィルタ: ${activeSerials.length}台`;
+    els.auditFilterChipLabel.textContent = `比較フィルタ (${activeSerials.length}台): ${names.join(', ')}`;
+    els.auditFilterChip.title = `対象端末: ${names.join(', ')} (クリックで解除)`;
   } else {
     els.auditFilterChip.hidden = true;
+    els.auditFilterChip.removeAttribute('title');
   }
 }
 
@@ -848,6 +1186,9 @@ async function refreshAll({ refreshShots = false } = {}) {
     state.selectedSerial = devices[0].serial;
   }
   renderAll();
+  if (state.selectedSerial) {
+    ensureInspection(state.selectedSerial);
+  }
   if (refreshShots) {
     await Promise.all(devices.map((d) => loadPreviewFrame(d.serial)));
   }
@@ -857,7 +1198,12 @@ async function syncAllDevices(url) {
   try {
     const results = await apiPost('/api/qa/sync', { url, clear_cache: false });
     for (const res of results) {
+      state.inspectSeq[res.serial] = (state.inspectSeq[res.serial] || 0) + 1;
       state.inspections[res.serial] = res;
+      if (typeof res.scroll_percent === 'number') {
+        state.scrollPercents[res.serial] = res.scroll_percent;
+      }
+      state.inspectHydratedUrl[res.serial] = res.url || url;
     }
     await refreshAll({ refreshShots: true });
     showToast(`${results.length}台で ${url} を同期検証しました`, 'pass');
@@ -889,6 +1235,12 @@ function setupWebSocket() {
         msg.type === 'visual_qa_completed' ||
         (msg.type === 'job_updated' &&
           (msg.payload?.status === 'completed' || msg.payload?.status === 'hitl_required'));
+      if (msg.type === 'qa_sync_completed' && state.selectedSerial) {
+        const syncedSerials = msg.payload?.serials;
+        if (!Array.isArray(syncedSerials) || syncedSerials.includes(state.selectedSerial)) {
+          ensureInspection(state.selectedSerial, { force: true }).catch(() => {});
+        }
+      }
       refreshAll({ refreshShots: shouldRefreshShots }).catch(() => {});
     } catch {
       // Ignore malformed websocket messages
@@ -955,6 +1307,9 @@ function bindEvents() {
         els.btnToggleDrawer.setAttribute('aria-expanded', 'true');
       }
       renderInspector();
+      if (state.activeTab === 'console-net' && state.selectedSerial) {
+        ensureInspection(state.selectedSerial);
+      }
     });
   }
 
@@ -1034,18 +1389,51 @@ function bindEvents() {
     }
   });
 
+  function syncScrollPresetButtons(percent) {
+    const pct = Number(percent);
+    for (const btn of document.querySelectorAll('[data-scroll-preset]')) {
+      const active = Number(btn.getAttribute('data-scroll-preset')) === pct;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+  }
+
+  async function syncCompareScroll(percent) {
+    const pct = Math.max(0, Math.min(100, Number(percent) || 0));
+    els.syncScrollSlider.value = String(pct);
+    els.syncScrollValue.textContent = `${pct}%`;
+    syncScrollPresetButtons(pct);
+    const targets = [...new Set(state.compareSerials.filter(Boolean))];
+    if (!targets.length) return;
+    try {
+      const results = await Promise.all(
+        targets.map((s) => apiPost(`/api/devices/${encodeURIComponent(s)}/scroll`, { percent: pct }))
+      );
+      for (const res of results) {
+        if (res?.serial) {
+          state.scrollPercents[res.serial] = Number(res.scroll_percent ?? pct);
+        }
+      }
+      await refreshAll({ refreshShots: true });
+    } catch (err) {
+      showToast(`同期スクロール失敗: ${err.message}`, 'fail');
+    }
+  }
+
   els.syncScrollSlider.addEventListener('input', (e) => {
     els.syncScrollValue.textContent = `${e.target.value}%`;
+    syncScrollPresetButtons(e.target.value);
   });
 
-  els.syncScrollSlider.addEventListener('change', async (e) => {
-    const pct = Number(e.target.value);
-    const targets = state.compareSerials.filter(Boolean);
-    await Promise.all(
-      targets.map((s) => apiPost(`/api/devices/${encodeURIComponent(s)}/scroll`, { percent: pct }))
-    );
-    await refreshAll({ refreshShots: true });
+  els.syncScrollSlider.addEventListener('change', (e) => {
+    syncCompareScroll(e.target.value);
   });
+
+  for (const btn of document.querySelectorAll('[data-scroll-preset]')) {
+    btn.addEventListener('click', () => {
+      syncCompareScroll(btn.getAttribute('data-scroll-preset'));
+    });
+  }
 
   document.getElementById('btnCloseAuditModal').addEventListener('click', () => {
     els.auditModal.close();

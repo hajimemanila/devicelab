@@ -91,6 +91,11 @@
           <label for="syncScrollSlider" class="mono">同期スクロール</label>
           <input id="syncScrollSlider" type="range" min="0" max="100" value="0" />
           <span id="syncScrollValue" class="mono">0%</span>
+          <div class="seg-group compare-scroll-presets" role="group" aria-label="Scroll presets">
+            <button type="button" class="seg-btn is-active mono" data-scroll-preset="0" aria-pressed="true">0%</button>
+            <button type="button" class="seg-btn mono" data-scroll-preset="50" aria-pressed="false">50%</button>
+            <button type="button" class="seg-btn mono" data-scroll-preset="100" aria-pressed="false">100%</button>
+          </div>
         </div>
         <button type="button" class="btn btn-accent" id="btnCompareAudit">この比較を監査バンドル化</button>
       </div>
