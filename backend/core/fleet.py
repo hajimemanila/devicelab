@@ -127,42 +127,54 @@ class DeviceSession:
         )
         return res
 
-    async def run_visual_qa(self, url: str) -> list[QaIssue]:
+    async def run_visual_qa(self, url: str, fresh: bool = False) -> list[QaIssue]:
         clean_url = validate_url(url)
         cached = self.fleet.get_cached_inspect(self.serial)
         if cached and cached.url != clean_url:
             self.fleet.evict_cached_inspect(self.serial)
             cached = None
-        if cached and cached.url == clean_url and cached.black_screen_detected:
+        if not fresh and cached and cached.url == clean_url and cached.black_screen_detected:
             self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
             self.fleet.set_visual_qa_state(
                 self.serial, clean_url, [], black_screen_detected=True
             )
             return []
 
-        dev = await self.fleet.driver.get_device(self.serial)
-        same_url = dev.current_url == clean_url
-        if same_url:
-            png = await self.fleet.driver.take_screenshot(self.serial)
-            if is_black_screen(png):
-                self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
-                self.fleet.set_visual_qa_state(
-                    self.serial, clean_url, [], black_screen_detected=True
-                )
-                if cached:
-                    cached.black_screen_detected = True
-                    cached.qa_issues = []
-                return []
+        has_cached_verdict = (
+            not fresh
+            and cached is not None
+            and cached.url == clean_url
+            and bool(cached.screenshot_b64)
+        )
+        if has_cached_verdict:
+            issues = await self.fleet.driver.run_visual_qa(self.serial, clean_url)
+        else:
+            dev = await self.fleet.driver.get_device(self.serial)
+            same_url = dev.current_url == clean_url
+            if same_url:
+                png = await self.fleet.driver.take_screenshot(self.serial)
+                if is_black_screen(png):
+                    self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
+                    self.fleet.set_visual_qa_state(
+                        self.serial, clean_url, [], black_screen_detected=True
+                    )
+                    if cached:
+                        cached.black_screen_detected = True
+                        cached.qa_issues = []
+                    return []
 
-        issues = await self.fleet.driver.run_visual_qa(self.serial, clean_url)
-        if not same_url:
-            png = await self.fleet.driver.take_screenshot(self.serial)
-            if is_black_screen(png):
-                self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
-                self.fleet.set_visual_qa_state(
-                    self.serial, clean_url, [], black_screen_detected=True
-                )
-                return []
+            issues = await self.fleet.driver.run_visual_qa(self.serial, clean_url)
+            if not same_url:
+                png = await self.fleet.driver.take_screenshot(self.serial)
+                if is_black_screen(png):
+                    self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
+                    self.fleet.set_visual_qa_state(
+                        self.serial, clean_url, [], black_screen_detected=True
+                    )
+                    if cached:
+                        cached.black_screen_detected = True
+                        cached.qa_issues = []
+                    return []
 
         if cached is None and self.fleet.get_status_override(self.serial) in {
             DeviceStatus.ERROR,
@@ -174,6 +186,7 @@ class DeviceSession:
             self.serial, clean_url, issues, black_screen_detected=False
         )
         if cached and cached.url == clean_url:
+            cached.black_screen_detected = False
             cached.qa_issues = issues
         return issues
 
@@ -512,14 +525,14 @@ class Fleet:
         return list(results)
 
     async def run_visual_qa(
-        self, serials: list[str] | None, url: str
+        self, serials: list[str] | None, url: str, fresh: bool = False
     ) -> dict[str, list[QaIssue]]:
         clean_url = validate_url(url)
         targets = await self.resolve_serials(serials)
 
         async def _qa_one(serial: str) -> tuple[str, list[QaIssue]]:
             async with self.session(serial, "run_visual_qa") as sess:
-                issues = await sess.run_visual_qa(clean_url)
+                issues = await sess.run_visual_qa(clean_url, fresh=fresh)
                 return serial, issues
 
         pairs = await asyncio.gather(*(_qa_one(s) for s in targets))
