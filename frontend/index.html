@@ -119,39 +119,58 @@
   <dialog id="auditModal" class="audit-modal" closedby="any" aria-labelledby="auditModalTitle">
     <div class="audit-modal__header">
       <h1 id="auditModalTitle">監査バンドル出力 (devicelab.audit_bundle.v1)</h1>
-      <button type="button" class="btn btn-ghost" id="btnCloseAuditModal" aria-label="閉じる">✕</button>
+      <div class="audit-modal__header-right">
+        <div class="audit-history-wrap">
+          <label for="auditHistorySelect" class="control-label">履歴</label>
+          <select id="auditHistorySelect" class="control-select mono audit-history-select" aria-label="監査バンドル履歴">
+            <option value="">履歴なし</option>
+          </select>
+        </div>
+        <button type="button" class="btn btn-ghost" id="btnCloseAuditModal" aria-label="閉じる">✕</button>
+      </div>
     </div>
     <div class="audit-modal__controls">
-      <div class="control-group">
-        <span class="control-label">対象範囲</span>
-        <div class="seg-group" role="group" aria-label="Audit scope">
-          <button type="button" class="seg-btn is-active" data-scope="issues" aria-pressed="true">異常端末のみ</button>
-          <button type="button" class="seg-btn" data-scope="all" aria-pressed="false">全端末</button>
+      <div class="audit-modal__controls-row">
+        <div class="audit-modal__controls-left">
+          <div class="control-group">
+            <span class="control-label">対象範囲</span>
+            <div class="seg-group" role="group" aria-label="Audit scope">
+              <button type="button" class="seg-btn is-active" data-scope="issues" aria-pressed="true">異常端末のみ</button>
+              <button type="button" class="seg-btn" data-scope="all" aria-pressed="false">全端末</button>
+            </div>
+          </div>
+          <div class="control-group">
+            <span class="control-label">シート形式</span>
+            <div class="seg-group" role="group" aria-label="Contact sheet mode">
+              <button type="button" class="seg-btn is-active" data-sheet="single" aria-pressed="true">1枚コンタクトシート</button>
+              <button type="button" class="seg-btn" data-sheet="per_device" aria-pressed="false">端末別シート</button>
+            </div>
+          </div>
         </div>
+        <button type="button" class="audit-filter-chip" id="auditFilterChip" hidden aria-label="比較フィルタを解除">
+          <span id="auditFilterChipLabel">比較フィルタ: 0台</span>
+          <span class="audit-filter-chip__close" aria-hidden="true">×</span>
+        </button>
       </div>
-      <div class="control-group">
-        <span class="control-label">シート形式</span>
-        <div class="seg-group" role="group" aria-label="Contact sheet mode">
-          <button type="button" class="seg-btn is-active" data-sheet="single" aria-pressed="true">1枚コンタクトシート</button>
-          <button type="button" class="seg-btn" data-sheet="per_device" aria-pressed="false">端末別シート</button>
-        </div>
-      </div>
-      <div class="control-group">
-        <span class="control-label">プレビュー</span>
-        <div class="seg-group" role="group" aria-label="Audit preview tab">
-          <button type="button" class="seg-btn is-active" data-preview="sheet" aria-pressed="true">Contact Sheet</button>
-          <button type="button" class="seg-btn" data-preview="md" aria-pressed="false">fix-plan.md</button>
-          <button type="button" class="seg-btn" data-preview="json" aria-pressed="false">audit-bundle.json</button>
+      <div class="audit-modal__controls-row">
+        <div class="control-group">
+          <span class="control-label">プレビュー</span>
+          <div class="seg-group" role="group" aria-label="Audit preview tab">
+            <button type="button" class="seg-btn is-active" data-preview="sheet" aria-pressed="true">Contact Sheet</button>
+            <button type="button" class="seg-btn" data-preview="md" aria-pressed="false">fix-plan.md</button>
+            <button type="button" class="seg-btn" data-preview="json" aria-pressed="false">audit-bundle.json</button>
+          </div>
         </div>
       </div>
     </div>
     <div class="audit-modal__body" id="auditModalBody"></div>
     <div class="audit-modal__footer">
       <div class="audit-modal__actions">
+        <a id="btnDownloadZip" class="btn btn-zip" download="audit-bundle.zip" href="#">ZIP一括保存</a>
         <a id="btnDownloadPng" class="btn btn-secondary" download="contact-sheet.png" href="#">PNG保存</a>
         <button type="button" class="btn btn-secondary" id="btnDownloadJson">JSON保存</button>
         <button type="button" class="btn btn-accent" id="btnCopyMd">fix-plan.md コピー</button>
-        <button type="button" class="btn btn-info" id="btnSendMcp">MCPツールへ同期</button>
+        <button type="button" class="btn btn-info" id="btnSendMcp">MCPペイロードをコピー</button>
       </div>
       <form method="dialog">
         <button type="submit" class="btn btn-ghost">閉じる</button>

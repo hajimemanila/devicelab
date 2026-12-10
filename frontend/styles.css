@@ -671,14 +671,78 @@ dialog.audit-modal::backdrop {
   margin: 0;
   font-size: 14px;
   font-weight: 600;
+  white-space: nowrap;
+}
+
+.audit-modal__header-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.audit-history-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.audit-history-select {
+  max-width: 300px;
+  padding: 5px 10px;
+  font-size: 11.5px;
 }
 
 .audit-modal__controls {
   display: flex;
-  flex-wrap: wrap;
-  gap: 14px;
-  padding: 10px 16px;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--border);
+}
+
+.audit-modal__controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.audit-modal__controls-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+}
+
+.audit-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  color: var(--info);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 150ms var(--ease), border-color 150ms var(--ease);
+}
+
+.audit-filter-chip:hover {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: var(--info);
+}
+
+.audit-filter-chip[hidden] {
+  display: none;
+}
+
+.audit-filter-chip__close {
+  font-weight: 700;
+  line-height: 1;
 }
 
 .control-group {
@@ -690,6 +754,7 @@ dialog.audit-modal::backdrop {
 .control-label {
   font-size: 11px;
   color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .audit-modal__body {
@@ -707,6 +772,31 @@ dialog.audit-modal::backdrop {
   color: var(--text);
 }
 
+.audit-sheet-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  margin-bottom: 12px;
+}
+
+.audit-sheet-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.audit-sheet-card__name {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.audit-sheet-card .audit-sheet-img {
+  margin-bottom: 0;
+}
+
 .audit-sheet-img {
   max-width: 100%;
   border-radius: 8px;
@@ -719,6 +809,23 @@ dialog.audit-modal::backdrop {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.btn-zip {
+  background: var(--info);
+  color: var(--bg);
+  border-color: var(--info);
+  font-weight: 600;
+}
+
+.btn-zip:hover {
+  background: #7dd3fc;
+  border-color: #7dd3fc;
+}
+
+.btn-sm {
+  padding: 3px 8px;
+  font-size: 11px;
 }
 
 /* Fullscreen Live Touch Modal */

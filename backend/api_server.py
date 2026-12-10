@@ -338,6 +338,26 @@ def create_app(
         )
         return bundle
 
+    @app.get("/api/audit-bundles")
+    async def list_audit_bundles(
+        limit: int = Query(default=20, ge=1, le=100),
+    ) -> list[dict[str, Any]]:
+        return runtime.bundle_gen.list_bundles(limit=limit)
+
+    @app.get("/api/audit-bundle/{bundle_id}/archive")
+    async def get_audit_bundle_archive(bundle_id: str) -> FileResponse:
+        try:
+            safe_id = validate_safe_filename(bundle_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        archive_name = f"audit-bundle-{safe_id}.zip"
+        root = runtime.bundle_gen.output_root.resolve()
+        target = (root / safe_id / archive_name).resolve()
+        if root not in target.parents or not target.is_file():
+            raise HTTPException(status_code=404, detail="Audit bundle archive not found")
+        return FileResponse(target, media_type="application/zip", filename=archive_name)
+
     @app.get("/api/audit-bundle/{bundle_id}/file/{filename}")
     async def get_audit_bundle_file(bundle_id: str, filename: str) -> FileResponse:
         try:

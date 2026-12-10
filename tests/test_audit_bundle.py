@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import time
+import zipfile
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
-from backend.core.audit_bundle import AuditBundleGenerator
+from backend.core.audit_bundle import AuditBundleGenerator, _format_tile_meta_lines, _load_font
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
 
@@ -81,3 +83,95 @@ async def test_audit_bundle_all_devices_per_device_sheets(tmp_path: Path) -> Non
         with Image.open(Path(bundle["bundle_dir"]) / fname) as img:
             assert img.format == "PNG"
     assert len(bundle["audit_json"]["devices"]) == 4
+
+    archive_path = Path(bundle["archive_path"])
+    assert archive_path.is_file()
+    assert archive_path.name == f"audit-bundle-{bundle['bundle_id']}.zip"
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        names = set(zf.namelist())
+        expected = set(bundle["contact_sheet_files"]) | {"audit-bundle.json", "fix-plan.md"}
+        assert names == expected
+        for info in zf.infolist():
+            assert info.date_time == (2026, 1, 1, 0, 0, 0)
+
+
+async def test_audit_bundle_fix_plan_includes_http_422_and_net_err_column(tmp_path: Path) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    url = "http://localhost:3000/checkout"
+
+    devices = await fleet.list_devices()
+    results = await fleet.web_sync_and_inspect(None, url)
+    inspections = {r.serial: r for r in results}
+
+    gen = AuditBundleGenerator(output_root=tmp_path)
+    bundle = gen.generate(devices, inspections, target_url=url, scope="issues", sheet_mode="single")
+    md_text = Path(bundle["markdown_path"]).read_text(encoding="utf-8")
+
+    assert "| Net Err |" in md_text
+    assert "[HTTP 422]" in md_text
+    assert "POST http://localhost:3000/checkout/api/coupon/preview" in md_text
+    # Ensure HTTP 422 appears in both fix plan and coding agent prompt sections
+    assert md_text.count("POST http://localhost:3000/checkout/api/coupon/preview") == 2
+
+
+async def test_tile_metadata_never_truncates_xiaomi_viewport() -> None:
+    driver = MockFleetDriver()
+    devices = await driver.list_devices()
+    xiaomi = next(d for d in devices if d.serial == "mock-android-02")
+
+    canvas = Image.new("RGB", (400, 100))
+    draw = ImageDraw.Draw(canvas)
+    font = _load_font(10, bold=False)
+
+    # Full width tile: fits on 1 line with full viewport
+    lines_wide = _format_tile_meta_lines(draw, xiaomi, font, max_width=356)
+    joined_wide = " · ".join(lines_wide)
+    assert "Android 17 (SDK 37)" in joined_wide
+    assert "Chrome 134" in joined_wide
+    assert "393x873 · 3x" in joined_wide
+
+    # Narrow constraint: wraps cleanly to 2 lines without dropping any viewport characters
+    lines_narrow = _format_tile_meta_lines(draw, xiaomi, font, max_width=150)
+    assert len(lines_narrow) == 2
+    assert lines_narrow[1] == xiaomi.viewport
+
+
+async def test_list_bundles_returns_newest_first(tmp_path: Path) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    devices = await fleet.list_devices()
+    checkout_url = "http://localhost:3000/checkout"
+    pricing_url = "http://localhost:3000/pricing"
+
+    res1 = await fleet.web_sync_and_inspect(None, checkout_url)
+    gen = AuditBundleGenerator(output_root=tmp_path)
+    b1 = gen.generate(
+        devices,
+        {r.serial: r for r in res1},
+        target_url=checkout_url,
+        scope="issues",
+        sheet_mode="single",
+        bundle_id="bundle-older",
+    )
+    time.sleep(0.02)
+    res2 = await fleet.web_sync_and_inspect(None, pricing_url)
+    b2 = gen.generate(
+        devices,
+        {r.serial: r for r in res2},
+        target_url=pricing_url,
+        scope="all",
+        sheet_mode="per_device",
+        bundle_id="bundle-newer",
+    )
+
+    items = gen.list_bundles()
+    assert [i["bundle_id"] for i in items] == [b2["bundle_id"], b1["bundle_id"]]
+    assert items[0]["route"] == "/pricing"
+    assert items[0]["sheetMode"] == "per_device"
+    assert items[0]["contactSheetCount"] == 4
+    assert items[0]["fileCount"] == 7  # 4 PNGs + JSON + MD + ZIP
+    assert items[0]["hasArchive"] is True
+    assert items[1]["route"] == "/checkout"
+    assert items[1]["sheetMode"] == "single"
+    assert items[1]["fileCount"] == 4  # 1 PNG + JSON + MD + ZIP

@@ -6,12 +6,14 @@ import base64
 import io
 import json
 import uuid
+import zipfile
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from backend.core.models import DeviceInfo, WebInspectResult
 from backend.core.security import validate_safe_filename
@@ -26,6 +28,49 @@ _PASS = (16, 185, 129)
 _WARN = (167, 139, 250)
 _FAIL = (244, 63, 94)
 
+_DETERMINISTIC_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
+
+_FONT_CANDIDATES_REGULAR = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+)
+_FONT_CANDIDATES_BOLD = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+)
+
+
+@lru_cache(maxsize=16)
+def _load_font(size: int, *, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = _FONT_CANDIDATES_BOLD if bold else _FONT_CANDIDATES_REGULAR
+    for path in candidates:
+        if Path(path).is_file():
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _format_tile_meta_lines(
+    draw: ImageDraw.ImageDraw,
+    device: DeviceInfo,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width: int,
+) -> list[str]:
+    """Return 1 or 2 untruncated metadata lines that fit within max_width."""
+    full_meta = f"{device.os} · {device.browser} · {device.viewport}"
+    if draw.textlength(full_meta, font=font) <= max_width:
+        return [full_meta]
+    return [f"{device.os} · {device.browser}", device.viewport]
+
 
 def _draw_device_tile(
     canvas: Image.Image,
@@ -37,29 +82,47 @@ def _draw_device_tile(
     inspect: WebInspectResult,
 ) -> None:
     draw = ImageDraw.Draw(canvas)
+    title_font = _load_font(12, bold=True)
+    meta_font = _load_font(10, bold=False)
+    badge_font = _load_font(10, bold=True)
+    footer_font = _load_font(10, bold=False)
+
     draw.rounded_rectangle(
         [x, y, x + tile_w, y + tile_h], radius=10, fill=_SURFACE, outline=_BORDER
     )
 
+    meta_lines = _format_tile_meta_lines(draw, device, meta_font, tile_w - 24)
+    header_h = 54 if len(meta_lines) == 1 else 68
+
     # Tile header
-    draw.rectangle([x + 1, y + 1, x + tile_w - 1, y + 54], fill=_ELEVATED)
-    draw.text((x + 12, y + 10), device.name[:28], fill=_TEXT)
-    meta = f"{device.os} · {device.browser} · {device.viewport}"
-    draw.text((x + 12, y + 28), meta[:44], fill=_MUTED)
+    draw.rectangle([x + 1, y + 1, x + tile_w - 1, y + header_h], fill=_ELEVATED)
+    draw.text((x + 12, y + 10), device.name, fill=_TEXT, font=title_font)
+    for idx, line in enumerate(meta_lines):
+        draw.text((x + 12, y + 29 + idx * 14), line, fill=_MUTED, font=meta_font)
 
     err_count = sum(1 for c in inspect.console_logs if c.level == "error")
-    status_color = _FAIL if err_count else (_WARN if inspect.qa_issues else _PASS)
-    status_label = "ERR" if err_count else ("QA" if inspect.qa_issues else "PASS")
-    draw.rounded_rectangle(
-        [x + tile_w - 64, y + 14, x + tile_w - 12, y + 36], radius=4, fill=status_color
+    net_err_count = sum(1 for n in inspect.network_logs if n.status >= 400)
+    has_error = err_count > 0 or net_err_count > 0
+    status_color = _FAIL if has_error else (_WARN if inspect.qa_issues else _PASS)
+    status_label = "ERR" if has_error else ("QA" if inspect.qa_issues else "PASS")
+    badge_x1 = x + tile_w - 60
+    badge_y1 = y + 10
+    badge_x2 = x + tile_w - 12
+    badge_y2 = y + 28
+    draw.rounded_rectangle([badge_x1, badge_y1, badge_x2, badge_y2], radius=4, fill=status_color)
+    label_w = draw.textlength(status_label, font=badge_font)
+    draw.text(
+        (badge_x1 + (badge_x2 - badge_x1 - label_w) / 2, badge_y1 + 3),
+        status_label,
+        fill=_BG,
+        font=badge_font,
     )
-    draw.text((x + tile_w - 54, y + 19), status_label, fill=_BG)
 
     # Screenshot preview area
     shot_box_x = x + 12
-    shot_box_y = y + 64
+    shot_box_y = y + header_h + 10
     shot_box_w = tile_w - 24
-    shot_box_h = tile_h - 104
+    shot_box_h = tile_h - header_h - 46
 
     if inspect.screenshot_b64:
         raw = base64.b64decode(inspect.screenshot_b64)
@@ -81,15 +144,17 @@ def _draw_device_tile(
                 by2 = by1 + max(10, int(nh * (issue.bbox.height / 100.0)))
                 color = _FAIL if issue.severity == "error" else _WARN
                 draw.rectangle([bx1, by1, bx2, by2], outline=color, width=2)
-                draw.rectangle([bx1, max(py, by1 - 14), bx1 + 48, by1], fill=color)
-                draw.text((bx1 + 4, max(py, by1 - 13)), issue.label, fill=_BG)
+                draw.rectangle([bx1, max(py, by1 - 15), bx1 + 48, by1], fill=color)
+                draw.text((bx1 + 4, max(py, by1 - 14)), issue.label, fill=_BG, font=badge_font)
 
     # Footer telemetry
     footer = (
         f"LCP {inspect.lcp_sec:.1f}s · {inspect.latency_ms}ms · "
         f"issues={len(inspect.qa_issues)} · err={err_count}"
     )
-    draw.text((x + 12, y + tile_h - 26), footer, fill=_MUTED)
+    if net_err_count > 0:
+        footer += f" · net={net_err_count}"
+    draw.text((x + 12, y + tile_h - 24), footer, fill=_MUTED, font=footer_font)
 
 
 class AuditBundleGenerator:
@@ -150,6 +215,7 @@ class AuditBundleGenerator:
                     (pad, 16),
                     f"DeviceLab Audit Contact Sheet · {target_url} · {len(selected)} device(s)",
                     fill=_TEXT,
+                    font=_load_font(12, bold=False),
                 )
                 for idx, (dev, res) in enumerate(selected):
                     r, c = divmod(idx, cols)
@@ -202,15 +268,16 @@ class AuditBundleGenerator:
             f"- Scope: `{scope}` / Sheet Mode: `{sheet_mode}`",
             f"- Contact Sheets: {', '.join(f'`{f}`' for f in sheet_files) or 'none'}",
             "",
-            "| Device | OS / Browser | Viewport | LCP | QA Issues | Console Err |",
-            "| :--- | :--- | :--- | ---: | ---: | ---: |",
+            "| Device | OS / Browser | Viewport | LCP | QA Issues | Console Err | Net Err |",
+            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: |",
         ]
         issue_details: list[str] = []
         for entry in payload["devices"]:
             md_lines.append(
                 f"| {entry['device']} | {entry['os']} / {entry['browser']} | "
                 f"`{entry['viewport']}` | {entry['lcpSec']}s | "
-                f"{len(entry['qaIssues'])} | {len(entry['consoleErrors'])} |"
+                f"{len(entry['qaIssues'])} | {len(entry['consoleErrors'])} | "
+                f"{len(entry['failedRequests'])} |"
             )
             for issue in entry["qaIssues"]:
                 issue_details.append(
@@ -222,9 +289,14 @@ class AuditBundleGenerator:
                 issue_details.append(
                     f"- **[CONSOLE] {entry['device']}**: `{err['message']}`"
                 )
+            for req in entry["failedRequests"]:
+                issue_details.append(
+                    f"- **[HTTP {req['status']}] {entry['device']}**: "
+                    f"`{req['method']} {req['url']}`"
+                )
 
         md_lines.extend(["", "## Detected Issues & Minimal Fix Plan", ""])
-        md_lines.extend(issue_details or ["- No layout or console errors detected."])
+        md_lines.extend(issue_details or ["- No layout, console, or network errors detected."])
         md_lines.extend(
             [
                 "",
@@ -244,12 +316,72 @@ class AuditBundleGenerator:
         md_path = bundle_dir / "fix-plan.md"
         md_path.write_text(fix_plan_md, encoding="utf-8")
 
+        archive_name = f"audit-bundle-{clean_id}.zip"
+        archive_path = bundle_dir / archive_name
+        archive_members = sorted([*sheet_files, "audit-bundle.json", "fix-plan.md"])
+        with zipfile.ZipFile(archive_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for member in archive_members:
+                info = zipfile.ZipInfo(filename=member, date_time=_DETERMINISTIC_ZIP_TIME)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o644 << 16
+                zf.writestr(info, (bundle_dir / member).read_bytes())
+
         return {
             "bundle_id": clean_id,
             "bundle_dir": str(bundle_dir),
             "contact_sheet_files": sheet_files,
             "json_path": str(json_path),
             "markdown_path": str(md_path),
+            "archive_filename": archive_name,
+            "archive_path": str(archive_path),
             "fix_plan_md": fix_plan_md,
             "audit_json": payload,
         }
+
+    def list_bundles(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """List recent audit bundle summaries under output_root sorted newest first."""
+        root = self.output_root.resolve()
+        if not root.is_dir():
+            return []
+
+        records: list[tuple[str, float, dict[str, Any]]] = []
+        for entry in root.iterdir():
+            if not entry.is_dir():
+                continue
+            try:
+                safe_id = validate_safe_filename(entry.name)
+            except ValueError:
+                continue
+            json_path = (entry / "audit-bundle.json").resolve()
+            if root not in json_path.parents or not json_path.is_file():
+                continue
+            try:
+                data = json.loads(json_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+
+            generated_at = str(data.get("generatedAt") or "")
+            sheet_files = [
+                f for f in (data.get("contactSheetFiles") or []) if isinstance(f, str)
+            ]
+            devices = data.get("devices") or []
+            archive_name = f"audit-bundle-{safe_id}.zip"
+            archive_path = entry / archive_name
+            file_count = sum(1 for p in entry.iterdir() if p.is_file())
+            summary = {
+                "bundle_id": safe_id,
+                "generatedAt": generated_at,
+                "targetUrl": str(data.get("targetUrl") or ""),
+                "route": str(data.get("route") or "/"),
+                "sheetMode": str(data.get("sheetMode") or "single"),
+                "deviceCount": len(devices),
+                "contactSheetCount": len(sheet_files),
+                "fileCount": file_count,
+                "hasArchive": archive_path.is_file(),
+                "archiveFilename": archive_name if archive_path.is_file() else None,
+                "contactSheetFiles": sheet_files,
+            }
+            records.append((generated_at, json_path.stat().st_mtime, summary))
+
+        records.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in records[: max(0, limit)]]

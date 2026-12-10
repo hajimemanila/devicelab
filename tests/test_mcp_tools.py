@@ -61,6 +61,24 @@ async def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     )
     assert bundle["audit_json"]["schema"] == "devicelab.audit_bundle.v1"
 
+    _, filtered_bundle = await mcp.call_tool(
+        "export_audit_bundle",
+        {
+            "scope": "all",
+            "sheet_mode": "single",
+            "url": "http://localhost:3000/checkout",
+            "serials": ["mock-ios-01"],
+        },
+    )
+    filtered_serials = [d["serial"] for d in filtered_bundle["audit_json"]["devices"]]
+    assert filtered_serials == ["mock-ios-01"]
+
+    with pytest.raises(Exception, match="Invalid device serial"):
+        await mcp.call_tool(
+            "export_audit_bundle",
+            {"serials": ["../bad;serial"], "url": "http://localhost:3000/checkout"},
+        )
+
     _, tree = await mcp.call_tool("get_ui_tree", {"serial": "mock-android-01"})
     classes = {n["class"] for n in tree["result"]}
     assert "android.widget.EditText" in classes
