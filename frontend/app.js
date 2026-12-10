@@ -946,10 +946,21 @@ function renderAuditFilterChip() {
   }
 }
 
+function syncAuditScopeButtons(scope) {
+  const normalized = scope === 'all' ? 'all' : 'issues';
+  state.auditScope = normalized;
+  for (const b of document.querySelectorAll('[data-scope]')) {
+    const active = b.getAttribute('data-scope') === normalized;
+    b.classList.toggle('is-active', active);
+    b.setAttribute('aria-pressed', String(active));
+  }
+}
+
 function syncAuditSheetButtons(sheetMode) {
-  state.auditSheetMode = sheetMode;
+  const normalized = sheetMode === 'per_device' ? 'per_device' : 'single';
+  state.auditSheetMode = normalized;
   for (const b of document.querySelectorAll('[data-sheet]')) {
-    const active = b.getAttribute('data-sheet') === sheetMode;
+    const active = b.getAttribute('data-sheet') === normalized;
     b.classList.toggle('is-active', active);
     b.setAttribute('aria-pressed', String(active));
   }
@@ -990,17 +1001,45 @@ async function loadAuditBundleFromHistory(bundleId) {
     }
     const auditJson = await jsonRes.json();
     const fixPlanMd = await mdRes.text();
+    const historyRecord =
+      state.auditHistory.find((item) => item.bundle_id === bundleId) || null;
+    const resolvedScope =
+      auditJson.scope === 'all' || auditJson.scope === 'issues'
+        ? auditJson.scope
+        : historyRecord?.scope === 'all' || historyRecord?.scope === 'issues'
+          ? historyRecord.scope
+          : 'issues';
+    const resolvedSheetMode =
+      auditJson.sheetMode === 'per_device' || auditJson.sheetMode === 'single'
+        ? auditJson.sheetMode
+        : historyRecord?.sheetMode === 'per_device' || historyRecord?.sheetMode === 'single'
+          ? historyRecord.sheetMode
+          : 'single';
+    const rawSerials = Array.isArray(auditJson.serials)
+      ? auditJson.serials
+      : Object.prototype.hasOwnProperty.call(auditJson, 'serials')
+        ? null
+        : Array.isArray(historyRecord?.serials)
+          ? historyRecord.serials
+          : null;
+    const resolvedSerials =
+      Array.isArray(rawSerials) && rawSerials.filter(Boolean).length
+        ? [...new Set(rawSerials.filter(Boolean))]
+        : null;
+
     state.lastBundle = {
       bundle_id: bundleId,
-      bundle_dir: null,
-      contact_sheet_files: auditJson.contactSheetFiles || [],
-      archive_filename: `audit-bundle-${bundleId}.zip`,
+      bundle_dir: historyRecord?.bundle_dir || null,
+      contact_sheet_files: Array.isArray(auditJson.contactSheetFiles)
+        ? auditJson.contactSheetFiles
+        : [],
+      archive_filename: historyRecord?.archiveFilename || `audit-bundle-${bundleId}.zip`,
       fix_plan_md: fixPlanMd,
       audit_json: auditJson,
     };
-    if (auditJson.sheetMode === 'single' || auditJson.sheetMode === 'per_device') {
-      syncAuditSheetButtons(auditJson.sheetMode);
-    }
+    syncAuditScopeButtons(resolvedScope);
+    syncAuditSheetButtons(resolvedSheetMode);
+    state.auditSerials = resolvedSerials;
     renderAuditModalBody();
     showToast(`過去の監査バンドル (${bundleId}) を読み込みました`, 'info');
   } catch (err) {
@@ -1043,9 +1082,20 @@ function renderAuditModalBody() {
     els.btnDownloadZip.href = `/api/audit-bundle/${encodeURIComponent(b.bundle_id)}/archive`;
     els.btnDownloadZip.download = archiveName;
   }
-  if (files[0] && els.btnDownloadPng) {
-    els.btnDownloadPng.href = `/api/audit-bundle/${encodeURIComponent(b.bundle_id)}/file/${encodeURIComponent(files[0])}`;
-    els.btnDownloadPng.download = files[0];
+  if (els.btnDownloadPng) {
+    if (files[0]) {
+      els.btnDownloadPng.href = `/api/audit-bundle/${encodeURIComponent(b.bundle_id)}/file/${encodeURIComponent(files[0])}`;
+      els.btnDownloadPng.download = files[0];
+      els.btnDownloadPng.classList.remove('is-disabled');
+      els.btnDownloadPng.removeAttribute('aria-disabled');
+      els.btnDownloadPng.removeAttribute('tabindex');
+    } else {
+      els.btnDownloadPng.removeAttribute('href');
+      els.btnDownloadPng.removeAttribute('download');
+      els.btnDownloadPng.classList.add('is-disabled');
+      els.btnDownloadPng.setAttribute('aria-disabled', 'true');
+      els.btnDownloadPng.setAttribute('tabindex', '-1');
+    }
   }
 
   if (state.auditPreviewTab === 'sheet') {
@@ -1475,12 +1525,7 @@ function bindEvents() {
 
   for (const btn of document.querySelectorAll('[data-scope]')) {
     btn.addEventListener('click', () => {
-      state.auditScope = btn.getAttribute('data-scope');
-      for (const b of document.querySelectorAll('[data-scope]')) {
-        const active = b === btn;
-        b.classList.toggle('is-active', active);
-        b.setAttribute('aria-pressed', String(active));
-      }
+      syncAuditScopeButtons(btn.getAttribute('data-scope'));
       generateAndShowAuditModal(state.auditSerials);
     });
   }
@@ -1530,28 +1575,52 @@ function bindEvents() {
   document.getElementById('btnSendMcp').addEventListener('click', async () => {
     const b = state.lastBundle;
     if (!b) return;
+    const historyRecord =
+      state.auditHistory.find((item) => item.bundle_id === b.bundle_id) || null;
+    const bundleDir = b.bundle_dir || historyRecord?.bundle_dir || null;
+    const url =
+      b.audit_json?.targetUrl || historyRecord?.targetUrl || els.targetUrlInput.value.trim();
+    const scope =
+      b.audit_json?.scope === 'all' || b.audit_json?.scope === 'issues'
+        ? b.audit_json.scope
+        : historyRecord?.scope === 'all' || historyRecord?.scope === 'issues'
+          ? historyRecord.scope
+          : state.auditScope;
+    const sheetMode =
+      b.audit_json?.sheetMode === 'per_device' || b.audit_json?.sheetMode === 'single'
+        ? b.audit_json.sheetMode
+        : historyRecord?.sheetMode === 'per_device' || historyRecord?.sheetMode === 'single'
+          ? historyRecord.sheetMode
+          : state.auditSheetMode;
+    const rawSerials = Array.isArray(b.audit_json?.serials)
+      ? b.audit_json.serials
+      : b.audit_json && Object.prototype.hasOwnProperty.call(b.audit_json, 'serials')
+        ? null
+        : Array.isArray(historyRecord?.serials)
+          ? historyRecord.serials
+          : state.auditSerials;
     const serials =
-      Array.isArray(state.auditSerials) && state.auditSerials.length ? state.auditSerials : null;
-    const url = b.audit_json?.targetUrl || els.targetUrlInput.value.trim();
-    const sheetMode = b.audit_json?.sheetMode || state.auditSheetMode;
+      Array.isArray(rawSerials) && rawSerials.filter(Boolean).length
+        ? [...new Set(rawSerials.filter(Boolean))]
+        : null;
     const payload = {
       tool: 'export_audit_bundle',
       bundle_id: b.bundle_id,
-      bundle_dir: b.bundle_dir || null,
+      bundle_dir: bundleDir,
       url,
-      scope: state.auditScope,
+      scope,
       sheet_mode: sheetMode,
       serials,
       arguments: {
         url,
-        scope: state.auditScope,
+        scope,
         sheet_mode: sheetMode,
         serials,
       },
     };
     try {
       await copyTextToClipboard(JSON.stringify(payload, null, 2));
-      const pathHint = b.bundle_dir ? ` · ${b.bundle_dir}` : '';
+      const pathHint = bundleDir ? ` · ${bundleDir}` : '';
       showToast(`MCP export_audit_bundle ペイロードをコピーしました (${b.bundle_id}${pathHint})`, 'pass');
     } catch (err) {
       showToast(`MCPペイロードのコピーに失敗しました: ${err.message}`, 'fail');

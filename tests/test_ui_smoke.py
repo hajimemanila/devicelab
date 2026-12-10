@@ -317,3 +317,179 @@ def test_visual_qa_button_updates_views_and_refreshes_screenshots(
             )
         finally:
             browser.close()
+
+
+def test_audit_bundle_history_reload_syncs_controls_and_mcp_payload(tmp_path: Path) -> None:
+    import json
+
+    from backend.api_server import create_app
+
+    # Seed a legacy bundle on disk with no scope, no serials, and no contact sheets
+    legacy_dir = tmp_path / "bundle-legacy-empty"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / "audit-bundle.json").write_text(
+        json.dumps(
+            {
+                "schema": "devicelab.audit_bundle.v1",
+                "generatedAt": "2024-01-01T00:00:00+00:00",
+                "targetUrl": "http://localhost:3000/legacy",
+                "route": "/legacy",
+                "sheetMode": "single",
+                "contactSheetFiles": [],
+                "devices": [],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (legacy_dir / "fix-plan.md").write_text("# Legacy Empty Audit\n", encoding="utf-8")
+
+    app = create_app(driver_mode="mock", output_dir=tmp_path)
+    port = _find_free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(config)
+
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10.0
+    while not server.started:
+        if time.monotonic() > deadline:
+            server.should_exit = True
+            raise RuntimeError("Timed out waiting for DeviceLab audit history server")
+        time.sleep(0.05)
+
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                # Intercept clipboard writes to inspect #btnSendMcp payloads deterministically
+                page.add_init_script(
+                    """
+                    window.__copiedTexts = [];
+                    Object.defineProperty(navigator, 'clipboard', {
+                      value: {
+                        writeText: async (text) => {
+                          window.__copiedTexts.push(text);
+                        },
+                      },
+                      configurable: true,
+                    });
+                    """
+                )
+                page.goto(base_url, wait_until="networkidle")
+                page.wait_for_selector(".device-card", timeout=10_000)
+
+                # 1. Generate a Compare-filtered bundle with scope="all", sheet_mode="per_device"
+                page.click('[data-view="compare"]')
+                page.wait_for_selector(".compare-slot", timeout=5_000)
+                with page.expect_response(
+                    lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+                    timeout=10_000,
+                ) as first_resp:
+                    page.click("#btnCompareAudit")
+                assert first_resp.value.status == 200
+                page.wait_for_selector("#auditModal[open]", timeout=5_000)
+
+                with page.expect_response(
+                    lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+                    timeout=10_000,
+                ) as all_resp:
+                    page.click('[data-scope="all"]')
+                assert all_resp.value.status == 200
+
+                with page.expect_response(
+                    lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+                    timeout=10_000,
+                ) as per_dev_resp:
+                    page.click('[data-sheet="per_device"]')
+                assert per_dev_resp.value.status == 200
+                filtered_bundle = per_dev_resp.value.json()
+                filtered_id = filtered_bundle["bundle_id"]
+                filtered_serials = filtered_bundle["audit_json"]["serials"]
+                assert isinstance(filtered_serials, list) and len(filtered_serials) > 0
+
+                # 2. Switch to legacy empty-sheet bundle from history dropdown
+                page.select_option("#auditHistorySelect", "bundle-legacy-empty")
+                page.wait_for_function(
+                    "() => document.getElementById('btnDownloadPng')"
+                    "?.getAttribute('aria-disabled') === 'true'",
+                    timeout=5_000,
+                )
+
+                assert not page.locator("#auditFilterChip").is_visible()
+                assert page.locator('[data-scope="issues"]').get_attribute("aria-pressed") == "true"
+                assert page.locator('[data-scope="all"]').get_attribute("aria-pressed") == "false"
+                assert page.locator('[data-sheet="single"]').get_attribute("aria-pressed") == "true"
+                assert (
+                    page.locator('[data-sheet="per_device"]').get_attribute("aria-pressed")
+                    == "false"
+                )
+                png_btn = page.locator("#btnDownloadPng")
+                assert png_btn.get_attribute("href") is None
+                assert png_btn.get_attribute("download") is None
+                assert png_btn.get_attribute("aria-disabled") == "true"
+
+                # Verify #btnSendMcp payload for legacy bundle
+                page.click("#btnSendMcp")
+                page.wait_for_function("() => window.__copiedTexts.length === 1", timeout=5_000)
+                legacy_mcp = json.loads(page.evaluate("() => window.__copiedTexts[0]"))
+                assert legacy_mcp["bundle_id"] == "bundle-legacy-empty"
+                assert legacy_mcp["bundle_dir"] == str(legacy_dir.resolve())
+                assert legacy_mcp["scope"] == "issues"
+                assert legacy_mcp["sheet_mode"] == "single"
+                assert legacy_mcp["serials"] is None
+                assert legacy_mcp["arguments"] == {
+                    "url": "http://localhost:3000/legacy",
+                    "scope": "issues",
+                    "sheet_mode": "single",
+                    "serials": None,
+                }
+
+                # 3. Reload the Compare-filtered historical bundle from dropdown
+                page.select_option("#auditHistorySelect", filtered_id)
+                page.wait_for_function(
+                    "() => document.getElementById('auditFilterChip')?.hidden === false",
+                    timeout=5_000,
+                )
+
+                assert page.locator("#auditFilterChip").is_visible()
+                assert page.locator('[data-scope="all"]').get_attribute("aria-pressed") == "true"
+                assert (
+                    page.locator('[data-scope="issues"]').get_attribute("aria-pressed") == "false"
+                )
+                assert (
+                    page.locator('[data-sheet="per_device"]').get_attribute("aria-pressed")
+                    == "true"
+                )
+                assert (
+                    page.locator('[data-sheet="single"]').get_attribute("aria-pressed") == "false"
+                )
+                assert png_btn.get_attribute("href") is not None
+                assert png_btn.get_attribute("download") is not None
+                assert png_btn.get_attribute("aria-disabled") is None
+
+                # Verify #btnSendMcp payload for reloaded filtered historical bundle
+                page.click("#btnSendMcp")
+                page.wait_for_function("() => window.__copiedTexts.length === 2", timeout=5_000)
+                filtered_mcp = json.loads(page.evaluate("() => window.__copiedTexts[1]"))
+                assert filtered_mcp["bundle_id"] == filtered_id
+                assert filtered_mcp["bundle_dir"] == str(
+                    Path(filtered_bundle["bundle_dir"]).resolve()
+                )
+                assert filtered_mcp["scope"] == "all"
+                assert filtered_mcp["sheet_mode"] == "per_device"
+                assert filtered_mcp["serials"] == filtered_serials
+                assert filtered_mcp["arguments"] == {
+                    "url": filtered_bundle["audit_json"]["targetUrl"],
+                    "scope": "all",
+                    "sheet_mode": "per_device",
+                    "serials": filtered_serials,
+                }
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+

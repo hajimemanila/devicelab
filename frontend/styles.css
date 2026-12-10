@@ -238,6 +238,13 @@ body {
   color: var(--text-muted);
 }
 
+.btn.is-disabled,
+.btn[aria-disabled="true"] {
+  opacity: 0.45;
+  pointer-events: none;
+  cursor: not-allowed;
+}
+
 .btn-ghost:hover {
   color: var(--text);
   background: var(--surface);
