@@ -34,7 +34,14 @@ def live_server_url() -> Iterator[str]:
 
     app = create_app()
     port = _find_free_port()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="error",
+        loop="asyncio",
+        http="h11",
+    )
     server = uvicorn.Server(config)
 
     thread = threading.Thread(target=server.run, daemon=True)
@@ -44,6 +51,7 @@ def live_server_url() -> Iterator[str]:
     while not server.started:
         if time.monotonic() > deadline:
             server.should_exit = True
+            thread.join(timeout=2.0)
             raise RuntimeError("Timed out waiting for DeviceLab test server to start")
         time.sleep(0.05)
 
@@ -52,6 +60,9 @@ def live_server_url() -> Iterator[str]:
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
+        if thread.is_alive():
+            server.force_exit = True
+            thread.join(timeout=2.0)
         if prev_driver is None:
             os.environ.pop("DEVICELAB_DRIVER", None)
         else:
@@ -62,6 +73,7 @@ def test_lazy_hydration_and_console_net_error_filtering(live_server_url: str) ->
     """Selecting Xiaomi 15 hydrates logs lazily without full-fleet reload and filters errors."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        page = None
         try:
             page = browser.new_page(viewport={"width": 1440, "height": 900})
 
@@ -129,6 +141,8 @@ def test_lazy_hydration_and_console_net_error_filtering(live_server_url: str) ->
             err_net = page.locator('[data-col="network"] .log-row.is-error')
             assert "HTTP 422" in err_net.inner_text()
         finally:
+            if page is not None:
+                page.close()
             browser.close()
 
 
@@ -138,6 +152,7 @@ def test_visual_qa_highlight_audit_export_and_single_device_reverify(
     """Visual QA tab supports bbox highlight across Grid/Compare, per-device audit, and reverify."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        page = None
         try:
             page = browser.new_page(viewport={"width": 1440, "height": 900})
             page.goto(live_server_url, wait_until="networkidle")
@@ -221,4 +236,6 @@ def test_visual_qa_highlight_audit_export_and_single_device_reverify(
             assert sync_payloads[-1]["clear_cache"] is True
             assert visual_payloads[-1]["serials"] == ["mock-android-02"]
         finally:
+            if page is not None:
+                page.close()
             browser.close()
