@@ -1,5 +1,3 @@
-import { openLiveTouchModal } from '/static/live_stream.js';
-
 const apiToken =
   document.querySelector('meta[name="devicelab-token"]')?.getAttribute('content') || '';
 
@@ -25,6 +23,7 @@ const state = {
   liveMonitorIntervalMs: 1500,
   liveMonitorTimer: null,
   liveMonitorSweepInFlight: false,
+  scrcpyEmbedBaseUrl: '',
 };
 
 const els = {
@@ -46,6 +45,13 @@ const els = {
   btnToggleDrawer: document.getElementById('btnToggleDrawer'),
   btnLiveMonitor: document.getElementById('btnLiveMonitor'),
   liveIntervalSelect: document.getElementById('liveIntervalSelect'),
+  liveTouchModal: document.getElementById('liveTouchModal'),
+  liveTouchTitle: document.getElementById('liveTouchTitle'),
+  liveTouchStatusPill: document.getElementById('liveTouchStatusPill'),
+  liveTouchIframe: document.getElementById('liveTouchIframe'),
+  liveTouchExternalLink: document.getElementById('liveTouchExternalLink'),
+  liveTouchHttpsNotice: document.getElementById('liveTouchHttpsNotice'),
+  liveTouchHttpsUrl: document.getElementById('liveTouchHttpsUrl'),
   auditModal: document.getElementById('auditModal'),
   auditModalBody: document.getElementById('auditModalBody'),
   btnDownloadPng: document.getElementById('btnDownloadPng'),
@@ -133,13 +139,7 @@ function renderSummary() {
       const serial = btn.getAttribute('data-fullscreen-serial');
       const dev = state.devices.find((d) => d.serial === serial);
       if (dev) {
-        stopLiveMonitor();
-        openLiveTouchModal(dev, {
-          apiToken,
-          initialPreviewUrl: getPreviewSrc(dev.serial),
-          onActionComplete: () => loadPreviewFrame(dev.serial, { fresh: true }),
-          onClose: () => scheduleLiveMonitor({ immediate: true }),
-        });
+        openLiveTouchModal(dev);
       }
     });
   }
@@ -237,6 +237,42 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
   return task;
 }
 
+function getEmbedBaseUrl() {
+  if (state.scrcpyEmbedBaseUrl) {
+    return state.scrcpyEmbedBaseUrl.replace(/\/+$/, '');
+  }
+  return `https://${location.hostname}:8450`;
+}
+
+function openLiveTouchModal(dev) {
+  stopLiveMonitor();
+  const base = getEmbedBaseUrl();
+  const embedUrl = `${base}/embed.html?device=${encodeURIComponent(dev.serial)}`;
+  if (els.liveTouchTitle) {
+    els.liveTouchTitle.textContent = `${dev.name} (${dev.viewport}) — Live Touch`;
+  }
+  if (els.liveTouchStatusPill) {
+    els.liveTouchStatusPill.textContent = `ws-scrcpy-web · ${new URL(embedUrl).host}`;
+  }
+  if (els.liveTouchExternalLink) {
+    els.liveTouchExternalLink.href = embedUrl;
+  }
+  const isSecureHost =
+    location.protocol === 'https:' ||
+    location.hostname === 'localhost' ||
+    location.hostname === '127.0.0.1';
+  if (els.liveTouchHttpsNotice && els.liveTouchHttpsUrl) {
+    els.liveTouchHttpsNotice.hidden = isSecureHost;
+    els.liveTouchHttpsUrl.href = `https://${location.hostname}:8449/`;
+  }
+  if (els.liveTouchIframe) {
+    els.liveTouchIframe.src = embedUrl;
+  }
+  if (els.liveTouchModal && !els.liveTouchModal.open) {
+    els.liveTouchModal.showModal();
+  }
+}
+
 function renderGrid() {
   els.gridView.innerHTML = state.devices
     .map((dev) => {
@@ -311,13 +347,7 @@ function renderGrid() {
       const serial = btn.getAttribute('data-fullscreen-serial');
       const dev = state.devices.find((d) => d.serial === serial);
       if (dev) {
-        stopLiveMonitor();
-        openLiveTouchModal(dev, {
-          apiToken,
-          initialPreviewUrl: getPreviewSrc(dev.serial),
-          onActionComplete: () => loadPreviewFrame(dev.serial, { fresh: true }),
-          onClose: () => scheduleLiveMonitor({ immediate: true }),
-        });
+        openLiveTouchModal(dev);
       }
     });
   }
@@ -481,13 +511,7 @@ function renderInspector() {
     });
 
     document.getElementById('btnOpenFullscreenTouch')?.addEventListener('click', () => {
-      stopLiveMonitor();
-      openLiveTouchModal(dev, {
-        apiToken,
-        initialPreviewUrl: getPreviewSrc(dev.serial),
-        onActionComplete: () => loadPreviewFrame(dev.serial, { fresh: true }),
-        onClose: () => scheduleLiveMonitor({ immediate: true }),
-      });
+      openLiveTouchModal(dev);
     });
 
     document.getElementById('btnRefreshTouchShot')?.addEventListener('click', () => {
@@ -660,7 +684,14 @@ async function runLiveMonitorTick() {
 }
 
 async function refreshAll({ refreshShots = false } = {}) {
-  const [devices, jobs] = await Promise.all([apiGet('/api/devices'), apiGet('/api/jobs')]);
+  const [devices, jobs, health] = await Promise.all([
+    apiGet('/api/devices'),
+    apiGet('/api/jobs'),
+    apiGet('/api/health').catch(() => null),
+  ]);
+  if (health && typeof health.scrcpy_embed_base_url === 'string') {
+    state.scrcpyEmbedBaseUrl = health.scrcpy_embed_base_url;
+  }
   state.devices = devices;
   state.jobs = jobs;
   if (!state.selectedSerial && devices.length) {
@@ -952,6 +983,33 @@ function bindEvents() {
       stopLiveMonitor();
     } else if (state.liveMonitorEnabled) {
       scheduleLiveMonitor({ immediate: true });
+    }
+  });
+
+  document.getElementById('btnCloseLiveTouch')?.addEventListener('click', () => {
+    els.liveTouchModal?.close();
+  });
+
+  els.liveTouchModal?.addEventListener('close', () => {
+    if (els.liveTouchIframe) {
+      els.liveTouchIframe.src = 'about:blank';
+    }
+    if (state.liveMonitorEnabled && !document.hidden) {
+      scheduleLiveMonitor({ immediate: true });
+    }
+  });
+
+  window.addEventListener('message', (event) => {
+    if (event.data?.type === 'ws-scrcpy-web:theme-ready' && els.liveTouchIframe?.contentWindow) {
+      try {
+        const targetOrigin = new URL(getEmbedBaseUrl()).origin;
+        els.liveTouchIframe.contentWindow.postMessage(
+          { type: 'ws-scrcpy-web:theme', theme: 'dark' },
+          targetOrigin
+        );
+      } catch {
+        // ignore invalid origin
+      }
     }
   });
 }

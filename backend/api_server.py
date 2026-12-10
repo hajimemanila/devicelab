@@ -5,10 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import json
 import logging
+import os
 import time
-from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,7 +18,6 @@ from PIL import Image
 from pydantic import BaseModel, Field
 
 from backend.core.runtime import create_fleet_runtime
-from backend.core.scrcpy_stream import stream_device_frames
 from backend.core.security import (
     generate_api_token,
     validate_keycode,
@@ -186,6 +184,9 @@ def create_app(
             "device_count": len(devices),
             "port": 8801,
             "mcp_port": 8802,
+            "scrcpy_embed_base_url": os.environ.get(
+                "DEVICELAB_SCRCPY_EMBED_BASE_URL", ""
+            ).strip(),
         }
 
     @app.get("/api/devices")
@@ -472,62 +473,6 @@ def create_app(
             pass
         finally:
             runtime.fleet.unsubscribe(queue)
-
-    @app.websocket("/ws/stream/{serial}")
-    async def ws_stream(
-        websocket: WebSocket,
-        serial: str,
-        mode: Literal["h264", "mjpeg"] = Query(default="h264"),
-        token_q: str | None = Query(default=None, alias="token"),
-    ) -> None:
-        if not verify_bearer_token(f"Bearer {token_q or ''}", token):
-            await websocket.close(code=1008)
-            return
-        try:
-            clean_serial = validate_serial(serial)
-        except ValueError:
-            await websocket.close(code=1008)
-            return
-        await websocket.accept()
-
-        async def _pump_frames() -> None:
-            async for kind, payload in stream_device_frames(
-                runtime.fleet.driver, clean_serial, mode=mode
-            ):
-                if kind == "text":
-                    assert isinstance(payload, str)
-                    await websocket.send_text(payload)
-                else:
-                    assert isinstance(payload, bytes)
-                    await websocket.send_bytes(payload)
-
-        async def _watch_disconnect() -> None:
-            while True:
-                msg = await websocket.receive()
-                if msg.get("type") == "websocket.disconnect":
-                    return
-
-        pump_task = asyncio.create_task(_pump_frames())
-        watch_task = asyncio.create_task(_watch_disconnect())
-        try:
-            done, pending = await asyncio.wait(
-                {pump_task, watch_task}, return_when=asyncio.FIRST_COMPLETED
-            )
-            for t in pending:
-                t.cancel()
-                with suppress(asyncio.CancelledError, Exception):
-                    await t
-            for t in done:
-                exc = t.exception()
-                if exc and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
-                    raise exc
-        except WebSocketDisconnect:
-            pass
-        except Exception as exc:
-            with suppress(Exception):
-                await websocket.send_text(json.dumps({"type": "error", "detail": str(exc)}))
-            with suppress(Exception):
-                await websocket.close(code=1011)
 
     return app
 
