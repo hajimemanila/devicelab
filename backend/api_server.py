@@ -27,7 +27,7 @@ from backend.core.security import (
 
 logger = logging.getLogger("devicelab.api")
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
-PREVIEW_CACHE_TTL_SEC = 1.5
+PREVIEW_CACHE_TTL_SEC = 0.8
 
 
 def encode_preview_image(

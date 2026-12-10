@@ -222,6 +222,26 @@ body {
   background: var(--surface);
 }
 
+.live-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.btn-live {
+  background: var(--bg);
+  color: var(--text-muted);
+  border-color: var(--border);
+  font-size: 11px;
+  padding: 5px 9px;
+}
+
+.btn-live.is-on {
+  color: var(--pass-text);
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.4);
+}
+
 .summary-strip {
   display: flex;
   align-items: center;

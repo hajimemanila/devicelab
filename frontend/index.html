@@ -40,6 +40,16 @@
     </form>
 
     <div class="top-bar__right">
+      <div class="live-controls" role="group" aria-label="Live auto monitor">
+        <button type="button" class="btn btn-live is-on mono" id="btnLiveMonitor" aria-pressed="true">Live: ON</button>
+        <label for="liveIntervalSelect" class="visually-hidden">Live monitor interval</label>
+        <select id="liveIntervalSelect" class="control-select mono" aria-label="Live monitor interval">
+          <option value="1000">1s</option>
+          <option value="1500" selected>1.5s</option>
+          <option value="2000">2s</option>
+          <option value="5000">5s</option>
+        </select>
+      </div>
       <div class="seg-group" role="group" aria-label="View layout">
         <button type="button" class="seg-btn is-active" data-view="grid" aria-pressed="true">Grid</button>
         <button type="button" class="seg-btn" data-view="compare" aria-pressed="false">Compare</button>
