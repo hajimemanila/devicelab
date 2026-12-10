@@ -603,9 +603,13 @@ function renderCompare() {
     const choose = () => {
       const serial = slot.getAttribute('data-serial');
       if (!serial) return;
-      state.selectedSerial = serial;
+      if (state.selectedSerial !== serial) {
+        state.selectedSerial = serial;
+        state.highlightedIssueId = null;
+      }
       renderCompare();
       renderInspector();
+      ensureInspection(state.selectedSerial);
     };
     slot.addEventListener('click', (e) => {
       if (e.target.closest('select')) return;

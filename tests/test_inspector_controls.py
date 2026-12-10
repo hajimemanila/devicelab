@@ -199,7 +199,10 @@ def test_visual_qa_highlight_audit_export_and_single_device_reverify(
             page.click("#btnVisualQaAudit")
             page.wait_for_selector("#auditModal[open]", timeout=10_000)
             assert audit_payloads[-1]["serials"] == ["mock-android-02"]
-            assert page.locator("#auditFilterChipLabel").inner_text() == "比較フィルタ: 1台"
+            assert (
+                page.locator("#auditFilterChipLabel").inner_text()
+                == "比較フィルタ (1台): Xiaomi 15 HyperOS"
+            )
             page.click("#btnCloseAuditModal")
             page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
 
