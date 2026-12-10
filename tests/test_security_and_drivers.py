@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -222,6 +223,63 @@ def test_swipe_keyevent_and_health_embed_url(
     assert validate_keycode("KEYCODE_HOME") == "KEYCODE_HOME"
     with pytest.raises(ValueError):
         validate_keycode("HOME;rm -rf /")
+
+
+def test_audit_bundle_archive_and_history_endpoints(tmp_path: Path) -> None:
+    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    first = client.post(
+        "/api/audit-bundle",
+        json={"url": "http://localhost:3000/checkout", "scope": "issues", "sheet_mode": "single"},
+        headers=headers,
+    )
+    assert first.status_code == 200
+    first_data = first.json()
+
+    second = client.post(
+        "/api/audit-bundle",
+        json={
+            "url": "http://localhost:3000/pricing",
+            "scope": "all",
+            "sheet_mode": "per_device",
+            "serials": ["mock-ios-01", "mock-android-02"],
+        },
+        headers=headers,
+    )
+    assert second.status_code == 200
+    second_data = second.json()
+
+    # Archive endpoint returns valid ZIP with all PNG sheets, JSON, and Markdown
+    zip_resp = client.get(f"/api/audit-bundle/{second_data['bundle_id']}/archive")
+    assert zip_resp.status_code == 200
+    assert zip_resp.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(zip_resp.content), "r") as zf:
+        names = set(zf.namelist())
+        expected = set(second_data["contact_sheet_files"]) | {"audit-bundle.json", "fix-plan.md"}
+        assert names == expected
+
+    # Path traversal and invalid bundle_id must be rejected with HTTP 400
+    assert client.get("/api/audit-bundle/bad..id/archive").status_code == 400
+    assert client.get("/api/audit-bundle/bad;id/archive").status_code == 400
+    assert client.get("/api/audit-bundle/nonexistent-bundle/archive").status_code == 404
+
+    # History endpoint returns bundles newest first with required metadata and file counts
+    hist_resp = client.get("/api/audit-bundles")
+    assert hist_resp.status_code == 200
+    history = hist_resp.json()
+    assert len(history) == 2
+    assert history[0]["bundle_id"] == second_data["bundle_id"]
+    assert history[0]["route"] == "/pricing"
+    assert history[0]["sheetMode"] == "per_device"
+    assert history[0]["deviceCount"] == 2
+    assert history[0]["contactSheetCount"] == 2
+    assert history[0]["fileCount"] == 5
+    assert history[0]["generatedAt"]
+    assert history[1]["bundle_id"] == first_data["bundle_id"]
+    assert history[1]["route"] == "/checkout"
+    assert history[1]["sheetMode"] == "single"
 
 
 def test_static_repo_hygiene() -> None:

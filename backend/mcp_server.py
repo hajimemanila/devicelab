@@ -11,6 +11,7 @@ from backend.core.audit_bundle import AuditBundleGenerator
 from backend.core.fleet import Fleet
 from backend.core.orchestrator import FleetOrchestrator
 from backend.core.runtime import create_fleet_runtime
+from backend.core.security import validate_serial, validate_url
 
 TOOL_TAGS: dict[str, str] = {
     "list_devices": "core",
@@ -165,23 +166,29 @@ def create_mcp_server(
             scope: Literal["issues", "all"] = "issues",
             sheet_mode: Literal["single", "per_device"] = "single",
             url: str = "http://localhost:3000/checkout",
+            serials: list[str] | None = None,
         ) -> dict[str, Any]:
+            clean_url = validate_url(url)
             devices = await fleet.list_devices()
+            if serials:
+                allowed = {validate_serial(s) for s in serials}
+                devices = [d for d in devices if d.serial in allowed]
+
             inspections = {}
             missing = []
             for dev in devices:
                 cached = fleet.get_cached_inspect(dev.serial)
-                if cached and cached.url == url:
+                if cached and cached.url == clean_url:
                     inspections[dev.serial] = cached
                 else:
                     missing.append(dev.serial)
             if missing:
-                for res in await fleet.web_sync_and_inspect(missing, url):
+                for res in await fleet.web_sync_and_inspect(missing, clean_url):
                     inspections[res.serial] = res
             return bundle_gen.generate(
                 devices,
                 inspections,
-                target_url=url,
+                target_url=clean_url,
                 scope=scope,
                 sheet_mode=sheet_mode,
             )
