@@ -165,7 +165,8 @@ def test_compare_sync_scroll_and_audit_bundle_modal(live_server_url: str) -> Non
                 }""",
             )
             page.wait_for_function(
-                "() => document.body.innerText.includes('scroll 60%')",
+                "() => Array.from(document.querySelectorAll('.compare-slot'))"
+                ".every((el) => el.innerText.includes('60%'))",
                 timeout=5_000,
             )
             assert page.locator("#syncScrollValue").text_content() == "60%"
