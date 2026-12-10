@@ -4,9 +4,13 @@ let activeDevice = null;
 let activeToken = '';
 let activeMode = 'mjpeg';
 let activeOnComplete = null;
+let activeOnClose = null;
 let frameTimes = [];
 let fpsTimer = null;
 let lastWheelAt = 0;
+let streamStatus = 'idle'; // 'idle' | 'connecting' | 'streaming' | 'error' | 'closed'
+let lastErrorMsg = '';
+let closingIntentionally = false;
 
 const modalEl = () => document.getElementById('liveTouchModal');
 const canvasEl = () => document.getElementById('liveTouchCanvas');
@@ -17,11 +21,20 @@ const textInputEl = () => document.getElementById('liveTouchTextInput');
 function updateFpsBadge(codecLabel) {
   const pill = statusPillEl();
   if (!pill) return;
+  pill.classList.toggle('is-error', streamStatus === 'error' || streamStatus === 'closed');
+  if (streamStatus === 'error' || streamStatus === 'closed') {
+    pill.textContent = lastErrorMsg || 'Stream disconnected';
+    return;
+  }
   const now = performance.now();
   frameTimes = frameTimes.filter((t) => now - t <= 1000);
   const fps = frameTimes.length;
   const modeLabel = activeMode === 'h264' ? 'WebCodecs H.264' : 'MJPEG WS';
   const suffix = codecLabel ? ` (${codecLabel})` : '';
+  if (streamStatus === 'connecting' && fps === 0) {
+    pill.textContent = `${modeLabel}${suffix} · connecting...`;
+    return;
+  }
   pill.textContent = `${modeLabel}${suffix} · ${fps} fps`;
 }
 
@@ -56,6 +69,7 @@ function drawBitmapToCanvas(bmp) {
 }
 
 function teardownStream() {
+  closingIntentionally = true;
   if (fpsTimer !== null) {
     clearInterval(fpsTimer);
     fpsTimer = null;
@@ -81,6 +95,22 @@ function teardownStream() {
   frameTimes = [];
 }
 
+async function paintInitialFrame(serial, initialPreviewUrl) {
+  try {
+    const src =
+      initialPreviewUrl ||
+      `/api/devices/${encodeURIComponent(serial)}/screenshot?max_edge=720&format=webp&t=${Date.now()}`;
+    const res = await fetch(src);
+    if (!res.ok) return;
+    const blob = await res.blob();
+    const bmp = await createImageBitmap(blob);
+    drawBitmapToCanvas(bmp);
+    bmp.close();
+  } catch {
+    // ignore initial preview paint error
+  }
+}
+
 function parseAnnexBCodecProfile(nalBytes) {
   // Scan for SPS NAL unit (nal_type === 7) to extract profile_idc, compat, level_idc
   for (let i = 0; i + 5 < nalBytes.length; i += 1) {
@@ -104,7 +134,10 @@ function parseAnnexBCodecProfile(nalBytes) {
 
 function connectStream(serial, preferredMode) {
   teardownStream();
+  closingIntentionally = false;
   activeMode = preferredMode;
+  streamStatus = 'connecting';
+  lastErrorMsg = '';
   let codecMeta = '';
   let configSent = false;
   let pendingConfig = null;
@@ -115,12 +148,20 @@ function connectStream(serial, preferredMode) {
   ws.binaryType = 'arraybuffer';
   activeWs = ws;
 
+  updateFpsBadge(codecMeta);
   fpsTimer = setInterval(() => updateFpsBadge(codecMeta), 400);
 
-  const fallbackToMjpeg = () => {
+  const fallbackToMjpeg = (reason = '') => {
     if (activeMode !== 'mjpeg' && modalEl()?.open) {
       connectStream(serial, 'mjpeg');
+      return true;
     }
+    if (reason) {
+      streamStatus = 'error';
+      lastErrorMsg = reason;
+      updateFpsBadge(codecMeta);
+    }
+    return false;
   };
 
   ws.addEventListener('message', async (evt) => {
@@ -130,7 +171,7 @@ function connectStream(serial, preferredMode) {
         if (meta.type === 'meta') {
           codecMeta = `${meta.width}x${meta.height}`;
           const canvas = canvasEl();
-          if (canvas && meta.width && meta.height) {
+          if (canvas && meta.width && meta.height && canvas.width === 0) {
             canvas.width = meta.width;
             canvas.height = meta.height;
           }
@@ -140,7 +181,7 @@ function connectStream(serial, preferredMode) {
           }
           updateFpsBadge(codecMeta);
         } else if (meta.type === 'error') {
-          fallbackToMjpeg();
+          fallbackToMjpeg(`Stream error: ${meta.detail || 'unknown'}`);
         }
       } catch {
         // ignore malformed metadata
@@ -155,6 +196,7 @@ function connectStream(serial, preferredMode) {
         const bmp = await createImageBitmap(blob);
         drawBitmapToCanvas(bmp);
         bmp.close();
+        streamStatus = 'streaming';
         frameTimes.push(performance.now());
       } catch {
         // ignore dropped frame
@@ -164,7 +206,7 @@ function connectStream(serial, preferredMode) {
 
     // WebCodecs H.264 mode
     if (typeof VideoDecoder === 'undefined') {
-      fallbackToMjpeg();
+      fallbackToMjpeg('VideoDecoder unavailable');
       return;
     }
     try {
@@ -183,9 +225,10 @@ function connectStream(serial, preferredMode) {
             output: (frame) => {
               drawBitmapToCanvas(frame);
               frame.close();
+              streamStatus = 'streaming';
               frameTimes.push(performance.now());
             },
-            error: () => fallbackToMjpeg(),
+            error: (err) => fallbackToMjpeg(`Decoder error: ${err?.message || 'H264'}`),
           });
         }
         const support = await VideoDecoder.isConfigSupported({
@@ -193,7 +236,7 @@ function connectStream(serial, preferredMode) {
           optimizeForLatency: true,
         });
         if (!support.supported) {
-          fallbackToMjpeg();
+          fallbackToMjpeg(`Unsupported codec ${codec}`);
           return;
         }
         activeDecoder.configure({ codec, optimizeForLatency: true });
@@ -217,13 +260,25 @@ function connectStream(serial, preferredMode) {
           data: chunkBytes,
         })
       );
-    } catch {
-      fallbackToMjpeg();
+    } catch (err) {
+      fallbackToMjpeg(`Decode failed: ${err?.message || 'error'}`);
     }
   });
 
   ws.addEventListener('error', () => {
-    fallbackToMjpeg();
+    fallbackToMjpeg('WebSocket connection error');
+  });
+
+  ws.addEventListener('close', (evt) => {
+    if (closingIntentionally || activeWs !== ws) return;
+    if (activeMode !== 'mjpeg' && modalEl()?.open) {
+      connectStream(serial, 'mjpeg');
+      return;
+    }
+    streamStatus = 'closed';
+    const detail = evt.reason ? `: ${evt.reason}` : '';
+    lastErrorMsg = `WS closed (${evt.code}${detail})`;
+    updateFpsBadge(codecMeta);
   });
 }
 
@@ -321,6 +376,9 @@ function bindModalEvents() {
 
   modal.addEventListener('close', () => {
     teardownStream();
+    if (typeof activeOnClose === 'function') {
+      activeOnClose();
+    }
   });
 
   if (!('closedBy' in HTMLDialogElement.prototype)) {
@@ -338,11 +396,15 @@ function bindModalEvents() {
   }
 }
 
-export function openLiveTouchModal(device, { apiToken, onActionComplete } = {}) {
+export function openLiveTouchModal(
+  device,
+  { apiToken, initialPreviewUrl = '', onActionComplete, onClose } = {}
+) {
   bindModalEvents();
   activeDevice = device;
   activeToken = apiToken || '';
   activeOnComplete = onActionComplete || null;
+  activeOnClose = onClose || null;
 
   const title = titleEl();
   if (title) {
@@ -352,6 +414,7 @@ export function openLiveTouchModal(device, { apiToken, onActionComplete } = {}) 
   if (modal && !modal.open) {
     modal.showModal();
   }
+  paintInitialFrame(device.serial, initialPreviewUrl);
   const preferredMode = typeof VideoDecoder !== 'undefined' ? 'h264' : 'mjpeg';
   connectStream(device.serial, preferredMode);
 }

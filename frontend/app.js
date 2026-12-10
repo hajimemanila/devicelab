@@ -133,9 +133,12 @@ function renderSummary() {
       const serial = btn.getAttribute('data-fullscreen-serial');
       const dev = state.devices.find((d) => d.serial === serial);
       if (dev) {
+        stopLiveMonitor();
         openLiveTouchModal(dev, {
           apiToken,
+          initialPreviewUrl: getPreviewSrc(dev.serial),
           onActionComplete: () => loadPreviewFrame(dev.serial, { fresh: true }),
+          onClose: () => scheduleLiveMonitor({ immediate: true }),
         });
       }
     });
@@ -308,9 +311,12 @@ function renderGrid() {
       const serial = btn.getAttribute('data-fullscreen-serial');
       const dev = state.devices.find((d) => d.serial === serial);
       if (dev) {
+        stopLiveMonitor();
         openLiveTouchModal(dev, {
           apiToken,
+          initialPreviewUrl: getPreviewSrc(dev.serial),
           onActionComplete: () => loadPreviewFrame(dev.serial, { fresh: true }),
+          onClose: () => scheduleLiveMonitor({ immediate: true }),
         });
       }
     });
@@ -475,9 +481,12 @@ function renderInspector() {
     });
 
     document.getElementById('btnOpenFullscreenTouch')?.addEventListener('click', () => {
+      stopLiveMonitor();
       openLiveTouchModal(dev, {
         apiToken,
+        initialPreviewUrl: getPreviewSrc(dev.serial),
         onActionComplete: () => loadPreviewFrame(dev.serial, { fresh: true }),
+        onClose: () => scheduleLiveMonitor({ immediate: true }),
       });
     });
 
@@ -606,9 +615,18 @@ function stopLiveMonitor() {
   }
 }
 
+function isLiveModalOpen() {
+  return Boolean(document.getElementById('liveTouchModal')?.open);
+}
+
 function scheduleLiveMonitor({ immediate = false } = {}) {
   stopLiveMonitor();
-  if (!state.liveMonitorEnabled || document.hidden || state.liveMonitorSweepInFlight) {
+  if (
+    !state.liveMonitorEnabled ||
+    document.hidden ||
+    state.liveMonitorSweepInFlight ||
+    isLiveModalOpen()
+  ) {
     return;
   }
   const delay = immediate ? 0 : state.liveMonitorIntervalMs;
@@ -617,7 +635,12 @@ function scheduleLiveMonitor({ immediate = false } = {}) {
 
 async function runLiveMonitorTick() {
   state.liveMonitorTimer = null;
-  if (!state.liveMonitorEnabled || document.hidden || state.liveMonitorSweepInFlight) {
+  if (
+    !state.liveMonitorEnabled ||
+    document.hidden ||
+    state.liveMonitorSweepInFlight ||
+    isLiveModalOpen()
+  ) {
     return;
   }
   if (!state.devices.length) {

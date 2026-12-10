@@ -798,6 +798,12 @@ dialog.live-touch-modal::backdrop {
   touch-action: none;
 }
 
+.port-pill.is-error {
+  color: var(--fail-text);
+  border-color: rgba(244, 63, 94, 0.5);
+  background: rgba(244, 63, 94, 0.12);
+}
+
 /* Non-blocking Toast Stack */
 .toast-stack {
   position: fixed;
