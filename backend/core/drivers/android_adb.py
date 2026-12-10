@@ -13,8 +13,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
+import shutil
 import subprocess
+import time
+from contextlib import suppress
+from pathlib import Path
 from typing import Any
+
+import httpx
 
 from backend.core.drivers.base import compress_ui_xml, is_black_screen
 from backend.core.models import (
@@ -29,11 +36,53 @@ from backend.core.models import (
 from backend.core.security import validate_serial, validate_url
 
 
+def resolve_adb_bin(adb_bin: str = "adb") -> str:
+    """Resolve adb binary path even when spawned with a minimal PATH."""
+    if adb_bin != "adb":
+        return adb_bin
+    found = shutil.which("adb")
+    if found:
+        return found
+    homebrew_adb = Path("/opt/homebrew/bin/adb")
+    if homebrew_adb.is_file():
+        return str(homebrew_adb)
+    return adb_bin
+
+
+def build_cdp_forward_cmd(adb_bin: str, serial: str) -> list[str]:
+    """Build argument list for dynamic per-serial Chrome CDP port forwarding."""
+    return [
+        adb_bin,
+        "-s",
+        validate_serial(serial),
+        "forward",
+        "tcp:0",
+        "localabstract:chrome_devtools_remote",
+    ]
+
+
+def build_cdp_remove_cmd(adb_bin: str, serial: str, local_port: int) -> list[str]:
+    """Build argument list to tear down a per-serial Chrome CDP port forward."""
+    return [adb_bin, "-s", validate_serial(serial), "forward", "--remove", f"tcp:{int(local_port)}"]
+
+
+def parse_thermal_headroom(output: str) -> float:
+    """Parse `cmd thermalservice headroom 10` output (e.g. `Headroom in 10 seconds: 0.29790002`)."""
+    if not output:
+        return 1.0
+    segment = output.rsplit(":", 1)[-1] if ":" in output else output
+    match = re.search(r"[-+]?\d+(?:\.\d+)?", segment)
+    if match:
+        return round(float(match.group(0)), 4)
+    all_matches = re.findall(r"[-+]?\d+(?:\.\d+)?", output)
+    return round(float(all_matches[-1]), 4) if all_matches else 1.0
+
+
 class AndroidAdbDriver:
     """Concrete Android driver isolated from core orchestration and tests."""
 
-    def __init__(self, adb_bin: str = "adb", cdp_port: int = 9222) -> None:
-        self.adb_bin = adb_bin
+    def __init__(self, adb_bin: str = "adb", cdp_port: int = 0) -> None:
+        self.adb_bin = resolve_adb_bin(adb_bin)
         self.cdp_port = int(cdp_port)
 
     def _run_adb(
@@ -53,6 +102,21 @@ class AndroidAdbDriver:
 
         return u2.connect(validate_serial(serial))
 
+    def _read_battery_pct(self, serial: str) -> int:
+        res = self._run_adb(serial, "shell", "dumpsys", "battery")
+        match = re.search(r"^\s*level:\s*(\d+)", res.stdout, flags=re.MULTILINE)
+        return int(match.group(1)) if match else 75
+
+    def _read_thermal_headroom(self, serial: str) -> float:
+        res = self._run_adb(serial, "shell", "cmd", "thermalservice", "headroom", "10")
+        return parse_thermal_headroom(res.stdout)
+
+    def _read_shizuku_status(self, serial: str) -> str:
+        res = self._run_adb(serial, "shell", "pm", "list", "packages", "moe.shizuku.privileged.api")
+        if res.returncode == 0 and "moe.shizuku.privileged.api" in res.stdout:
+            return "ShizukuPlus / Shizuku-Next installed"
+        return "Shizuku not installed"
+
     async def list_devices(self) -> list[DeviceInfo]:
         def _query() -> list[DeviceInfo]:
             import adbutils  # type: ignore[import-not-found]
@@ -65,14 +129,15 @@ class AndroidAdbDriver:
                 sdk = dev.prop.get("ro.build.version.sdk") or "35"
                 size_out = self._run_adb(serial, "shell", "wm", "size").stdout
                 width, height = 1080, 2400
-                if "Physical size:" in size_out:
-                    dims = size_out.split("Physical size:")[-1].strip().splitlines()[0]
-                    if "x" in dims:
-                        w_s, h_s = dims.split("x", 1)
-                        width, height = int(w_s), int(h_s)
+                size_match = re.search(r"(\d+)x(\d+)", size_out)
+                if size_match:
+                    width, height = int(size_match.group(1)), int(size_match.group(2))
                 form = (
                     DeviceFormFactor.TABLET if width > height else DeviceFormFactor.PHONE
                 )
+                battery_pct = self._read_battery_pct(serial)
+                thermal = self._read_thermal_headroom(serial)
+                shizuku = self._read_shizuku_status(serial)
                 devices.append(
                     DeviceInfo(
                         serial=serial,
@@ -84,6 +149,9 @@ class AndroidAdbDriver:
                         height=height,
                         form_factor=form,
                         protocol="Playwright CDP",
+                        battery_pct=battery_pct,
+                        thermal_headroom=thermal,
+                        shizuku_status=shizuku,
                     )
                 )
             return devices
@@ -127,22 +195,11 @@ class AndroidAdbDriver:
 
     async def check_shizuku_health(self, serial: str) -> str:
         """Check ShizukuPlus / Shizuku-Next compatibility on Android 17 (SDK 37)."""
-        res = await self._adb(
-            serial, "shell", "pm", "list", "packages", "moe.shizuku.privileged.api"
-        )
-        if res.returncode == 0 and "moe.shizuku.privileged.api" in res.stdout:
-            return "ShizukuPlus / Shizuku-Next installed"
-        return "Shizuku not installed"
+        return await asyncio.to_thread(self._read_shizuku_status, validate_serial(serial))
 
     async def get_thermal_headroom(self, serial: str) -> float:
         """Read Android 15+ thermal headroom forecast."""
-        res = await self._adb(serial, "shell", "cmd", "thermalservice", "headroom", "10")
-        for token in res.stdout.split():
-            try:
-                return float(token)
-            except ValueError:
-                continue
-        return 1.0
+        return await asyncio.to_thread(self._read_thermal_headroom, validate_serial(serial))
 
     async def take_screenshot(self, serial: str) -> bytes:
         def _grab() -> bytes:
@@ -229,57 +286,111 @@ class AndroidAdbDriver:
         await self._adb(serial, "shell", "input", "swipe", "540", "1800", "540", str(y_end), "240")
         return {"status": "ok", "serial": serial, "scroll_percent": clamped}
 
+    async def _forward_cdp_port(self, serial: str) -> int:
+        if self.cdp_port > 0:
+            await self._adb(
+                serial,
+                "forward",
+                f"tcp:{self.cdp_port}",
+                "localabstract:chrome_devtools_remote",
+            )
+            return self.cdp_port
+
+        cmd = build_cdp_forward_cmd(self.adb_bin, serial)
+        proc = await asyncio.to_thread(
+            subprocess.run, cmd, capture_output=True, text=True, timeout=15.0, shell=False
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"adb forward failed for {serial}: {proc.stderr.strip()}")
+        return int(proc.stdout.strip().splitlines()[-1])
+
+    async def _wait_cdp_ready(self, local_port: int, timeout_sec: float = 6.0) -> None:
+        deadline = time.monotonic() + timeout_sec
+        endpoint = f"http://127.0.0.1:{local_port}/json/version"
+        async with httpx.AsyncClient(timeout=1.0) as client:
+            while time.monotonic() < deadline:
+                with suppress(Exception):
+                    resp = await client.get(endpoint)
+                    if resp.status_code == 200 and resp.content:
+                        return
+                await asyncio.sleep(0.3)
+        raise TimeoutError(f"Chrome CDP did not become ready on port {local_port}")
+
     async def web_open_and_inspect(
         self, serial: str, url: str, clear_cache: bool = False
     ) -> WebInspectResult:
+        clean_serial = validate_serial(serial)
         clean_url = validate_url(url)
         # Foreground Chrome before connecting CDP (background :9222/json hangs on HyperOS)
         await self._adb(
-            serial,
+            clean_serial,
             "shell",
             "am",
             "start",
             "-n",
             "com.android.chrome/com.google.android.apps.chrome.Main",
         )
-        await self._adb(
-            serial, "forward", f"tcp:{self.cdp_port}", "localabstract:chrome_devtools_remote"
-        )
+        local_port = await self._forward_cdp_port(clean_serial)
 
         from playwright.async_api import async_playwright  # type: ignore[import-not-found]
 
         console_logs: list[ConsoleEntry] = []
         network_logs: list[NetworkEntry] = []
-        async with async_playwright() as p:
-            browser = await p.chromium.connect_over_cdp(f"http://127.0.0.1:{self.cdp_port}")
-            context = browser.contexts[0] if browser.contexts else await browser.new_context()
-            # Always create tabs on context, never browser.new_page()
-            page = await context.new_page()
-            page.on(
-                "console",
-                lambda msg: console_logs.append(
-                    ConsoleEntry(level="error" if msg.type == "error" else "log", message=msg.text)
-                ),
+        t0 = time.monotonic()
+        try:
+            await self._wait_cdp_ready(local_port)
+            async with async_playwright() as p:
+                browser = await p.chromium.connect_over_cdp(f"http://127.0.0.1:{local_port}")
+                page = None
+                try:
+                    context = (
+                        browser.contexts[0] if browser.contexts else await browser.new_context()
+                    )
+                    # Always create tabs on context, never browser.new_page()
+                    page = await context.new_page()
+                    page.on(
+                        "console",
+                        lambda msg: console_logs.append(
+                            ConsoleEntry(
+                                level="error" if msg.type == "error" else "log",
+                                message=msg.text,
+                            )
+                        ),
+                    )
+                    page.on(
+                        "response",
+                        lambda resp: network_logs.append(
+                            NetworkEntry(url=resp.url, status=resp.status)
+                        ),
+                    )
+                    if clear_cache:
+                        await context.clear_cookies()
+                    await page.goto(clean_url, wait_until="domcontentloaded", timeout=20000)
+                    has_body = await page.evaluate("!!document.querySelector('body')")
+                    png = await page.screenshot()
+                finally:
+                    if page is not None:
+                        with suppress(Exception):
+                            await page.close()
+                    with suppress(Exception):
+                        await browser.close()
+        finally:
+            remove_cmd = build_cdp_remove_cmd(self.adb_bin, clean_serial, local_port)
+            await asyncio.to_thread(
+                subprocess.run,
+                remove_cmd,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                shell=False,
             )
-            page.on(
-                "response",
-                lambda resp: network_logs.append(
-                    NetworkEntry(url=resp.url, status=resp.status)
-                ),
-            )
-            if clear_cache:
-                await context.clear_cookies()
-            await page.goto(clean_url, wait_until="domcontentloaded")
-            _has_body = await page.evaluate("!!document.querySelector('body')")
-            png = await page.screenshot()
-            await page.close()
-            await browser.close()
 
+        latency_ms = int((time.monotonic() - t0) * 1000)
         return WebInspectResult(
-            serial=serial,
+            serial=clean_serial,
             url=clean_url,
-            latency_ms=45,
-            lcp_sec=1.0 if _has_body else 0.0,
+            latency_ms=latency_ms,
+            lcp_sec=round(latency_ms / 1000.0, 2) if has_body else 0.0,
             console_logs=console_logs,
             network_logs=network_logs,
             screenshot_b64=base64.b64encode(png).decode("ascii"),
