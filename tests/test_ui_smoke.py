@@ -196,3 +196,124 @@ def test_compare_sync_scroll_and_audit_bundle_modal(live_server_url: str) -> Non
             assert "devicelab.audit_bundle.v1" in json_text
         finally:
             browser.close()
+
+
+@pytest.fixture()
+def fresh_server_url(tmp_path: Path) -> Iterator[str]:
+    """Start an isolated fresh FastAPI app with MockFleetDriver for fresh-start UI tests."""
+    from backend.api_server import create_app
+
+    app = create_app(driver_mode="mock", output_dir=tmp_path)
+    port = _find_free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(config)
+
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    deadline = time.monotonic() + 10.0
+    while not server.started:
+        if time.monotonic() > deadline:
+            server.should_exit = True
+            raise RuntimeError("Timed out waiting for fresh DeviceLab server to start")
+        time.sleep(0.05)
+
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+
+def test_visual_qa_button_updates_views_and_refreshes_screenshots(
+    fresh_server_url: str,
+) -> None:
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.goto(fresh_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+
+            screenshot_urls: list[str] = []
+
+            def _capture_shot(resp: object) -> None:
+                req = getattr(resp, "request", None)
+                if req and req.method == "GET" and "/screenshot" in resp.url:  # type: ignore[attr-defined]
+                    screenshot_urls.append(resp.url)  # type: ignore[attr-defined]
+
+            page.on("response", _capture_shot)
+
+            # Click Visual QA on fresh dashboard (/checkout)
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+                timeout=5_000,
+            ) as vqa_checkout:
+                page.click("#btnVisualQa")
+            assert vqa_checkout.value.status == 200
+
+            # Grid View cards show QA bounding boxes and issue counts
+            page.wait_for_selector(
+                '.device-card[data-serial="mock-ios-01"] .qa-bbox[data-issue-id="ios-safe-area"]',
+                timeout=5_000,
+            )
+            page.wait_for_selector(
+                '.device-card[data-serial="mock-android-02"] '
+                '.qa-bbox[data-issue-id="android-horizontal-overflow"]',
+                timeout=5_000,
+            )
+            summary_text = page.locator("#summaryStrip").text_content() or ""
+            assert "QA 2" in summary_text
+
+            # Visual QA tab shows detected issue for selected mock-ios-01
+            page.click('.device-card[data-serial="mock-ios-01"]')
+            page.wait_for_selector(
+                '#inspectorBody .issue-item[data-issue-id="ios-safe-area"]',
+                timeout=5_000,
+            )
+
+            # Switch to /pricing and click Visual QA again
+            screenshot_urls.clear()
+            page.fill("#targetUrlInput", "http://localhost:3000/pricing")
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+                timeout=5_000,
+            ) as vqa_pricing:
+                page.click("#btnVisualQa")
+            assert vqa_pricing.value.status == 200
+
+            # Updated /pricing issue replaces stale /checkout issues immediately
+            page.wait_for_selector(
+                '.device-card[data-serial="mock-ios-01"] .qa-bbox[data-issue-id="ios-table-clip"]',
+                timeout=5_000,
+            )
+            page.wait_for_selector(
+                '#inspectorBody .issue-item[data-issue-id="ios-table-clip"]',
+                timeout=5_000,
+            )
+            # Completion toast appears only after refreshAll({ refreshShots: true }) finishes
+            page.wait_for_function(
+                "() => document.querySelectorAll('.toast').length >= 2",
+                timeout=5_000,
+            )
+            assert (
+                page.locator(
+                    '.device-card[data-serial="mock-android-02"] .qa-bbox'
+                ).count()
+                == 0
+            )
+            pricing_summary = page.locator("#summaryStrip").text_content() or ""
+            assert "PASS 3" in pricing_summary
+            assert "QA 1" in pricing_summary
+            assert "ERR 0" in pricing_summary
+            assert len(screenshot_urls) >= 4
+
+            # Compare View reflects fresh /pricing issue as well
+            page.click('[data-view="compare"]')
+            page.wait_for_selector(
+                '.compare-slot[data-serial="mock-ios-01"] '
+                '.qa-bbox[data-issue-id="ios-table-clip"]',
+                timeout=5_000,
+            )
+        finally:
+            browser.close()

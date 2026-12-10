@@ -29,6 +29,13 @@ class LockState:
     acquired_at: str | None = None
 
 
+@dataclass
+class VisualQaState:
+    url: str
+    qa_issues: list[QaIssue]
+    black_screen_detected: bool = False
+
+
 class DeviceSession:
     """Active locked session bound to a single device serial."""
 
@@ -112,22 +119,60 @@ class DeviceSession:
                 self.serial, DeviceStatus.ERROR if has_err else DeviceStatus.IDLE
             )
         self.fleet.set_cached_inspect(self.serial, res)
+        self.fleet.set_visual_qa_state(
+            self.serial,
+            res.url,
+            res.qa_issues,
+            black_screen_detected=res.black_screen_detected,
+        )
         return res
 
     async def run_visual_qa(self, url: str) -> list[QaIssue]:
         clean_url = validate_url(url)
         cached = self.fleet.get_cached_inspect(self.serial)
+        if cached and cached.url != clean_url:
+            self.fleet.evict_cached_inspect(self.serial)
+            cached = None
         if cached and cached.url == clean_url and cached.black_screen_detected:
             self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
+            self.fleet.set_visual_qa_state(
+                self.serial, clean_url, [], black_screen_detected=True
+            )
             return []
-        png = await self.fleet.driver.take_screenshot(self.serial)
-        if is_black_screen(png):
-            self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
-            if cached:
-                cached.black_screen_detected = True
-                cached.qa_issues = []
-            return []
+
+        dev = await self.fleet.driver.get_device(self.serial)
+        same_url = dev.current_url == clean_url
+        if same_url:
+            png = await self.fleet.driver.take_screenshot(self.serial)
+            if is_black_screen(png):
+                self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
+                self.fleet.set_visual_qa_state(
+                    self.serial, clean_url, [], black_screen_detected=True
+                )
+                if cached:
+                    cached.black_screen_detected = True
+                    cached.qa_issues = []
+                return []
+
         issues = await self.fleet.driver.run_visual_qa(self.serial, clean_url)
+        if not same_url:
+            png = await self.fleet.driver.take_screenshot(self.serial)
+            if is_black_screen(png):
+                self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
+                self.fleet.set_visual_qa_state(
+                    self.serial, clean_url, [], black_screen_detected=True
+                )
+                return []
+
+        if cached is None and self.fleet.get_status_override(self.serial) in {
+            DeviceStatus.ERROR,
+            DeviceStatus.HITL_REQUIRED,
+        }:
+            self.fleet.mark_status(self.serial, DeviceStatus.IDLE)
+
+        self.fleet.set_visual_qa_state(
+            self.serial, clean_url, issues, black_screen_detected=False
+        )
         if cached and cached.url == clean_url:
             cached.qa_issues = issues
         return issues
@@ -142,6 +187,7 @@ class Fleet:
         self._locks: dict[str, asyncio.Lock] = {}
         self._lock_states: dict[str, LockState] = {}
         self._inspect_cache: dict[str, WebInspectResult] = {}
+        self._visual_qa_cache: dict[str, VisualQaState] = {}
         self._status_overrides: dict[str, DeviceStatus] = {}
         self._job_titles: dict[str, str | None] = {}
         self._scroll_positions: dict[str, int] = {}
@@ -168,6 +214,9 @@ class Fleet:
     def mark_status(self, serial: str, status: DeviceStatus) -> None:
         self._status_overrides[validate_serial(serial)] = status
 
+    def get_status_override(self, serial: str) -> DeviceStatus | None:
+        return self._status_overrides.get(validate_serial(serial))
+
     def set_active_job(self, serial: str, title: str | None) -> None:
         self._job_titles[validate_serial(serial)] = title
 
@@ -177,12 +226,36 @@ class Fleet:
     def get_cached_inspect(self, serial: str) -> WebInspectResult | None:
         return self._inspect_cache.get(validate_serial(serial))
 
-    def get_scroll_percent(self, serial: str) -> int:
+    def evict_cached_inspect(self, serial: str) -> None:
+        self._inspect_cache.pop(validate_serial(serial), None)
+
+    def set_visual_qa_state(
+        self,
+        serial: str,
+        url: str,
+        qa_issues: list[QaIssue],
+        *,
+        black_screen_detected: bool = False,
+    ) -> VisualQaState:
+        state = VisualQaState(
+            url=url,
+            qa_issues=list(qa_issues),
+            black_screen_detected=black_screen_detected,
+        )
+        self._visual_qa_cache[validate_serial(serial)] = state
+        return state
+
+    def get_visual_qa_state(self, serial: str) -> VisualQaState | None:
+        return self._visual_qa_cache.get(validate_serial(serial))
+
+    def get_scroll_percent(self, serial: str, *, current_url: str | None = None) -> int:
         clean = validate_serial(serial)
         if clean in self._scroll_positions:
             return self._scroll_positions[clean]
         cached = self._inspect_cache.get(clean)
-        return cached.scroll_percent if cached else 0
+        if cached and (current_url is None or cached.url == current_url):
+            return cached.scroll_percent
+        return 0
 
     def get_soft_keyboard_visible(self, serial: str) -> bool:
         return self._soft_keyboard_states.get(validate_serial(serial), False)

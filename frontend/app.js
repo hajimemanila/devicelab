@@ -1344,8 +1344,29 @@ function bindEvents() {
   document.getElementById('btnVisualQa').addEventListener('click', async () => {
     try {
       const url = els.targetUrlInput.value.trim();
-      await apiPost('/api/qa/visual', { url });
-      await refreshAll();
+      const visualMap = await apiPost('/api/qa/visual', { url });
+      if (visualMap && typeof visualMap === 'object') {
+        for (const dev of state.devices) {
+          if (Object.prototype.hasOwnProperty.call(visualMap, dev.serial)) {
+            dev.qa_issues = Array.isArray(visualMap[dev.serial]) ? visualMap[dev.serial] : [];
+            dev.current_url = url || dev.current_url;
+            if (state.inspections[dev.serial] && state.inspections[dev.serial].url !== url) {
+              delete state.inspections[dev.serial];
+              delete state.inspectHydratedUrl[dev.serial];
+            }
+          }
+        }
+        const selectedDev = getSelectedDevice();
+        if (
+          state.highlightedIssueId &&
+          selectedDev &&
+          !(selectedDev.qa_issues || []).some((issue) => issue.id === state.highlightedIssueId)
+        ) {
+          state.highlightedIssueId = null;
+        }
+        renderAll();
+      }
+      await refreshAll({ refreshShots: true });
       showToast('Visual QA スキャン完了', 'warn');
     } catch (err) {
       showToast(`Visual QA failed: ${err.message}`, 'fail');
