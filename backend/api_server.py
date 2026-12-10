@@ -201,15 +201,23 @@ def create_app(
             item = dev.model_dump()
             item["lock_state"] = runtime.fleet.get_lock_state(dev.serial)
             cached = runtime.fleet.get_cached_inspect(dev.serial)
-            if cached:
+            cached_matches = cached is not None and cached.url == dev.current_url
+            visual_qa = runtime.fleet.get_visual_qa_state(dev.serial)
+            if visual_qa is not None and visual_qa.url == dev.current_url:
+                item["qa_issues"] = [i.model_dump() for i in visual_qa.qa_issues]
+            elif cached_matches:
                 item["qa_issues"] = [i.model_dump() for i in cached.qa_issues]
+            else:
+                item["qa_issues"] = []
+            if cached_matches:
                 item["console_errors"] = sum(
                     1 for c in cached.console_logs if c.level == "error"
                 )
             else:
-                item["qa_issues"] = []
                 item["console_errors"] = 0
-            item["scroll_percent"] = runtime.fleet.get_scroll_percent(dev.serial)
+            item["scroll_percent"] = runtime.fleet.get_scroll_percent(
+                dev.serial, current_url=dev.current_url
+            )
             item["soft_keyboard_visible"] = runtime.fleet.get_soft_keyboard_visible(dev.serial)
             out.append(item)
         return out
@@ -322,6 +330,8 @@ def create_app(
             mapping = await runtime.fleet.run_visual_qa(body.serials, clean_url)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        for serial in mapping:
+            _invalidate_preview_cache(serial)
         return {k: [issue.model_dump() for issue in v] for k, v in mapping.items()}
 
     @app.post("/api/audit-bundle", dependencies=[Depends(require_auth)])
