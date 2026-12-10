@@ -141,6 +141,25 @@ class DeviceDriver(Protocol):
 
 
 @runtime_checkable
+class Phase2InteractionDriver(Protocol):
+    """Optional Phase 2 interaction protocol for swipe gestures and soft-keyboard toggling."""
+
+    async def swipe(
+        self,
+        serial: str,
+        x1_pct: float,
+        y1_pct: float,
+        x2_pct: float,
+        y2_pct: float,
+        duration_ms: int = 250,
+    ) -> dict[str, Any]: ...
+
+    async def set_soft_keyboard(
+        self, serial: str, visible: bool | None = None
+    ) -> dict[str, Any]: ...
+
+
+@runtime_checkable
 class PowerDriver(Protocol):
     """Hardware-abstracted USB hub VBUS power and charge-limit driver."""
 

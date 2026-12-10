@@ -79,9 +79,18 @@ class DeviceSession:
         y2_pct: float,
         duration_ms: int = 250,
     ) -> dict[str, Any]:
-        return await self.fleet.driver.swipe(
+        swipe_fn = getattr(self.fleet.driver, "swipe", None)
+        if not callable(swipe_fn):
+            raise NotImplementedError("Driver does not support swipe gestures")
+        return await swipe_fn(
             self.serial, x1_pct, y1_pct, x2_pct, y2_pct, duration_ms=duration_ms
         )
+
+    async def set_soft_keyboard(self, visible: bool | None = None) -> dict[str, Any]:
+        kbd_fn = getattr(self.fleet.driver, "set_soft_keyboard", None)
+        if not callable(kbd_fn):
+            raise NotImplementedError("Driver does not support soft-keyboard toggling")
+        return await kbd_fn(self.serial, visible=visible)
 
     async def keyevent(self, keycode: str | int) -> dict[str, Any]:
         return await self.fleet.driver.keyevent(self.serial, keycode)
@@ -135,6 +144,8 @@ class Fleet:
         self._inspect_cache: dict[str, WebInspectResult] = {}
         self._status_overrides: dict[str, DeviceStatus] = {}
         self._job_titles: dict[str, str | None] = {}
+        self._scroll_positions: dict[str, int] = {}
+        self._soft_keyboard_states: dict[str, bool] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 
     def _lock_for(self, serial: str) -> asyncio.Lock:
@@ -165,6 +176,16 @@ class Fleet:
 
     def get_cached_inspect(self, serial: str) -> WebInspectResult | None:
         return self._inspect_cache.get(validate_serial(serial))
+
+    def get_scroll_percent(self, serial: str) -> int:
+        clean = validate_serial(serial)
+        if clean in self._scroll_positions:
+            return self._scroll_positions[clean]
+        cached = self._inspect_cache.get(clean)
+        return cached.scroll_percent if cached else 0
+
+    def get_soft_keyboard_visible(self, serial: str) -> bool:
+        return self._soft_keyboard_states.get(validate_serial(serial), False)
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
@@ -277,14 +298,30 @@ class Fleet:
         async with self.session(serial, "swipe") as sess:
             return await sess.swipe(x1_pct, y1_pct, x2_pct, y2_pct, duration_ms=duration_ms)
 
+    async def set_soft_keyboard(
+        self, serial: str, visible: bool | None = None
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        async with self.session(clean, "set_soft_keyboard") as sess:
+            res = await sess.set_soft_keyboard(visible=visible)
+            self._soft_keyboard_states[clean] = bool(res.get("soft_keyboard_visible", False))
+            cached = self.get_cached_inspect(clean)
+            if cached:
+                png = await sess.take_screenshot()
+                cached.screenshot_b64 = base64.b64encode(png).decode("ascii")
+        await self.broadcast("soft_keyboard_changed", res)
+        return res
+
     async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
         async with self.session(serial, "keyevent") as sess:
             return await sess.keyevent(keycode)
 
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
-        async with self.session(serial, "set_scroll") as sess:
+        clean = validate_serial(serial)
+        async with self.session(clean, "set_scroll") as sess:
             res = await sess.set_scroll(percent)
-            cached = self.get_cached_inspect(serial)
+            self._scroll_positions[clean] = int(res["scroll_percent"])
+            cached = self.get_cached_inspect(clean)
             if cached:
                 png = await sess.take_screenshot()
                 cached.scroll_percent = res["scroll_percent"]

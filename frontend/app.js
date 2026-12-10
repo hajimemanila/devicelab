@@ -541,8 +541,18 @@ function renderInspector() {
       });
     }
 
-    document.getElementById('btnTestSoftKbd')?.addEventListener('click', () => {
-      showToast(`${dev.name}: 100dvh + ソフトキーボード表示チェックを送信しました`, 'info');
+    document.getElementById('btnTestSoftKbd')?.addEventListener('click', async () => {
+      try {
+        const res = await apiPost(`/api/devices/${encodeURIComponent(dev.serial)}/soft-keyboard`, {});
+        const visible = Boolean(res.soft_keyboard_visible);
+        showToast(
+          `${dev.name}: ソフトキーボード ${visible ? '表示 (100dvh 検証)' : '非表示'}`,
+          'info'
+        );
+        await loadPreviewFrame(dev.serial, { fresh: true });
+      } catch (err) {
+        showToast(`ソフトキーボード切替に失敗: ${err.message}`, 'warn');
+      }
     });
     return;
   }
@@ -1034,7 +1044,7 @@ function bindEvents() {
     await Promise.all(
       targets.map((s) => apiPost(`/api/devices/${encodeURIComponent(s)}/scroll`, { percent: pct }))
     );
-    await refreshAll();
+    await refreshAll({ refreshShots: true });
   });
 
   document.getElementById('btnCloseAuditModal').addEventListener('click', () => {

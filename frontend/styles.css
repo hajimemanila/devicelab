@@ -300,6 +300,11 @@ body {
   gap: 12px;
 }
 
+.device-grid[hidden],
+.compare-view[hidden] {
+  display: none;
+}
+
 @media (max-width: 1560px) {
   .top-bar {
     gap: 8px;
