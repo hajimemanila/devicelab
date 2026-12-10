@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
@@ -187,7 +188,8 @@ def create_mcp_server(
             if missing:
                 for res in await fleet.web_sync_and_inspect(missing, clean_url):
                     inspections[res.serial] = res
-            return bundle_gen.generate(
+            return await asyncio.to_thread(
+                bundle_gen.generate,
                 devices,
                 inspections,
                 target_url=clean_url,
