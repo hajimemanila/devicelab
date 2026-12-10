@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -122,3 +126,53 @@ async def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         "hardware_vbus_cycle", {"serial": "mock-android-01", "delay_sec": 3}
     )
     assert json.loads(json.dumps(vbus_res))["status"] == "ok"
+
+
+async def test_mcp_export_audit_bundle_does_not_block_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mcp = _build_mcp(tmp_path)
+
+    started = threading.Event()
+    release = threading.Event()
+    unblocked_by_concurrent_task = False
+    original_generate = AuditBundleGenerator.generate
+
+    def blocking_generate(
+        self: AuditBundleGenerator, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        nonlocal unblocked_by_concurrent_task
+        started.set()
+        unblocked_by_concurrent_task = release.wait(timeout=2.0)
+        return original_generate(self, *args, **kwargs)
+
+    monkeypatch.setattr(AuditBundleGenerator, "generate", blocking_generate)
+
+    export_task = asyncio.create_task(
+        mcp.call_tool(
+            "export_audit_bundle",
+            {
+                "scope": "issues",
+                "sheet_mode": "single",
+                "url": "http://localhost:3000/checkout",
+            },
+        )
+    )
+    try:
+        deadline = time.monotonic() + 2.0
+        while not started.is_set():
+            assert time.monotonic() < deadline, "AuditBundleGenerator.generate did not start"
+            await asyncio.sleep(0.01)
+
+        assert not export_task.done(), (
+            "export_audit_bundle blocked the event loop instead of offloading to a thread"
+        )
+        _, devices = await mcp.call_tool("list_devices", {})
+        assert len(devices["result"]) == 4
+        assert not export_task.done()
+    finally:
+        release.set()
+
+    _, bundle = await export_task
+    assert bundle["audit_json"]["schema"] == "devicelab.audit_bundle.v1"
+    assert unblocked_by_concurrent_task is True

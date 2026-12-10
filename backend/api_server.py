@@ -354,7 +354,8 @@ def create_app(
             for res in await runtime.fleet.web_sync_and_inspect(missing, clean_url):
                 inspections[res.serial] = res
 
-        bundle = runtime.bundle_gen.generate(
+        bundle = await asyncio.to_thread(
+            runtime.bundle_gen.generate,
             devices,
             inspections,
             target_url=clean_url,

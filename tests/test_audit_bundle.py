@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import time
 import zipfile
 from pathlib import Path
+from typing import Any
 
+import httpx
+import pytest
 from PIL import Image, ImageDraw
 
+from backend.api_server import create_app
 from backend.core.audit_bundle import AuditBundleGenerator, _format_tile_meta_lines, _load_font
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
@@ -175,3 +181,60 @@ async def test_list_bundles_returns_newest_first(tmp_path: Path) -> None:
     assert items[1]["route"] == "/checkout"
     assert items[1]["sheetMode"] == "single"
     assert items[1]["fileCount"] == 4  # 1 PNG + JSON + MD + ZIP
+
+
+async def test_api_audit_bundle_does_not_block_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = "audit-bundle-offload-test-token"
+    app = create_app(driver_mode="mock", api_token=token, output_dir=tmp_path)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    started = threading.Event()
+    release = threading.Event()
+    unblocked_by_concurrent_request = False
+    original_generate = AuditBundleGenerator.generate
+
+    def blocking_generate(
+        self: AuditBundleGenerator, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        nonlocal unblocked_by_concurrent_request
+        started.set()
+        unblocked_by_concurrent_request = release.wait(timeout=2.0)
+        return original_generate(self, *args, **kwargs)
+
+    monkeypatch.setattr(AuditBundleGenerator, "generate", blocking_generate)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        bundle_task = asyncio.create_task(
+            client.post(
+                "/api/audit-bundle",
+                json={
+                    "scope": "issues",
+                    "sheet_mode": "single",
+                    "url": "http://localhost:3000/checkout",
+                },
+                headers=headers,
+            )
+        )
+        try:
+            deadline = time.monotonic() + 2.0
+            while not started.is_set():
+                assert time.monotonic() < deadline, "AuditBundleGenerator.generate did not start"
+                await asyncio.sleep(0.01)
+
+            assert not bundle_task.done(), (
+                "POST /api/audit-bundle blocked the event loop instead of offloading to a thread"
+            )
+            health_resp = await client.get("/api/health")
+            assert health_resp.status_code == 200
+            assert health_resp.json()["status"] == "ok"
+            assert not bundle_task.done()
+        finally:
+            release.set()
+
+        bundle_resp = await bundle_task
+        assert bundle_resp.status_code == 200
+        assert bundle_resp.json()["audit_json"]["schema"] == "devicelab.audit_bundle.v1"
+        assert unblocked_by_concurrent_request is True
