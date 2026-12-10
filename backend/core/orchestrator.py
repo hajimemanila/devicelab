@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
 
@@ -97,6 +98,11 @@ class FleetOrchestrator:
                 await self.fleet.broadcast("job_updated", job.model_dump())
 
                 inspect_res = await sess.web_open_and_inspect(target_url)
+                console_errs = sum(1 for c in inspect_res.console_logs if c.level == "error")
+                job.logs.append(
+                    f"Inspected {inspect_res.url} ({inspect_res.latency_ms}ms, "
+                    f"{len(inspect_res.qa_issues)} QA issue(s), {console_errs} console err)"
+                )
                 if inspect_res.black_screen_detected:
                     job.status = "hitl_required"
                     job.progress = 75
@@ -104,6 +110,7 @@ class FleetOrchestrator:
                     self.fleet.mark_status(serial, DeviceStatus.HITL_REQUIRED)
                 else:
                     job.progress = 80
+                    await self.fleet.broadcast("job_updated", job.model_dump())
                     if job.layer == "vlm":
                         issues = await sess.run_visual_qa(target_url)
                         job.logs.append(f"Visual QA complete ({len(issues)} issue(s))")
@@ -142,6 +149,8 @@ class FleetOrchestrator:
             prev = self._tasks.get(serial)
             if prev and not prev.done():
                 prev.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await prev
 
             job = FleetJobState(
                 job_id=f"job-{uuid.uuid4().hex[:8]}",
@@ -154,6 +163,7 @@ class FleetOrchestrator:
                 logs=["Queued for Fleet Dispatch"],
             )
             self._jobs[serial] = job
+            await self.fleet.broadcast("job_updated", job.model_dump())
             task = asyncio.create_task(self._run_job(job, target_url))
             self._tasks[serial] = task
             created.append(job)

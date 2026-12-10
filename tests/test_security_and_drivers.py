@@ -20,6 +20,7 @@ import backend.api_server as api_server
 from backend.api_server import create_app, encode_preview_image
 from backend.core.drivers.android_adb import (
     AndroidAdbDriver,
+    _build_qa_issues,
     build_cdp_forward_cmd,
     build_cdp_remove_cmd,
     parse_thermal_headroom,
@@ -776,6 +777,90 @@ def test_sync_and_inspect_omit_screenshot_b64_by_default(tmp_path: Path) -> None
     assert len(sync_with_shot_items) == 4
     assert all(item.get("screenshot_b64") for item in sync_with_shot_items)
     assert len(sync_with_shot.content) > len(sync_default.content)
+
+
+def test_build_qa_issues_prioritizes_errors_and_clamps_bboxes() -> None:
+    raw = [
+        {
+            "kind": "small-tap-target",
+            "severity": "warn",
+            "title": "タップ領域過小 (< 44px)",
+            "selector": "button.tiny",
+            "bbox": {"left": 10.0, "top": 20.0, "width": 8.0, "height": 4.0},
+            "suggestion": "Increase tap area",
+        },
+        {
+            "kind": "horizontal-overflow",
+            "severity": "error",
+            "title": "横スクロール溢れ (Horizontal Overflow)",
+            "selector": ".wide-card",
+            "bbox": {"left": 95.0, "top": 12.0, "width": 25.0, "height": 15.0},
+            "suggestion": "Set max-width: 100%",
+        },
+    ]
+    issues = _build_qa_issues(raw)
+    assert len(issues) == 2
+    assert issues[0].severity == "error"
+    assert issues[0].label == "QA-01"
+    assert issues[0].selector == ".wide-card"
+    assert issues[0].bbox.left + issues[0].bbox.width <= 100.0
+    assert issues[1].severity == "warn"
+    assert issues[1].label == "QA-02"
+
+
+@pytest.mark.asyncio
+async def test_android_driver_visual_qa_evaluates_cdp_and_reuses_recent_inspect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    driver = AndroidAdbDriver()
+    cdp_calls = 0
+
+    class _FakePage:
+        async def evaluate(self, script: str):
+            if "document.querySelector('body')" in script:
+                return True
+            return [
+                {
+                    "kind": "horizontal-overflow",
+                    "severity": "error",
+                    "title": "横スクロール溢れ (Horizontal Overflow)",
+                    "selector": ".promo-banner",
+                    "bbox": {"left": 0.0, "top": 10.0, "width": 100.0, "height": 8.0},
+                    "suggestion": "Constrain width to 100%",
+                }
+            ]
+
+        async def screenshot(self) -> bytes:
+            img = Image.new("RGB", (60, 100), color=(40, 80, 120))
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            return buf.getvalue()
+
+    @asynccontextmanager
+    async def _fake_cdp_session(serial: str, url: str, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal cdp_calls
+        cdp_calls += 1
+        yield _FakePage()
+
+    monkeypatch.setattr(driver, "_cdp_page_session", _fake_cdp_session)
+
+    res = await driver.web_open_and_inspect("mock-android-01", "http://localhost:3000/checkout")
+    assert cdp_calls == 1
+    assert len(res.qa_issues) == 1
+    assert res.qa_issues[0].selector == ".promo-banner"
+
+    # Subsequent run_visual_qa for the same URL reuses recent inspection without reopening CDP
+    issues = await driver.run_visual_qa("mock-android-01", "http://localhost:3000/checkout")
+    assert cdp_calls == 1
+    assert len(issues) == 1
+    assert issues[0].id == res.qa_issues[0].id
+
+    # Different URL opens a fresh CDP session
+    issues_other = await driver.run_visual_qa("mock-android-01", "http://localhost:3000/pricing")
+    assert cdp_calls == 2
+    assert len(issues_other) == 1
 
 
 def test_static_repo_hygiene() -> None:
