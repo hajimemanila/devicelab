@@ -247,7 +247,17 @@ function getEmbedBaseUrl() {
 function openLiveTouchModal(dev) {
   stopLiveMonitor();
   const base = getEmbedBaseUrl();
-  const embedUrl = `${base}/embed.html?device=${encodeURIComponent(dev.serial)}`;
+  const isHttpsEmbed = base.startsWith('https://');
+  const deviceKind = dev.form_factor === 'tablet' ? 'tablet' : 'phone';
+  const params = new URLSearchParams({
+    device: dev.serial,
+    audio: 'false',
+    deviceKind,
+  });
+  if (isHttpsEmbed) {
+    params.set('secure', 'true');
+  }
+  const embedUrl = `${base}/embed.html?${params.toString()}`;
   if (els.liveTouchTitle) {
     els.liveTouchTitle.textContent = `${dev.name} (${dev.viewport}) — Live Touch`;
   }
