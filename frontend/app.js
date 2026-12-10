@@ -268,11 +268,17 @@ async function reverifyDevice(dev) {
   renderInspector();
   showToast(`${dev.name} をキャッシュクリアして再検証中...`, 'info');
   try {
-    const syncResults = await apiPost('/api/qa/sync', {
-      url,
-      serials: [dev.serial],
-      clear_cache: true,
-    });
+    refreshScheduler.localQaSyncInFlight += 1;
+    let syncResults;
+    try {
+      syncResults = await apiPost('/api/qa/sync', {
+        url,
+        serials: [dev.serial],
+        clear_cache: true,
+      });
+    } finally {
+      refreshScheduler.localQaSyncInFlight = Math.max(0, refreshScheduler.localQaSyncInFlight - 1);
+    }
     const visualMap = await apiPost('/api/qa/visual', {
       url,
       serials: [dev.serial],
@@ -284,6 +290,10 @@ async function reverifyDevice(dev) {
       state.inspectSeq[dev.serial] = (state.inspectSeq[dev.serial] || 0) + 1;
       state.inspections[dev.serial] = syncItem;
       state.inspectHydratedUrl[dev.serial] = syncItem.url || url;
+      refreshScheduler.lastLocalInspectHydrateAt[dev.serial] = Date.now();
+      if (dev.serial === state.selectedSerial) {
+        refreshScheduler.forceInspectSelected = false;
+      }
       applyInspectionToDevice(dev.serial, syncItem);
     }
     if (
@@ -292,7 +302,7 @@ async function reverifyDevice(dev) {
     ) {
       state.highlightedIssueId = null;
     }
-    await refreshAll();
+    await scheduleRefresh();
     await loadPreviewFrame(dev.serial, { fresh: true });
     const issueSummary =
       latestIssues.length === 0
@@ -729,7 +739,7 @@ function renderInspector() {
     document.getElementById('btnCancelJob')?.addEventListener('click', async () => {
       await apiPost(`/api/fleet/jobs/${encodeURIComponent(dev.serial)}/cancel`);
       showToast(`${dev.name} のジョブを停止しました`, 'warn');
-      await refreshAll();
+      await scheduleRefresh();
     });
     return;
   }
@@ -910,7 +920,7 @@ function renderInspector() {
         enabled: !dev.charging_cutoff_80,
       });
       showToast(`80%充電カットオフ: ${res.charging_cutoff_80 ? 'ON' : 'OFF'}`, 'pass');
-      await refreshAll();
+      await scheduleRefresh();
     } catch (err) {
       showToast(`Hardware write blocked: ${err.message}`, 'fail');
     }
@@ -922,7 +932,7 @@ function renderInspector() {
         delay_sec: 3,
       });
       showToast(`VBUS 3秒リセット完了 (${res.usb_port})`, 'warn');
-      await refreshAll();
+      await scheduleRefresh();
     } catch (err) {
       showToast(`VBUS reset blocked: ${err.message}`, 'fail');
     }
@@ -1221,15 +1231,37 @@ async function runLiveMonitorTick() {
   }
 }
 
-async function refreshAll({ refreshShots = false } = {}) {
-  const [devices, jobs, health] = await Promise.all([
-    apiGet('/api/devices'),
-    apiGet('/api/jobs'),
-    apiGet('/api/health').catch(() => null),
-  ]);
+const REFRESH_DEBOUNCE_MS = 120;
+
+const refreshScheduler = {
+  timer: null,
+  inFlight: false,
+  pending: false,
+  refreshAllShots: false,
+  shotSerials: new Set(),
+  forceInspectSelected: false,
+  queuedWaiters: [],
+  localQaSyncInFlight: 0,
+  lastLocalInspectHydrateAt: {},
+};
+
+async function loadHealth() {
+  const health = await apiGet('/api/health').catch(() => null);
   if (health && typeof health.scrcpy_embed_base_url === 'string') {
     state.scrcpyEmbedBaseUrl = health.scrcpy_embed_base_url;
   }
+  return health;
+}
+
+async function refreshAll({
+  refreshShots = false,
+  shotSerials = null,
+  forceInspectSelected = false,
+} = {}) {
+  const [devices, jobs] = await Promise.all([
+    apiGet('/api/devices'),
+    apiGet('/api/jobs'),
+  ]);
   state.devices = devices;
   state.jobs = jobs;
   if (!state.selectedSerial && devices.length) {
@@ -1237,16 +1269,99 @@ async function refreshAll({ refreshShots = false } = {}) {
   }
   renderAll();
   if (state.selectedSerial) {
-    ensureInspection(state.selectedSerial);
+    ensureInspection(state.selectedSerial, { force: forceInspectSelected });
   }
   if (refreshShots) {
     await Promise.all(devices.map((d) => loadPreviewFrame(d.serial)));
+  } else if (Array.isArray(shotSerials) && shotSerials.length > 0) {
+    const uniqueSerials = [...new Set(shotSerials.filter(Boolean))];
+    await Promise.all(uniqueSerials.map((serial) => loadPreviewFrame(serial)));
   }
+}
+
+async function flushScheduledRefresh() {
+  if (refreshScheduler.inFlight || !refreshScheduler.pending) {
+    return;
+  }
+  const refreshShots = refreshScheduler.refreshAllShots;
+  const shotSerials = refreshShots ? [] : [...refreshScheduler.shotSerials];
+  const forceInspectSelected = refreshScheduler.forceInspectSelected;
+  const waiters = refreshScheduler.queuedWaiters;
+
+  refreshScheduler.pending = false;
+  refreshScheduler.refreshAllShots = false;
+  refreshScheduler.shotSerials.clear();
+  refreshScheduler.forceInspectSelected = false;
+  refreshScheduler.queuedWaiters = [];
+  refreshScheduler.inFlight = true;
+
+  try {
+    await refreshAll({ refreshShots, shotSerials, forceInspectSelected });
+    for (const waiter of waiters) {
+      waiter.resolve();
+    }
+  } catch (err) {
+    for (const waiter of waiters) {
+      waiter.reject(err);
+    }
+  } finally {
+    refreshScheduler.inFlight = false;
+    if (refreshScheduler.pending && refreshScheduler.timer === null) {
+      refreshScheduler.timer = setTimeout(() => {
+        refreshScheduler.timer = null;
+        flushScheduledRefresh();
+      }, REFRESH_DEBOUNCE_MS);
+    }
+  }
+}
+
+function scheduleRefresh({
+  refreshShots = false,
+  shotSerials = null,
+  forceInspectSelected = false,
+} = {}) {
+  if (refreshShots) {
+    refreshScheduler.refreshAllShots = true;
+  }
+  if (Array.isArray(shotSerials)) {
+    for (const serial of shotSerials) {
+      if (typeof serial === 'string' && serial) {
+        refreshScheduler.shotSerials.add(serial);
+      }
+    }
+  }
+  if (forceInspectSelected) {
+    refreshScheduler.forceInspectSelected = true;
+  }
+  refreshScheduler.pending = true;
+
+  const promise = new Promise((resolve, reject) => {
+    refreshScheduler.queuedWaiters.push({ resolve, reject });
+  });
+
+  if (!refreshScheduler.inFlight) {
+    if (refreshScheduler.timer !== null) {
+      clearTimeout(refreshScheduler.timer);
+    }
+    refreshScheduler.timer = setTimeout(() => {
+      refreshScheduler.timer = null;
+      flushScheduledRefresh();
+    }, REFRESH_DEBOUNCE_MS);
+  }
+
+  return promise;
 }
 
 async function syncAllDevices(url) {
   try {
-    const results = await apiPost('/api/qa/sync', { url, clear_cache: false });
+    refreshScheduler.localQaSyncInFlight += 1;
+    let results;
+    try {
+      results = await apiPost('/api/qa/sync', { url, clear_cache: false });
+    } finally {
+      refreshScheduler.localQaSyncInFlight = Math.max(0, refreshScheduler.localQaSyncInFlight - 1);
+    }
+    const now = Date.now();
     for (const res of results) {
       state.inspectSeq[res.serial] = (state.inspectSeq[res.serial] || 0) + 1;
       state.inspections[res.serial] = res;
@@ -1254,8 +1369,10 @@ async function syncAllDevices(url) {
         state.scrollPercents[res.serial] = res.scroll_percent;
       }
       state.inspectHydratedUrl[res.serial] = res.url || url;
+      refreshScheduler.lastLocalInspectHydrateAt[res.serial] = now;
     }
-    await refreshAll({ refreshShots: true });
+    refreshScheduler.forceInspectSelected = false;
+    await scheduleRefresh({ refreshShots: true });
     showToast(`${results.length}台で ${url} を同期検証しました`, 'pass');
   } catch (err) {
     showToast(`同期失敗: ${err.message}`, 'fail');
@@ -1280,18 +1397,49 @@ function setupWebSocket() {
         }
         return;
       }
-      const shouldRefreshShots =
-        msg.type === 'qa_sync_completed' ||
-        msg.type === 'visual_qa_completed' ||
-        (msg.type === 'job_updated' &&
-          (msg.payload?.status === 'completed' || msg.payload?.status === 'hitl_required'));
-      if (msg.type === 'qa_sync_completed' && state.selectedSerial) {
-        const syncedSerials = msg.payload?.serials;
-        if (!Array.isArray(syncedSerials) || syncedSerials.includes(state.selectedSerial)) {
-          ensureInspection(state.selectedSerial, { force: true }).catch(() => {});
+      if (msg.type === 'job_updated') {
+        const status = msg.payload?.status;
+        const serial = msg.payload?.serial;
+        if ((status === 'completed' || status === 'hitl_required') && serial) {
+          scheduleRefresh({ shotSerials: [serial] }).catch(() => {});
+        } else {
+          scheduleRefresh().catch(() => {});
         }
+        return;
       }
-      refreshAll({ refreshShots: shouldRefreshShots }).catch(() => {});
+      if (msg.type === 'qa_sync_completed') {
+        const syncedSerials = msg.payload?.serials;
+        const selectedAffected =
+          Boolean(state.selectedSerial) &&
+          (!Array.isArray(syncedSerials) || syncedSerials.includes(state.selectedSerial));
+        const recentlyHydratedLocally =
+          refreshScheduler.localQaSyncInFlight > 0 ||
+          (state.selectedSerial &&
+            Date.now() - (refreshScheduler.lastLocalInspectHydrateAt[state.selectedSerial] || 0) <
+              500);
+        const options = {
+          forceInspectSelected: Boolean(selectedAffected && !recentlyHydratedLocally),
+        };
+        if (Array.isArray(syncedSerials) && syncedSerials.length > 0) {
+          options.shotSerials = syncedSerials;
+        } else {
+          options.refreshShots = true;
+        }
+        scheduleRefresh(options).catch(() => {});
+        return;
+      }
+      if (msg.type === 'visual_qa_completed') {
+        const issuesBySerial = msg.payload?.issues_by_serial;
+        const serials =
+          issuesBySerial && typeof issuesBySerial === 'object' ? Object.keys(issuesBySerial) : [];
+        if (serials.length > 0) {
+          scheduleRefresh({ shotSerials: serials }).catch(() => {});
+        } else {
+          scheduleRefresh({ refreshShots: true }).catch(() => {});
+        }
+        return;
+      }
+      scheduleRefresh().catch(() => {});
     } catch {
       // Ignore malformed websocket messages
     }
@@ -1416,7 +1564,7 @@ function bindEvents() {
         }
         renderAll();
       }
-      await refreshAll({ refreshShots: true });
+      await scheduleRefresh({ refreshShots: true });
       showToast('Visual QA スキャン完了', 'warn');
     } catch (err) {
       showToast(`Visual QA failed: ${err.message}`, 'fail');
@@ -1454,7 +1602,7 @@ function bindEvents() {
         wait: false,
       });
       showToast(`${jobs.length}台の端末へ並列ジョブを投入しました`, 'info');
-      await refreshAll();
+      await scheduleRefresh();
     } catch (err) {
       showToast(`Fleet dispatch failed: ${err.message}`, 'fail');
     }
@@ -1485,7 +1633,7 @@ function bindEvents() {
           state.scrollPercents[res.serial] = Number(res.scroll_percent ?? pct);
         }
       }
-      await refreshAll({ refreshShots: true });
+      await scheduleRefresh({ refreshShots: true });
     } catch (err) {
       showToast(`同期スクロール失敗: ${err.message}`, 'fail');
     }
@@ -1687,6 +1835,6 @@ installDialogFallback();
 bindEvents();
 renderLiveControls();
 setupWebSocket();
-refreshAll({ refreshShots: true }).then(() => {
+Promise.all([loadHealth(), refreshAll({ refreshShots: true })]).then(() => {
   scheduleLiveMonitor();
 });
