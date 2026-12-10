@@ -1,0 +1,378 @@
+"""Fleet device registry and per-serial asyncio.Lock exclusivity manager."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from backend.core.drivers.base import DeviceDriver, PowerDriver, is_black_screen
+from backend.core.models import (
+    ActionStep,
+    DeviceInfo,
+    DeviceStatus,
+    QaIssue,
+    UiNode,
+    WebInspectResult,
+)
+from backend.core.security import allow_write, validate_serial, validate_url
+
+
+@dataclass
+class LockState:
+    locked: bool = False
+    holder_op: str | None = None
+    acquired_at: str | None = None
+
+
+class DeviceSession:
+    """Active locked session bound to a single device serial."""
+
+    def __init__(self, fleet: Fleet, serial: str, operation: str) -> None:
+        self.fleet = fleet
+        self.serial = serial
+        self.operation = operation
+
+    async def take_screenshot(self) -> bytes:
+        png = await self.fleet.driver.take_screenshot(self.serial)
+        if is_black_screen(png):
+            self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
+        return png
+
+    async def get_ui_tree(self, xpath: str | None = None) -> list[UiNode]:
+        return await self.fleet.driver.get_ui_tree(self.serial, xpath=xpath)
+
+    async def tap_element(
+        self,
+        *,
+        text: str | None = None,
+        resource_id: str | None = None,
+        desc: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.fleet.driver.tap_element(
+            self.serial, text=text, resource_id=resource_id, desc=desc
+        )
+
+    async def input_text_safe(
+        self,
+        text: str,
+        *,
+        resource_id: str | None = None,
+        clear_first: bool = True,
+    ) -> dict[str, Any]:
+        return await self.fleet.driver.input_text_safe(
+            self.serial, text, resource_id=resource_id, clear_first=clear_first
+        )
+
+    async def tap_coordinates(self, x_pct: float, y_pct: float) -> dict[str, Any]:
+        return await self.fleet.driver.tap_coordinates(self.serial, x_pct, y_pct)
+
+    async def set_scroll(self, percent: int) -> dict[str, Any]:
+        return await self.fleet.driver.set_scroll(self.serial, percent)
+
+    async def web_open_and_inspect(
+        self, url: str, clear_cache: bool = False
+    ) -> WebInspectResult:
+        res = await self.fleet.driver.web_open_and_inspect(
+            self.serial, url, clear_cache=clear_cache
+        )
+        if res.black_screen_detected:
+            self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
+        else:
+            has_err = any(c.level == "error" for c in res.console_logs)
+            self.fleet.mark_status(
+                self.serial, DeviceStatus.ERROR if has_err else DeviceStatus.IDLE
+            )
+        self.fleet.set_cached_inspect(self.serial, res)
+        return res
+
+    async def run_visual_qa(self, url: str) -> list[QaIssue]:
+        clean_url = validate_url(url)
+        cached = self.fleet.get_cached_inspect(self.serial)
+        if cached and cached.url == clean_url and cached.black_screen_detected:
+            self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
+            return []
+        png = await self.fleet.driver.take_screenshot(self.serial)
+        if is_black_screen(png):
+            self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
+            if cached:
+                cached.black_screen_detected = True
+                cached.qa_issues = []
+            return []
+        issues = await self.fleet.driver.run_visual_qa(self.serial, clean_url)
+        if cached and cached.url == clean_url:
+            cached.qa_issues = issues
+        return issues
+
+
+class Fleet:
+    """Coordinates device access with per-serial asyncio.Lock serialization."""
+
+    def __init__(self, driver: DeviceDriver, power_driver: PowerDriver | None = None) -> None:
+        self.driver = driver
+        self.power_driver = power_driver
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._lock_states: dict[str, LockState] = {}
+        self._inspect_cache: dict[str, WebInspectResult] = {}
+        self._status_overrides: dict[str, DeviceStatus] = {}
+        self._job_titles: dict[str, str | None] = {}
+        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+
+    def _lock_for(self, serial: str) -> asyncio.Lock:
+        clean = validate_serial(serial)
+        if clean not in self._locks:
+            self._locks[clean] = asyncio.Lock()
+            self._lock_states[clean] = LockState()
+        return self._locks[clean]
+
+    def get_lock_state(self, serial: str) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        state = self._lock_states.get(clean, LockState())
+        return {
+            "serial": clean,
+            "locked": state.locked,
+            "holder_op": state.holder_op,
+            "acquired_at": state.acquired_at,
+        }
+
+    def mark_status(self, serial: str, status: DeviceStatus) -> None:
+        self._status_overrides[validate_serial(serial)] = status
+
+    def set_active_job(self, serial: str, title: str | None) -> None:
+        self._job_titles[validate_serial(serial)] = title
+
+    def set_cached_inspect(self, serial: str, result: WebInspectResult) -> None:
+        self._inspect_cache[validate_serial(serial)] = result
+
+    def get_cached_inspect(self, serial: str) -> WebInspectResult | None:
+        return self._inspect_cache.get(validate_serial(serial))
+
+    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
+        self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        self._subscribers.discard(q)
+
+    async def broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
+        msg = {
+            "type": event_type,
+            "timestamp": datetime.now(UTC).isoformat(),
+            "payload": payload,
+        }
+        for q in list(self._subscribers):
+            if q.full():
+                with suppress(asyncio.QueueEmpty):
+                    q.get_nowait()
+            with suppress(asyncio.QueueFull):
+                q.put_nowait(msg)
+
+    @asynccontextmanager
+    async def session(self, serial: str, operation: str = "op") -> AsyncIterator[DeviceSession]:
+        """Acquire exclusive lock for `serial` and yield a DeviceSession."""
+        clean = validate_serial(serial)
+        lock = self._lock_for(clean)
+        await lock.acquire()
+        self._lock_states[clean] = LockState(
+            locked=True,
+            holder_op=operation,
+            acquired_at=datetime.now(UTC).isoformat(),
+        )
+        await self.broadcast("lock_changed", self.get_lock_state(clean))
+        try:
+            yield DeviceSession(self, clean, operation)
+        finally:
+            self._lock_states[clean] = LockState(locked=False, holder_op=None, acquired_at=None)
+            lock.release()
+            await self.broadcast("lock_changed", self.get_lock_state(clean))
+
+    async def list_devices(self) -> list[DeviceInfo]:
+        devices = await self.driver.list_devices()
+        for dev in devices:
+            if dev.serial in self._status_overrides:
+                dev.status = self._status_overrides[dev.serial]
+            if dev.serial in self._job_titles:
+                dev.active_job = self._job_titles[dev.serial]
+        return devices
+
+    async def get_device(self, serial: str) -> DeviceInfo:
+        clean = validate_serial(serial)
+        dev = await self.driver.get_device(clean)
+        if clean in self._status_overrides:
+            dev.status = self._status_overrides[clean]
+        if clean in self._job_titles:
+            dev.active_job = self._job_titles[clean]
+        return dev
+
+    async def resolve_serials(self, serials: list[str] | None) -> list[str]:
+        if serials:
+            return [validate_serial(s) for s in serials]
+        return [d.serial for d in await self.list_devices()]
+
+    async def take_screenshot(self, serial: str) -> bytes:
+        async with self.session(serial, "take_screenshot") as sess:
+            return await sess.take_screenshot()
+
+    async def get_ui_tree(self, serial: str, xpath: str | None = None) -> list[UiNode]:
+        async with self.session(serial, "get_ui_tree") as sess:
+            return await sess.get_ui_tree(xpath=xpath)
+
+    async def tap_element(
+        self,
+        serial: str,
+        *,
+        text: str | None = None,
+        resource_id: str | None = None,
+        desc: str | None = None,
+    ) -> dict[str, Any]:
+        async with self.session(serial, "tap_element") as sess:
+            return await sess.tap_element(text=text, resource_id=resource_id, desc=desc)
+
+    async def input_text_safe(
+        self,
+        serial: str,
+        text: str,
+        *,
+        resource_id: str | None = None,
+        clear_first: bool = True,
+    ) -> dict[str, Any]:
+        async with self.session(serial, "input_text_safe") as sess:
+            return await sess.input_text_safe(
+                text, resource_id=resource_id, clear_first=clear_first
+            )
+
+    async def tap_coordinates(self, serial: str, x_pct: float, y_pct: float) -> dict[str, Any]:
+        async with self.session(serial, "tap_coordinates") as sess:
+            return await sess.tap_coordinates(x_pct, y_pct)
+
+    async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
+        async with self.session(serial, "set_scroll") as sess:
+            res = await sess.set_scroll(percent)
+            cached = self.get_cached_inspect(serial)
+            if cached:
+                png = await sess.take_screenshot()
+                cached.scroll_percent = res["scroll_percent"]
+                cached.screenshot_b64 = base64.b64encode(png).decode("ascii")
+            return res
+
+    async def batch_actions(
+        self,
+        serial: str,
+        steps: list[ActionStep | dict[str, Any]],
+        return_ui_tree: bool = True,
+    ) -> dict[str, Any]:
+        """Execute multiple deterministic steps under a single Fleet.session(serial) lock."""
+        parsed_steps = [
+            step if isinstance(step, ActionStep) else ActionStep.model_validate(step)
+            for step in steps
+        ]
+        results: list[dict[str, Any]] = []
+        async with self.session(serial, "batch_actions") as sess:
+            for idx, step in enumerate(parsed_steps):
+                if step.action == "tap":
+                    out = await sess.tap_element(
+                        text=step.text, resource_id=step.resource_id, desc=step.desc
+                    )
+                elif step.action == "input_text":
+                    out = await sess.input_text_safe(
+                        step.text or "",
+                        resource_id=step.resource_id,
+                        clear_first=step.clear_first,
+                    )
+                elif step.action == "open_url":
+                    if not step.url:
+                        raise ValueError("open_url step requires url")
+                    inspect_res = await sess.web_open_and_inspect(step.url)
+                    out = {"status": "ok", "url": inspect_res.url, "lcp_sec": inspect_res.lcp_sec}
+                elif step.action == "reload":
+                    dev = await self.driver.get_device(serial)
+                    inspect_res = await sess.web_open_and_inspect(dev.current_url, clear_cache=True)
+                    out = {"status": "ok", "url": inspect_res.url}
+                elif step.action == "scroll":
+                    out = await sess.set_scroll(step.percent)
+                elif step.action == "wait":
+                    await asyncio.sleep(max(0.0, min(10.0, step.seconds)))
+                    out = {"status": "ok", "waited_sec": step.seconds}
+                else:
+                    raise ValueError(f"Unsupported action: {step.action}")
+
+                results.append({"step": idx + 1, "action": step.action, "result": out})
+                if out.get("status") == "not_found":
+                    break
+
+            ui_tree = (
+                [node.model_dump(by_alias=True) for node in await sess.get_ui_tree()]
+                if return_ui_tree
+                else []
+            )
+        return {
+            "status": "ok",
+            "serial": validate_serial(serial),
+            "executed": len(results),
+            "results": results,
+            "ui_tree": ui_tree,
+        }
+
+    async def web_sync_and_inspect(
+        self,
+        serials: list[str] | None,
+        url: str,
+        clear_cache: bool = False,
+    ) -> list[WebInspectResult]:
+        clean_url = validate_url(url)
+        targets = await self.resolve_serials(serials)
+
+        async def _inspect_one(serial: str) -> WebInspectResult:
+            async with self.session(serial, "web_sync_and_inspect") as sess:
+                return await sess.web_open_and_inspect(clean_url, clear_cache=clear_cache)
+
+        results = await asyncio.gather(*(_inspect_one(s) for s in targets))
+        await self.broadcast(
+            "qa_sync_completed",
+            {"url": clean_url, "serials": targets, "count": len(results)},
+        )
+        return list(results)
+
+    async def run_visual_qa(
+        self, serials: list[str] | None, url: str
+    ) -> dict[str, list[QaIssue]]:
+        clean_url = validate_url(url)
+        targets = await self.resolve_serials(serials)
+
+        async def _qa_one(serial: str) -> tuple[str, list[QaIssue]]:
+            async with self.session(serial, "run_visual_qa") as sess:
+                issues = await sess.run_visual_qa(clean_url)
+                return serial, issues
+
+        pairs = await asyncio.gather(*(_qa_one(s) for s in targets))
+        mapping = dict(pairs)
+        await self.broadcast(
+            "visual_qa_completed",
+            {"url": clean_url, "issues_by_serial": {k: len(v) for k, v in mapping.items()}},
+        )
+        return mapping
+
+    async def hardware_vbus_cycle(self, serial: str, delay_sec: int = 3) -> dict[str, Any]:
+        if not allow_write():
+            raise PermissionError("DEVICELAB_ALLOW_WRITE=1 is required for hardware VBUS cycle")
+        if self.power_driver is None:
+            raise RuntimeError("No PowerDriver configured")
+        async with self.session(serial, "hardware_vbus_cycle"):
+            res = await self.power_driver.vbus_cycle(validate_serial(serial), delay_sec=delay_sec)
+        await self.broadcast("hardware_vbus_cycled", res)
+        return res
+
+    async def set_charge_limit(self, serial: str, enabled: bool) -> dict[str, Any]:
+        if not allow_write():
+            raise PermissionError("DEVICELAB_ALLOW_WRITE=1 is required for charge limit changes")
+        if self.power_driver is None:
+            raise RuntimeError("No PowerDriver configured")
+        async with self.session(serial, "set_charge_limit"):
+            res = await self.power_driver.set_charge_limit(validate_serial(serial), enabled)
+        await self.broadcast("charge_limit_changed", res)
+        return res

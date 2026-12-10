@@ -1,0 +1,132 @@
+"""Security, UI compression, black screen, API routes, and static repo hygiene tests."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from backend.api_server import create_app
+from backend.core.drivers.base import compress_ui_xml, is_black_screen
+from backend.core.security import validate_serial, validate_url
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_compress_ui_xml_preserves_empty_interactive_widgets() -> None:
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <hierarchy>
+      <node class="android.widget.FrameLayout" text="" content-desc="" clickable="false">
+        <node class="android.widget.EditText" text="" content-desc="" clickable="true" />
+        <node class="android.widget.Switch" text="" content-desc="" clickable="false" />
+        <node class="android.widget.RadioButton" text="" content-desc="" clickable="false" />
+        <node class="android.widget.TextView" text="" content-desc="" clickable="false" />
+      </node>
+    </hierarchy>
+    """
+    nodes = compress_ui_xml(xml)
+    classes = [n.cls for n in nodes]
+    assert "android.widget.EditText" in classes
+    assert "android.widget.Switch" in classes
+    assert "android.widget.RadioButton" in classes
+    assert "android.widget.TextView" not in classes
+
+
+def test_is_black_screen_detection() -> None:
+    black = Image.new("RGB", (60, 100), color=(0, 0, 0))
+    b_buf = io.BytesIO()
+    black.save(b_buf, format="PNG")
+    assert is_black_screen(b_buf.getvalue()) is True
+
+    lit = Image.new("RGB", (60, 100), color=(30, 60, 120))
+    l_buf = io.BytesIO()
+    lit.save(l_buf, format="PNG")
+    assert is_black_screen(l_buf.getvalue()) is False
+
+
+def test_input_validation_rejects_injection_and_unsafe_urls() -> None:
+    assert validate_serial("mock-android-01") == "mock-android-01"
+    for bad_serial in ["abc;rm -rf /", "../etc/passwd", "dev$(whoami)", ""]:
+        with pytest.raises(ValueError):
+            validate_serial(bad_serial)
+
+    assert validate_url("http://localhost:3000/checkout") == "http://localhost:3000/checkout"
+    for bad_url in ["file:///etc/passwd", "javascript:alert(1)", "http://localhost:3000\nbad", ""]:
+        with pytest.raises(ValueError):
+            validate_url(bad_url)
+
+
+def test_api_auth_and_write_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
+    client = TestClient(app)
+
+    home = client.get("/")
+    assert home.status_code == 200
+    assert 'meta name="devicelab-token" content="test-secret-token"' in home.text
+
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/devices").status_code == 200
+
+    # Unauthenticated mutating call must be rejected
+    unauth = client.post("/api/qa/sync", json={"url": "http://localhost:3000/checkout"})
+    assert unauth.status_code == 401
+
+    headers = {"Authorization": "Bearer test-secret-token"}
+    sync = client.post(
+        "/api/qa/sync", json={"url": "http://localhost:3000/checkout"}, headers=headers
+    )
+    assert sync.status_code == 200
+    assert len(sync.json()) == 4
+
+    bundle = client.post(
+        "/api/audit-bundle",
+        json={"url": "http://localhost:3000/checkout", "scope": "issues", "sheet_mode": "single"},
+        headers=headers,
+    )
+    assert bundle.status_code == 200
+    b_data = bundle.json()
+    sheet_resp = client.get(
+        f"/api/audit-bundle/{b_data['bundle_id']}/file/{b_data['contact_sheet_files'][0]}"
+    )
+    assert sheet_resp.status_code == 200
+    assert sheet_resp.headers["content-type"] == "image/png"
+
+    dispatch = client.post(
+        "/api/fleet/dispatch",
+        json={"instruction": "全端末で /checkout を並列検証", "wait": True},
+        headers=headers,
+    )
+    assert dispatch.status_code == 200
+    assert len(dispatch.json()) == 4
+
+    monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "0")
+    assert (
+        client.post(
+            "/api/hardware/mock-android-01/vbus-cycle", json={"delay_sec": 3}, headers=headers
+        ).status_code
+        == 403
+    )
+
+    monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "1")
+    vbus_ok = client.post(
+        "/api/hardware/mock-android-01/vbus-cycle", json={"delay_sec": 3}, headers=headers
+    )
+    assert vbus_ok.status_code == 200
+    assert vbus_ok.json()["status"] == "ok"
+
+
+def test_static_repo_hygiene() -> None:
+    forbidden_serial = "".join(["b279", "5d00"])
+    forbidden_port = "".join(["87", "99"])
+    for folder in ("backend", "frontend", "tests"):
+        for file_path in (REPO_ROOT / folder).rglob("*"):
+            if not file_path.is_file() or "__pycache__" in file_path.parts:
+                continue
+            content = file_path.read_text(encoding="utf-8")
+            assert forbidden_serial not in content, f"Real serial leaked in {file_path}"
+            assert forbidden_port not in content, f"Forbidden port referenced in {file_path}"
+            if folder == "backend":
+                assert "shell=True" not in content, f"shell=True forbidden in {file_path}"

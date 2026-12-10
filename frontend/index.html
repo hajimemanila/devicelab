@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DeviceLab — Real-Device Web QA & Fleet Cockpit</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="top-bar" aria-label="Primary Command Bar">
+    <div class="top-bar__left">
+      <span class="brand-wordmark">DeviceLab</span>
+      <div class="seg-group" role="group" aria-label="Workspace mode">
+        <button type="button" class="seg-btn is-active" data-mode="qa" aria-pressed="true">Web QA</button>
+        <button type="button" class="seg-btn" data-mode="fleet" aria-pressed="false">Fleet Dispatch</button>
+      </div>
+      <span class="port-pill mono" id="portStatus">:8801 · MCP :8802</span>
+    </div>
+
+    <form class="top-bar__center" id="urlForm">
+      <label for="routePreset" class="visually-hidden">Route preset</label>
+      <select id="routePreset" class="control-select mono" aria-label="Route preset">
+        <option value="http://localhost:3000/checkout">/checkout</option>
+        <option value="http://localhost:3000/pricing">/pricing</option>
+        <option value="http://localhost:3000/dashboard">/dashboard</option>
+        <option value="http://localhost:3000/secure-pay">/secure-pay (FLAG_SECURE)</option>
+      </select>
+      <label for="targetUrlInput" class="visually-hidden">Target URL</label>
+      <input
+        id="targetUrlInput"
+        class="control-input mono"
+        type="url"
+        value="http://localhost:3000/checkout"
+        placeholder="http://localhost:3000/checkout"
+        required
+      />
+      <button type="submit" class="btn btn-primary" id="btnReloadAll">全端末リロード</button>
+      <button type="button" class="btn btn-secondary" id="btnVisualQa">Visual QA</button>
+      <button type="button" class="btn btn-accent" id="btnAuditBundle">監査バンドル</button>
+    </form>
+
+    <div class="top-bar__right">
+      <div class="seg-group" role="group" aria-label="View layout">
+        <button type="button" class="seg-btn is-active" data-view="grid" aria-pressed="true">Grid</button>
+        <button type="button" class="seg-btn" data-view="compare" aria-pressed="false">Compare</button>
+      </div>
+      <div class="summary-strip mono" id="summaryStrip" aria-live="polite">
+        <span class="sum-pass">PASS 0</span>
+        <span class="sum-warn">QA 0</span>
+        <span class="sum-fail">ERR 0</span>
+      </div>
+    </div>
+  </header>
+
+  <section class="fleet-bar" id="fleetBar" hidden aria-label="Fleet Dispatch Controls">
+    <form class="fleet-bar__form" id="fleetForm">
+      <label for="fleetPreset" class="visually-hidden">Fleet prompt preset</label>
+      <select id="fleetPreset" class="control-select" aria-label="Fleet prompt preset">
+        <option value="">プリセットを選択...</option>
+        <option value="全端末で /checkout の導線・クーポン入力・safe-area崩れを並列検証">チェックアウト並列検証</option>
+        <option value="全端末で定常巡回ヘルスチェックを実行">定常巡回ヘルスチェック</option>
+        <option value="iOS と Android で /pricing の比較QAを実行">料金ページ比較QA</option>
+      </select>
+      <label for="fleetInstruction" class="visually-hidden">Fleet dispatch instruction</label>
+      <input
+        id="fleetInstruction"
+        class="control-input"
+        type="text"
+        placeholder="自然言語で並列タスクを指示（例: 全端末でチェックアウト導線とsafe-area崩れを検証）"
+      />
+      <button type="submit" class="btn btn-info" id="btnDispatchFleet">並列振り分け実行</button>
+    </form>
+  </section>
+
+  <main class="workspace">
+    <section id="gridView" class="device-grid" aria-label="Device Grid"></section>
+
+    <section id="compareView" class="compare-view" hidden aria-label="Side-by-side Device Comparison">
+      <div class="compare-toolbar">
+        <div class="compare-scroll-wrap">
+          <label for="syncScrollSlider" class="mono">同期スクロール</label>
+          <input id="syncScrollSlider" type="range" min="0" max="100" value="0" />
+          <span id="syncScrollValue" class="mono">0%</span>
+        </div>
+        <button type="button" class="btn btn-accent" id="btnCompareAudit">この比較を監査バンドル化</button>
+      </div>
+      <div class="compare-slots" id="compareSlots"></div>
+    </section>
+  </main>
+
+  <section class="inspector-drawer" id="inspectorDrawer" aria-label="Device Inspector">
+    <div class="inspector-header">
+      <div class="inspector-header__left">
+        <span class="inspector-device-title" id="inspectorDeviceTitle">Select a device</span>
+        <span class="inspector-device-meta mono" id="inspectorDeviceMeta"></span>
+      </div>
+      <div class="seg-group" role="group" aria-label="Inspector Tabs">
+        <button type="button" class="seg-btn is-active" data-tab="visual-qa" aria-pressed="true">Visual QA</button>
+        <button type="button" class="seg-btn" data-tab="fleet-job" aria-pressed="false">Fleet Job</button>
+        <button type="button" class="seg-btn" data-tab="console-net" aria-pressed="false">Console &amp; Net</button>
+        <button type="button" class="seg-btn" data-tab="live-touch" aria-pressed="false">Live Touch</button>
+        <button type="button" class="seg-btn" data-tab="hardware" aria-pressed="false">Hardware</button>
+      </div>
+      <button type="button" class="btn btn-ghost mono" id="btnToggleDrawer" aria-expanded="true">折りたたむ</button>
+    </div>
+    <div class="inspector-body" id="inspectorBody"></div>
+  </section>
+
+  <dialog id="auditModal" class="audit-modal" closedby="any" aria-labelledby="auditModalTitle">
+    <div class="audit-modal__header">
+      <h1 id="auditModalTitle">監査バンドル出力 (devicelab.audit_bundle.v1)</h1>
+      <button type="button" class="btn btn-ghost" id="btnCloseAuditModal" aria-label="閉じる">✕</button>
+    </div>
+    <div class="audit-modal__controls">
+      <div class="control-group">
+        <span class="control-label">対象範囲</span>
+        <div class="seg-group" role="group" aria-label="Audit scope">
+          <button type="button" class="seg-btn is-active" data-scope="issues" aria-pressed="true">異常端末のみ</button>
+          <button type="button" class="seg-btn" data-scope="all" aria-pressed="false">全端末</button>
+        </div>
+      </div>
+      <div class="control-group">
+        <span class="control-label">シート形式</span>
+        <div class="seg-group" role="group" aria-label="Contact sheet mode">
+          <button type="button" class="seg-btn is-active" data-sheet="single" aria-pressed="true">1枚コンタクトシート</button>
+          <button type="button" class="seg-btn" data-sheet="per_device" aria-pressed="false">端末別シート</button>
+        </div>
+      </div>
+      <div class="control-group">
+        <span class="control-label">プレビュー</span>
+        <div class="seg-group" role="group" aria-label="Audit preview tab">
+          <button type="button" class="seg-btn is-active" data-preview="sheet" aria-pressed="true">Contact Sheet</button>
+          <button type="button" class="seg-btn" data-preview="md" aria-pressed="false">fix-plan.md</button>
+          <button type="button" class="seg-btn" data-preview="json" aria-pressed="false">audit-bundle.json</button>
+        </div>
+      </div>
+    </div>
+    <div class="audit-modal__body" id="auditModalBody"></div>
+    <div class="audit-modal__footer">
+      <div class="audit-modal__actions">
+        <a id="btnDownloadPng" class="btn btn-secondary" download="contact-sheet.png" href="#">PNG保存</a>
+        <button type="button" class="btn btn-secondary" id="btnDownloadJson">JSON保存</button>
+        <button type="button" class="btn btn-accent" id="btnCopyMd">fix-plan.md コピー</button>
+        <button type="button" class="btn btn-info" id="btnSendMcp">MCPツールへ同期</button>
+      </div>
+      <form method="dialog">
+        <button type="submit" class="btn btn-ghost">閉じる</button>
+      </form>
+    </div>
+  </dialog>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

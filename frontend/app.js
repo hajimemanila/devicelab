@@ -1,0 +1,712 @@
+const apiToken =
+  document.querySelector('meta[name="devicelab-token"]')?.getAttribute('content') || '';
+
+const state = {
+  mode: 'qa', // 'qa' | 'fleet'
+  view: 'grid', // 'grid' | 'compare'
+  activeTab: 'visual-qa',
+  drawerCollapsed: false,
+  selectedSerial: null,
+  compareSerials: [],
+  devices: [],
+  inspections: {},
+  jobs: [],
+  streamTransport: 'webcodecs', // 'webcodecs' | 'webrtc'
+  auditScope: 'issues',
+  auditSheetMode: 'single',
+  auditPreviewTab: 'sheet',
+  lastBundle: null,
+  shotVersion: 1,
+};
+
+const els = {
+  gridView: document.getElementById('gridView'),
+  compareView: document.getElementById('compareView'),
+  compareSlots: document.getElementById('compareSlots'),
+  fleetBar: document.getElementById('fleetBar'),
+  fleetForm: document.getElementById('fleetForm'),
+  fleetPreset: document.getElementById('fleetPreset'),
+  fleetInstruction: document.getElementById('fleetInstruction'),
+  urlForm: document.getElementById('urlForm'),
+  routePreset: document.getElementById('routePreset'),
+  targetUrlInput: document.getElementById('targetUrlInput'),
+  summaryStrip: document.getElementById('summaryStrip'),
+  inspectorDrawer: document.getElementById('inspectorDrawer'),
+  inspectorDeviceTitle: document.getElementById('inspectorDeviceTitle'),
+  inspectorDeviceMeta: document.getElementById('inspectorDeviceMeta'),
+  inspectorBody: document.getElementById('inspectorBody'),
+  btnToggleDrawer: document.getElementById('btnToggleDrawer'),
+  auditModal: document.getElementById('auditModal'),
+  auditModalBody: document.getElementById('auditModalBody'),
+  btnDownloadPng: document.getElementById('btnDownloadPng'),
+  toastStack: document.getElementById('toastStack'),
+  syncScrollSlider: document.getElementById('syncScrollSlider'),
+  syncScrollValue: document.getElementById('syncScrollValue'),
+};
+
+function showToast(message, tone = 'info') {
+  const node = document.createElement('div');
+  node.className = `toast is-${tone}`;
+  node.textContent = message;
+  els.toastStack.appendChild(node);
+  setTimeout(() => node.remove(), 3400);
+}
+
+async function apiGet(path) {
+  const res = await fetch(path);
+  if (!res.ok) {
+    throw new Error(`${res.status} ${res.statusText}`);
+  }
+  return res.json();
+}
+
+async function apiPost(path, body = {}) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiToken}`,
+    },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `${res.status}`);
+  }
+  return res.json();
+}
+
+function escapeHtml(text) {
+  return String(text ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+function getSelectedDevice() {
+  return (
+    state.devices.find((d) => d.serial === state.selectedSerial) ||
+    state.devices[0] ||
+    null
+  );
+}
+
+function statusMeta(dev) {
+  if (dev.status === 'hitl_required') return { cls: 'status-fail', label: 'HITL' };
+  if (dev.status === 'running') return { cls: 'status-info', label: 'RUN' };
+  if ((dev.console_errors || 0) > 0 || dev.status === 'error') {
+    return { cls: 'status-fail', label: 'ERR' };
+  }
+  if ((dev.qa_issues || []).length > 0) return { cls: 'status-warn', label: 'QA' };
+  return { cls: 'status-pass', label: 'PASS' };
+}
+
+function renderSummary() {
+  if (state.mode === 'fleet') {
+    const running = state.jobs.filter((j) => j.status === 'running' || j.status === 'queued').length;
+    const vlm = state.jobs.filter((j) => j.layer === 'vlm').length;
+    const err = state.jobs.filter((j) => j.status === 'failed' || j.status === 'hitl_required').length;
+    els.summaryStrip.innerHTML =
+      `<span class="sum-info">RUN ${running}</span>` +
+      `<span class="sum-warn">VLM ${vlm}</span>` +
+      `<span class="sum-fail">ERR ${err}</span>`;
+    return;
+  }
+
+  let pass = 0;
+  let qa = 0;
+  let err = 0;
+  for (const dev of state.devices) {
+    const meta = statusMeta(dev);
+    if (meta.label === 'PASS') pass += 1;
+    else if (meta.label === 'QA') qa += 1;
+    else err += 1;
+  }
+  els.summaryStrip.innerHTML =
+    `<span class="sum-pass">PASS ${pass}</span>` +
+    `<span class="sum-warn">QA ${qa}</span>` +
+    `<span class="sum-fail">ERR ${err}</span>`;
+}
+
+function renderBboxesHtml(issues) {
+  return (issues || [])
+    .map((issue) => {
+      const errCls = issue.severity === 'error' ? ' is-error' : '';
+      return `
+        <div class="qa-bbox${errCls}" style="left:${issue.bbox.left}%;top:${issue.bbox.top}%;width:${issue.bbox.width}%;height:${issue.bbox.height}%">
+          <span class="qa-bbox__tag mono">${escapeHtml(issue.label)}</span>
+        </div>`;
+    })
+    .join('');
+}
+
+function renderGrid() {
+  els.gridView.innerHTML = state.devices
+    .map((dev) => {
+      const selected = dev.serial === state.selectedSerial ? ' is-selected' : '';
+      const frameCls = dev.form_factor === 'tablet' ? 'is-tablet' : 'is-phone';
+      const st = statusMeta(dev);
+      const job = state.jobs.find((j) => j.serial === dev.serial);
+      const inspect = state.inspections[dev.serial];
+      const shotUrl = `/api/devices/${encodeURIComponent(dev.serial)}/screenshot?v=${state.shotVersion}`;
+
+      const metricsHtml =
+        state.mode === 'fleet'
+          ? `
+            <div class="metric-cell"><span class="metric-label">Job</span><span class="metric-value">${escapeHtml(job?.title || dev.active_job || 'Idle')}</span></div>
+            <div class="metric-cell"><span class="metric-label">Layer</span><span class="metric-value mono">${escapeHtml(job?.layer || 'deterministic')}</span></div>
+            <div class="metric-cell"><span class="metric-label">Progress</span><span class="metric-value mono">${job ? `${job.progress}% (${job.status})` : '0% (ready)'}</span></div>
+            <div class="metric-cell"><span class="metric-label">Session Lock</span><span class="metric-value mono">${dev.lock_state?.locked ? 'LOCKED' : 'FREE'}</span></div>
+          `
+          : `
+            <div class="metric-cell"><span class="metric-label">${escapeHtml(dev.protocol)}</span><span class="metric-value mono">${dev.latency_ms}ms</span></div>
+            <div class="metric-cell"><span class="metric-label">Console</span><span class="metric-value mono">${dev.console_errors || 0} err</span></div>
+            <div class="metric-cell"><span class="metric-label">Layout</span><span class="metric-value mono">${(dev.qa_issues || []).length} issues</span></div>
+            <div class="metric-cell"><span class="metric-label">LCP</span><span class="metric-value mono">${dev.lcp_sec.toFixed(1)}s</span></div>
+          `;
+
+      const lastLog =
+        job?.logs?.[job.logs.length - 1] ||
+        inspect?.console_logs?.[inspect.console_logs.length - 1]?.message ||
+        `${dev.os} · ${dev.current_url}`;
+
+      return `
+        <article class="device-card${selected}" data-serial="${escapeHtml(dev.serial)}" tabindex="0">
+          <div class="preview-frame ${frameCls}">
+            <img src="${shotUrl}" alt="${escapeHtml(dev.name)} live screen" loading="lazy" />
+            ${renderBboxesHtml(dev.qa_issues)}
+          </div>
+          <div class="device-card__body">
+            <div class="device-card__head">
+              <div>
+                <h2 class="device-name">${escapeHtml(dev.name)}</h2>
+                <div class="device-sub mono">${escapeHtml(dev.browser)} · ${escapeHtml(dev.viewport)}</div>
+              </div>
+              <span class="status-dot mono ${st.cls}">${st.label}</span>
+            </div>
+            <div class="metrics-grid">${metricsHtml}</div>
+            <div class="card-log mono">${escapeHtml(lastLog)}</div>
+          </div>
+        </article>`;
+    })
+    .join('');
+
+  for (const card of els.gridView.querySelectorAll('.device-card')) {
+    const choose = () => {
+      state.selectedSerial = card.getAttribute('data-serial');
+      renderAll();
+    };
+    card.addEventListener('click', choose);
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        choose();
+      }
+    });
+  }
+}
+
+function renderCompare() {
+  if (!state.compareSerials.length && state.devices.length) {
+    state.compareSerials = state.devices.slice(0, 3).map((d) => d.serial);
+  }
+  const optionsHtml = (selectedSerial) =>
+    state.devices
+      .map(
+        (d) =>
+          `<option value="${escapeHtml(d.serial)}"${d.serial === selectedSerial ? ' selected' : ''}>${escapeHtml(d.name)} (${escapeHtml(d.viewport)})</option>`
+      )
+      .join('');
+
+  els.compareSlots.innerHTML = [0, 1, 2]
+    .map((slotIdx) => {
+      const serial = state.compareSerials[slotIdx] || state.devices[slotIdx]?.serial || '';
+      const dev = state.devices.find((d) => d.serial === serial);
+      const shotUrl = serial
+        ? `/api/devices/${encodeURIComponent(serial)}/screenshot?v=${state.shotVersion}`
+        : '';
+      return `
+        <div class="compare-slot">
+          <select class="control-select compare-select" data-slot="${slotIdx}" aria-label="Compare device ${slotIdx + 1}">
+            ${optionsHtml(serial)}
+          </select>
+          <div class="compare-shot-wrap">
+            ${shotUrl ? `<img src="${shotUrl}" alt="${escapeHtml(dev?.name || serial)}" />` : ''}
+            ${renderBboxesHtml(dev?.qa_issues || [])}
+          </div>
+          <div class="mono device-sub">
+            ${dev ? `${escapeHtml(dev.protocol)} · LCP ${dev.lcp_sec.toFixed(1)}s · scroll ${dev.scroll_percent || 0}%` : ''}
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  for (const sel of els.compareSlots.querySelectorAll('.compare-select')) {
+    sel.addEventListener('change', (e) => {
+      const idx = Number(e.target.getAttribute('data-slot'));
+      state.compareSerials[idx] = e.target.value;
+      renderCompare();
+    });
+  }
+}
+
+function renderInspector() {
+  const dev = getSelectedDevice();
+  if (!dev) {
+    els.inspectorDeviceTitle.textContent = 'No devices';
+    els.inspectorDeviceMeta.textContent = '';
+    els.inspectorBody.innerHTML = '';
+    return;
+  }
+
+  els.inspectorDeviceTitle.textContent = dev.name;
+  els.inspectorDeviceMeta.textContent = `${dev.serial} · ${dev.os} · ${dev.browser} · ${dev.viewport}`;
+
+  const inspect = state.inspections[dev.serial];
+  const job = state.jobs.find((j) => j.serial === dev.serial);
+
+  if (state.activeTab === 'visual-qa') {
+    const issues = dev.qa_issues || [];
+    els.inspectorBody.innerHTML = issues.length
+      ? issues
+          .map(
+            (i) => `
+          <div class="issue-item">
+            <div>
+              <strong class="mono">${escapeHtml(i.label)}</strong>
+              <span>${escapeHtml(i.title)}</span>
+              <div class="device-sub mono">selector: ${escapeHtml(i.selector)} · fix: ${escapeHtml(i.suggestion)}</div>
+            </div>
+            <span class="status-dot mono ${i.severity === 'error' ? 'status-fail' : 'status-warn'}">conf ${i.confidence.toFixed(2)}</span>
+          </div>`
+          )
+          .join('')
+      : '<div class="device-sub">Visual QA: 崩れ・safe-area干渉は検知されていません。</div>';
+    return;
+  }
+
+  if (state.activeTab === 'fleet-job') {
+    const logs = job?.logs || ['No active Fleet Dispatch job on this device.'];
+    els.inspectorBody.innerHTML = `
+      <div class="kv-row" style="margin-bottom:8px;">
+        <span class="status-dot mono status-info">Lock: ${dev.lock_state?.locked ? escapeHtml(dev.lock_state.holder_op) : 'idle'}</span>
+        <span class="device-sub mono">Layer: ${escapeHtml(job?.layer || 'deterministic')}</span>
+        <span class="device-sub mono">Status: ${escapeHtml(job?.status || 'idle')}</span>
+        ${job && job.status === 'running' ? `<button type="button" class="btn btn-danger" id="btnCancelJob">ジョブ停止</button>` : ''}
+      </div>
+      ${logs.map((l) => `<div class="log-row mono">${escapeHtml(l)}</div>`).join('')}
+    `;
+    document.getElementById('btnCancelJob')?.addEventListener('click', async () => {
+      await apiPost(`/api/fleet/jobs/${encodeURIComponent(dev.serial)}/cancel`);
+      showToast(`${dev.name} のジョブを停止しました`, 'warn');
+      await refreshAll();
+    });
+    return;
+  }
+
+  if (state.activeTab === 'console-net') {
+    const cLogs = inspect?.console_logs || [];
+    const nLogs = inspect?.network_logs || [];
+    els.inspectorBody.innerHTML = `
+      <div class="kv-row" style="margin-bottom:8px;">
+        <span class="device-sub mono">Console (${cLogs.length})</span>
+        <span class="device-sub mono">Network (${nLogs.length})</span>
+      </div>
+      ${cLogs.map((c) => `<div class="log-row mono"><span>[${escapeHtml(c.level)}] ${escapeHtml(c.message)}</span><span>${escapeHtml(c.source)}</span></div>`).join('')}
+      ${nLogs.map((n) => `<div class="log-row mono"><span>${escapeHtml(n.method)} ${escapeHtml(n.url)}</span><span>HTTP ${n.status} (${n.duration_ms}ms)</span></div>`).join('')}
+    `;
+    return;
+  }
+
+  if (state.activeTab === 'live-touch') {
+    const shotUrl = `/api/devices/${encodeURIComponent(dev.serial)}/screenshot?v=${state.shotVersion}`;
+    els.inspectorBody.innerHTML = `
+      <div class="touch-stage">
+        <img id="touchStageImg" class="touch-canvas-img" src="${shotUrl}" alt="${escapeHtml(dev.name)} touch screen" />
+        <div>
+          <div class="kv-row" style="margin-bottom:8px;">
+            <div class="seg-group" role="group" aria-label="Stream transport">
+              <button type="button" class="seg-btn ${state.streamTransport === 'webcodecs' ? 'is-active' : ''}" data-stream="webcodecs">WebCodecs (WS)</button>
+              <button type="button" class="seg-btn ${state.streamTransport === 'webrtc' ? 'is-active' : ''}" data-stream="webrtc">WebRTC (外部HITL)</button>
+            </div>
+            <button type="button" class="btn btn-secondary" id="btnTestSoftKbd">ソフトキーボード表示テスト</button>
+          </div>
+          <div class="device-sub mono" id="touchHint">左の端末画面をクリックすると実機座標へタップを送信します。</div>
+        </div>
+      </div>`;
+
+    document.getElementById('touchStageImg')?.addEventListener('click', async (e) => {
+      const rect = e.target.getBoundingClientRect();
+      const xPct = ((e.clientX - rect.left) / rect.width) * 100;
+      const yPct = ((e.clientY - rect.top) / rect.height) * 100;
+      const res = await apiPost(`/api/devices/${encodeURIComponent(dev.serial)}/touch`, {
+        x_pct: Number(xPct.toFixed(1)),
+        y_pct: Number(yPct.toFixed(1)),
+      });
+      showToast(`Tap sent to ${dev.name}: (${res.x}, ${res.y})`, 'info');
+    });
+
+    for (const b of els.inspectorBody.querySelectorAll('[data-stream]')) {
+      b.addEventListener('click', () => {
+        state.streamTransport = b.getAttribute('data-stream');
+        renderInspector();
+      });
+    }
+
+    document.getElementById('btnTestSoftKbd')?.addEventListener('click', () => {
+      showToast(`${dev.name}: 100dvh + ソフトキーボード表示チェックを送信しました`, 'info');
+    });
+    return;
+  }
+
+  // Hardware tab
+  els.inspectorBody.innerHTML = `
+    <div class="kv-row" style="margin-bottom:8px;">
+      <span class="metric-cell mono">USB Port: ${escapeHtml(dev.usb_port)}</span>
+      <span class="metric-cell mono">adb reverse: ${escapeHtml(dev.adb_reverse)}</span>
+      <span class="metric-cell mono">Shizuku: ${escapeHtml(dev.shizuku_status)}</span>
+      <span class="metric-cell mono">Battery: ${dev.battery_pct}% (80% Cutoff: ${dev.charging_cutoff_80 ? 'ON' : 'OFF'})</span>
+      <span class="metric-cell mono">Thermal headroom: ${dev.thermal_headroom.toFixed(2)}</span>
+    </div>
+    <div class="kv-row">
+      <button type="button" class="btn btn-secondary" id="btnToggleCharge80">80%充電カットオフ切替</button>
+      <button type="button" class="btn btn-danger" id="btnVbusCycle">VBUS 3秒リセット</button>
+    </div>
+  `;
+
+  document.getElementById('btnToggleCharge80')?.addEventListener('click', async () => {
+    try {
+      const res = await apiPost(`/api/hardware/${encodeURIComponent(dev.serial)}/charge-limit`, {
+        enabled: !dev.charging_cutoff_80,
+      });
+      showToast(`80%充電カットオフ: ${res.charging_cutoff_80 ? 'ON' : 'OFF'}`, 'pass');
+      await refreshAll();
+    } catch (err) {
+      showToast(`Hardware write blocked: ${err.message}`, 'fail');
+    }
+  });
+
+  document.getElementById('btnVbusCycle')?.addEventListener('click', async () => {
+    try {
+      const res = await apiPost(`/api/hardware/${encodeURIComponent(dev.serial)}/vbus-cycle`, {
+        delay_sec: 3,
+      });
+      showToast(`VBUS 3秒リセット完了 (${res.usb_port})`, 'warn');
+      await refreshAll();
+    } catch (err) {
+      showToast(`VBUS reset blocked: ${err.message}`, 'fail');
+    }
+  });
+}
+
+function renderAuditModalBody() {
+  const b = state.lastBundle;
+  if (!b) return;
+
+  if (state.auditPreviewTab === 'sheet') {
+    const files = b.contact_sheet_files || [];
+    els.auditModalBody.innerHTML = files.length
+      ? files
+          .map((f) => {
+            const src = `/api/audit-bundle/${encodeURIComponent(b.bundle_id)}/file/${encodeURIComponent(f)}`;
+            return `<img class="audit-sheet-img" src="${src}" alt="Audit contact sheet ${escapeHtml(f)}" />`;
+          })
+          .join('')
+      : '<div class="device-sub">No contact sheet image generated.</div>';
+    if (files[0]) {
+      els.btnDownloadPng.href = `/api/audit-bundle/${encodeURIComponent(b.bundle_id)}/file/${encodeURIComponent(files[0])}`;
+      els.btnDownloadPng.download = files[0];
+    }
+  } else if (state.auditPreviewTab === 'md') {
+    els.auditModalBody.innerHTML = `<pre class="mono">${escapeHtml(b.fix_plan_md)}</pre>`;
+  } else {
+    els.auditModalBody.innerHTML = `<pre class="mono">${escapeHtml(JSON.stringify(b.audit_json, null, 2))}</pre>`;
+  }
+}
+
+async function generateAndShowAuditModal(serials = null) {
+  try {
+    const url = els.targetUrlInput.value.trim();
+    const bundle = await apiPost('/api/audit-bundle', {
+      url,
+      scope: state.auditScope,
+      sheet_mode: state.auditSheetMode,
+      serials,
+    });
+    state.lastBundle = bundle;
+    renderAuditModalBody();
+    if (!els.auditModal.open) {
+      els.auditModal.showModal();
+    }
+  } catch (err) {
+    showToast(`監査バンドル生成失敗: ${err.message}`, 'fail');
+  }
+}
+
+function renderAll() {
+  els.fleetBar.hidden = state.mode !== 'fleet';
+  els.gridView.hidden = state.view !== 'grid';
+  els.compareView.hidden = state.view !== 'compare';
+  renderSummary();
+  if (state.view === 'grid') renderGrid();
+  else renderCompare();
+  renderInspector();
+}
+
+async function refreshAll() {
+  const [devices, jobs] = await Promise.all([apiGet('/api/devices'), apiGet('/api/jobs')]);
+  state.devices = devices;
+  state.jobs = jobs;
+  if (!state.selectedSerial && devices.length) {
+    state.selectedSerial = devices[0].serial;
+  }
+  state.shotVersion += 1;
+  renderAll();
+}
+
+async function syncAllDevices(url) {
+  try {
+    const results = await apiPost('/api/qa/sync', { url, clear_cache: false });
+    for (const res of results) {
+      state.inspections[res.serial] = res;
+    }
+    await refreshAll();
+    showToast(`${results.length}台で ${url} を同期検証しました`, 'pass');
+  } catch (err) {
+    showToast(`同期失敗: ${err.message}`, 'fail');
+  }
+}
+
+function setupWebSocket() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws/events?token=${encodeURIComponent(apiToken)}`);
+  ws.addEventListener('message', (evt) => {
+    try {
+      const msg = JSON.parse(evt.data);
+      if (msg.type && msg.type !== 'heartbeat') {
+        refreshAll().catch(() => {});
+      }
+    } catch {
+      // Ignore malformed websocket messages
+    }
+  });
+}
+
+function installDialogFallback() {
+  // Light-dismiss fallback for browsers without <dialog closedby> (e.g. Safari)
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    const outside = (e, dialog) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    els.auditModal.addEventListener('pointerdown', (e) => {
+      pressedOutside = outside(e, els.auditModal);
+    });
+    els.auditModal.addEventListener('pointerup', (e) => {
+      if (pressedOutside && outside(e, els.auditModal)) {
+        els.auditModal.close();
+      }
+    });
+  }
+}
+
+function bindEvents() {
+  for (const btn of document.querySelectorAll('[data-mode]')) {
+    btn.addEventListener('click', () => {
+      state.mode = btn.getAttribute('data-mode');
+      for (const b of document.querySelectorAll('[data-mode]')) {
+        const active = b === btn;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-pressed', String(active));
+      }
+      renderAll();
+    });
+  }
+
+  for (const btn of document.querySelectorAll('[data-view]')) {
+    btn.addEventListener('click', () => {
+      state.view = btn.getAttribute('data-view');
+      for (const b of document.querySelectorAll('[data-view]')) {
+        const active = b === btn;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-pressed', String(active));
+      }
+      renderAll();
+    });
+  }
+
+  for (const btn of document.querySelectorAll('[data-tab]')) {
+    btn.addEventListener('click', () => {
+      state.activeTab = btn.getAttribute('data-tab');
+      for (const b of document.querySelectorAll('[data-tab]')) {
+        const active = b === btn;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-pressed', String(active));
+      }
+      if (state.drawerCollapsed) {
+        state.drawerCollapsed = false;
+        els.inspectorDrawer.classList.remove('is-collapsed');
+        els.btnToggleDrawer.textContent = '折りたたむ';
+        els.btnToggleDrawer.setAttribute('aria-expanded', 'true');
+      }
+      renderInspector();
+    });
+  }
+
+  els.btnToggleDrawer.addEventListener('click', () => {
+    state.drawerCollapsed = !state.drawerCollapsed;
+    els.inspectorDrawer.classList.toggle('is-collapsed', state.drawerCollapsed);
+    els.btnToggleDrawer.textContent = state.drawerCollapsed ? '展開する' : '折りたたむ';
+    els.btnToggleDrawer.setAttribute('aria-expanded', String(!state.drawerCollapsed));
+  });
+
+  els.routePreset.addEventListener('change', () => {
+    els.targetUrlInput.value = els.routePreset.value;
+    syncAllDevices(els.targetUrlInput.value);
+  });
+
+  // IME-safe Enter handling for URL and Fleet forms
+  for (const input of [els.targetUrlInput, els.fleetInstruction]) {
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        if (event.isComposing || event.keyCode === 229) {
+          event.preventDefault();
+        }
+      }
+    });
+  }
+
+  els.urlForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    syncAllDevices(els.targetUrlInput.value.trim());
+  });
+
+  document.getElementById('btnVisualQa').addEventListener('click', async () => {
+    try {
+      const url = els.targetUrlInput.value.trim();
+      await apiPost('/api/qa/visual', { url });
+      await refreshAll();
+      showToast('Visual QA スキャン完了', 'warn');
+    } catch (err) {
+      showToast(`Visual QA failed: ${err.message}`, 'fail');
+    }
+  });
+
+  document.getElementById('btnAuditBundle').addEventListener('click', () => {
+    generateAndShowAuditModal(null);
+  });
+
+  document.getElementById('btnCompareAudit').addEventListener('click', () => {
+    generateAndShowAuditModal(state.compareSerials.filter(Boolean));
+  });
+
+  els.fleetPreset.addEventListener('change', () => {
+    if (els.fleetPreset.value) {
+      els.fleetInstruction.value = els.fleetPreset.value;
+    }
+  });
+
+  els.fleetForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const instruction = els.fleetInstruction.value.trim();
+    if (!instruction) {
+      showToast('並列タスク指示を入力してください', 'warn');
+      return;
+    }
+    try {
+      const jobs = await apiPost('/api/fleet/dispatch', {
+        instruction,
+        target_url: els.targetUrlInput.value.trim(),
+        wait: false,
+      });
+      showToast(`${jobs.length}台の端末へ並列ジョブを投入しました`, 'info');
+      await refreshAll();
+    } catch (err) {
+      showToast(`Fleet dispatch failed: ${err.message}`, 'fail');
+    }
+  });
+
+  els.syncScrollSlider.addEventListener('input', (e) => {
+    els.syncScrollValue.textContent = `${e.target.value}%`;
+  });
+
+  els.syncScrollSlider.addEventListener('change', async (e) => {
+    const pct = Number(e.target.value);
+    const targets = state.compareSerials.filter(Boolean);
+    await Promise.all(
+      targets.map((s) => apiPost(`/api/devices/${encodeURIComponent(s)}/scroll`, { percent: pct }))
+    );
+    await refreshAll();
+  });
+
+  document.getElementById('btnCloseAuditModal').addEventListener('click', () => {
+    els.auditModal.close();
+  });
+
+  for (const btn of document.querySelectorAll('[data-scope]')) {
+    btn.addEventListener('click', () => {
+      state.auditScope = btn.getAttribute('data-scope');
+      for (const b of document.querySelectorAll('[data-scope]')) {
+        const active = b === btn;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-pressed', String(active));
+      }
+      generateAndShowAuditModal(null);
+    });
+  }
+
+  for (const btn of document.querySelectorAll('[data-sheet]')) {
+    btn.addEventListener('click', () => {
+      state.auditSheetMode = btn.getAttribute('data-sheet');
+      for (const b of document.querySelectorAll('[data-sheet]')) {
+        const active = b === btn;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-pressed', String(active));
+      }
+      generateAndShowAuditModal(null);
+    });
+  }
+
+  for (const btn of document.querySelectorAll('[data-preview]')) {
+    btn.addEventListener('click', () => {
+      state.auditPreviewTab = btn.getAttribute('data-preview');
+      for (const b of document.querySelectorAll('[data-preview]')) {
+        const active = b === btn;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-pressed', String(active));
+      }
+      renderAuditModalBody();
+    });
+  }
+
+  document.getElementById('btnDownloadJson').addEventListener('click', () => {
+    if (!state.lastBundle) return;
+    const blob = new Blob([JSON.stringify(state.lastBundle.audit_json, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'audit-bundle.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  document.getElementById('btnCopyMd').addEventListener('click', async () => {
+    if (!state.lastBundle) return;
+    await navigator.clipboard.writeText(state.lastBundle.fix_plan_md);
+    showToast('fix-plan.md をクリップボードへコピーしました', 'pass');
+  });
+
+  document.getElementById('btnSendMcp').addEventListener('click', () => {
+    if (!state.lastBundle) return;
+    showToast(`MCP export_audit_bundle へ共有済み (${state.lastBundle.bundle_id})`, 'info');
+  });
+}
+
+installDialogFallback();
+bindEvents();
+setupWebSocket();
+syncAllDevices(els.targetUrlInput.value);

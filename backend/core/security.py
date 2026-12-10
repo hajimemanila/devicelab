@@ -1,0 +1,67 @@
+"""Input validation, environment permission gates, and Bearer token authentication."""
+
+from __future__ import annotations
+
+import hmac
+import os
+import re
+import secrets
+from urllib.parse import urlparse
+
+_SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+_SAFE_TOKEN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def validate_serial(serial: str) -> str:
+    """Validate a device serial to prevent shell injection and path traversal."""
+    if not isinstance(serial, str) or not _SERIAL_RE.fullmatch(serial) or ".." in serial:
+        raise ValueError(f"Invalid device serial: {serial!r}")
+    return serial
+
+
+def validate_safe_filename(name: str) -> str:
+    """Validate a single filename or bundle ID with no path traversal."""
+    if not isinstance(name, str) or not _SAFE_TOKEN_ID_RE.fullmatch(name) or ".." in name:
+        raise ValueError(f"Invalid identifier or filename: {name!r}")
+    return name
+
+
+def validate_url(url: str) -> str:
+    """Validate an HTTP/HTTPS URL with non-empty host and no control characters."""
+    if not isinstance(url, str) or not url or any(ord(ch) < 32 for ch in url):
+        raise ValueError(f"Invalid URL: {url!r}")
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"Only http/https URLs with a host are allowed: {url!r}")
+    return url.strip()
+
+
+def allow_write() -> bool:
+    """Return True when destructive/physical hardware write operations are enabled."""
+    return os.environ.get("DEVICELAB_ALLOW_WRITE", "0") == "1"
+
+
+def allow_shell() -> bool:
+    """Return True when shell execution tools are explicitly enabled."""
+    return os.environ.get("DEVICELAB_ALLOW_SHELL", "0") == "1"
+
+
+def generate_api_token() -> str:
+    """Return configured DEVICELAB_API_TOKEN or generate a startup random Bearer token."""
+    configured = os.environ.get("DEVICELAB_API_TOKEN", "").strip()
+    if configured:
+        return configured
+    return secrets.token_urlsafe(32)
+
+
+def verify_bearer_token(header: str | None, expected: str) -> bool:
+    """Verify an HTTP Authorization Bearer header using constant-time comparison."""
+    if not header or not expected:
+        return False
+    prefix = "Bearer "
+    if not header.startswith(prefix):
+        return False
+    provided = header[len(prefix) :].strip()
+    if not provided:
+        return False
+    return hmac.compare_digest(provided, expected)

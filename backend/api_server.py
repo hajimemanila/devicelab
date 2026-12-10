@@ -1,0 +1,333 @@
+"""FastAPI + WebSocket API & Dashboard server (default port 8801+)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from backend.core.runtime import create_fleet_runtime
+from backend.core.security import (
+    generate_api_token,
+    validate_safe_filename,
+    validate_serial,
+    validate_url,
+    verify_bearer_token,
+)
+
+logger = logging.getLogger("devicelab.api")
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+
+
+class QaSyncRequest(BaseModel):
+    url: str = "http://localhost:3000/checkout"
+    serials: list[str] | None = None
+    clear_cache: bool = False
+
+
+class VisualQaRequest(BaseModel):
+    url: str = "http://localhost:3000/checkout"
+    serials: list[str] | None = None
+
+
+class AuditBundleRequest(BaseModel):
+    url: str = "http://localhost:3000/checkout"
+    scope: Literal["issues", "all"] = "issues"
+    sheet_mode: Literal["single", "per_device"] = "single"
+    serials: list[str] | None = None
+
+
+class FleetDispatchRequest(BaseModel):
+    instruction: str = Field(min_length=1)
+    assignments: dict[str, str] | None = None
+    target_url: str = "http://localhost:3000/checkout"
+    wait: bool = False
+
+
+class TouchRequest(BaseModel):
+    x_pct: float = Field(ge=0.0, le=100.0)
+    y_pct: float = Field(ge=0.0, le=100.0)
+
+
+class ScrollRequest(BaseModel):
+    percent: int = Field(ge=0, le=100)
+
+
+class VbusCycleRequest(BaseModel):
+    delay_sec: int = Field(default=3, ge=3, le=10)
+
+
+class ChargeLimitRequest(BaseModel):
+    enabled: bool
+
+
+def create_app(
+    *,
+    driver_mode: str | None = None,
+    api_token: str | None = None,
+    output_dir: Path | str = "audit_output",
+) -> FastAPI:
+    """Create configured DeviceLab FastAPI application."""
+    runtime = create_fleet_runtime(driver_mode=driver_mode, output_dir=output_dir)
+    token = api_token or generate_api_token()
+    logger.info("DeviceLab API ready (driver=%s, token=%s...)", runtime.driver_mode, token[:6])
+
+    app = FastAPI(title="DeviceLab API", version="0.1.0")
+    app.state.runtime = runtime
+    app.state.api_token = token
+
+    if FRONTEND_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+    def require_auth(authorization: str | None = Header(default=None)) -> None:
+        if not verify_bearer_token(authorization, token):
+            raise HTTPException(status_code=401, detail="Invalid or missing Bearer token")
+
+    def _safe_serial(serial: str) -> str:
+        try:
+            return validate_serial(serial)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _safe_url(url: str) -> str:
+        try:
+            return validate_url(url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index() -> HTMLResponse:
+        index_path = FRONTEND_DIR / "index.html"
+        if not index_path.exists():
+            return HTMLResponse("<h1>DeviceLab</h1><p>Frontend not found.</p>")
+        html = index_path.read_text(encoding="utf-8")
+        meta_tag = f'<meta name="devicelab-token" content="{token}">'
+        if "</head>" in html:
+            html = html.replace("</head>", f"  {meta_tag}\n</head>", 1)
+        else:
+            html = meta_tag + html
+        return HTMLResponse(html)
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        devices = await runtime.fleet.list_devices()
+        return {
+            "status": "ok",
+            "driver": runtime.driver_mode,
+            "device_count": len(devices),
+            "port": 8801,
+            "mcp_port": 8802,
+        }
+
+    @app.get("/api/devices")
+    async def list_devices() -> list[dict[str, Any]]:
+        devices = await runtime.fleet.list_devices()
+        out = []
+        for dev in devices:
+            item = dev.model_dump()
+            item["lock_state"] = runtime.fleet.get_lock_state(dev.serial)
+            cached = runtime.fleet.get_cached_inspect(dev.serial)
+            if cached:
+                item["qa_issues"] = [i.model_dump() for i in cached.qa_issues]
+                item["console_errors"] = sum(
+                    1 for c in cached.console_logs if c.level == "error"
+                )
+                item["scroll_percent"] = cached.scroll_percent
+            else:
+                item["qa_issues"] = []
+                item["console_errors"] = 0
+                item["scroll_percent"] = 0
+            out.append(item)
+        return out
+
+    @app.get("/api/devices/{serial}/screenshot")
+    async def device_screenshot(serial: str) -> Response:
+        clean = _safe_serial(serial)
+        try:
+            cached = runtime.fleet.get_cached_inspect(clean)
+            if cached and cached.screenshot_b64:
+                png = base64.b64decode(cached.screenshot_b64)
+            else:
+                png = await runtime.fleet.take_screenshot(clean)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return Response(content=png, media_type="image/png")
+
+    @app.get("/api/devices/{serial}/inspect")
+    async def device_inspect(
+        serial: str, url: str = "http://localhost:3000/checkout"
+    ) -> dict[str, Any]:
+        clean = _safe_serial(serial)
+        clean_url = _safe_url(url)
+        cached = runtime.fleet.get_cached_inspect(clean)
+        if cached and cached.url == clean_url:
+            return cached.model_dump()
+        try:
+            results = await runtime.fleet.web_sync_and_inspect([clean], clean_url)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return results[0].model_dump()
+
+    @app.get("/api/devices/{serial}/ui-tree")
+    async def device_ui_tree(serial: str, xpath: str | None = None) -> list[dict[str, Any]]:
+        clean = _safe_serial(serial)
+        try:
+            nodes = await runtime.fleet.get_ui_tree(clean, xpath=xpath)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return [n.model_dump(by_alias=True) for n in nodes]
+
+    @app.get("/api/jobs")
+    async def list_jobs() -> list[dict[str, Any]]:
+        return [j.model_dump() for j in runtime.orchestrator.list_jobs()]
+
+    @app.post("/api/qa/sync", dependencies=[Depends(require_auth)])
+    async def qa_sync(body: QaSyncRequest) -> list[dict[str, Any]]:
+        clean_url = _safe_url(body.url)
+        try:
+            results = await runtime.fleet.web_sync_and_inspect(
+                body.serials, clean_url, clear_cache=body.clear_cache
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return [r.model_dump() for r in results]
+
+    @app.post("/api/qa/visual", dependencies=[Depends(require_auth)])
+    async def qa_visual(body: VisualQaRequest) -> dict[str, list[dict[str, Any]]]:
+        clean_url = _safe_url(body.url)
+        try:
+            mapping = await runtime.fleet.run_visual_qa(body.serials, clean_url)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {k: [issue.model_dump() for issue in v] for k, v in mapping.items()}
+
+    @app.post("/api/audit-bundle", dependencies=[Depends(require_auth)])
+    async def create_audit_bundle(body: AuditBundleRequest) -> dict[str, Any]:
+        clean_url = _safe_url(body.url)
+        devices = await runtime.fleet.list_devices()
+        if body.serials:
+            allowed = {_safe_serial(s) for s in body.serials}
+            devices = [d for d in devices if d.serial in allowed]
+
+        inspections = {}
+        missing = []
+        for dev in devices:
+            cached = runtime.fleet.get_cached_inspect(dev.serial)
+            if cached and cached.url == clean_url:
+                inspections[dev.serial] = cached
+            else:
+                missing.append(dev.serial)
+        if missing:
+            for res in await runtime.fleet.web_sync_and_inspect(missing, clean_url):
+                inspections[res.serial] = res
+
+        bundle = runtime.bundle_gen.generate(
+            devices,
+            inspections,
+            target_url=clean_url,
+            scope=body.scope,
+            sheet_mode=body.sheet_mode,
+        )
+        return bundle
+
+    @app.get("/api/audit-bundle/{bundle_id}/file/{filename}")
+    async def get_audit_bundle_file(bundle_id: str, filename: str) -> FileResponse:
+        try:
+            safe_id = validate_safe_filename(bundle_id)
+            safe_file = validate_safe_filename(filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        root = runtime.bundle_gen.output_root.resolve()
+        target = (root / safe_id / safe_file).resolve()
+        if root not in target.parents or not target.is_file():
+            raise HTTPException(status_code=404, detail="Audit bundle file not found")
+        return FileResponse(target)
+
+    @app.post("/api/fleet/dispatch", dependencies=[Depends(require_auth)])
+    async def fleet_dispatch(body: FleetDispatchRequest) -> list[dict[str, Any]]:
+        clean_url = _safe_url(body.target_url)
+        jobs = await runtime.orchestrator.dispatch(
+            body.instruction,
+            assignments=body.assignments,
+            target_url=clean_url,
+            wait=body.wait,
+        )
+        return [j.model_dump() for j in jobs]
+
+    @app.post("/api/fleet/jobs/{serial}/cancel", dependencies=[Depends(require_auth)])
+    async def cancel_fleet_job(serial: str) -> dict[str, Any]:
+        clean = _safe_serial(serial)
+        job = await runtime.orchestrator.cancel(clean)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"No job found for {clean}")
+        return job.model_dump()
+
+    @app.post("/api/devices/{serial}/touch", dependencies=[Depends(require_auth)])
+    async def touch_device(serial: str, body: TouchRequest) -> dict[str, Any]:
+        clean = _safe_serial(serial)
+        try:
+            return await runtime.fleet.tap_coordinates(clean, body.x_pct, body.y_pct)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/devices/{serial}/scroll", dependencies=[Depends(require_auth)])
+    async def scroll_device(serial: str, body: ScrollRequest) -> dict[str, Any]:
+        clean = _safe_serial(serial)
+        try:
+            return await runtime.fleet.set_scroll(clean, body.percent)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/hardware/{serial}/vbus-cycle", dependencies=[Depends(require_auth)])
+    async def hardware_vbus_cycle(serial: str, body: VbusCycleRequest) -> dict[str, Any]:
+        clean = _safe_serial(serial)
+        try:
+            return await runtime.fleet.hardware_vbus_cycle(clean, delay_sec=body.delay_sec)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/hardware/{serial}/charge-limit", dependencies=[Depends(require_auth)])
+    async def hardware_charge_limit(serial: str, body: ChargeLimitRequest) -> dict[str, Any]:
+        clean = _safe_serial(serial)
+        try:
+            return await runtime.fleet.set_charge_limit(clean, body.enabled)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.websocket("/ws/events")
+    async def ws_events(
+        websocket: WebSocket, token_q: str | None = Query(default=None, alias="token")
+    ) -> None:
+        if not verify_bearer_token(f"Bearer {token_q or ''}", token):
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+        queue = runtime.fleet.subscribe()
+        try:
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=20.0)
+                    await websocket.send_json(event)
+                except TimeoutError:
+                    await websocket.send_json({"type": "heartbeat"})
+        except WebSocketDisconnect:
+            pass
+        finally:
+            runtime.fleet.unsubscribe(queue)
+
+    return app
+
+
+app = create_app()
