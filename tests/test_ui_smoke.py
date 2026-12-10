@@ -34,7 +34,14 @@ def live_server_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 
     app = create_app(driver_mode="mock", output_dir=audit_dir)
     port = _find_free_port()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="error",
+        loop="asyncio",
+        http="h11",
+    )
     server = uvicorn.Server(config)
 
     thread = threading.Thread(target=server.run, daemon=True)
@@ -44,6 +51,7 @@ def live_server_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     while not server.started:
         if time.monotonic() > deadline:
             server.should_exit = True
+            thread.join(timeout=2.0)
             raise RuntimeError("Timed out waiting for DeviceLab UI smoke server to start")
         time.sleep(0.05)
 
@@ -52,6 +60,9 @@ def live_server_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
+        if thread.is_alive():
+            server.force_exit = True
+            thread.join(timeout=2.0)
         if prev_driver is None:
             os.environ.pop("DEVICELAB_DRIVER", None)
         else:
@@ -61,6 +72,7 @@ def live_server_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 def test_grid_and_compare_visibility_toggle(live_server_url: str) -> None:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        page = None
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.goto(live_server_url, wait_until="networkidle")
@@ -86,12 +98,15 @@ def test_grid_and_compare_visibility_toggle(live_server_url: str) -> None:
             assert page.locator("#gridView").is_visible()
             assert not page.locator("#compareView").is_visible()
         finally:
+            if page is not None:
+                page.close()
             browser.close()
 
 
 def test_live_touch_tap_and_soft_keyboard_requests(live_server_url: str) -> None:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        page = None
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.goto(live_server_url, wait_until="networkidle")
@@ -132,12 +147,15 @@ def test_live_touch_tap_and_soft_keyboard_requests(live_server_url: str) -> None
             assert kbd_off_resp.status == 200
             assert kbd_off_resp.json()["soft_keyboard_visible"] is False
         finally:
+            if page is not None:
+                page.close()
             browser.close()
 
 
 def test_compare_sync_scroll_and_audit_bundle_modal(live_server_url: str) -> None:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        page = None
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.goto(live_server_url, wait_until="networkidle")
@@ -195,6 +213,8 @@ def test_compare_sync_scroll_and_audit_bundle_modal(live_server_url: str) -> Non
             json_text = page.locator("#auditModalBody pre").text_content() or ""
             assert "devicelab.audit_bundle.v1" in json_text
         finally:
+            if page is not None:
+                page.close()
             browser.close()
 
 
@@ -205,7 +225,14 @@ def fresh_server_url(tmp_path: Path) -> Iterator[str]:
 
     app = create_app(driver_mode="mock", output_dir=tmp_path)
     port = _find_free_port()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="error",
+        loop="asyncio",
+        http="h11",
+    )
     server = uvicorn.Server(config)
 
     thread = threading.Thread(target=server.run, daemon=True)
@@ -215,6 +242,7 @@ def fresh_server_url(tmp_path: Path) -> Iterator[str]:
     while not server.started:
         if time.monotonic() > deadline:
             server.should_exit = True
+            thread.join(timeout=2.0)
             raise RuntimeError("Timed out waiting for fresh DeviceLab server to start")
         time.sleep(0.05)
 
@@ -223,6 +251,9 @@ def fresh_server_url(tmp_path: Path) -> Iterator[str]:
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
+        if thread.is_alive():
+            server.force_exit = True
+            thread.join(timeout=2.0)
 
 
 def test_visual_qa_button_updates_views_and_refreshes_screenshots(
@@ -230,6 +261,7 @@ def test_visual_qa_button_updates_views_and_refreshes_screenshots(
 ) -> None:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        page = None
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.goto(fresh_server_url, wait_until="networkidle")
@@ -316,4 +348,6 @@ def test_visual_qa_button_updates_views_and_refreshes_screenshots(
                 timeout=5_000,
             )
         finally:
+            if page is not None:
+                page.close()
             browser.close()

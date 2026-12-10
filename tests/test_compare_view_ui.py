@@ -33,7 +33,14 @@ def live_server_url() -> Iterator[str]:
 
     app = create_app()
     port = _find_free_port()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="error",
+        loop="asyncio",
+        http="h11",
+    )
     server = uvicorn.Server(config)
 
     thread = threading.Thread(target=server.run, daemon=True)
@@ -43,6 +50,7 @@ def live_server_url() -> Iterator[str]:
     while not server.started:
         if time.monotonic() > deadline:
             server.should_exit = True
+            thread.join(timeout=2.0)
             raise RuntimeError("Timed out waiting for DeviceLab test server to start")
         time.sleep(0.05)
 
@@ -51,6 +59,9 @@ def live_server_url() -> Iterator[str]:
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
+        if thread.is_alive():
+            server.force_exit = True
+            thread.join(timeout=2.0)
         if prev_driver is None:
             os.environ.pop("DEVICELAB_DRIVER", None)
         else:
@@ -80,6 +91,7 @@ def test_compare_view_layout_and_responsive_breakpoints(
     width, height = viewport
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        page = None
         try:
             page = browser.new_page(viewport={"width": width, "height": height})
             _open_compare_view(page, live_server_url)
@@ -120,12 +132,15 @@ def test_compare_view_layout_and_responsive_breakpoints(
             if viewport == (1280, 800):
                 assert metrics["firstShotBottom"] <= metrics["drawerTop"], metrics
         finally:
+            if page is not None:
+                page.close()
             browser.close()
 
 
 def test_compare_slot_telemetry_selection_and_swap(live_server_url: str) -> None:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        page = None
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             _open_compare_view(page, live_server_url)
@@ -172,6 +187,8 @@ def test_compare_slot_telemetry_selection_and_swap(live_server_url: str) -> None
             assert slot1_after == slot0_before
             assert len({slot0_after, slot1_after, slot2_after}) == 3
         finally:
+            if page is not None:
+                page.close()
             browser.close()
 
 
@@ -180,6 +197,7 @@ def test_sync_scroll_refreshes_previews_when_live_paused_and_scoped_audit_persis
 ) -> None:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        page = None
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             _open_compare_view(page, live_server_url)
@@ -270,4 +288,6 @@ def test_sync_scroll_refreshes_previews_when_live_paused_and_scoped_audit_persis
             assert audit_payloads[-1]["serials"] is None
             assert not page.locator("#auditFilterChip").is_visible()
         finally:
+            if page is not None:
+                page.close()
             browser.close()

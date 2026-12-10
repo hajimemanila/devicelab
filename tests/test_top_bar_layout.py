@@ -33,7 +33,14 @@ def live_server_url() -> Iterator[str]:
 
     app = create_app()
     port = _find_free_port()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="error",
+        loop="asyncio",
+        http="h11",
+    )
     server = uvicorn.Server(config)
 
     thread = threading.Thread(target=server.run, daemon=True)
@@ -43,6 +50,7 @@ def live_server_url() -> Iterator[str]:
     while not server.started:
         if time.monotonic() > deadline:
             server.should_exit = True
+            thread.join(timeout=2.0)
             raise RuntimeError("Timed out waiting for DeviceLab test server to start")
         time.sleep(0.05)
 
@@ -51,6 +59,9 @@ def live_server_url() -> Iterator[str]:
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
+        if thread.is_alive():
+            server.force_exit = True
+            thread.join(timeout=2.0)
         if prev_driver is None:
             os.environ.pop("DEVICELAB_DRIVER", None)
         else:
@@ -111,6 +122,7 @@ def test_top_bar_single_line_no_overflow_on_desktop(
     width, height = viewport
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        page = None
         try:
             page = browser.new_page(viewport={"width": width, "height": height})
             page.goto(live_server_url, wait_until="networkidle")
@@ -149,6 +161,8 @@ def test_top_bar_single_line_no_overflow_on_desktop(
             assert "VLM" in fleet_metrics["summaryText"]
             assert "ERR" in fleet_metrics["summaryText"]
         finally:
+            if page is not None:
+                page.close()
             browser.close()
 
 
@@ -158,23 +172,27 @@ def test_top_bar_wide_and_narrow_breakpoints(live_server_url: str) -> None:
         try:
             # Wide desktop (> 1560px): #portStatus is visible, single-line, zero overflow
             wide_page = browser.new_page(viewport={"width": 1680, "height": 900})
-            wide_page.goto(live_server_url, wait_until="networkidle")
-            wide_page.wait_for_selector(".device-card", timeout=10_000)
-            wide_metrics = _measure_top_bar(wide_page)
-            assert wide_metrics["portStatusDisplay"] != "none", wide_metrics
-            assert wide_metrics["topBarScrollWidth"] <= wide_metrics["topBarClientWidth"]
-            assert wide_metrics["topBarRect"]["height"] <= 60
-            assert wide_metrics["summaryRect"]["right"] <= 1680.5
-            wide_page.close()
+            try:
+                wide_page.goto(live_server_url, wait_until="networkidle")
+                wide_page.wait_for_selector(".device-card", timeout=10_000)
+                wide_metrics = _measure_top_bar(wide_page)
+                assert wide_metrics["portStatusDisplay"] != "none", wide_metrics
+                assert wide_metrics["topBarScrollWidth"] <= wide_metrics["topBarClientWidth"]
+                assert wide_metrics["topBarRect"]["height"] <= 60
+                assert wide_metrics["summaryRect"]["right"] <= 1680.5
+            finally:
+                wide_page.close()
 
             # Narrow viewport (<= 1180px): flex-wrap: wrap remains active with zero overflow
             narrow_page = browser.new_page(viewport={"width": 1100, "height": 800})
-            narrow_page.goto(live_server_url, wait_until="networkidle")
-            narrow_page.wait_for_selector(".device-card", timeout=10_000)
-            narrow_metrics = _measure_top_bar(narrow_page)
-            assert narrow_metrics["topBarFlexWrap"] == "wrap", narrow_metrics
-            assert narrow_metrics["topBarScrollWidth"] <= narrow_metrics["topBarClientWidth"]
-            assert narrow_metrics["docScrollWidth"] <= 1100
-            narrow_page.close()
+            try:
+                narrow_page.goto(live_server_url, wait_until="networkidle")
+                narrow_page.wait_for_selector(".device-card", timeout=10_000)
+                narrow_metrics = _measure_top_bar(narrow_page)
+                assert narrow_metrics["topBarFlexWrap"] == "wrap", narrow_metrics
+                assert narrow_metrics["topBarScrollWidth"] <= narrow_metrics["topBarClientWidth"]
+                assert narrow_metrics["docScrollWidth"] <= 1100
+            finally:
+                narrow_page.close()
         finally:
             browser.close()

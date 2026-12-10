@@ -34,7 +34,14 @@ def live_server_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 
     app = create_app(driver_mode="mock", output_dir=audit_dir)
     port = _find_free_port()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="error",
+        loop="asyncio",
+        http="h11",
+    )
     server = uvicorn.Server(config)
 
     thread = threading.Thread(target=server.run, daemon=True)
@@ -44,6 +51,7 @@ def live_server_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     while not server.started:
         if time.monotonic() > deadline:
             server.should_exit = True
+            thread.join(timeout=2.0)
             raise RuntimeError("Timed out waiting for DeviceLab test server to start")
         time.sleep(0.05)
 
@@ -52,6 +60,9 @@ def live_server_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
+        if thread.is_alive():
+            server.force_exit = True
+            thread.join(timeout=2.0)
         if prev_driver is None:
             os.environ.pop("DEVICELAB_DRIVER", None)
         else:
@@ -97,6 +108,7 @@ def test_grid_fullscreen_click_delegation_no_listener_leak(live_server_url: str)
     """Verify 5 Grid renders + 20 Compare refreshes attach 0 fullscreen listeners."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        page = None
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.add_init_script(_INSTRUMENT_SCRIPT)
@@ -171,6 +183,8 @@ def test_grid_fullscreen_click_delegation_no_listener_leak(live_server_url: str)
             assert f"device={second_serial}" in src_sets_grid[0]
             assert first_serial in (page.locator("#inspectorDeviceMeta").text_content() or "")
         finally:
+            if page is not None:
+                page.close()
             browser.close()
 
 
@@ -178,6 +192,7 @@ def test_grid_card_selection_keyboard_and_inspector_live_touch(live_server_url: 
     """Verify card click selection, Enter/Space keyboard selection, and inspector Live Touch."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        page = None
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.add_init_script(_INSTRUMENT_SCRIPT)
@@ -225,4 +240,6 @@ def test_grid_card_selection_keyboard_and_inspector_live_touch(live_server_url: 
             assert len(src_sets) == 1
             assert f"device={serial_0}" in src_sets[0]
         finally:
+            if page is not None:
+                page.close()
             browser.close()
