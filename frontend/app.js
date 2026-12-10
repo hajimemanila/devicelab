@@ -19,6 +19,10 @@ const state = {
   previewObjectUrls: {},
   previewInFlight: {},
   previewSeq: {},
+  liveMonitorEnabled: true,
+  liveMonitorIntervalMs: 1500,
+  liveMonitorTimer: null,
+  liveMonitorSweepInFlight: false,
 };
 
 const els = {
@@ -38,6 +42,8 @@ const els = {
   inspectorDeviceMeta: document.getElementById('inspectorDeviceMeta'),
   inspectorBody: document.getElementById('inspectorBody'),
   btnToggleDrawer: document.getElementById('btnToggleDrawer'),
+  btnLiveMonitor: document.getElementById('btnLiveMonitor'),
+  liveIntervalSelect: document.getElementById('liveIntervalSelect'),
   auditModal: document.getElementById('auditModal'),
   auditModalBody: document.getElementById('auditModalBody'),
   btnDownloadPng: document.getElementById('btnDownloadPng'),
@@ -431,7 +437,7 @@ function renderInspector() {
         y_pct: Number(yPct.toFixed(1)),
       });
       showToast(`Tap sent to ${dev.name}: (${res.x}, ${res.y})`, 'info');
-      setTimeout(() => loadPreviewFrame(dev.serial, { fresh: true }), 250);
+      await loadPreviewFrame(dev.serial, { fresh: true });
     });
 
     document.getElementById('btnRefreshTouchShot')?.addEventListener('click', () => {
@@ -543,6 +549,50 @@ function renderAll() {
   if (state.view === 'grid') renderGrid();
   else renderCompare();
   renderInspector();
+}
+
+function renderLiveControls() {
+  if (!els.btnLiveMonitor) return;
+  els.btnLiveMonitor.classList.toggle('is-on', state.liveMonitorEnabled);
+  els.btnLiveMonitor.setAttribute('aria-pressed', String(state.liveMonitorEnabled));
+  els.btnLiveMonitor.textContent = state.liveMonitorEnabled ? 'Live: ON' : 'Live: OFF';
+}
+
+function stopLiveMonitor() {
+  if (state.liveMonitorTimer !== null) {
+    clearTimeout(state.liveMonitorTimer);
+    state.liveMonitorTimer = null;
+  }
+}
+
+function scheduleLiveMonitor({ immediate = false } = {}) {
+  stopLiveMonitor();
+  if (!state.liveMonitorEnabled || document.hidden || state.liveMonitorSweepInFlight) {
+    return;
+  }
+  const delay = immediate ? 0 : state.liveMonitorIntervalMs;
+  state.liveMonitorTimer = setTimeout(runLiveMonitorTick, delay);
+}
+
+async function runLiveMonitorTick() {
+  state.liveMonitorTimer = null;
+  if (!state.liveMonitorEnabled || document.hidden || state.liveMonitorSweepInFlight) {
+    return;
+  }
+  if (!state.devices.length) {
+    scheduleLiveMonitor();
+    return;
+  }
+
+  state.liveMonitorSweepInFlight = true;
+  try {
+    await Promise.all(state.devices.map((d) => loadPreviewFrame(d.serial)));
+  } finally {
+    state.liveMonitorSweepInFlight = false;
+    if (state.liveMonitorEnabled && !document.hidden) {
+      scheduleLiveMonitor();
+    }
+  }
 }
 
 async function refreshAll({ refreshShots = false } = {}) {
@@ -812,9 +862,40 @@ function bindEvents() {
     if (!state.lastBundle) return;
     showToast(`MCP export_audit_bundle へ共有済み (${state.lastBundle.bundle_id})`, 'info');
   });
+
+  els.btnLiveMonitor?.addEventListener('click', () => {
+    state.liveMonitorEnabled = !state.liveMonitorEnabled;
+    renderLiveControls();
+    if (state.liveMonitorEnabled) {
+      scheduleLiveMonitor({ immediate: true });
+    } else {
+      stopLiveMonitor();
+    }
+  });
+
+  els.liveIntervalSelect?.addEventListener('change', (e) => {
+    const ms = Number(e.target.value);
+    if (Number.isFinite(ms) && ms >= 500) {
+      state.liveMonitorIntervalMs = ms;
+      if (state.liveMonitorEnabled && !document.hidden) {
+        scheduleLiveMonitor();
+      }
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopLiveMonitor();
+    } else if (state.liveMonitorEnabled) {
+      scheduleLiveMonitor({ immediate: true });
+    }
+  });
 }
 
 installDialogFallback();
 bindEvents();
+renderLiveControls();
 setupWebSocket();
-refreshAll({ refreshShots: true });
+refreshAll({ refreshShots: true }).then(() => {
+  scheduleLiveMonitor();
+});
