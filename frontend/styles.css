@@ -24,6 +24,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   margin: 0;
@@ -352,6 +356,40 @@ body {
   .device-grid {
     grid-template-columns: 1fr;
   }
+
+  .top-bar__left,
+  .top-bar__center,
+  .top-bar__right {
+    flex-wrap: wrap;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .top-bar__center .control-input {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .inspector-header {
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 10px;
+  }
+
+  .inspector-header__left {
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  .inspector-device-meta {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .inspector-header .seg-group {
+    max-width: 100%;
+    overflow-x: auto;
+  }
 }
 
 .device-card {
@@ -520,6 +558,14 @@ body {
   white-space: nowrap;
 }
 
+.metric-value.is-fail {
+  color: var(--fail-text);
+}
+
+.metric-value.is-warn {
+  color: var(--warn-text);
+}
+
 .card-log {
   font-size: 11px;
   color: var(--text-muted);
@@ -531,9 +577,10 @@ body {
 /* Compare View */
 .compare-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px 12px;
   margin-bottom: 12px;
   padding: 10px 12px;
   background: var(--surface);
@@ -543,15 +590,30 @@ body {
 
 .compare-scroll-wrap {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  flex: 1 1 auto;
+  gap: 8px 10px;
+  flex: 1 1 320px;
+  min-width: 0;
 }
 
 .compare-scroll-wrap input[type="range"] {
-  max-width: 320px;
-  flex: 1 1 auto;
+  max-width: 260px;
+  min-width: 110px;
+  flex: 1 1 140px;
   accent-color: var(--info);
+}
+
+#syncScrollValue {
+  min-width: 34px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.compare-scroll-presets .seg-btn {
+  padding: 3px 9px;
+  font-size: 11px;
 }
 
 .compare-slots {
@@ -567,7 +629,35 @@ body {
   padding: 10px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
+  cursor: pointer;
+  transition: border-color 160ms var(--ease), background-color 160ms var(--ease);
+}
+
+.compare-slot:hover {
+  background: var(--surface-elevated);
+}
+
+.compare-slot.is-selected {
+  border-color: var(--info);
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.35);
+}
+
+.compare-slot__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.compare-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .compare-shot-wrap {
@@ -575,7 +665,7 @@ body {
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 8px;
-  height: 360px;
+  height: clamp(220px, calc(100vh - 510px), 360px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -586,6 +676,26 @@ body {
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
+}
+
+@media (max-width: 1180px) {
+  .compare-slots {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .compare-slots {
+    grid-template-columns: 1fr;
+  }
+
+  .compare-toolbar {
+    padding: 8px 10px;
+  }
+
+  .compare-scroll-wrap {
+    flex-basis: 100%;
+  }
 }
 
 /* Bottom Docked Inspector Drawer */
@@ -775,6 +885,7 @@ dialog.audit-modal::backdrop {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
   padding: 4px 10px;
   border-radius: 999px;
   background: rgba(56, 189, 248, 0.12);
@@ -785,6 +896,12 @@ dialog.audit-modal::backdrop {
   font-weight: 500;
   cursor: pointer;
   transition: background-color 150ms var(--ease), border-color 150ms var(--ease);
+}
+
+.audit-filter-chip #auditFilterChipLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .audit-filter-chip:hover {

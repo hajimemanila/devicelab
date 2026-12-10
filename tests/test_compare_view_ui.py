@@ -1,0 +1,271 @@
+"""Playwright layout and workflow regression tests for Compare View."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import threading
+import time
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+import uvicorn
+
+sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+@pytest.fixture(scope="module")
+def live_server_url() -> Iterator[str]:
+    prev_driver = os.environ.get("DEVICELAB_DRIVER")
+    os.environ["DEVICELAB_DRIVER"] = "mock"
+
+    from backend.api_server import create_app
+
+    app = create_app()
+    port = _find_free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(config)
+
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    deadline = time.monotonic() + 10.0
+    while not server.started:
+        if time.monotonic() > deadline:
+            server.should_exit = True
+            raise RuntimeError("Timed out waiting for DeviceLab test server to start")
+        time.sleep(0.05)
+
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        if prev_driver is None:
+            os.environ.pop("DEVICELAB_DRIVER", None)
+        else:
+            os.environ["DEVICELAB_DRIVER"] = prev_driver
+
+
+def _open_compare_view(page: Any, url: str) -> None:
+    page.goto(url, wait_until="networkidle")
+    page.wait_for_selector(".device-card", timeout=10_000)
+    page.click('[data-view="compare"]')
+    page.wait_for_selector("#compareSlots .compare-slot", timeout=10_000)
+
+
+@pytest.mark.parametrize(
+    ("viewport", "expected_cols"),
+    [
+        ((1280, 800), 3),
+        ((700, 800), 2),
+        ((390, 844), 1),
+    ],
+)
+def test_compare_view_layout_and_responsive_breakpoints(
+    live_server_url: str,
+    viewport: tuple[int, int],
+    expected_cols: int,
+) -> None:
+    width, height = viewport
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": width, "height": height})
+            _open_compare_view(page, live_server_url)
+
+            metrics = page.evaluate(
+                """() => {
+                    const grid = document.getElementById('gridView');
+                    const toolbar = document.querySelector('.compare-toolbar');
+                    const slotsWrap = document.getElementById('compareSlots');
+                    const slots = [...slotsWrap.querySelectorAll('.compare-slot')];
+                    const drawer = document.getElementById('inspectorDrawer');
+                    const cols = getComputedStyle(slotsWrap)
+                        .gridTemplateColumns.split(' ')
+                        .filter(Boolean).length;
+                    const firstShot = slots[0]
+                        ?.querySelector('.compare-shot-wrap')
+                        ?.getBoundingClientRect();
+                    return {
+                        viewportWidth: window.innerWidth,
+                        docScrollWidth: document.documentElement.scrollWidth,
+                        gridDisplay: getComputedStyle(grid).display,
+                        cols,
+                        toolbarBottom: toolbar.getBoundingClientRect().bottom,
+                        slotsTop: slotsWrap.getBoundingClientRect().top,
+                        firstShotBottom: firstShot ? firstShot.bottom : 0,
+                        drawerTop: drawer.getBoundingClientRect().top,
+                        slotCount: slots.length,
+                    };
+                }"""
+            )
+
+            assert metrics["gridDisplay"] == "none", metrics
+            assert metrics["slotCount"] == 3, metrics
+            assert metrics["cols"] == expected_cols, metrics
+            assert metrics["docScrollWidth"] <= metrics["viewportWidth"], metrics
+            assert metrics["slotsTop"] >= metrics["toolbarBottom"] - 1, metrics
+
+            if viewport == (1280, 800):
+                assert metrics["firstShotBottom"] <= metrics["drawerTop"], metrics
+        finally:
+            browser.close()
+
+
+def test_compare_slot_telemetry_selection_and_swap(live_server_url: str) -> None:
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            _open_compare_view(page, live_server_url)
+
+            # Verify each slot shows status badge and 4-cell telemetry grid
+            slot_info = page.evaluate(
+                """() => {
+                    const slots = [...document.querySelectorAll('#compareSlots .compare-slot')];
+                    return slots.map((slot) => ({
+                        serial: slot.getAttribute('data-serial'),
+                        badge: slot.querySelector('.status-dot')?.textContent?.trim() || '',
+                        cells: [...slot.querySelectorAll('.metric-cell')].map(
+                            (c) => c.textContent.trim()
+                        ),
+                    }));
+                }"""
+            )
+            assert len(slot_info) == 3
+            for item in slot_info:
+                assert item["badge"] in {"PASS", "QA", "ERR", "RUN", "HITL"}
+                assert len(item["cells"]) == 4
+                joined = " ".join(item["cells"])
+                assert "ms" in joined
+                assert "err" in joined
+                assert "issues" in joined
+                assert "%" in joined
+
+            # Click second slot (Xiaomi 15) and confirm Inspector Drawer syncs + active border
+            second_slot = page.locator("#compareSlots .compare-slot").nth(1)
+            second_serial = second_slot.get_attribute("data-serial")
+            second_slot.click()
+            assert "is-selected" in (second_slot.get_attribute("class") or "")
+            assert second_serial in page.locator("#inspectorDeviceMeta").inner_text()
+
+            # Select slot 1's device in slot 0 -> should swap without duplicates
+            slot0_before = page.locator('.compare-select[data-slot="0"]').input_value()
+            slot1_before = page.locator('.compare-select[data-slot="1"]').input_value()
+            page.locator('.compare-select[data-slot="0"]').select_option(slot1_before)
+
+            slot0_after = page.locator('.compare-select[data-slot="0"]').input_value()
+            slot1_after = page.locator('.compare-select[data-slot="1"]').input_value()
+            slot2_after = page.locator('.compare-select[data-slot="2"]').input_value()
+            assert slot0_after == slot1_before
+            assert slot1_after == slot0_before
+            assert len({slot0_after, slot1_after, slot2_after}) == 3
+        finally:
+            browser.close()
+
+
+def test_sync_scroll_refreshes_previews_when_live_paused_and_scoped_audit_persists(
+    live_server_url: str,
+) -> None:
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            _open_compare_view(page, live_server_url)
+
+            # Wait for initial blob preview URLs on all 3 compare slots
+            page.wait_for_function(
+                """() => {
+                    const sel = '#compareSlots img[data-preview-serial]';
+                    const imgs = [...document.querySelectorAll(sel)];
+                    return imgs.length === 3 && imgs.every((img) => img.src.startsWith('blob:'));
+                }""",
+                timeout=10_000,
+            )
+
+            # Pause Live Monitor
+            page.click("#btnLiveMonitor")
+            assert page.locator("#btnLiveMonitor").inner_text().strip() == "Live: OFF"
+
+            before_srcs = page.evaluate(
+                """() => {
+                    const sel = '#compareSlots img[data-preview-serial]';
+                    return [...document.querySelectorAll(sel)].map((i) => i.src);
+                }"""
+            )
+
+            # Click 50% scroll preset -> screenshots & footers update immediately while Live is OFF
+            scroll_requests: list[str] = []
+            page.on(
+                "request",
+                lambda req: scroll_requests.append(req.url)
+                if req.method == "POST" and "/scroll" in req.url
+                else None,
+            )
+
+            page.click('[data-scroll-preset="50"]')
+            page.wait_for_function(
+                """(prev) => {
+                    const sel = '#compareSlots img[data-preview-serial]';
+                    const imgs = [...document.querySelectorAll(sel)];
+                    const lcpTexts = [...document.querySelectorAll('#compareSlots .compare-slot')]
+                        .map((s) => s.textContent || '');
+                    const shotsUpdated = imgs.every(
+                        (img, idx) => img.src.startsWith('blob:') && img.src !== prev[idx]
+                    );
+                    return imgs.length === 3
+                        && shotsUpdated
+                        && lcpTexts.every((t) => t.includes('50%'));
+                }""",
+                arg=before_srcs,
+                timeout=10_000,
+            )
+            assert len(scroll_requests) == 3
+            assert len(set(scroll_requests)) == 3
+
+            # Capture audit bundle requests to verify compared serials persist across toggles
+            audit_payloads: list[dict[str, Any]] = []
+            page.on(
+                "request",
+                lambda req: audit_payloads.append(json.loads(req.post_data or "{}"))
+                if req.method == "POST" and req.url.endswith("/api/audit-bundle")
+                else None,
+            )
+
+            expected_serials = [
+                page.locator(f'.compare-select[data-slot="{i}"]').input_value() for i in range(3)
+            ]
+
+            page.click("#btnCompareAudit")
+            page.wait_for_selector("#auditModal[open]", timeout=10_000)
+            assert page.locator("#auditFilterChip").is_visible()
+            chip_text = page.locator("#auditFilterChipLabel").inner_text()
+            assert "3台" in chip_text
+
+            # Toggle scope to 'all' and sheet mode to 'per_device'
+            page.click('[data-scope="all"]')
+            page.wait_for_timeout(300)
+            page.click('[data-sheet="per_device"]')
+            page.wait_for_timeout(300)
+
+            assert len(audit_payloads) >= 3
+            for payload in audit_payloads[:3]:
+                assert payload["serials"] == expected_serials
+
+            # Close modal and open global Audit Bundle -> serials resets to null
+            page.click("#btnCloseAuditModal")
+            page.click("#btnAuditBundle")
+            page.wait_for_selector("#auditModal[open]", timeout=10_000)
+            assert audit_payloads[-1]["serials"] is None
+            assert not page.locator("#auditFilterChip").is_visible()
+        finally:
+            browser.close()
