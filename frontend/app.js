@@ -16,7 +16,9 @@ const state = {
   auditSheetMode: 'single',
   auditPreviewTab: 'sheet',
   lastBundle: null,
-  shotVersion: 1,
+  previewObjectUrls: {},
+  previewInFlight: {},
+  previewSeq: {},
 };
 
 const els = {
@@ -141,6 +143,75 @@ function renderBboxesHtml(issues) {
     .join('');
 }
 
+function getPreviewSrc(serial) {
+  return state.previewObjectUrls[serial] || '';
+}
+
+function applyPreviewUrlToDom(serial, objectUrl) {
+  const imgs = document.querySelectorAll('img[data-preview-serial]');
+  for (const img of imgs) {
+    if (img.getAttribute('data-preview-serial') === serial && img.src !== objectUrl) {
+      img.src = objectUrl;
+    }
+  }
+}
+
+async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
+  if (!serial) return null;
+  if (!fresh && state.previewInFlight[serial]) {
+    return state.previewInFlight[serial];
+  }
+
+  const seq = (state.previewSeq[serial] || 0) + 1;
+  state.previewSeq[serial] = seq;
+
+  const task = (async () => {
+    try {
+      const qs = new URLSearchParams({
+        max_edge: String(maxEdge),
+        format: 'webp',
+        t: String(Date.now()),
+      });
+      if (fresh) qs.set('fresh', '1');
+      const res = await fetch(`/api/devices/${encodeURIComponent(serial)}/screenshot?${qs.toString()}`);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const nextUrl = URL.createObjectURL(blob);
+
+      // Decode off-screen before swapping so visible frames never flash black
+      const probe = new Image();
+      probe.src = nextUrl;
+      if (typeof probe.decode === 'function') {
+        await probe.decode().catch(() => {});
+      }
+
+      if (state.previewSeq[serial] !== seq) {
+        URL.revokeObjectURL(nextUrl);
+        return null;
+      }
+
+      const prevUrl = state.previewObjectUrls[serial];
+      state.previewObjectUrls[serial] = nextUrl;
+      applyPreviewUrlToDom(serial, nextUrl);
+      if (prevUrl && prevUrl !== nextUrl) {
+        setTimeout(() => URL.revokeObjectURL(prevUrl), 250);
+      }
+      return nextUrl;
+    } catch {
+      return null;
+    } finally {
+      if (state.previewInFlight[serial] === task) {
+        delete state.previewInFlight[serial];
+      }
+    }
+  })();
+
+  state.previewInFlight[serial] = task;
+  return task;
+}
+
 function renderGrid() {
   els.gridView.innerHTML = state.devices
     .map((dev) => {
@@ -149,7 +220,7 @@ function renderGrid() {
       const st = statusMeta(dev);
       const job = state.jobs.find((j) => j.serial === dev.serial);
       const inspect = state.inspections[dev.serial];
-      const shotUrl = `/api/devices/${encodeURIComponent(dev.serial)}/screenshot?v=${state.shotVersion}`;
+      const shotUrl = getPreviewSrc(dev.serial);
 
       const metricsHtml =
         state.mode === 'fleet'
@@ -174,7 +245,7 @@ function renderGrid() {
       return `
         <article class="device-card${selected}" data-serial="${escapeHtml(dev.serial)}" tabindex="0">
           <div class="preview-frame ${frameCls}">
-            <img src="${shotUrl}" alt="${escapeHtml(dev.name)} live screen" loading="lazy" />
+            <img data-preview-serial="${escapeHtml(dev.serial)}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev.name)} live screen" />
             ${renderBboxesHtml(dev.qa_issues)}
           </div>
           <div class="device-card__body">
@@ -205,6 +276,12 @@ function renderGrid() {
       }
     });
   }
+
+  for (const dev of state.devices) {
+    if (!state.previewObjectUrls[dev.serial]) {
+      loadPreviewFrame(dev.serial);
+    }
+  }
 }
 
 function renderCompare() {
@@ -223,16 +300,14 @@ function renderCompare() {
     .map((slotIdx) => {
       const serial = state.compareSerials[slotIdx] || state.devices[slotIdx]?.serial || '';
       const dev = state.devices.find((d) => d.serial === serial);
-      const shotUrl = serial
-        ? `/api/devices/${encodeURIComponent(serial)}/screenshot?v=${state.shotVersion}`
-        : '';
+      const shotUrl = serial ? getPreviewSrc(serial) : '';
       return `
         <div class="compare-slot">
           <select class="control-select compare-select" data-slot="${slotIdx}" aria-label="Compare device ${slotIdx + 1}">
             ${optionsHtml(serial)}
           </select>
           <div class="compare-shot-wrap">
-            ${shotUrl ? `<img src="${shotUrl}" alt="${escapeHtml(dev?.name || serial)}" />` : ''}
+            ${serial ? `<img data-preview-serial="${escapeHtml(serial)}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev?.name || serial)}" />` : ''}
             ${renderBboxesHtml(dev?.qa_issues || [])}
           </div>
           <div class="mono device-sub">
@@ -248,6 +323,12 @@ function renderCompare() {
       state.compareSerials[idx] = e.target.value;
       renderCompare();
     });
+  }
+
+  for (const serial of state.compareSerials) {
+    if (serial && !state.previewObjectUrls[serial]) {
+      loadPreviewFrame(serial);
+    }
   }
 }
 
@@ -320,21 +401,26 @@ function renderInspector() {
   }
 
   if (state.activeTab === 'live-touch') {
-    const shotUrl = `/api/devices/${encodeURIComponent(dev.serial)}/screenshot?v=${state.shotVersion}`;
+    const shotUrl = getPreviewSrc(dev.serial);
     els.inspectorBody.innerHTML = `
       <div class="touch-stage">
-        <img id="touchStageImg" class="touch-canvas-img" src="${shotUrl}" alt="${escapeHtml(dev.name)} touch screen" />
+        <img id="touchStageImg" class="touch-canvas-img" data-preview-serial="${escapeHtml(dev.serial)}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev.name)} touch screen" />
         <div>
           <div class="kv-row" style="margin-bottom:8px;">
             <div class="seg-group" role="group" aria-label="Stream transport">
               <button type="button" class="seg-btn ${state.streamTransport === 'webcodecs' ? 'is-active' : ''}" data-stream="webcodecs">WebCodecs (WS)</button>
               <button type="button" class="seg-btn ${state.streamTransport === 'webrtc' ? 'is-active' : ''}" data-stream="webrtc">WebRTC (外部HITL)</button>
             </div>
+            <button type="button" class="btn btn-secondary" id="btnRefreshTouchShot">プレビュー更新</button>
             <button type="button" class="btn btn-secondary" id="btnTestSoftKbd">ソフトキーボード表示テスト</button>
           </div>
           <div class="device-sub mono" id="touchHint">左の端末画面をクリックすると実機座標へタップを送信します。</div>
         </div>
       </div>`;
+
+    if (!shotUrl) {
+      loadPreviewFrame(dev.serial);
+    }
 
     document.getElementById('touchStageImg')?.addEventListener('click', async (e) => {
       const rect = e.target.getBoundingClientRect();
@@ -345,6 +431,11 @@ function renderInspector() {
         y_pct: Number(yPct.toFixed(1)),
       });
       showToast(`Tap sent to ${dev.name}: (${res.x}, ${res.y})`, 'info');
+      setTimeout(() => loadPreviewFrame(dev.serial, { fresh: true }), 250);
+    });
+
+    document.getElementById('btnRefreshTouchShot')?.addEventListener('click', () => {
+      loadPreviewFrame(dev.serial, { fresh: true });
     });
 
     for (const b of els.inspectorBody.querySelectorAll('[data-stream]')) {
@@ -454,15 +545,17 @@ function renderAll() {
   renderInspector();
 }
 
-async function refreshAll() {
+async function refreshAll({ refreshShots = false } = {}) {
   const [devices, jobs] = await Promise.all([apiGet('/api/devices'), apiGet('/api/jobs')]);
   state.devices = devices;
   state.jobs = jobs;
   if (!state.selectedSerial && devices.length) {
     state.selectedSerial = devices[0].serial;
   }
-  state.shotVersion += 1;
   renderAll();
+  if (refreshShots) {
+    await Promise.all(devices.map((d) => loadPreviewFrame(d.serial)));
+  }
 }
 
 async function syncAllDevices(url) {
@@ -471,7 +564,7 @@ async function syncAllDevices(url) {
     for (const res of results) {
       state.inspections[res.serial] = res;
     }
-    await refreshAll();
+    await refreshAll({ refreshShots: true });
     showToast(`${results.length}台で ${url} を同期検証しました`, 'pass');
   } catch (err) {
     showToast(`同期失敗: ${err.message}`, 'fail');
@@ -484,9 +577,24 @@ function setupWebSocket() {
   ws.addEventListener('message', (evt) => {
     try {
       const msg = JSON.parse(evt.data);
-      if (msg.type && msg.type !== 'heartbeat') {
-        refreshAll().catch(() => {});
+      if (!msg.type || msg.type === 'heartbeat') return;
+      if (msg.type === 'lock_changed') {
+        const lock = msg.payload;
+        const dev = state.devices.find((d) => d.serial === lock?.serial);
+        if (dev) {
+          dev.lock_state = lock;
+          if (state.mode === 'fleet') {
+            renderAll();
+          }
+        }
+        return;
       }
+      const shouldRefreshShots =
+        msg.type === 'qa_sync_completed' ||
+        msg.type === 'visual_qa_completed' ||
+        (msg.type === 'job_updated' &&
+          (msg.payload?.status === 'completed' || msg.payload?.status === 'hitl_required'));
+      refreshAll({ refreshShots: shouldRefreshShots }).catch(() => {});
     } catch {
       // Ignore malformed websocket messages
     }
@@ -709,4 +817,4 @@ function bindEvents() {
 installDialogFallback();
 bindEvents();
 setupWebSocket();
-syncAllDevices(els.targetUrlInput.value);
+refreshAll({ refreshShots: true });

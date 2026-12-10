@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import logging
+import time
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
+from PIL import Image
 from pydantic import BaseModel, Field
 
 from backend.core.runtime import create_fleet_runtime
@@ -24,6 +27,35 @@ from backend.core.security import (
 
 logger = logging.getLogger("devicelab.api")
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+PREVIEW_CACHE_TTL_SEC = 1.5
+
+
+def encode_preview_image(
+    raw_png: bytes,
+    *,
+    max_edge: int = 480,
+    fmt: Literal["webp", "jpeg", "png"] = "webp",
+    quality: int = 75,
+) -> tuple[bytes, str]:
+    """Resize and encode a raw device PNG into a lightweight WebP/JPEG/PNG preview."""
+    if fmt == "png" and max_edge == 0:
+        return raw_png, "image/png"
+
+    with Image.open(io.BytesIO(raw_png)) as img:
+        if max_edge > 0 and max(img.width, img.height) > max_edge:
+            scale = max_edge / float(max(img.width, img.height))
+            new_size = (max(1, int(img.width * scale)), max(1, int(img.height * scale)))
+            img = img.resize(new_size, Image.Resampling.LANCZOS)
+
+        buf = io.BytesIO()
+        if fmt == "webp":
+            img.convert("RGB").save(buf, format="WEBP", quality=quality, method=4)
+            return buf.getvalue(), "image/webp"
+        if fmt == "jpeg":
+            img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
+            return buf.getvalue(), "image/jpeg"
+        img.save(buf, format="PNG", optimize=True)
+        return buf.getvalue(), "image/png"
 
 
 class QaSyncRequest(BaseModel):
@@ -82,6 +114,15 @@ def create_app(
     app = FastAPI(title="DeviceLab API", version="0.1.0")
     app.state.runtime = runtime
     app.state.api_token = token
+    preview_cache: dict[tuple[str, int, str], tuple[float, bytes, str]] = {}
+    preview_locks: dict[str, asyncio.Lock] = {}
+
+    def _invalidate_preview_cache(serial: str | None = None) -> None:
+        if serial is None:
+            preview_cache.clear()
+            return
+        for key in [k for k in preview_cache if k[0] == serial]:
+            preview_cache.pop(key, None)
 
     if FRONTEND_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
@@ -148,17 +189,53 @@ def create_app(
         return out
 
     @app.get("/api/devices/{serial}/screenshot")
-    async def device_screenshot(serial: str) -> Response:
+    async def device_screenshot(
+        serial: str,
+        max_edge: int = Query(default=480, ge=0, le=2048),
+        format: Literal["webp", "jpeg", "png"] = Query(default="webp"),
+        fresh: bool = Query(default=False),
+    ) -> Response:
         clean = _safe_serial(serial)
-        try:
-            cached = runtime.fleet.get_cached_inspect(clean)
-            if cached and cached.screenshot_b64:
-                png = base64.b64decode(cached.screenshot_b64)
-            else:
-                png = await runtime.fleet.take_screenshot(clean)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return Response(content=png, media_type="image/png")
+        cache_key = (clean, max_edge, format)
+        now = time.monotonic()
+        if not fresh and cache_key in preview_cache:
+            ts, cached_bytes, cached_mime = preview_cache[cache_key]
+            if now - ts < PREVIEW_CACHE_TTL_SEC:
+                return Response(
+                    content=cached_bytes,
+                    media_type=cached_mime,
+                    headers={"Cache-Control": "no-store"},
+                )
+
+        lock = preview_locks.setdefault(clean, asyncio.Lock())
+        async with lock:
+            now = time.monotonic()
+            if not fresh and cache_key in preview_cache:
+                ts, cached_bytes, cached_mime = preview_cache[cache_key]
+                if now - ts < PREVIEW_CACHE_TTL_SEC:
+                    return Response(
+                        content=cached_bytes,
+                        media_type=cached_mime,
+                        headers={"Cache-Control": "no-store"},
+                    )
+            try:
+                cached = runtime.fleet.get_cached_inspect(clean)
+                if cached and cached.screenshot_b64 and not fresh:
+                    raw_png = base64.b64decode(cached.screenshot_b64)
+                else:
+                    raw_png = await runtime.fleet.take_screenshot(clean)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+            encoded, media_type = await asyncio.to_thread(
+                encode_preview_image, raw_png, max_edge=max_edge, fmt=format
+            )
+            preview_cache[cache_key] = (time.monotonic(), encoded, media_type)
+            return Response(
+                content=encoded,
+                media_type=media_type,
+                headers={"Cache-Control": "no-store"},
+            )
 
     @app.get("/api/devices/{serial}/inspect")
     async def device_inspect(
@@ -197,6 +274,8 @@ def create_app(
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        for r in results:
+            _invalidate_preview_cache(r.serial)
         return [r.model_dump() for r in results]
 
     @app.post("/api/qa/visual", dependencies=[Depends(require_auth)])
@@ -274,7 +353,9 @@ def create_app(
     async def touch_device(serial: str, body: TouchRequest) -> dict[str, Any]:
         clean = _safe_serial(serial)
         try:
-            return await runtime.fleet.tap_coordinates(clean, body.x_pct, body.y_pct)
+            res = await runtime.fleet.tap_coordinates(clean, body.x_pct, body.y_pct)
+            _invalidate_preview_cache(clean)
+            return res
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -282,7 +363,9 @@ def create_app(
     async def scroll_device(serial: str, body: ScrollRequest) -> dict[str, Any]:
         clean = _safe_serial(serial)
         try:
-            return await runtime.fleet.set_scroll(clean, body.percent)
+            res = await runtime.fleet.set_scroll(clean, body.percent)
+            _invalidate_preview_cache(clean)
+            return res
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
