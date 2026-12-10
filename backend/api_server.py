@@ -64,6 +64,7 @@ class QaSyncRequest(BaseModel):
     url: str = "http://localhost:3000/checkout"
     serials: list[str] | None = None
     clear_cache: bool = False
+    include_screenshot: bool = False
 
 
 class VisualQaRequest(BaseModel):
@@ -269,18 +270,21 @@ def create_app(
 
     @app.get("/api/devices/{serial}/inspect")
     async def device_inspect(
-        serial: str, url: str = "http://localhost:3000/checkout"
+        serial: str,
+        url: str = "http://localhost:3000/checkout",
+        include_screenshot: bool = Query(default=False),
     ) -> dict[str, Any]:
         clean = _safe_serial(serial)
         clean_url = _safe_url(url)
+        exclude = None if include_screenshot else {"screenshot_b64"}
         cached = runtime.fleet.get_cached_inspect(clean)
         if cached and cached.url == clean_url:
-            return cached.model_dump()
+            return cached.model_dump(exclude=exclude)
         try:
             results = await runtime.fleet.web_sync_and_inspect([clean], clean_url)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return results[0].model_dump()
+        return results[0].model_dump(exclude=exclude)
 
     @app.get("/api/devices/{serial}/ui-tree")
     async def device_ui_tree(serial: str, xpath: str | None = None) -> list[dict[str, Any]]:
@@ -321,7 +325,8 @@ def create_app(
                         )
                     except (ValueError, OSError):
                         logger.debug("Skipping preview_cache seed for %s", r.serial)
-        return [r.model_dump() for r in results]
+        exclude = None if body.include_screenshot else {"screenshot_b64"}
+        return [r.model_dump(exclude=exclude) for r in results]
 
     @app.post("/api/qa/visual", dependencies=[Depends(require_auth)])
     async def qa_visual(body: VisualQaRequest) -> dict[str, list[dict[str, Any]]]:
