@@ -10,6 +10,12 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from backend.api_server import create_app
+from backend.core.drivers.android_adb import (
+    build_cdp_forward_cmd,
+    build_cdp_remove_cmd,
+    parse_thermal_headroom,
+    resolve_adb_bin,
+)
 from backend.core.drivers.base import compress_ui_xml, is_black_screen
 from backend.core.security import validate_serial, validate_url
 
@@ -116,6 +122,23 @@ def test_api_auth_and_write_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     )
     assert vbus_ok.status_code == 200
     assert vbus_ok.json()["status"] == "ok"
+
+
+def test_android_cdp_forward_commands() -> None:
+    fwd = build_cdp_forward_cmd("adb", "mock-android-01")
+    assert fwd == [
+        "adb",
+        "-s",
+        "mock-android-01",
+        "forward",
+        "tcp:0",
+        "localabstract:chrome_devtools_remote",
+    ]
+    rem = build_cdp_remove_cmd("adb", "mock-android-01", 51234)
+    assert rem == ["adb", "-s", "mock-android-01", "forward", "--remove", "tcp:51234"]
+    assert resolve_adb_bin("adb")
+    assert parse_thermal_headroom("Headroom in 10 seconds: 0.29790002\n") == 0.2979
+    assert parse_thermal_headroom("") == 1.0
 
 
 def test_static_repo_hygiene() -> None:
