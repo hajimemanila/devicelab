@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 from PIL import Image, ImageDraw, ImageFont
 
 from backend.core.models import DeviceInfo, WebInspectResult
-from backend.core.security import validate_safe_filename
+from backend.core.security import validate_safe_filename, validate_serial
 
 _BG = (9, 13, 22)
 _SURFACE = (17, 24, 39)
@@ -157,6 +157,32 @@ def _draw_device_tile(
     draw.text((x + 12, y + tile_h - 24), footer, fill=_MUTED, font=footer_font)
 
 
+def _normalize_serials(
+    serials: list[str] | None, *, strict: bool = True
+) -> list[str] | None:
+    """Normalize and validate an optional serials filter list."""
+    if not serials or not isinstance(serials, list):
+        return None
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in serials:
+        if not isinstance(raw, str):
+            continue
+        trimmed = raw.strip()
+        if not trimmed:
+            continue
+        try:
+            valid = validate_serial(trimmed)
+        except ValueError:
+            if strict:
+                raise
+            continue
+        if valid not in seen:
+            seen.add(valid)
+            cleaned.append(valid)
+    return cleaned or None
+
+
 class AuditBundleGenerator:
     """Generates PNG contact sheets, devicelab.audit_bundle.v1 JSON, and fix-plan.md."""
 
@@ -172,9 +198,11 @@ class AuditBundleGenerator:
         *,
         scope: Literal["issues", "all"] = "issues",
         sheet_mode: Literal["single", "per_device"] = "single",
+        serials: list[str] | None = None,
         bundle_id: str | None = None,
     ) -> dict[str, Any]:
         clean_id = validate_safe_filename(bundle_id or f"bundle-{uuid.uuid4().hex[:8]}")
+        normalized_serials = _normalize_serials(serials, strict=True)
         bundle_dir = self.output_root / clean_id
         bundle_dir.mkdir(parents=True, exist_ok=True)
 
@@ -232,7 +260,9 @@ class AuditBundleGenerator:
             "generatedAt": datetime.now(UTC).isoformat(),
             "targetUrl": target_url,
             "route": route,
+            "scope": scope,
             "sheetMode": sheet_mode,
+            "serials": normalized_serials,
             "contactSheetFiles": sheet_files,
             "devices": [],
         }
@@ -361,6 +391,13 @@ class AuditBundleGenerator:
                 continue
 
             generated_at = str(data.get("generatedAt") or "")
+            raw_scope = data.get("scope")
+            scope = raw_scope if raw_scope in {"issues", "all"} else "issues"
+            raw_serials = data.get("serials")
+            serials = _normalize_serials(
+                raw_serials if isinstance(raw_serials, list) else None,
+                strict=False,
+            )
             sheet_files = [
                 f for f in (data.get("contactSheetFiles") or []) if isinstance(f, str)
             ]
@@ -370,10 +407,13 @@ class AuditBundleGenerator:
             file_count = sum(1 for p in entry.iterdir() if p.is_file())
             summary = {
                 "bundle_id": safe_id,
+                "bundle_dir": str(json_path.parent),
                 "generatedAt": generated_at,
                 "targetUrl": str(data.get("targetUrl") or ""),
                 "route": str(data.get("route") or "/"),
+                "scope": scope,
                 "sheetMode": str(data.get("sheetMode") or "single"),
+                "serials": serials,
                 "deviceCount": len(devices),
                 "contactSheetCount": len(sheet_files),
                 "fileCount": file_count,

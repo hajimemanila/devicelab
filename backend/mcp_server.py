@@ -170,8 +170,10 @@ def create_mcp_server(
         ) -> dict[str, Any]:
             clean_url = validate_url(url)
             devices = await fleet.list_devices()
+            validated_serials: list[str] | None = None
             if serials:
-                allowed = {validate_serial(s) for s in serials}
+                validated_serials = list(dict.fromkeys(validate_serial(s) for s in serials))
+                allowed = set(validated_serials)
                 devices = [d for d in devices if d.serial in allowed]
 
             inspections = {}
@@ -191,6 +193,7 @@ def create_mcp_server(
                 target_url=clean_url,
                 scope=scope,
                 sheet_mode=sheet_mode,
+                serials=validated_serials,
             )
 
     if _enabled("dispatch_fleet_jobs"):

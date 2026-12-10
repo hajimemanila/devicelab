@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 from pathlib import Path
 
@@ -250,6 +251,32 @@ def test_audit_bundle_archive_and_history_endpoints(tmp_path: Path) -> None:
     )
     assert second.status_code == 200
     second_data = second.json()
+    assert second_data["audit_json"]["scope"] == "all"
+    assert second_data["audit_json"]["serials"] == ["mock-ios-01", "mock-android-02"]
+    persisted_second = json.loads(Path(second_data["json_path"]).read_text(encoding="utf-8"))
+    assert persisted_second["scope"] == "all"
+    assert persisted_second["serials"] == ["mock-ios-01", "mock-android-02"]
+    persisted_first = json.loads(Path(first_data["json_path"]).read_text(encoding="utf-8"))
+    assert persisted_first["scope"] == "issues"
+    assert persisted_first["serials"] is None
+
+    # Legacy bundle on disk without scope or serials must load cleanly in history
+    legacy_dir = tmp_path / "bundle-legacy-api"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / "audit-bundle.json").write_text(
+        json.dumps(
+            {
+                "schema": "devicelab.audit_bundle.v1",
+                "generatedAt": "2025-12-31T23:59:59+00:00",
+                "targetUrl": "http://localhost:3000/legacy",
+                "route": "/legacy",
+                "sheetMode": "single",
+                "contactSheetFiles": [],
+                "devices": [],
+            }
+        ),
+        encoding="utf-8",
+    )
 
     # Archive endpoint returns valid ZIP with all PNG sheets, JSON, and Markdown
     zip_resp = client.get(f"/api/audit-bundle/{second_data['bundle_id']}/archive")
@@ -269,17 +296,28 @@ def test_audit_bundle_archive_and_history_endpoints(tmp_path: Path) -> None:
     hist_resp = client.get("/api/audit-bundles")
     assert hist_resp.status_code == 200
     history = hist_resp.json()
-    assert len(history) == 2
+    assert len(history) == 3
     assert history[0]["bundle_id"] == second_data["bundle_id"]
+    assert history[0]["bundle_dir"] == str(Path(second_data["bundle_dir"]).resolve())
     assert history[0]["route"] == "/pricing"
+    assert history[0]["scope"] == "all"
     assert history[0]["sheetMode"] == "per_device"
+    assert history[0]["serials"] == ["mock-ios-01", "mock-android-02"]
     assert history[0]["deviceCount"] == 2
     assert history[0]["contactSheetCount"] == 2
     assert history[0]["fileCount"] == 5
     assert history[0]["generatedAt"]
     assert history[1]["bundle_id"] == first_data["bundle_id"]
+    assert history[1]["bundle_dir"] == str(Path(first_data["bundle_dir"]).resolve())
     assert history[1]["route"] == "/checkout"
+    assert history[1]["scope"] == "issues"
     assert history[1]["sheetMode"] == "single"
+    assert history[1]["serials"] is None
+    assert history[2]["bundle_id"] == "bundle-legacy-api"
+    assert history[2]["bundle_dir"] == str(legacy_dir.resolve())
+    assert history[2]["scope"] == "issues"
+    assert history[2]["serials"] is None
+    assert history[2]["contactSheetFiles"] == []
 
 
 def test_static_repo_hygiene() -> None:

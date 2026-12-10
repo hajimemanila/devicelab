@@ -60,6 +60,8 @@ async def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         {"scope": "issues", "sheet_mode": "single", "url": "http://localhost:3000/checkout"},
     )
     assert bundle["audit_json"]["schema"] == "devicelab.audit_bundle.v1"
+    assert bundle["audit_json"]["scope"] == "issues"
+    assert bundle["audit_json"]["serials"] is None
 
     _, filtered_bundle = await mcp.call_tool(
         "export_audit_bundle",
@@ -72,6 +74,11 @@ async def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     )
     filtered_serials = [d["serial"] for d in filtered_bundle["audit_json"]["devices"]]
     assert filtered_serials == ["mock-ios-01"]
+    assert filtered_bundle["audit_json"]["scope"] == "all"
+    assert filtered_bundle["audit_json"]["serials"] == ["mock-ios-01"]
+    persisted = json.loads(Path(filtered_bundle["json_path"]).read_text(encoding="utf-8"))
+    assert persisted["scope"] == "all"
+    assert persisted["serials"] == ["mock-ios-01"]
 
     with pytest.raises(Exception, match="Invalid device serial"):
         await mcp.call_tool(

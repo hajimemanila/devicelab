@@ -192,6 +192,13 @@ body {
   transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease);
 }
 
+.btn.is-disabled,
+.btn[aria-disabled='true'] {
+  opacity: 0.45;
+  pointer-events: none;
+  cursor: not-allowed;
+}
+
 .btn-primary {
   background: var(--surface);
   color: var(--text);
