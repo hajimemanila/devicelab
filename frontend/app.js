@@ -8,6 +8,7 @@ const state = {
   drawerCollapsed: false,
   selectedSerial: null,
   compareSerials: [],
+  scrollPercents: {},
   devices: [],
   inspections: {},
   inspectInFlight: {},
@@ -516,6 +517,11 @@ function renderCompare() {
   if (!state.compareSerials.length && state.devices.length) {
     state.compareSerials = state.devices.slice(0, 3).map((d) => d.serial);
   }
+  const slotSerials = [0, 1, 2].map(
+    (slotIdx) => state.compareSerials[slotIdx] || state.devices[slotIdx]?.serial || ''
+  );
+  state.compareSerials = [...slotSerials];
+
   const optionsHtml = (selectedSerial) =>
     state.devices
       .map(
@@ -526,30 +532,91 @@ function renderCompare() {
 
   els.compareSlots.innerHTML = [0, 1, 2]
     .map((slotIdx) => {
-      const serial = state.compareSerials[slotIdx] || state.devices[slotIdx]?.serial || '';
+      const serial = slotSerials[slotIdx];
       const dev = state.devices.find((d) => d.serial === serial);
       const shotUrl = serial ? getPreviewSrc(serial) : '';
+      const selected = serial && serial === state.selectedSerial ? ' is-selected' : '';
+      const st = dev ? statusMeta(dev) : null;
+      const consoleErrors = dev?.console_errors || 0;
+      const qaIssues = dev?.qa_issues || [];
+      const hasQaError = qaIssues.some((issue) => issue.severity === 'error');
+      const consoleCls = consoleErrors > 0 ? ' is-fail' : '';
+      const layoutCls = hasQaError ? ' is-fail' : qaIssues.length > 0 ? ' is-warn' : '';
+      const metricsHtml = dev
+        ? `
+          <div class="metrics-grid">
+            <div class="metric-cell">
+              <span class="metric-label">${escapeHtml(dev.protocol)}</span>
+              <span class="metric-value mono">${dev.latency_ms}ms</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Console</span>
+              <span class="metric-value mono${consoleCls}">${consoleErrors} err</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Layout</span>
+              <span class="metric-value mono${layoutCls}">${qaIssues.length} issues</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">LCP</span>
+              <span class="metric-value mono">${dev.lcp_sec.toFixed(1)}s · ${state.scrollPercents[serial] ?? dev.scroll_percent ?? 0}%</span>
+            </div>
+          </div>`
+        : '';
       return `
-        <div class="compare-slot">
-          <select class="control-select compare-select" data-slot="${slotIdx}" aria-label="Compare device ${slotIdx + 1}">
-            ${optionsHtml(serial)}
-          </select>
+        <article class="compare-slot${selected}" data-slot="${slotIdx}" data-serial="${escapeHtml(serial)}" tabindex="0">
+          <div class="compare-slot__head">
+            <select class="control-select compare-select" data-slot="${slotIdx}" aria-label="Compare device ${slotIdx + 1}">
+              ${optionsHtml(serial)}
+            </select>
+            ${st ? `<span class="status-dot mono ${st.cls}">${st.label}</span>` : ''}
+          </div>
           <div class="compare-shot-wrap">
             ${serial ? `<img data-preview-serial="${escapeHtml(serial)}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev?.name || serial)}" />` : ''}
-            ${renderBboxesHtml(dev?.qa_issues || [])}
+            ${renderBboxesHtml(qaIssues)}
           </div>
-          <div class="mono device-sub">
-            ${dev ? `${escapeHtml(dev.protocol)} · LCP ${dev.lcp_sec.toFixed(1)}s · scroll ${dev.scroll_percent || 0}%` : ''}
-          </div>
-        </div>`;
+          ${metricsHtml}
+        </article>`;
     })
     .join('');
 
   for (const sel of els.compareSlots.querySelectorAll('.compare-select')) {
+    sel.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
     sel.addEventListener('change', (e) => {
       const idx = Number(e.target.getAttribute('data-slot'));
-      state.compareSerials[idx] = e.target.value;
+      const nextSerial = e.target.value;
+      const prevSerial = state.compareSerials[idx] || '';
+      const existingIdx = state.compareSerials.findIndex(
+        (serial, slotIndex) => slotIndex !== idx && serial === nextSerial
+      );
+      if (existingIdx !== -1) {
+        state.compareSerials[existingIdx] = prevSerial;
+      }
+      state.compareSerials[idx] = nextSerial;
       renderCompare();
+    });
+  }
+
+  for (const slot of els.compareSlots.querySelectorAll('.compare-slot')) {
+    const choose = () => {
+      const serial = slot.getAttribute('data-serial');
+      if (!serial) return;
+      state.selectedSerial = serial;
+      renderCompare();
+      renderInspector();
+    };
+    slot.addEventListener('click', (e) => {
+      if (e.target.closest('select')) return;
+      choose();
+    });
+    slot.addEventListener('keydown', (e) => {
+      if (e.target.closest('select')) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        choose();
+      }
     });
   }
 
@@ -856,10 +923,16 @@ function renderAuditFilterChip() {
   if (!els.auditFilterChip || !els.auditFilterChipLabel) return;
   const activeSerials = Array.isArray(state.auditSerials) ? state.auditSerials.filter(Boolean) : [];
   if (activeSerials.length > 0) {
+    const names = activeSerials.map((serial) => {
+      const dev = state.devices.find((d) => d.serial === serial);
+      return dev ? dev.name.replace(/\s*\(Mock\)\s*$/, '') : serial;
+    });
     els.auditFilterChip.hidden = false;
-    els.auditFilterChipLabel.textContent = `比較フィルタ: ${activeSerials.length}台`;
+    els.auditFilterChipLabel.textContent = `比較フィルタ (${activeSerials.length}台): ${names.join(', ')}`;
+    els.auditFilterChip.title = `対象端末: ${names.join(', ')} (クリックで解除)`;
   } else {
     els.auditFilterChip.hidden = true;
+    els.auditFilterChip.removeAttribute('title');
   }
 }
 
@@ -1117,6 +1190,9 @@ async function syncAllDevices(url) {
     for (const res of results) {
       state.inspectSeq[res.serial] = (state.inspectSeq[res.serial] || 0) + 1;
       state.inspections[res.serial] = res;
+      if (typeof res.scroll_percent === 'number') {
+        state.scrollPercents[res.serial] = res.scroll_percent;
+      }
       state.inspectHydratedUrl[res.serial] = res.url || url;
     }
     await refreshAll({ refreshShots: true });
@@ -1303,18 +1379,51 @@ function bindEvents() {
     }
   });
 
+  function syncScrollPresetButtons(percent) {
+    const pct = Number(percent);
+    for (const btn of document.querySelectorAll('[data-scroll-preset]')) {
+      const active = Number(btn.getAttribute('data-scroll-preset')) === pct;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+  }
+
+  async function syncCompareScroll(percent) {
+    const pct = Math.max(0, Math.min(100, Number(percent) || 0));
+    els.syncScrollSlider.value = String(pct);
+    els.syncScrollValue.textContent = `${pct}%`;
+    syncScrollPresetButtons(pct);
+    const targets = [...new Set(state.compareSerials.filter(Boolean))];
+    if (!targets.length) return;
+    try {
+      const results = await Promise.all(
+        targets.map((s) => apiPost(`/api/devices/${encodeURIComponent(s)}/scroll`, { percent: pct }))
+      );
+      for (const res of results) {
+        if (res?.serial) {
+          state.scrollPercents[res.serial] = Number(res.scroll_percent ?? pct);
+        }
+      }
+      await refreshAll({ refreshShots: true });
+    } catch (err) {
+      showToast(`同期スクロール失敗: ${err.message}`, 'fail');
+    }
+  }
+
   els.syncScrollSlider.addEventListener('input', (e) => {
     els.syncScrollValue.textContent = `${e.target.value}%`;
+    syncScrollPresetButtons(e.target.value);
   });
 
-  els.syncScrollSlider.addEventListener('change', async (e) => {
-    const pct = Number(e.target.value);
-    const targets = state.compareSerials.filter(Boolean);
-    await Promise.all(
-      targets.map((s) => apiPost(`/api/devices/${encodeURIComponent(s)}/scroll`, { percent: pct }))
-    );
-    await refreshAll();
+  els.syncScrollSlider.addEventListener('change', (e) => {
+    syncCompareScroll(e.target.value);
   });
+
+  for (const btn of document.querySelectorAll('[data-scroll-preset]')) {
+    btn.addEventListener('click', () => {
+      syncCompareScroll(btn.getAttribute('data-scroll-preset'));
+    });
+  }
 
   document.getElementById('btnCloseAuditModal').addEventListener('click', () => {
     els.auditModal.close();
