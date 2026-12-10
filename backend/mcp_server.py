@@ -4,15 +4,27 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 from typing import Any, Literal
 
+import uvicorn
 from mcp.server.fastmcp import FastMCP
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from backend.core.audit_bundle import AuditBundleGenerator
 from backend.core.fleet import Fleet
 from backend.core.orchestrator import FleetOrchestrator
 from backend.core.runtime import create_fleet_runtime
-from backend.core.security import validate_serial, validate_url
+from backend.core.security import (
+    generate_api_token,
+    validate_serial,
+    validate_url,
+    verify_bearer_token,
+)
+
+logger = logging.getLogger("devicelab.mcp")
 
 TOOL_TAGS: dict[str, str] = {
     "list_devices": "core",
@@ -230,6 +242,57 @@ def create_mcp_server(
     return mcp
 
 
+class BearerAuthMiddleware:
+    """Pure ASGI middleware enforcing constant-time Bearer token auth on MCP HTTP/SSE apps."""
+
+    def __init__(self, app: ASGIApp, api_token: str) -> None:
+        if not api_token or not api_token.strip():
+            raise ValueError("API token must be a non-empty string")
+        self.app = app
+        self.api_token = api_token
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        scope_type = scope["type"]
+        if scope_type == "lifespan":
+            await self.app(scope, receive, send)
+            return
+
+        auth_headers = Headers(scope=scope).getlist("authorization")
+        is_authorized = len(auth_headers) == 1 and verify_bearer_token(
+            auth_headers[0], self.api_token
+        )
+        if not is_authorized:
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            response = JSONResponse(
+                {"detail": "Invalid or missing Bearer token"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            await response(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+
+def create_mcp_http_app(
+    server: FastMCP,
+    *,
+    transport: Literal["streamable-http", "sse"] = "streamable-http",
+    api_token: str | None = None,
+) -> ASGIApp:
+    """Wrap FastMCP HTTP or SSE Starlette app with Bearer token authentication."""
+    token = api_token or generate_api_token()
+    if transport == "streamable-http":
+        base_app = server.streamable_http_app()
+    elif transport == "sse":
+        base_app = server.sse_app()
+    else:
+        raise ValueError(f"Unsupported HTTP MCP transport: {transport!r}")
+    return BearerAuthMiddleware(base_app, token)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="DeviceLab FastMCP Server")
     parser.add_argument(
@@ -255,7 +318,21 @@ def main(argv: list[str] | None = None) -> None:
         host=args.host,
         port=args.port,
     )
-    server.run(transport=args.transport)
+    if args.transport == "stdio":
+        server.run(transport="stdio")
+        return
+
+    token = generate_api_token()
+    token_preview = f"{token[:6]}..." if len(token) > 12 else "<configured>"
+    logger.info(
+        "DeviceLab MCP server ready (transport=%s, host=%s, port=%d, token=%s)",
+        args.transport,
+        args.host,
+        args.port,
+        token_preview,
+    )
+    app = create_mcp_http_app(server, transport=args.transport, api_token=token)
+    uvicorn.run(app, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
