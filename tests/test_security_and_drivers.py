@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import io
+import subprocess
+import sys
+import threading
 import time
+import types
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -14,12 +19,14 @@ from PIL import Image
 import backend.api_server as api_server
 from backend.api_server import create_app, encode_preview_image
 from backend.core.drivers.android_adb import (
+    AndroidAdbDriver,
     build_cdp_forward_cmd,
     build_cdp_remove_cmd,
     parse_thermal_headroom,
     resolve_adb_bin,
 )
 from backend.core.drivers.base import compress_ui_xml, is_black_screen
+from backend.core.models import DeviceFormFactor
 from backend.core.security import validate_keycode, validate_serial, validate_url
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -142,6 +149,255 @@ def test_android_cdp_forward_commands() -> None:
     assert resolve_adb_bin("adb")
     assert parse_thermal_headroom("Headroom in 10 seconds: 0.29790002\n") == 0.2979
     assert parse_thermal_headroom("") == 1.0
+
+
+@dataclass
+class _MockAdbProp:
+    model: str
+    sdk: str = "35"
+
+    def get(self, key: str) -> str | None:
+        if key == "ro.build.version.sdk":
+            return self.sdk
+        return None
+
+
+@dataclass
+class _MockAdbDevice:
+    serial: str
+    prop: _MockAdbProp
+
+
+def _install_mock_adbutils(
+    monkeypatch: pytest.MonkeyPatch, devices: list[_MockAdbDevice]
+) -> None:
+    class _MockAdbClient:
+        def __init__(self, host: str = "127.0.0.1", port: int = 5037) -> None:
+            self.host = host
+            self.port = port
+
+        def device_list(self) -> list[_MockAdbDevice]:
+            return list(devices)
+
+    fake_mod = types.ModuleType("adbutils")
+    fake_mod.AdbClient = _MockAdbClient  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "adbutils", fake_mod)
+
+
+async def test_android_adb_list_devices_parallel_bounded_and_preserves_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_devices = [
+        _MockAdbDevice(
+            serial=f"mock-android-{i:02d}",
+            prop=_MockAdbProp(
+                model=f"Mock Device {i:02d}" if i != 2 else "",
+                sdk="37" if i == 1 else "",
+            ),
+        )
+        for i in range(1, 11)
+    ]
+    _install_mock_adbutils(monkeypatch, mock_devices)
+
+    driver = AndroidAdbDriver(adb_bin="adb", max_concurrent_adb=6)
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+    calls: list[tuple[str, tuple[str, ...]]] = []
+    latency_sec = 0.03
+
+    def fake_run_adb(
+        serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal active, peak_active
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+            calls.append((serial, args))
+        try:
+            time.sleep(latency_sec)
+            joined = " ".join(args)
+            if serial == "mock-android-02":
+                # Exercise all default fallbacks for device 02
+                return subprocess.CompletedProcess(
+                    args=["adb", "-s", serial, *args], returncode=1, stdout="", stderr=""
+                )
+            if "wm size" in joined:
+                stdout = (
+                    "Physical size: 2560x1600\n"
+                    if serial == "mock-android-03"
+                    else "Physical size: 1080x2400\n"
+                )
+            elif "dumpsys battery" in joined:
+                idx = int(serial.rsplit("-", 1)[-1])
+                stdout = f"  level: {60 + idx}\n"
+            elif "thermalservice headroom" in joined:
+                stdout = "Headroom in 10 seconds: 0.41234\n"
+            elif "pm list packages" in joined:
+                stdout = "package:moe.shizuku.privileged.api\n"
+            else:
+                stdout = ""
+            return subprocess.CompletedProcess(
+                args=["adb", "-s", serial, *args], returncode=0, stdout=stdout, stderr=""
+            )
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(driver, "_run_adb", fake_run_adb)
+
+    t0 = time.perf_counter()
+    devices = await driver.list_devices()
+    elapsed = time.perf_counter() - t0
+
+    assert [d.serial for d in devices] == [f"mock-android-{i:02d}" for i in range(1, 11)]
+    assert len(calls) == 40
+    assert 2 <= peak_active <= 6
+    # Sequential 40 * 30ms = 1.2s; bounded parallel should complete well below half that.
+    assert elapsed < 0.6
+
+    # Device 01: normal phone
+    assert devices[0].name == "Mock Device 01"
+    assert devices[0].os == "Android SDK 37"
+    assert devices[0].viewport == "1080x2400"
+    assert devices[0].form_factor == DeviceFormFactor.PHONE
+    assert devices[0].battery_pct == 61
+    assert devices[0].thermal_headroom == 0.4123
+    assert devices[0].shizuku_status == "ShizukuPlus / Shizuku-Next installed"
+
+    # Device 02: default fallbacks preserved
+    assert devices[1].name == "mock-android-02"
+    assert devices[1].os == "Android SDK 35"
+    assert devices[1].viewport == "1080x2400"
+    assert devices[1].width == 1080
+    assert devices[1].height == 2400
+    assert devices[1].battery_pct == 75
+    assert devices[1].thermal_headroom == 1.0
+    assert devices[1].shizuku_status == "Shizuku not installed"
+
+    # Device 03: tablet form factor preserved
+    assert devices[2].viewport == "2560x1600"
+    assert devices[2].form_factor == DeviceFormFactor.TABLET
+
+
+async def test_android_adb_get_device_targets_single_serial_and_raises_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_devices = [
+        _MockAdbDevice(
+            serial=f"mock-android-{i:02d}",
+            prop=_MockAdbProp(model=f"Mock Device {i:02d}", sdk="35"),
+        )
+        for i in range(1, 11)
+    ]
+    _install_mock_adbutils(monkeypatch, mock_devices)
+
+    driver = AndroidAdbDriver(adb_bin="adb")
+    calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def fake_run_adb(
+        serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((serial, args))
+        time.sleep(0.02)
+        joined = " ".join(args)
+        if "wm size" in joined:
+            stdout = "Physical size: 1200x2670\n"
+        elif "dumpsys battery" in joined:
+            stdout = "  level: 91\n"
+        elif "thermalservice headroom" in joined:
+            stdout = "Headroom in 10 seconds: 0.25\n"
+        elif "pm list packages" in joined:
+            stdout = "package:moe.shizuku.privileged.api\n"
+        else:
+            stdout = ""
+        return subprocess.CompletedProcess(
+            args=["adb", "-s", serial, *args], returncode=0, stdout=stdout, stderr=""
+        )
+
+    monkeypatch.setattr(driver, "_run_adb", fake_run_adb)
+
+    dev = await driver.get_device("mock-android-07")
+    assert dev.serial == "mock-android-07"
+    assert dev.width == 1200
+    assert dev.height == 2670
+    assert dev.battery_pct == 91
+    assert dev.thermal_headroom == 0.25
+    assert len(calls) == 4
+    assert {serial for serial, _ in calls} == {"mock-android-07"}
+
+    calls.clear()
+    with pytest.raises(KeyError, match="Android device not connected: mock-android-99"):
+        await driver.get_device("mock-android-99")
+    assert calls == []
+
+
+async def test_android_adb_tap_and_swipe_issue_two_targeted_calls_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_devices = [
+        _MockAdbDevice(
+            serial=f"mock-android-{i:02d}",
+            prop=_MockAdbProp(model=f"Mock Device {i:02d}", sdk="35"),
+        )
+        for i in range(1, 11)
+    ]
+    _install_mock_adbutils(monkeypatch, mock_devices)
+
+    driver = AndroidAdbDriver(adb_bin="adb")
+    calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def fake_run_adb(
+        serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((serial, args))
+        if serial == "mock-android-99":
+            return subprocess.CompletedProcess(
+                args=["adb", "-s", serial, *args],
+                returncode=1,
+                stdout="",
+                stderr="error: device 'mock-android-99' not found\n",
+            )
+        joined = " ".join(args)
+        stdout = "Physical size: 1000x2000\n" if "wm size" in joined else ""
+        return subprocess.CompletedProcess(
+            args=["adb", "-s", serial, *args], returncode=0, stdout=stdout, stderr=""
+        )
+
+    monkeypatch.setattr(driver, "_run_adb", fake_run_adb)
+
+    tap_res = await driver.tap_coordinates("mock-android-05", 50.0, 25.0)
+    assert tap_res == {"status": "ok", "serial": "mock-android-05", "x": 500, "y": 500}
+    assert calls == [
+        ("mock-android-05", ("shell", "wm", "size")),
+        ("mock-android-05", ("shell", "input", "tap", "500", "500")),
+    ]
+
+    calls.clear()
+    swipe_res = await driver.swipe("mock-android-08", 50.0, 80.0, 50.0, 20.0, duration_ms=300)
+    assert swipe_res == {
+        "status": "ok",
+        "serial": "mock-android-08",
+        "x1": 500,
+        "y1": 1600,
+        "x2": 500,
+        "y2": 400,
+        "duration_ms": 300,
+    }
+    assert calls == [
+        ("mock-android-08", ("shell", "wm", "size")),
+        ("mock-android-08", ("shell", "input", "swipe", "500", "1600", "500", "400", "300")),
+    ]
+
+    calls.clear()
+    with pytest.raises(KeyError, match="Android device not connected: mock-android-99"):
+        await driver.tap_coordinates("mock-android-99", 50.0, 50.0)
+    assert calls == [("mock-android-99", ("shell", "wm", "size"))]
+
+    calls.clear()
+    with pytest.raises(KeyError, match="Android device not connected: mock-android-99"):
+        await driver.swipe("mock-android-99", 50.0, 70.0, 50.0, 30.0)
+    assert calls == [("mock-android-99", ("shell", "wm", "size"))]
 
 
 def test_screenshot_preview_resize_and_cache(tmp_path: Path) -> None:
