@@ -245,11 +245,7 @@ def create_app(
                         headers={"Cache-Control": "no-store"},
                     )
             try:
-                cached = runtime.fleet.get_cached_inspect(clean)
-                if cached and cached.screenshot_b64 and not fresh:
-                    raw_png = base64.b64decode(cached.screenshot_b64)
-                else:
-                    raw_png = await runtime.fleet.take_screenshot(clean)
+                raw_png = await runtime.fleet.take_screenshot(clean)
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -301,7 +297,22 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         for r in results:
-            _invalidate_preview_cache(r.serial)
+            lock = preview_locks.setdefault(r.serial, asyncio.Lock())
+            async with lock:
+                _invalidate_preview_cache(r.serial)
+                if r.screenshot_b64:
+                    try:
+                        raw_png = base64.b64decode(r.screenshot_b64)
+                        encoded, media_type = await asyncio.to_thread(
+                            encode_preview_image, raw_png, max_edge=480, fmt="webp"
+                        )
+                        preview_cache[(r.serial, 480, "webp")] = (
+                            time.monotonic(),
+                            encoded,
+                            media_type,
+                        )
+                    except (ValueError, OSError):
+                        logger.debug("Skipping preview_cache seed for %s", r.serial)
         return [r.model_dump() for r in results]
 
     @app.post("/api/qa/visual", dependencies=[Depends(require_auth)])
