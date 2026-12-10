@@ -119,6 +119,18 @@ class DeviceDriver(Protocol):
 
     async def tap_coordinates(self, serial: str, x_pct: float, y_pct: float) -> dict[str, Any]: ...
 
+    async def swipe(
+        self,
+        serial: str,
+        x1_pct: float,
+        y1_pct: float,
+        x2_pct: float,
+        y2_pct: float,
+        duration_ms: int = 250,
+    ) -> dict[str, Any]: ...
+
+    async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]: ...
+
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]: ...
 
     async def web_open_and_inspect(

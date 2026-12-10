@@ -15,7 +15,7 @@ from backend.core.models import (
     UiNode,
     WebInspectResult,
 )
-from backend.core.security import validate_serial, validate_url
+from backend.core.security import validate_keycode, validate_serial, validate_url
 
 
 class IosWebKitDriver:
@@ -99,6 +99,23 @@ class IosWebKitDriver:
     async def tap_coordinates(self, serial: str, x_pct: float, y_pct: float) -> dict[str, Any]:
         validate_serial(serial)
         return {"status": "unsupported_tier2_touch"}
+
+    async def swipe(
+        self,
+        serial: str,
+        x1_pct: float,
+        y1_pct: float,
+        x2_pct: float,
+        y2_pct: float,
+        duration_ms: int = 250,
+    ) -> dict[str, Any]:
+        validate_serial(serial)
+        return {"status": "unsupported_tier2_swipe"}
+
+    async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
+        validate_serial(serial)
+        validate_keycode(keycode)
+        return {"status": "unsupported_tier2_keyevent"}
 
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
         validate_serial(serial)

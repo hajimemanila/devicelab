@@ -71,6 +71,21 @@ class DeviceSession:
     async def tap_coordinates(self, x_pct: float, y_pct: float) -> dict[str, Any]:
         return await self.fleet.driver.tap_coordinates(self.serial, x_pct, y_pct)
 
+    async def swipe(
+        self,
+        x1_pct: float,
+        y1_pct: float,
+        x2_pct: float,
+        y2_pct: float,
+        duration_ms: int = 250,
+    ) -> dict[str, Any]:
+        return await self.fleet.driver.swipe(
+            self.serial, x1_pct, y1_pct, x2_pct, y2_pct, duration_ms=duration_ms
+        )
+
+    async def keyevent(self, keycode: str | int) -> dict[str, Any]:
+        return await self.fleet.driver.keyevent(self.serial, keycode)
+
     async def set_scroll(self, percent: int) -> dict[str, Any]:
         return await self.fleet.driver.set_scroll(self.serial, percent)
 
@@ -249,6 +264,22 @@ class Fleet:
     async def tap_coordinates(self, serial: str, x_pct: float, y_pct: float) -> dict[str, Any]:
         async with self.session(serial, "tap_coordinates") as sess:
             return await sess.tap_coordinates(x_pct, y_pct)
+
+    async def swipe(
+        self,
+        serial: str,
+        x1_pct: float,
+        y1_pct: float,
+        x2_pct: float,
+        y2_pct: float,
+        duration_ms: int = 250,
+    ) -> dict[str, Any]:
+        async with self.session(serial, "swipe") as sess:
+            return await sess.swipe(x1_pct, y1_pct, x2_pct, y2_pct, duration_ms=duration_ms)
+
+    async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
+        async with self.session(serial, "keyevent") as sess:
+            return await sess.keyevent(keycode)
 
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
         async with self.session(serial, "set_scroll") as sess:

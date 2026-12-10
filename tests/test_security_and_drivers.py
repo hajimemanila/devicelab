@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
+from starlette.websockets import WebSocketDisconnect
 
 from backend.api_server import create_app, encode_preview_image
 from backend.core.drivers.android_adb import (
@@ -17,7 +19,12 @@ from backend.core.drivers.android_adb import (
     resolve_adb_bin,
 )
 from backend.core.drivers.base import compress_ui_xml, is_black_screen
-from backend.core.security import validate_serial, validate_url
+from backend.core.scrcpy_stream import (
+    build_scrcpy_server_args,
+    extract_jpegs_from_buffer,
+    pack_h264_ws_frame,
+)
+from backend.core.security import validate_keycode, validate_serial, validate_url
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -165,6 +172,97 @@ def test_screenshot_preview_resize_and_cache(tmp_path: Path) -> None:
     assert mime == "image/webp"
     with Image.open(io.BytesIO(encoded)) as thumb:
         assert max(thumb.width, thumb.height) == 480
+
+
+def test_swipe_keyevent_and_ws_stream_mock(tmp_path: Path) -> None:
+    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    assert (
+        client.post(
+            "/api/devices/mock-android-01/swipe",
+            json={"x1_pct": 50, "y1_pct": 70, "x2_pct": 50, "y2_pct": 30},
+        ).status_code
+        == 401
+    )
+
+    swipe = client.post(
+        "/api/devices/mock-android-01/swipe",
+        json={"x1_pct": 50, "y1_pct": 70, "x2_pct": 50, "y2_pct": 30, "duration_ms": 250},
+        headers=headers,
+    )
+    assert swipe.status_code == 200
+    assert swipe.json()["status"] == "ok"
+
+    key = client.post(
+        "/api/devices/mock-android-01/keyevent",
+        json={"keycode": "KEYCODE_BACK"},
+        headers=headers,
+    )
+    assert key.status_code == 200
+    assert key.json()["keycode"] == "KEYCODE_BACK"
+
+    assert (
+        client.post(
+            "/api/devices/mock-android-01/keyevent",
+            json={"keycode": "BAD;KEY"},
+            headers=headers,
+        ).status_code
+        == 400
+    )
+
+    text_res = client.post(
+        "/api/devices/mock-android-01/input-text",
+        json={"text": "hello", "clear_first": False},
+        headers=headers,
+    )
+    assert text_res.status_code == 200
+    assert text_res.json()["status"] == "ok"
+
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect(
+        "/ws/stream/mock-android-01?mode=mjpeg&token=wrong"
+    ) as ws:
+        ws.receive_text()
+
+    with client.websocket_connect(
+        "/ws/stream/mock-android-01?mode=mjpeg&token=test-secret-token"
+    ) as ws:
+        meta = json.loads(ws.receive_text())
+        assert meta["type"] == "meta"
+        assert meta["mode"] == "mjpeg"
+        frame = ws.receive_bytes()
+        assert frame.startswith(b"\xff\xd8")
+
+    with client.websocket_connect(
+        "/ws/stream/mock-android-01?mode=h264&token=test-secret-token"
+    ) as ws:
+        meta = json.loads(ws.receive_text())
+        assert meta["type"] == "meta"
+        assert meta["mode"] == "h264"
+        pkt = ws.receive_bytes()
+        assert len(pkt) > 9
+
+
+def test_scrcpy_helpers_and_keycode_validation() -> None:
+    args = build_scrcpy_server_args("abcd1234", max_size=720, max_fps=30)
+    assert "com.genymobile.scrcpy.Server" in args
+    assert "max_size=720" in args
+    assert "max_fps=30" in args
+    assert "audio=false" in args
+
+    pkt = pack_h264_ws_frame((1 << 63) | 12345, b"\x00\x00\x00\x01\x67")
+    assert pkt[0] == 1
+    assert pkt[9:] == b"\x00\x00\x00\x01\x67"
+
+    buf = bytearray(b"\x00\xff\xd8abc\xff\xd9\xff\xd8xyz\xff\xd9\xff\xd8partial")
+    jpegs = extract_jpegs_from_buffer(buf)
+    assert jpegs == [b"\xff\xd8abc\xff\xd9", b"\xff\xd8xyz\xff\xd9"]
+    assert bytes(buf) == b"\xff\xd8partial"
+
+    assert validate_keycode("KEYCODE_HOME") == "KEYCODE_HOME"
+    with pytest.raises(ValueError):
+        validate_keycode("HOME;rm -rf /")
 
 
 def test_static_repo_hygiene() -> None:

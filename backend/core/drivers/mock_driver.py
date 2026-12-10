@@ -24,7 +24,7 @@ from backend.core.models import (
     UiNode,
     WebInspectResult,
 )
-from backend.core.security import validate_serial, validate_url
+from backend.core.security import validate_keycode, validate_serial, validate_url
 
 _MOCK_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <hierarchy rotation="0">
@@ -361,6 +361,42 @@ class MockFleetDriver:
         py = int(dev.height * (max(0.0, min(100.0, y_pct)) / 100.0))
         self._tap_history[serial].append({"x": px, "y": py, "x_pct": x_pct, "y_pct": y_pct})
         return {"status": "ok", "serial": serial, "x": px, "y": py}
+
+    async def swipe(
+        self,
+        serial: str,
+        x1_pct: float,
+        y1_pct: float,
+        x2_pct: float,
+        y2_pct: float,
+        duration_ms: int = 250,
+    ) -> dict[str, Any]:
+        await self._maybe_delay()
+        dev = self._require_device(serial)
+        x1 = int(dev.width * (max(0.0, min(100.0, x1_pct)) / 100.0))
+        y1 = int(dev.height * (max(0.0, min(100.0, y1_pct)) / 100.0))
+        x2 = int(dev.width * (max(0.0, min(100.0, x2_pct)) / 100.0))
+        y2 = int(dev.height * (max(0.0, min(100.0, y2_pct)) / 100.0))
+        clamped_ms = max(50, min(3000, int(duration_ms)))
+        self._tap_history[serial].append(
+            {"swipe": [x1, y1, x2, y2], "duration_ms": clamped_ms}
+        )
+        return {
+            "status": "ok",
+            "serial": serial,
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
+            "duration_ms": clamped_ms,
+        }
+
+    async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
+        await self._maybe_delay()
+        self._require_device(serial)
+        clean_code = validate_keycode(keycode)
+        self._tap_history[serial].append({"keyevent": clean_code})
+        return {"status": "ok", "serial": serial, "keycode": clean_code}
 
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
         await self._maybe_delay()

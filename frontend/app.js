@@ -1,3 +1,5 @@
+import { openLiveTouchModal } from '/static/live_stream.js';
+
 const apiToken =
   document.querySelector('meta[name="devicelab-token"]')?.getAttribute('content') || '';
 
@@ -125,6 +127,20 @@ function renderSummary() {
   let pass = 0;
   let qa = 0;
   let err = 0;
+  for (const btn of els.gridView.querySelectorAll('.btn-open-fullscreen')) {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const serial = btn.getAttribute('data-fullscreen-serial');
+      const dev = state.devices.find((d) => d.serial === serial);
+      if (dev) {
+        openLiveTouchModal(dev, {
+          apiToken,
+          onActionComplete: () => loadPreviewFrame(dev.serial, { fresh: true }),
+        });
+      }
+    });
+  }
+
   for (const dev of state.devices) {
     const meta = statusMeta(dev);
     if (meta.label === 'PASS') pass += 1;
@@ -263,7 +279,10 @@ function renderGrid() {
               <span class="status-dot mono ${st.cls}">${st.label}</span>
             </div>
             <div class="metrics-grid">${metricsHtml}</div>
-            <div class="card-log mono">${escapeHtml(lastLog)}</div>
+            <div class="kv-row" style="justify-content:space-between;">
+              <div class="card-log mono" style="flex:1 1 auto;">${escapeHtml(lastLog)}</div>
+              <button type="button" class="btn btn-info btn-open-fullscreen" data-fullscreen-serial="${escapeHtml(dev.serial)}" style="padding:3px 8px;font-size:11px;">全画面で操作</button>
+            </div>
           </div>
         </article>`;
     })
@@ -279,6 +298,20 @@ function renderGrid() {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         choose();
+      }
+    });
+  }
+
+  for (const btn of els.gridView.querySelectorAll('.btn-open-fullscreen')) {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const serial = btn.getAttribute('data-fullscreen-serial');
+      const dev = state.devices.find((d) => d.serial === serial);
+      if (dev) {
+        openLiveTouchModal(dev, {
+          apiToken,
+          onActionComplete: () => loadPreviewFrame(dev.serial, { fresh: true }),
+        });
       }
     });
   }
@@ -417,6 +450,7 @@ function renderInspector() {
               <button type="button" class="seg-btn ${state.streamTransport === 'webcodecs' ? 'is-active' : ''}" data-stream="webcodecs">WebCodecs (WS)</button>
               <button type="button" class="seg-btn ${state.streamTransport === 'webrtc' ? 'is-active' : ''}" data-stream="webrtc">WebRTC (外部HITL)</button>
             </div>
+            <button type="button" class="btn btn-info" id="btnOpenFullscreenTouch">全画面で操作</button>
             <button type="button" class="btn btn-secondary" id="btnRefreshTouchShot">プレビュー更新</button>
             <button type="button" class="btn btn-secondary" id="btnTestSoftKbd">ソフトキーボード表示テスト</button>
           </div>
@@ -438,6 +472,13 @@ function renderInspector() {
       });
       showToast(`Tap sent to ${dev.name}: (${res.x}, ${res.y})`, 'info');
       await loadPreviewFrame(dev.serial, { fresh: true });
+    });
+
+    document.getElementById('btnOpenFullscreenTouch')?.addEventListener('click', () => {
+      openLiveTouchModal(dev, {
+        apiToken,
+        onActionComplete: () => loadPreviewFrame(dev.serial, { fresh: true }),
+      });
     });
 
     document.getElementById('btnRefreshTouchShot')?.addEventListener('click', () => {

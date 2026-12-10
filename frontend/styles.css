@@ -721,6 +721,83 @@ dialog.audit-modal::backdrop {
   gap: 8px;
 }
 
+/* Fullscreen Live Touch Modal */
+dialog.live-touch-modal {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 0;
+  width: min(960px, 94vw);
+  height: 90vh;
+  max-height: 90vh;
+}
+
+dialog.live-touch-modal[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.live-touch-modal:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.live-touch-modal::backdrop {
+  background: rgba(9, 13, 22, 0.84);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.live-touch-modal__header,
+.live-touch-modal__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--surface-elevated);
+  border-bottom: 1px solid var(--border);
+}
+
+.live-touch-modal__footer {
+  border-bottom: 0;
+  border-top: 1px solid var(--border);
+}
+
+.live-touch-modal__title-wrap,
+.live-touch-modal__nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.live-touch-modal__header h1 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.live-touch-modal__stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+}
+
+.live-touch-canvas {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  cursor: crosshair;
+  touch-action: none;
+}
+
 /* Non-blocking Toast Stack */
 .toast-stack {
   position: fixed;

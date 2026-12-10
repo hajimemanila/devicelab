@@ -10,6 +10,15 @@ from urllib.parse import urlparse
 
 _SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 _SAFE_TOKEN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_KEYCODE_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
+
+
+def validate_keycode(keycode: str | int) -> str:
+    """Validate an Android keycode name or numeric code."""
+    s = str(keycode).strip()
+    if not _KEYCODE_RE.fullmatch(s):
+        raise ValueError(f"Invalid keycode: {keycode!r}")
+    return s
 
 
 def validate_serial(serial: str) -> str:

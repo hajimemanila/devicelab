@@ -159,6 +159,34 @@
     </div>
   </dialog>
 
+  <dialog id="liveTouchModal" class="live-touch-modal" closedby="any" aria-labelledby="liveTouchTitle">
+    <div class="live-touch-modal__header">
+      <div class="live-touch-modal__title-wrap">
+        <h1 id="liveTouchTitle">Live Touch</h1>
+        <span class="port-pill mono" id="liveTouchStatusPill">Connecting...</span>
+      </div>
+      <div class="live-touch-modal__nav">
+        <button type="button" class="btn btn-secondary" data-keycode="KEYCODE_BACK">Back</button>
+        <button type="button" class="btn btn-secondary" data-keycode="KEYCODE_HOME">Home</button>
+        <button type="button" class="btn btn-secondary" data-keycode="KEYCODE_APP_SWITCH">Recents</button>
+        <button type="button" class="btn btn-ghost" id="btnCloseLiveTouch" aria-label="閉じる">✕</button>
+      </div>
+    </div>
+    <div class="live-touch-modal__stage">
+      <canvas id="liveTouchCanvas" class="live-touch-canvas" aria-label="Interactive device screen"></canvas>
+    </div>
+    <form class="live-touch-modal__footer" id="liveTouchTextForm">
+      <label for="liveTouchTextInput" class="visually-hidden">Text to send to device</label>
+      <input
+        id="liveTouchTextInput"
+        class="control-input"
+        type="text"
+        placeholder="テキストを入力して端末へ送信..."
+      />
+      <button type="submit" class="btn btn-info">送信</button>
+    </form>
+  </dialog>
+
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
   <script type="module" src="/static/app.js"></script>

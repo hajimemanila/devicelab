@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
 import logging
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,8 +19,10 @@ from PIL import Image
 from pydantic import BaseModel, Field
 
 from backend.core.runtime import create_fleet_runtime
+from backend.core.scrcpy_stream import stream_device_frames
 from backend.core.security import (
     generate_api_token,
+    validate_keycode,
     validate_safe_filename,
     validate_serial,
     validate_url,
@@ -86,6 +90,23 @@ class FleetDispatchRequest(BaseModel):
 class TouchRequest(BaseModel):
     x_pct: float = Field(ge=0.0, le=100.0)
     y_pct: float = Field(ge=0.0, le=100.0)
+
+
+class SwipeRequest(BaseModel):
+    x1_pct: float = Field(ge=0.0, le=100.0)
+    y1_pct: float = Field(ge=0.0, le=100.0)
+    x2_pct: float = Field(ge=0.0, le=100.0)
+    y2_pct: float = Field(ge=0.0, le=100.0)
+    duration_ms: int = Field(default=250, ge=50, le=3000)
+
+
+class KeyeventRequest(BaseModel):
+    keycode: str | int
+
+
+class InputTextRequest(BaseModel):
+    text: str
+    clear_first: bool = False
 
 
 class ScrollRequest(BaseModel):
@@ -359,6 +380,48 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.post("/api/devices/{serial}/swipe", dependencies=[Depends(require_auth)])
+    async def swipe_device(serial: str, body: SwipeRequest) -> dict[str, Any]:
+        clean = _safe_serial(serial)
+        try:
+            res = await runtime.fleet.swipe(
+                clean,
+                body.x1_pct,
+                body.y1_pct,
+                body.x2_pct,
+                body.y2_pct,
+                duration_ms=body.duration_ms,
+            )
+            _invalidate_preview_cache(clean)
+            return res
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/devices/{serial}/keyevent", dependencies=[Depends(require_auth)])
+    async def keyevent_device(serial: str, body: KeyeventRequest) -> dict[str, Any]:
+        clean = _safe_serial(serial)
+        try:
+            validate_keycode(body.keycode)
+            res = await runtime.fleet.keyevent(clean, body.keycode)
+            _invalidate_preview_cache(clean)
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/devices/{serial}/input-text", dependencies=[Depends(require_auth)])
+    async def input_text_device(serial: str, body: InputTextRequest) -> dict[str, Any]:
+        clean = _safe_serial(serial)
+        try:
+            res = await runtime.fleet.input_text_safe(
+                clean, body.text, clear_first=body.clear_first
+            )
+            _invalidate_preview_cache(clean)
+            return res
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.post("/api/devices/{serial}/scroll", dependencies=[Depends(require_auth)])
     async def scroll_device(serial: str, body: ScrollRequest) -> dict[str, Any]:
         clean = _safe_serial(serial)
@@ -409,6 +472,62 @@ def create_app(
             pass
         finally:
             runtime.fleet.unsubscribe(queue)
+
+    @app.websocket("/ws/stream/{serial}")
+    async def ws_stream(
+        websocket: WebSocket,
+        serial: str,
+        mode: Literal["h264", "mjpeg"] = Query(default="h264"),
+        token_q: str | None = Query(default=None, alias="token"),
+    ) -> None:
+        if not verify_bearer_token(f"Bearer {token_q or ''}", token):
+            await websocket.close(code=1008)
+            return
+        try:
+            clean_serial = validate_serial(serial)
+        except ValueError:
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+
+        async def _pump_frames() -> None:
+            async for kind, payload in stream_device_frames(
+                runtime.fleet.driver, clean_serial, mode=mode
+            ):
+                if kind == "text":
+                    assert isinstance(payload, str)
+                    await websocket.send_text(payload)
+                else:
+                    assert isinstance(payload, bytes)
+                    await websocket.send_bytes(payload)
+
+        async def _watch_disconnect() -> None:
+            while True:
+                msg = await websocket.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    return
+
+        pump_task = asyncio.create_task(_pump_frames())
+        watch_task = asyncio.create_task(_watch_disconnect())
+        try:
+            done, pending = await asyncio.wait(
+                {pump_task, watch_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for t in pending:
+                t.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await t
+            for t in done:
+                exc = t.exception()
+                if exc and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
+                    raise exc
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            with suppress(Exception):
+                await websocket.send_text(json.dumps({"type": "error", "detail": str(exc)}))
+            with suppress(Exception):
+                await websocket.close(code=1011)
 
     return app
 

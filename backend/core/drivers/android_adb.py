@@ -33,7 +33,7 @@ from backend.core.models import (
     UiNode,
     WebInspectResult,
 )
-from backend.core.security import validate_serial, validate_url
+from backend.core.security import validate_keycode, validate_serial, validate_url
 
 
 def resolve_adb_bin(adb_bin: str = "adb") -> str:
@@ -279,6 +279,39 @@ class AndroidAdbDriver:
         py = int(dev.height * (max(0.0, min(100.0, y_pct)) / 100.0))
         await self._adb(serial, "shell", "input", "tap", str(px), str(py))
         return {"status": "ok", "serial": serial, "x": px, "y": py}
+
+    async def swipe(
+        self,
+        serial: str,
+        x1_pct: float,
+        y1_pct: float,
+        x2_pct: float,
+        y2_pct: float,
+        duration_ms: int = 250,
+    ) -> dict[str, Any]:
+        dev = await self.get_device(serial)
+        x1 = int(dev.width * (max(0.0, min(100.0, x1_pct)) / 100.0))
+        y1 = int(dev.height * (max(0.0, min(100.0, y1_pct)) / 100.0))
+        x2 = int(dev.width * (max(0.0, min(100.0, x2_pct)) / 100.0))
+        y2 = int(dev.height * (max(0.0, min(100.0, y2_pct)) / 100.0))
+        clamped_ms = max(50, min(3000, int(duration_ms)))
+        await self._adb(
+            serial, "shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2), str(clamped_ms)
+        )
+        return {
+            "status": "ok",
+            "serial": serial,
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
+            "duration_ms": clamped_ms,
+        }
+
+    async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
+        clean_code = validate_keycode(keycode)
+        await self._adb(serial, "shell", "input", "keyevent", clean_code)
+        return {"status": "ok", "serial": serial, "keycode": clean_code}
 
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
         clamped = max(0, min(100, int(percent)))
