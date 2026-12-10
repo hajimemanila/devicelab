@@ -186,6 +186,7 @@ class Fleet:
         self.power_driver = power_driver
         self._locks: dict[str, asyncio.Lock] = {}
         self._lock_states: dict[str, LockState] = {}
+        self._lock_waiters: dict[str, int] = {}
         self._inspect_cache: dict[str, WebInspectResult] = {}
         self._visual_qa_cache: dict[str, VisualQaState] = {}
         self._status_overrides: dict[str, DeviceStatus] = {}
@@ -285,20 +286,46 @@ class Fleet:
     async def session(self, serial: str, operation: str = "op") -> AsyncIterator[DeviceSession]:
         """Acquire exclusive lock for `serial` and yield a DeviceSession."""
         clean = validate_serial(serial)
+        await self.driver.get_device(clean)
         lock = self._lock_for(clean)
-        await lock.acquire()
-        self._lock_states[clean] = LockState(
-            locked=True,
-            holder_op=operation,
-            acquired_at=datetime.now(UTC).isoformat(),
-        )
-        await self.broadcast("lock_changed", self.get_lock_state(clean))
+        self._lock_waiters[clean] = self._lock_waiters.get(clean, 0) + 1
+        acquired = False
+        disconnected = False
         try:
-            yield DeviceSession(self, clean, operation)
-        finally:
-            self._lock_states[clean] = LockState(locked=False, holder_op=None, acquired_at=None)
-            lock.release()
+            await lock.acquire()
+            acquired = True
+            self._lock_states[clean] = LockState(
+                locked=True,
+                holder_op=operation,
+                acquired_at=datetime.now(UTC).isoformat(),
+            )
             await self.broadcast("lock_changed", self.get_lock_state(clean))
+            try:
+                yield DeviceSession(self, clean, operation)
+            except KeyError:
+                disconnected = True
+                raise
+        finally:
+            if acquired:
+                self._lock_states[clean] = LockState(
+                    locked=False, holder_op=None, acquired_at=None
+                )
+                lock.release()
+            remaining = self._lock_waiters.get(clean, 1) - 1
+            if remaining <= 0:
+                self._lock_waiters.pop(clean, None)
+            else:
+                self._lock_waiters[clean] = remaining
+            if acquired:
+                await self.broadcast("lock_changed", self.get_lock_state(clean))
+            if (
+                disconnected
+                and not lock.locked()
+                and self._lock_waiters.get(clean, 0) == 0
+                and self._locks.get(clean) is lock
+            ):
+                self._locks.pop(clean, None)
+                self._lock_states.pop(clean, None)
 
     async def list_devices(self) -> list[DeviceInfo]:
         devices = await self.driver.list_devices()
@@ -368,13 +395,18 @@ class Fleet:
         y2_pct: float,
         duration_ms: int = 250,
     ) -> dict[str, Any]:
-        async with self.session(serial, "swipe") as sess:
+        clean = validate_serial(serial)
+        if not callable(getattr(self.driver, "swipe", None)):
+            raise NotImplementedError("Driver does not support swipe gestures")
+        async with self.session(clean, "swipe") as sess:
             return await sess.swipe(x1_pct, y1_pct, x2_pct, y2_pct, duration_ms=duration_ms)
 
     async def set_soft_keyboard(
         self, serial: str, visible: bool | None = None
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
+        if not callable(getattr(self.driver, "set_soft_keyboard", None)):
+            raise NotImplementedError("Driver does not support soft-keyboard toggling")
         async with self.session(clean, "set_soft_keyboard") as sess:
             res = await sess.set_soft_keyboard(visible=visible)
             self._soft_keyboard_states[clean] = bool(res.get("soft_keyboard_visible", False))

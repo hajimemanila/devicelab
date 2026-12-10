@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import time
 
+import pytest
+
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
 from backend.core.models import DeviceStatus
@@ -79,3 +81,74 @@ async def test_flag_secure_black_screen_triggers_hitl_without_vlm() -> None:
 
     qa_map = await fleet.run_visual_qa(["mock-ios-01"], "http://localhost:3000/secure-pay")
     assert qa_map["mock-ios-01"] == []
+
+
+async def test_unknown_serial_does_not_allocate_locks_or_broadcast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    events = fleet.subscribe()
+    monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "1")
+
+    try:
+        with pytest.raises(KeyError):
+            await fleet.get_ui_tree("unknown-serial-01")
+        with pytest.raises(KeyError):
+            await fleet.take_screenshot("unknown-serial-02")
+        with pytest.raises(KeyError):
+            await fleet.hardware_vbus_cycle("unknown-serial-03", delay_sec=3)
+        with pytest.raises(KeyError):
+            await fleet.set_charge_limit("unknown-serial-04", enabled=True)
+
+        assert fleet._locks == {}
+        assert fleet._lock_states == {}
+        assert fleet._lock_waiters == {}
+        assert events.empty()
+
+        # Known devices continue to work for hardware power operations
+        vbus = await fleet.hardware_vbus_cycle("mock-android-01", delay_sec=3)
+        assert vbus["status"] == "ok"
+        charge = await fleet.set_charge_limit("mock-android-01", enabled=False)
+        assert charge["charging_cutoff_80"] is False
+    finally:
+        fleet.unsubscribe(events)
+
+
+async def test_disconnect_mid_session_evicts_idle_lock_and_respects_waiters() -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    serial = "mock-android-01"
+    holder_entered = asyncio.Event()
+    waiter_queued = asyncio.Event()
+
+    async def holder() -> None:
+        async with fleet.session(serial, "op-holder") as sess:
+            holder_entered.set()
+            await waiter_queued.wait()
+            # Simulate device disconnecting mid-session
+            driver._devices.pop(serial, None)
+            await sess.take_screenshot()
+
+    async def waiter() -> None:
+        await holder_entered.wait()
+        task = asyncio.create_task(_run_waiter_session())
+        # Wait until the waiter has passed get_device() and queued on the per-serial lock
+        while fleet._lock_waiters.get(serial, 0) < 2:
+            await asyncio.sleep(0.005)
+        waiter_queued.set()
+        await task
+
+    async def _run_waiter_session() -> None:
+        async with fleet.session(serial, "op-waiter") as sess:
+            # Lock must still be registered while waiter holds it
+            assert serial in fleet._locks
+            await sess.take_screenshot()
+
+    results = await asyncio.gather(holder(), waiter(), return_exceptions=True)
+    assert isinstance(results[0], KeyError)
+    assert isinstance(results[1], KeyError)
+    assert serial not in fleet._locks
+    assert serial not in fleet._lock_states
+    assert serial not in fleet._lock_waiters
+
