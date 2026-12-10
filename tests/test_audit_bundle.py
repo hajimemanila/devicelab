@@ -168,10 +168,87 @@ async def test_list_bundles_returns_newest_first(tmp_path: Path) -> None:
     items = gen.list_bundles()
     assert [i["bundle_id"] for i in items] == [b2["bundle_id"], b1["bundle_id"]]
     assert items[0]["route"] == "/pricing"
+    assert items[0]["scope"] == "all"
     assert items[0]["sheetMode"] == "per_device"
+    assert items[0]["serials"] is None
+    assert items[0]["bundle_dir"] == str(Path(b2["bundle_dir"]).resolve())
     assert items[0]["contactSheetCount"] == 4
     assert items[0]["fileCount"] == 7  # 4 PNGs + JSON + MD + ZIP
     assert items[0]["hasArchive"] is True
     assert items[1]["route"] == "/checkout"
+    assert items[1]["scope"] == "issues"
     assert items[1]["sheetMode"] == "single"
+    assert items[1]["serials"] is None
+    assert items[1]["bundle_dir"] == str(Path(b1["bundle_dir"]).resolve())
     assert items[1]["fileCount"] == 4  # 1 PNG + JSON + MD + ZIP
+
+
+async def test_audit_bundle_persists_scope_serials_and_handles_legacy_bundles(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    devices = await fleet.list_devices()
+    url = "http://localhost:3000/checkout"
+    results = await fleet.web_sync_and_inspect(None, url)
+    inspections = {r.serial: r for r in results}
+
+    gen = AuditBundleGenerator(output_root=tmp_path)
+
+    # Invalid serials must be rejected via validate_serial
+    with pytest.raises(ValueError, match="Invalid device serial"):
+        gen.generate(
+            devices,
+            inspections,
+            target_url=url,
+            scope="all",
+            sheet_mode="single",
+            serials=["../bad;serial"],
+        )
+
+    # Non-empty serials are normalized, deduplicated, and written to audit-bundle.json
+    filtered = gen.generate(
+        [d for d in devices if d.serial in {"mock-ios-01", "mock-android-02"}],
+        inspections,
+        target_url=url,
+        scope="all",
+        sheet_mode="per_device",
+        serials=["mock-ios-01", "", "mock-ios-01", "mock-android-02"],
+        bundle_id="bundle-filtered",
+    )
+    filtered_json = json.loads(Path(filtered["json_path"]).read_text(encoding="utf-8"))
+    assert filtered_json["schema"] == "devicelab.audit_bundle.v1"
+    assert filtered_json["scope"] == "all"
+    assert filtered_json["serials"] == ["mock-ios-01", "mock-android-02"]
+
+    # Legacy bundle on disk without scope or serials keys
+    legacy_dir = tmp_path / "bundle-legacy"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    legacy_payload = {
+        "schema": "devicelab.audit_bundle.v1",
+        "generatedAt": "2025-01-01T00:00:00+00:00",
+        "targetUrl": url,
+        "route": "/checkout",
+        "sheetMode": "single",
+        "contactSheetFiles": [],
+        "devices": [],
+    }
+    (legacy_dir / "audit-bundle.json").write_text(
+        json.dumps(legacy_payload, indent=2), encoding="utf-8"
+    )
+    (legacy_dir / "fix-plan.md").write_text("# Legacy Report\n", encoding="utf-8")
+
+    items = gen.list_bundles()
+    by_id = {item["bundle_id"]: item for item in items}
+
+    assert by_id["bundle-filtered"]["scope"] == "all"
+    assert by_id["bundle-filtered"]["serials"] == ["mock-ios-01", "mock-android-02"]
+    assert by_id["bundle-filtered"]["bundle_dir"] == str((tmp_path / "bundle-filtered").resolve())
+
+    assert by_id["bundle-legacy"]["scope"] == "issues"
+    assert by_id["bundle-legacy"]["serials"] is None
+    assert by_id["bundle-legacy"]["bundle_dir"] == str(legacy_dir.resolve())
+    assert by_id["bundle-legacy"]["contactSheetFiles"] == []
+

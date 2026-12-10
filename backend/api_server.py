@@ -338,8 +338,10 @@ def create_app(
     async def create_audit_bundle(body: AuditBundleRequest) -> dict[str, Any]:
         clean_url = _safe_url(body.url)
         devices = await runtime.fleet.list_devices()
+        clean_serials: list[str] | None = None
         if body.serials:
-            allowed = {_safe_serial(s) for s in body.serials}
+            clean_serials = list(dict.fromkeys(_safe_serial(s) for s in body.serials))
+            allowed = set(clean_serials)
             devices = [d for d in devices if d.serial in allowed]
 
         inspections = {}
@@ -360,6 +362,7 @@ def create_app(
             target_url=clean_url,
             scope=body.scope,
             sheet_mode=body.sheet_mode,
+            serials=clean_serials,
         )
         return bundle
 

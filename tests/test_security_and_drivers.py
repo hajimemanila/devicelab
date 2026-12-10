@@ -393,20 +393,46 @@ def test_audit_bundle_archive_and_history_endpoints(tmp_path: Path) -> None:
     assert client.get("/api/audit-bundle/nonexistent-bundle/archive").status_code == 404
 
     # History endpoint returns bundles newest first with required metadata and file counts
+    # Also verify a legacy bundle on disk without scope/serials loads cleanly with safe defaults
+    legacy_dir = tmp_path / "bundle-legacy-api"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / "audit-bundle.json").write_text(
+        '{"schema": "devicelab.audit_bundle.v1", "generatedAt": "2024-01-01T00:00:00+00:00", '
+        '"targetUrl": "http://localhost:3000/legacy", "route": "/legacy", '
+        '"sheetMode": "single", "contactSheetFiles": [], "devices": []}',
+        encoding="utf-8",
+    )
+
+    assert second_data["audit_json"]["scope"] == "all"
+    assert second_data["audit_json"]["serials"] == ["mock-ios-01", "mock-android-02"]
+    assert first_data["audit_json"]["scope"] == "issues"
+    assert first_data["audit_json"]["serials"] is None
+
     hist_resp = client.get("/api/audit-bundles")
     assert hist_resp.status_code == 200
     history = hist_resp.json()
-    assert len(history) == 2
+    assert len(history) == 3
     assert history[0]["bundle_id"] == second_data["bundle_id"]
+    assert history[0]["bundle_dir"] == str(Path(second_data["bundle_dir"]).resolve())
     assert history[0]["route"] == "/pricing"
+    assert history[0]["scope"] == "all"
     assert history[0]["sheetMode"] == "per_device"
+    assert history[0]["serials"] == ["mock-ios-01", "mock-android-02"]
     assert history[0]["deviceCount"] == 2
     assert history[0]["contactSheetCount"] == 2
     assert history[0]["fileCount"] == 5
     assert history[0]["generatedAt"]
     assert history[1]["bundle_id"] == first_data["bundle_id"]
+    assert history[1]["bundle_dir"] == str(Path(first_data["bundle_dir"]).resolve())
     assert history[1]["route"] == "/checkout"
+    assert history[1]["scope"] == "issues"
     assert history[1]["sheetMode"] == "single"
+    assert history[1]["serials"] is None
+    assert history[2]["bundle_id"] == "bundle-legacy-api"
+    assert history[2]["bundle_dir"] == str(legacy_dir.resolve())
+    assert history[2]["scope"] == "issues"
+    assert history[2]["serials"] is None
+    assert history[2]["contactSheetFiles"] == []
 
 
 def test_static_repo_hygiene() -> None:
