@@ -146,16 +146,6 @@ function renderSummary() {
   let pass = 0;
   let qa = 0;
   let err = 0;
-  for (const btn of els.gridView.querySelectorAll('.btn-open-fullscreen')) {
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const serial = btn.getAttribute('data-fullscreen-serial');
-      const dev = state.devices.find((d) => d.serial === serial);
-      if (dev) {
-        openLiveTouchModal(dev);
-      }
-    });
-  }
 
   for (const dev of state.devices) {
     const meta = statusMeta(dev);
@@ -422,6 +412,16 @@ function openLiveTouchModal(dev) {
   }
 }
 
+function selectGridDevice(nextSerial) {
+  if (!nextSerial) return;
+  if (state.selectedSerial !== nextSerial) {
+    state.selectedSerial = nextSerial;
+    state.highlightedIssueId = null;
+  }
+  renderAll();
+  ensureInspection(state.selectedSerial);
+}
+
 function renderGrid() {
   els.gridView.innerHTML = state.devices
     .map((dev) => {
@@ -477,31 +477,10 @@ function renderGrid() {
     .join('');
 
   for (const card of els.gridView.querySelectorAll('.device-card')) {
-    const choose = () => {
-      const nextSerial = card.getAttribute('data-serial');
-      if (state.selectedSerial !== nextSerial) {
-        state.selectedSerial = nextSerial;
-        state.highlightedIssueId = null;
-      }
-      renderAll();
-      ensureInspection(state.selectedSerial);
-    };
-    card.addEventListener('click', choose);
     card.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        choose();
-      }
-    });
-  }
-
-  for (const btn of els.gridView.querySelectorAll('.btn-open-fullscreen')) {
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const serial = btn.getAttribute('data-fullscreen-serial');
-      const dev = state.devices.find((d) => d.serial === serial);
-      if (dev) {
-        openLiveTouchModal(dev);
+        selectGridDevice(card.getAttribute('data-serial'));
       }
     });
   }
@@ -1268,6 +1247,27 @@ function installDialogFallback() {
 }
 
 function bindEvents() {
+  els.gridView?.addEventListener('click', (e) => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+
+    const btn = target.closest('.btn-open-fullscreen');
+    if (btn && els.gridView.contains(btn)) {
+      e.stopPropagation();
+      const serial = btn.getAttribute('data-fullscreen-serial');
+      const dev = state.devices.find((d) => d.serial === serial);
+      if (dev) {
+        openLiveTouchModal(dev);
+      }
+      return;
+    }
+
+    const card = target.closest('.device-card');
+    if (card && els.gridView.contains(card)) {
+      selectGridDevice(card.getAttribute('data-serial'));
+    }
+  });
+
   for (const btn of document.querySelectorAll('[data-mode]')) {
     btn.addEventListener('click', () => {
       state.mode = btn.getAttribute('data-mode');
