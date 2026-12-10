@@ -79,3 +79,90 @@ async def test_flag_secure_black_screen_triggers_hitl_without_vlm() -> None:
 
     qa_map = await fleet.run_visual_qa(["mock-ios-01"], "http://localhost:3000/secure-pay")
     assert qa_map["mock-ios-01"] == []
+
+
+class _ScreenshotCountingDriver(MockFleetDriver):
+    def __init__(self, simulated_delay_sec: float = 0.0) -> None:
+        super().__init__(simulated_delay_sec=simulated_delay_sec)
+        self.screenshot_calls = 0
+        self.visual_qa_calls = 0
+
+    async def take_screenshot(self, serial: str) -> bytes:
+        self.screenshot_calls += 1
+        return await super().take_screenshot(serial)
+
+    async def run_visual_qa(self, serial: str, url: str):  # type: ignore[override]
+        self.visual_qa_calls += 1
+        return await super().run_visual_qa(serial, url)
+
+
+async def test_visual_qa_reuses_cached_non_black_verdict_without_screenshot() -> None:
+    driver = _ScreenshotCountingDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    url = "http://localhost:3000/checkout"
+
+    await fleet.web_sync_and_inspect(["mock-ios-01"], url)
+    driver.screenshot_calls = 0
+    driver.visual_qa_calls = 0
+
+    qa_map = await fleet.run_visual_qa(["mock-ios-01"], url)
+    assert driver.screenshot_calls == 0
+    assert driver.visual_qa_calls == 1
+    assert len(qa_map["mock-ios-01"]) == 1
+    cached = fleet.get_cached_inspect("mock-ios-01")
+    assert cached is not None
+    assert cached.qa_issues == qa_map["mock-ios-01"]
+
+
+async def test_visual_qa_fallback_captures_on_miss_mismatch_empty_and_fresh() -> None:
+    url_a = "http://localhost:3000/checkout"
+    url_b = "http://localhost:3000/pricing"
+
+    # 1. Cache miss (no prior web_sync_and_inspect)
+    driver = _ScreenshotCountingDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    await fleet.run_visual_qa(["mock-ios-01"], url_a)
+    assert driver.screenshot_calls == 1
+
+    # 2. URL mismatch
+    await fleet.web_sync_and_inspect(["mock-ios-01"], url_a)
+    driver.screenshot_calls = 0
+    await fleet.run_visual_qa(["mock-ios-01"], url_b)
+    assert driver.screenshot_calls == 1
+
+    # 3. Empty cached.screenshot_b64
+    await fleet.web_sync_and_inspect(["mock-ios-01"], url_a)
+    cached = fleet.get_cached_inspect("mock-ios-01")
+    assert cached is not None
+    cached.screenshot_b64 = ""
+    driver.screenshot_calls = 0
+    await fleet.run_visual_qa(["mock-ios-01"], url_a)
+    assert driver.screenshot_calls == 1
+
+    # 4. Explicit fresh=True via Fleet.run_visual_qa and DeviceSession.run_visual_qa
+    await fleet.web_sync_and_inspect(["mock-ios-01"], url_a)
+    driver.screenshot_calls = 0
+    await fleet.run_visual_qa(["mock-ios-01"], url_a, fresh=True)
+    assert driver.screenshot_calls == 1
+
+    driver.screenshot_calls = 0
+    async with fleet.session("mock-ios-01", "fresh_qa") as sess:
+        await sess.run_visual_qa(url_a, fresh=True)
+    assert driver.screenshot_calls == 1
+
+
+async def test_visual_qa_fresh_true_still_triggers_hitl_on_black_screen() -> None:
+    driver = _ScreenshotCountingDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    url = "http://localhost:3000/secure-pay"
+
+    await fleet.web_sync_and_inspect(["mock-ios-01"], url)
+    driver.screenshot_calls = 0
+    driver.visual_qa_calls = 0
+
+    qa_map = await fleet.run_visual_qa(["mock-ios-01"], url, fresh=True)
+    assert qa_map["mock-ios-01"] == []
+    assert driver.screenshot_calls == 1
+    assert driver.visual_qa_calls == 0
+    dev = await fleet.get_device("mock-ios-01")
+    assert dev.status == DeviceStatus.HITL_REQUIRED
