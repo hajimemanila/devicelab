@@ -8,6 +8,8 @@ import io
 import logging
 import os
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -140,6 +142,8 @@ def create_app(
     app.state.api_token = token
     preview_cache: dict[tuple[str, int, str], tuple[float, bytes, str]] = {}
     preview_locks: dict[str, asyncio.Lock] = {}
+    preview_lock_waiters: dict[str, int] = {}
+    app.state.preview_locks = preview_locks
 
     def _invalidate_preview_cache(serial: str | None = None) -> None:
         if serial is None:
@@ -147,6 +151,33 @@ def create_app(
             return
         for key in [k for k in preview_cache if k[0] == serial]:
             preview_cache.pop(key, None)
+
+    @asynccontextmanager
+    async def _preview_lock(serial: str) -> AsyncIterator[None]:
+        lock = preview_locks.setdefault(serial, asyncio.Lock())
+        preview_lock_waiters[serial] = preview_lock_waiters.get(serial, 0) + 1
+        disconnected = False
+        try:
+            async with lock:
+                try:
+                    yield
+                except KeyError:
+                    disconnected = True
+                    _invalidate_preview_cache(serial)
+                    raise
+        finally:
+            remaining = preview_lock_waiters.get(serial, 1) - 1
+            if remaining <= 0:
+                preview_lock_waiters.pop(serial, None)
+            else:
+                preview_lock_waiters[serial] = remaining
+            if (
+                disconnected
+                and not lock.locked()
+                and preview_lock_waiters.get(serial, 0) == 0
+                and preview_locks.get(serial) is lock
+            ):
+                preview_locks.pop(serial, None)
 
     if FRONTEND_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
@@ -242,31 +273,34 @@ def create_app(
                     headers={"Cache-Control": "no-store"},
                 )
 
-        lock = preview_locks.setdefault(clean, asyncio.Lock())
-        async with lock:
-            now = time.monotonic()
-            if not fresh and cache_key in preview_cache:
-                ts, cached_bytes, cached_mime = preview_cache[cache_key]
-                if now - ts < PREVIEW_CACHE_TTL_SEC:
-                    return Response(
-                        content=cached_bytes,
-                        media_type=cached_mime,
-                        headers={"Cache-Control": "no-store"},
-                    )
-            try:
-                raw_png = await runtime.fleet.take_screenshot(clean)
-            except KeyError as exc:
-                raise HTTPException(status_code=404, detail=str(exc)) from exc
+        try:
+            await runtime.fleet.get_device(clean)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-            encoded, media_type = await asyncio.to_thread(
-                encode_preview_image, raw_png, max_edge=max_edge, fmt=format
-            )
-            preview_cache[cache_key] = (time.monotonic(), encoded, media_type)
-            return Response(
-                content=encoded,
-                media_type=media_type,
-                headers={"Cache-Control": "no-store"},
-            )
+        try:
+            async with _preview_lock(clean):
+                now = time.monotonic()
+                if not fresh and cache_key in preview_cache:
+                    ts, cached_bytes, cached_mime = preview_cache[cache_key]
+                    if now - ts < PREVIEW_CACHE_TTL_SEC:
+                        return Response(
+                            content=cached_bytes,
+                            media_type=cached_mime,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                raw_png = await runtime.fleet.take_screenshot(clean)
+                encoded, media_type = await asyncio.to_thread(
+                    encode_preview_image, raw_png, max_edge=max_edge, fmt=format
+                )
+                preview_cache[cache_key] = (time.monotonic(), encoded, media_type)
+                return Response(
+                    content=encoded,
+                    media_type=media_type,
+                    headers={"Cache-Control": "no-store"},
+                )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/devices/{serial}/inspect")
     async def device_inspect(
@@ -309,8 +343,7 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         for r in results:
-            lock = preview_locks.setdefault(r.serial, asyncio.Lock())
-            async with lock:
+            async with _preview_lock(r.serial):
                 _invalidate_preview_cache(r.serial)
                 if r.screenshot_b64:
                     try:

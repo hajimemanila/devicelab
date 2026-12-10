@@ -316,3 +316,48 @@ def test_websocket_events_auth_and_broadcast(tmp_path: Path) -> None:
 
         assert "lock_changed" in received_types
         assert "soft_keyboard_changed" in received_types
+
+
+def test_unknown_serials_do_not_leak_fleet_or_preview_locks(tmp_path: Path) -> None:
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    client = TestClient(app)
+    fleet = app.state.runtime.fleet
+    preview_locks = app.state.preview_locks
+
+    before_fleet_locks = len(fleet._locks)
+    before_lock_states = len(fleet._lock_states)
+    before_preview_locks = len(preview_locks)
+
+    for i in range(20):
+        st_ui = client.get(f"/api/devices/unknown-ui-serial-{i:04d}/ui-tree").status_code
+        st_ss = client.get(f"/api/devices/unknown-ss-serial-{i:04d}/screenshot").status_code
+        st_in = client.get(f"/api/devices/unknown-in-serial-{i:04d}/inspect").status_code
+        assert st_ui == 404
+        assert st_ss == 404
+        assert st_in == 404
+
+    assert len(fleet._locks) == before_fleet_locks
+    assert len(fleet._lock_states) == before_lock_states
+    assert len(preview_locks) == before_preview_locks
+
+
+def test_screenshot_disconnect_evicts_preview_and_fleet_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    client = TestClient(app)
+    fleet = app.state.runtime.fleet
+    preview_locks = app.state.preview_locks
+    serial = "mock-android-01"
+
+    async def disconnected_take_screenshot(target_serial: str) -> bytes:
+        raise KeyError(f"Unknown device serial: {target_serial}")
+
+    monkeypatch.setattr(fleet.driver, "take_screenshot", disconnected_take_screenshot)
+
+    resp = client.get(f"/api/devices/{serial}/screenshot?fresh=true")
+    assert resp.status_code == 404
+    assert serial not in preview_locks
+    assert serial not in fleet._locks
+    assert serial not in fleet._lock_states
+
