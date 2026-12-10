@@ -78,12 +78,40 @@ def parse_thermal_headroom(output: str) -> float:
     return round(float(all_matches[-1]), 4) if all_matches else 1.0
 
 
+DEFAULT_MAX_CONCURRENT_ADB = 16
+
+
+def _parse_screen_size(output: str) -> tuple[int, int]:
+    size_match = re.search(r"(\d+)x(\d+)", output)
+    if size_match:
+        return int(size_match.group(1)), int(size_match.group(2))
+    return 1080, 2400
+
+
+def _parse_battery_pct(output: str) -> int:
+    match = re.search(r"^\s*level:\s*(\d+)", output, flags=re.MULTILINE)
+    return int(match.group(1)) if match else 75
+
+
+def _parse_shizuku_status(res: subprocess.CompletedProcess[str]) -> str:
+    if res.returncode == 0 and "moe.shizuku.privileged.api" in res.stdout:
+        return "ShizukuPlus / Shizuku-Next installed"
+    return "Shizuku not installed"
+
+
 class AndroidAdbDriver:
     """Concrete Android driver isolated from core orchestration and tests."""
 
-    def __init__(self, adb_bin: str = "adb", cdp_port: int = 0) -> None:
+    def __init__(
+        self,
+        adb_bin: str = "adb",
+        cdp_port: int = 0,
+        max_concurrent_adb: int = DEFAULT_MAX_CONCURRENT_ADB,
+    ) -> None:
         self.adb_bin = resolve_adb_bin(adb_bin)
         self.cdp_port = int(cdp_port)
+        self._max_concurrent_adb = max(1, int(max_concurrent_adb))
+        self._adb_semaphore = asyncio.Semaphore(self._max_concurrent_adb)
 
     def _run_adb(
         self, serial: str, *args: str, timeout: float = 15.0
@@ -95,17 +123,28 @@ class AndroidAdbDriver:
     async def _adb(
         self, serial: str, *args: str, timeout: float = 15.0
     ) -> subprocess.CompletedProcess[str]:
-        return await asyncio.to_thread(self._run_adb, serial, *args, timeout=timeout)
+        async with self._adb_semaphore:
+            return await asyncio.to_thread(self._run_adb, serial, *args, timeout=timeout)
 
     def _connect_u2(self, serial: str) -> Any:
         import uiautomator2 as u2  # type: ignore[import-not-found]
 
         return u2.connect(validate_serial(serial))
 
+    def _list_adb_devices(self) -> list[Any]:
+        import adbutils  # type: ignore[import-not-found]
+
+        client = adbutils.AdbClient(host="127.0.0.1", port=5037)
+        return list(client.device_list())
+
+    def _read_device_props(self, dev: Any, serial: str) -> tuple[str, str]:
+        model = dev.prop.model or serial
+        sdk = dev.prop.get("ro.build.version.sdk") or "35"
+        return model, sdk
+
     def _read_battery_pct(self, serial: str) -> int:
         res = self._run_adb(serial, "shell", "dumpsys", "battery")
-        match = re.search(r"^\s*level:\s*(\d+)", res.stdout, flags=re.MULTILINE)
-        return int(match.group(1)) if match else 75
+        return _parse_battery_pct(res.stdout)
 
     def _read_thermal_headroom(self, serial: str) -> float:
         res = self._run_adb(serial, "shell", "cmd", "thermalservice", "headroom", "10")
@@ -113,56 +152,53 @@ class AndroidAdbDriver:
 
     def _read_shizuku_status(self, serial: str) -> str:
         res = self._run_adb(serial, "shell", "pm", "list", "packages", "moe.shizuku.privileged.api")
-        if res.returncode == 0 and "moe.shizuku.privileged.api" in res.stdout:
-            return "ShizukuPlus / Shizuku-Next installed"
-        return "Shizuku not installed"
+        return _parse_shizuku_status(res)
+
+    async def _read_screen_size(self, serial: str) -> tuple[int, int]:
+        clean = validate_serial(serial)
+        res = await self._adb(clean, "shell", "wm", "size")
+        if res.returncode != 0:
+            raise KeyError(f"Android device not connected: {clean}")
+        return _parse_screen_size(res.stdout)
+
+    async def _inspect_device(self, dev: Any) -> DeviceInfo:
+        serial = validate_serial(dev.serial)
+        (model, sdk), size_res, battery_res, thermal_res, shizuku_res = await asyncio.gather(
+            asyncio.to_thread(self._read_device_props, dev, serial),
+            self._adb(serial, "shell", "wm", "size"),
+            self._adb(serial, "shell", "dumpsys", "battery"),
+            self._adb(serial, "shell", "cmd", "thermalservice", "headroom", "10"),
+            self._adb(serial, "shell", "pm", "list", "packages", "moe.shizuku.privileged.api"),
+        )
+        width, height = _parse_screen_size(size_res.stdout)
+        form = DeviceFormFactor.TABLET if width > height else DeviceFormFactor.PHONE
+        return DeviceInfo(
+            serial=serial,
+            name=model,
+            os=f"Android SDK {sdk}",
+            browser="Chrome",
+            viewport=f"{width}x{height}",
+            width=width,
+            height=height,
+            form_factor=form,
+            protocol="Playwright CDP",
+            battery_pct=_parse_battery_pct(battery_res.stdout),
+            thermal_headroom=parse_thermal_headroom(thermal_res.stdout),
+            shizuku_status=_parse_shizuku_status(shizuku_res),
+        )
 
     async def list_devices(self) -> list[DeviceInfo]:
-        def _query() -> list[DeviceInfo]:
-            import adbutils  # type: ignore[import-not-found]
-
-            client = adbutils.AdbClient(host="127.0.0.1", port=5037)
-            devices: list[DeviceInfo] = []
-            for dev in client.device_list():
-                serial = validate_serial(dev.serial)
-                model = dev.prop.model or serial
-                sdk = dev.prop.get("ro.build.version.sdk") or "35"
-                size_out = self._run_adb(serial, "shell", "wm", "size").stdout
-                width, height = 1080, 2400
-                size_match = re.search(r"(\d+)x(\d+)", size_out)
-                if size_match:
-                    width, height = int(size_match.group(1)), int(size_match.group(2))
-                form = (
-                    DeviceFormFactor.TABLET if width > height else DeviceFormFactor.PHONE
-                )
-                battery_pct = self._read_battery_pct(serial)
-                thermal = self._read_thermal_headroom(serial)
-                shizuku = self._read_shizuku_status(serial)
-                devices.append(
-                    DeviceInfo(
-                        serial=serial,
-                        name=model,
-                        os=f"Android SDK {sdk}",
-                        browser="Chrome",
-                        viewport=f"{width}x{height}",
-                        width=width,
-                        height=height,
-                        form_factor=form,
-                        protocol="Playwright CDP",
-                        battery_pct=battery_pct,
-                        thermal_headroom=thermal,
-                        shizuku_status=shizuku,
-                    )
-                )
-            return devices
-
-        return await asyncio.to_thread(_query)
+        raw_devices = await asyncio.to_thread(self._list_adb_devices)
+        if not raw_devices:
+            return []
+        return list(await asyncio.gather(*(self._inspect_device(dev) for dev in raw_devices)))
 
     async def get_device(self, serial: str) -> DeviceInfo:
         clean = validate_serial(serial)
-        for dev in await self.list_devices():
+        raw_devices = await asyncio.to_thread(self._list_adb_devices)
+        for dev in raw_devices:
             if dev.serial == clean:
-                return dev
+                return await self._inspect_device(dev)
         raise KeyError(f"Android device not connected: {clean}")
 
     async def unlock(self, serial: str) -> None:
@@ -274,11 +310,12 @@ class AndroidAdbDriver:
         return await asyncio.to_thread(_set_text)
 
     async def tap_coordinates(self, serial: str, x_pct: float, y_pct: float) -> dict[str, Any]:
-        dev = await self.get_device(serial)
-        px = int(dev.width * (max(0.0, min(100.0, x_pct)) / 100.0))
-        py = int(dev.height * (max(0.0, min(100.0, y_pct)) / 100.0))
-        await self._adb(serial, "shell", "input", "tap", str(px), str(py))
-        return {"status": "ok", "serial": serial, "x": px, "y": py}
+        clean = validate_serial(serial)
+        width, height = await self._read_screen_size(clean)
+        px = int(width * (max(0.0, min(100.0, x_pct)) / 100.0))
+        py = int(height * (max(0.0, min(100.0, y_pct)) / 100.0))
+        await self._adb(clean, "shell", "input", "tap", str(px), str(py))
+        return {"status": "ok", "serial": clean, "x": px, "y": py}
 
     async def swipe(
         self,
@@ -289,18 +326,19 @@ class AndroidAdbDriver:
         y2_pct: float,
         duration_ms: int = 250,
     ) -> dict[str, Any]:
-        dev = await self.get_device(serial)
-        x1 = int(dev.width * (max(0.0, min(100.0, x1_pct)) / 100.0))
-        y1 = int(dev.height * (max(0.0, min(100.0, y1_pct)) / 100.0))
-        x2 = int(dev.width * (max(0.0, min(100.0, x2_pct)) / 100.0))
-        y2 = int(dev.height * (max(0.0, min(100.0, y2_pct)) / 100.0))
+        clean = validate_serial(serial)
+        width, height = await self._read_screen_size(clean)
+        x1 = int(width * (max(0.0, min(100.0, x1_pct)) / 100.0))
+        y1 = int(height * (max(0.0, min(100.0, y1_pct)) / 100.0))
+        x2 = int(width * (max(0.0, min(100.0, x2_pct)) / 100.0))
+        y2 = int(height * (max(0.0, min(100.0, y2_pct)) / 100.0))
         clamped_ms = max(50, min(3000, int(duration_ms)))
         await self._adb(
-            serial, "shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2), str(clamped_ms)
+            clean, "shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2), str(clamped_ms)
         )
         return {
             "status": "ok",
-            "serial": serial,
+            "serial": clean,
             "x1": x1,
             "y1": y1,
             "x2": x2,
