@@ -120,8 +120,19 @@ const state = {
   auditHistory: [],
   lastBundle: null,
   previewObjectUrls: {},
+  previewEtags: {},
   previewInFlight: {},
   previewSeq: {},
+  renderCache: {
+    summaryHtml: '',
+    gridLayoutKey: '',
+    gridCardSigs: {},
+    gridCardBboxSigs: {},
+    compareDiffHtml: '',
+    compareSlotSigs: {},
+    compareSlotBboxSigs: {},
+    inspectorSig: '',
+  },
   liveMonitorEnabled: true,
   liveMonitorIntervalMs: 1500,
   liveMonitorTimer: null,
@@ -294,31 +305,34 @@ function statusMeta(dev) {
 }
 
 function renderSummary() {
+  let nextHtml;
   if (state.mode === 'fleet') {
     const running = state.jobs.filter((j) => j.status === 'running' || j.status === 'queued').length;
     const vlm = state.jobs.filter((j) => j.layer === 'vlm').length;
     const err = state.jobs.filter((j) => j.status === 'failed' || j.status === 'hitl_required').length;
-    els.summaryStrip.innerHTML =
+    nextHtml =
       `<span class="sum-info">RUN ${running}</span>` +
       `<span class="sum-warn">VLM ${vlm}</span>` +
       `<span class="sum-fail">ERR ${err}</span>`;
-    return;
-  }
+  } else {
+    let pass = 0;
+    let qa = 0;
+    let err = 0;
 
-  let pass = 0;
-  let qa = 0;
-  let err = 0;
-
-  for (const dev of state.devices) {
-    const meta = statusMeta(dev);
-    if (meta.label === 'PASS') pass += 1;
-    else if (meta.label === 'QA') qa += 1;
-    else err += 1;
+    for (const dev of state.devices) {
+      const meta = statusMeta(dev);
+      if (meta.label === 'PASS') pass += 1;
+      else if (meta.label === 'QA') qa += 1;
+      else err += 1;
+    }
+    nextHtml =
+      `<span class="sum-pass">PASS ${pass}</span>` +
+      `<span class="sum-warn">QA ${qa}</span>` +
+      `<span class="sum-fail">ERR ${err}</span>`;
   }
-  els.summaryStrip.innerHTML =
-    `<span class="sum-pass">PASS ${pass}</span>` +
-    `<span class="sum-warn">QA ${qa}</span>` +
-    `<span class="sum-fail">ERR ${err}</span>`;
+  if (state.renderCache.summaryHtml === nextHtml) return;
+  state.renderCache.summaryHtml = nextHtml;
+  els.summaryStrip.innerHTML = nextHtml;
 }
 
 function renderBboxesHtml(issues) {
@@ -587,14 +601,46 @@ function getPreviewSrc(serial) {
   return state.previewObjectUrls[serial] || '';
 }
 
-function applyPreviewUrlToDom(serial, objectUrl) {
-  const imgs = document.querySelectorAll('img[data-preview-serial]');
-  for (const img of imgs) {
-    if (img.getAttribute('data-preview-serial') === serial && img.src !== objectUrl) {
-      img.src = objectUrl;
+function clearPreviewEtags(serials = null) {
+  if (!serials) {
+    state.previewEtags = {};
+    return;
+  }
+  for (const serial of serials) {
+    if (serial) {
+      delete state.previewEtags[serial];
     }
   }
-  syncPreviewOverlayBounds();
+}
+
+function getVisiblePreviewSerials() {
+  if (state.view === 'compare') {
+    const visible = new Set(state.compareSerials.filter(Boolean));
+    if (
+      state.openAccordions['live-touch'] &&
+      !state.drawerCollapsed &&
+      state.selectedSerial
+    ) {
+      visible.add(state.selectedSerial);
+    }
+    return [...visible];
+  }
+  return state.devices.map((d) => d.serial);
+}
+
+function applyPreviewUrlToDom(serial, objectUrl) {
+  const imgs = document.querySelectorAll(
+    `img[data-preview-serial="${CSS.escape(serial)}"]`
+  );
+  for (const img of imgs) {
+    if (img.src !== objectUrl) {
+      img.src = objectUrl;
+      const frame = img.closest('.preview-frame, .compare-shot-wrap');
+      if (frame) {
+        syncPreviewOverlayForFrame(frame);
+      }
+    }
+  }
 }
 
 function syncPreviewOverlayForFrame(frame) {
@@ -609,32 +655,35 @@ function syncPreviewOverlayForFrame(frame) {
 
   const natW = img.naturalWidth || Number(img.getAttribute('data-device-width')) || 0;
   const natH = img.naturalHeight || Number(img.getAttribute('data-device-height')) || 0;
-  if (natW <= 0 || natH <= 0) {
-    overlay.style.left = '0px';
-    overlay.style.top = '0px';
-    overlay.style.width = `${containerW}px`;
-    overlay.style.height = `${containerH}px`;
-    return;
-  }
-
-  const containerAspect = containerW / containerH;
-  const imageAspect = natW / natH;
   let renderedW;
   let renderedH;
   let offsetX;
   let offsetY;
 
-  if (imageAspect > containerAspect) {
-    renderedW = containerW;
-    renderedH = containerW / imageAspect;
+  if (natW <= 0 || natH <= 0) {
     offsetX = 0;
-    offsetY = (containerH - renderedH) / 2;
-  } else {
-    renderedH = containerH;
-    renderedW = containerH * imageAspect;
-    offsetX = (containerW - renderedW) / 2;
     offsetY = 0;
+    renderedW = containerW;
+    renderedH = containerH;
+  } else {
+    const containerAspect = containerW / containerH;
+    const imageAspect = natW / natH;
+    if (imageAspect > containerAspect) {
+      renderedW = containerW;
+      renderedH = containerW / imageAspect;
+      offsetX = 0;
+      offsetY = (containerH - renderedH) / 2;
+    } else {
+      renderedH = containerH;
+      renderedW = containerH * imageAspect;
+      offsetX = (containerW - renderedW) / 2;
+      offsetY = 0;
+    }
   }
+
+  const boundsKey = `${offsetX}|${offsetY}|${renderedW}|${renderedH}`;
+  if (overlay.dataset.overlayBounds === boundsKey) return;
+  overlay.dataset.overlayBounds = boundsKey;
 
   overlay.style.left = `${offsetX}px`;
   overlay.style.top = `${offsetY}px`;
@@ -677,13 +726,32 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
       const qs = new URLSearchParams({
         max_edge: String(maxEdge),
         format: 'webp',
-        t: String(Date.now()),
       });
-      if (fresh) qs.set('fresh', '1');
-      const res = await fetch(`/api/devices/${encodeURIComponent(serial)}/screenshot?${qs.toString()}`);
+      const headers = {};
+      const cachedMeta = state.previewEtags[serial];
+      if (fresh) {
+        qs.set('fresh', '1');
+        qs.set('t', String(Date.now()));
+      } else if (
+        cachedMeta &&
+        cachedMeta.etag &&
+        cachedMeta.maxEdge === maxEdge &&
+        state.previewObjectUrls[serial]
+      ) {
+        headers['If-None-Match'] = cachedMeta.etag;
+      }
+
+      const res = await fetch(
+        `/api/devices/${encodeURIComponent(serial)}/screenshot?${qs.toString()}`,
+        { headers }
+      );
+      if (res.status === 304) {
+        return state.previewObjectUrls[serial] || null;
+      }
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
+      const nextEtag = res.headers.get('ETag') || '';
       const blob = await res.blob();
       const nextUrl = URL.createObjectURL(blob);
 
@@ -697,6 +765,12 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
       if (state.previewSeq[serial] !== seq) {
         URL.revokeObjectURL(nextUrl);
         return null;
+      }
+
+      if (nextEtag) {
+        state.previewEtags[serial] = { etag: nextEtag, maxEdge };
+      } else {
+        delete state.previewEtags[serial];
       }
 
       const prevUrl = state.previewObjectUrls[serial];
@@ -1003,6 +1077,7 @@ async function runLiveTouchVisualQa(dev) {
       }
     }
     renderAll();
+    clearPreviewEtags([dev.serial]);
     await scheduleRefresh({ shotSerials: [dev.serial] });
     const summary = issues.length === 0 ? '崩れなし' : `${issues.length}件検知`;
     showToast(`${dev.name}: Visual QA 完了 (${summary})`, issues.length === 0 ? 'pass' : 'warn');
@@ -1159,10 +1234,19 @@ function shortProtocolLabel(protocol) {
 function applyGridLayout() {
   const mode = VALID_GRID_LAYOUTS.has(state.gridLayout) ? state.gridLayout : 'fit-all';
   state.gridLayout = mode;
+  const count = state.devices.length;
+  const layoutKey = `${mode}:${count}`;
+  if (
+    state.renderCache.gridLayoutKey === layoutKey &&
+    els.gridView?.getAttribute('data-layout') === mode
+  ) {
+    return;
+  }
+  state.renderCache.gridLayoutKey = layoutKey;
   if (els.gridView) {
     els.gridView.setAttribute('data-layout', mode);
     if (mode === 'fit-all') {
-      const { cols, rows } = computeFitAllGrid(state.devices.length);
+      const { cols, rows } = computeFitAllGrid(count);
       els.gridView.style.setProperty('--grid-cols', String(cols));
       els.gridView.style.setProperty('--grid-rows', String(rows));
     } else if (mode === 'grid-2x2') {
@@ -1179,7 +1263,6 @@ function applyGridLayout() {
     btn.setAttribute('aria-pressed', String(active));
   }
   if (els.gridLayoutMeta) {
-    const count = state.devices.length;
     if (mode === 'fit-all') {
       const { cols, rows } = computeFitAllGrid(count);
       els.gridLayoutMeta.textContent = `${count}台 · 俯瞰 ${cols}×${rows}`;
@@ -1199,72 +1282,205 @@ function setGridLayout(mode) {
   applyGridLayout();
 }
 
+function buildGridCardViewModel(dev) {
+  const isSelected = dev.serial === state.selectedSerial;
+  const st = statusMeta(dev);
+  const job = state.jobs.find((j) => j.serial === dev.serial);
+  const shotUrl = getPreviewSrc(dev.serial);
+  const consoleErrors = dev.console_errors || 0;
+  const qaIssues = dev.qa_issues || [];
+  const hasQaError = qaIssues.some((issue) => issue.severity === 'error');
+  const errCls = consoleErrors > 0 ? ' is-fail' : '';
+  const qaCls = hasQaError ? ' is-fail' : qaIssues.length > 0 ? ' is-warn' : '';
+  const proto = shortProtocolLabel(dev.protocol);
+
+  const metricsInnerHtml =
+    state.mode === 'fleet'
+      ? `
+              <div class="metric-pill"><span class="metric-pill__k">Job</span><span class="metric-pill__v">${escapeHtml(job?.title || dev.active_job || 'Idle')}</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">Layer</span><span class="metric-pill__v">${escapeHtml(job?.layer || 'deterministic')}</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">Prog</span><span class="metric-pill__v">${job ? `${job.progress}% (${job.status})` : '0% (ready)'}</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">Lock</span><span class="metric-pill__v">${dev.lock_state?.locked ? 'LOCKED' : 'FREE'}</span></div>
+            `
+      : `
+              <div class="metric-pill"><span class="metric-pill__k">${escapeHtml(proto)}</span><span class="metric-pill__v">${dev.latency_ms}ms</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">ERR</span><span class="metric-pill__v${errCls}">${consoleErrors}</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">QA</span><span class="metric-pill__v${qaCls}">${qaIssues.length}</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">LCP</span><span class="metric-pill__v">${dev.lcp_sec.toFixed(1)}s</span></div>
+            `;
+
+  const footerText =
+    state.mode === 'fleet'
+      ? job?.logs?.[job.logs.length - 1] || dev.current_url
+      : dev.current_url;
+  const bboxesHtml = renderBboxesHtml(qaIssues);
+  const subText = `${dev.browser} · ${dev.viewport}`;
+  const cardSig = [
+    state.mode,
+    isSelected ? '1' : '0',
+    dev.name,
+    subText,
+    dev.width || 0,
+    dev.height || 0,
+    st.cls,
+    st.label,
+    metricsInnerHtml,
+    footerText,
+    bboxesHtml,
+  ].join('\0');
+
+  return {
+    isSelected,
+    st,
+    shotUrl,
+    subText,
+    metricsInnerHtml,
+    footerText,
+    bboxesHtml,
+    cardSig,
+  };
+}
+
 function renderGrid() {
+  applyGridLayout();
+
+  const existingCards = els.gridView ? Array.from(els.gridView.children) : [];
+  const canPatchInPlace =
+    els.gridView?.dataset.renderedMode === state.mode &&
+    existingCards.length === state.devices.length &&
+    state.devices.every(
+      (dev, idx) => existingCards[idx]?.getAttribute('data-serial') === dev.serial
+    );
+
+  if (canPatchInPlace) {
+    for (let idx = 0; idx < state.devices.length; idx += 1) {
+      const dev = state.devices[idx];
+      const card = existingCards[idx];
+      const vm = buildGridCardViewModel(dev);
+      const img = card.querySelector('img[data-preview-serial]');
+      if (img && vm.shotUrl && img.src !== vm.shotUrl) {
+        img.src = vm.shotUrl;
+      }
+      if (state.renderCache.gridCardSigs[dev.serial] === vm.cardSig) {
+        continue;
+      }
+
+      card.classList.toggle('is-selected', vm.isSelected);
+      card.setAttribute('aria-current', vm.isSelected ? 'true' : 'false');
+      card.setAttribute('aria-label', `${dev.name} (${vm.st.label})`);
+
+      let dimsChanged = false;
+      if (img) {
+        const nextW = String(dev.width || 0);
+        const nextH = String(dev.height || 0);
+        if (img.getAttribute('data-device-width') !== nextW) {
+          img.setAttribute('data-device-width', nextW);
+          dimsChanged = true;
+        }
+        if (img.getAttribute('data-device-height') !== nextH) {
+          img.setAttribute('data-device-height', nextH);
+          dimsChanged = true;
+        }
+        const nextAlt = `${dev.name} live screen`;
+        if (img.alt !== nextAlt) {
+          img.alt = nextAlt;
+        }
+      }
+
+      if (state.renderCache.gridCardBboxSigs[dev.serial] !== vm.bboxesHtml) {
+        const overlay = card.querySelector('.preview-overlay-layer');
+        if (overlay) {
+          overlay.innerHTML = vm.bboxesHtml;
+        }
+        state.renderCache.gridCardBboxSigs[dev.serial] = vm.bboxesHtml;
+        dimsChanged = true;
+      }
+      if (dimsChanged) {
+        syncPreviewOverlayForFrame(card.querySelector('.preview-frame'));
+      }
+
+      const nameEl = card.querySelector('.device-name');
+      if (nameEl && nameEl.textContent !== dev.name) {
+        nameEl.textContent = dev.name;
+      }
+      const subEl = card.querySelector('.device-sub');
+      if (subEl && subEl.textContent !== vm.subText) {
+        subEl.textContent = vm.subText;
+      }
+      const statusEl = card.querySelector('.status-dot');
+      if (statusEl) {
+        const nextCls = `status-dot mono ${vm.st.cls}`;
+        if (statusEl.className !== nextCls) statusEl.className = nextCls;
+        if (statusEl.textContent !== vm.st.label) statusEl.textContent = vm.st.label;
+      }
+      const metricsEl = card.querySelector('.card-metrics');
+      if (metricsEl && metricsEl.innerHTML !== vm.metricsInnerHtml) {
+        metricsEl.innerHTML = vm.metricsInnerHtml;
+      }
+      const logEl = card.querySelector('.card-log');
+      if (logEl) {
+        if (logEl.textContent !== vm.footerText) logEl.textContent = vm.footerText;
+        if (logEl.title !== vm.footerText) logEl.title = vm.footerText;
+      }
+      const fsBtn = card.querySelector('.btn-open-fullscreen');
+      const nextFsLabel = `${dev.name} を全画面で操作`;
+      if (fsBtn && fsBtn.getAttribute('aria-label') !== nextFsLabel) {
+        fsBtn.setAttribute('aria-label', nextFsLabel);
+      }
+
+      state.renderCache.gridCardSigs[dev.serial] = vm.cardSig;
+    }
+
+    for (const dev of state.devices) {
+      if (!state.previewObjectUrls[dev.serial]) {
+        loadPreviewFrame(dev.serial);
+      }
+    }
+    return;
+  }
+
   const activeInGrid =
     els.gridView && document.activeElement instanceof HTMLElement && els.gridView.contains(document.activeElement)
       ? captureFocusTarget(document.activeElement)
       : null;
 
-  applyGridLayout();
+  const nextCardSigs = {};
+  const nextBboxSigs = {};
+
   els.gridView.innerHTML = state.devices
     .map((dev) => {
-      const isSelected = dev.serial === state.selectedSerial;
-      const selected = isSelected ? ' is-selected' : '';
-      const st = statusMeta(dev);
-      const job = state.jobs.find((j) => j.serial === dev.serial);
-      const shotUrl = getPreviewSrc(dev.serial);
-      const consoleErrors = dev.console_errors || 0;
-      const qaIssues = dev.qa_issues || [];
-      const hasQaError = qaIssues.some((issue) => issue.severity === 'error');
-      const errCls = consoleErrors > 0 ? ' is-fail' : '';
-      const qaCls = hasQaError ? ' is-fail' : qaIssues.length > 0 ? ' is-warn' : '';
-      const proto = shortProtocolLabel(dev.protocol);
-
-      const metricsHtml =
-        state.mode === 'fleet'
-          ? `
-            <div class="card-metrics card-metrics--fleet mono">
-              <div class="metric-pill"><span class="metric-pill__k">Job</span><span class="metric-pill__v">${escapeHtml(job?.title || dev.active_job || 'Idle')}</span></div>
-              <div class="metric-pill"><span class="metric-pill__k">Layer</span><span class="metric-pill__v">${escapeHtml(job?.layer || 'deterministic')}</span></div>
-              <div class="metric-pill"><span class="metric-pill__k">Prog</span><span class="metric-pill__v">${job ? `${job.progress}% (${job.status})` : '0% (ready)'}</span></div>
-              <div class="metric-pill"><span class="metric-pill__k">Lock</span><span class="metric-pill__v">${dev.lock_state?.locked ? 'LOCKED' : 'FREE'}</span></div>
-            </div>
-          `
-          : `
-            <div class="card-metrics mono">
-              <div class="metric-pill"><span class="metric-pill__k">${escapeHtml(proto)}</span><span class="metric-pill__v">${dev.latency_ms}ms</span></div>
-              <div class="metric-pill"><span class="metric-pill__k">ERR</span><span class="metric-pill__v${errCls}">${consoleErrors}</span></div>
-              <div class="metric-pill"><span class="metric-pill__k">QA</span><span class="metric-pill__v${qaCls}">${qaIssues.length}</span></div>
-              <div class="metric-pill"><span class="metric-pill__k">LCP</span><span class="metric-pill__v">${dev.lcp_sec.toFixed(1)}s</span></div>
-            </div>
-          `;
-
-      const footerText =
-        state.mode === 'fleet'
-          ? job?.logs?.[job.logs.length - 1] || dev.current_url
-          : dev.current_url;
+      const vm = buildGridCardViewModel(dev);
+      nextCardSigs[dev.serial] = vm.cardSig;
+      nextBboxSigs[dev.serial] = vm.bboxesHtml;
+      const selected = vm.isSelected ? ' is-selected' : '';
+      const metricsClass =
+        state.mode === 'fleet' ? 'card-metrics card-metrics--fleet mono' : 'card-metrics mono';
 
       return `
-        <article class="device-card${selected}" data-serial="${escapeHtml(dev.serial)}" tabindex="0" aria-current="${isSelected ? 'true' : 'false'}" aria-label="${escapeHtml(dev.name)} (${st.label})">
+        <article class="device-card${selected}" data-serial="${escapeHtml(dev.serial)}" tabindex="0" aria-current="${vm.isSelected ? 'true' : 'false'}" aria-label="${escapeHtml(dev.name)} (${vm.st.label})">
           <div class="preview-frame">
-            <img data-preview-serial="${escapeHtml(dev.serial)}" data-device-width="${dev.width || 0}" data-device-height="${dev.height || 0}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev.name)} live screen" />
-            <div class="preview-overlay-layer" data-overlay-serial="${escapeHtml(dev.serial)}">${renderBboxesHtml(qaIssues)}</div>
+            <img data-preview-serial="${escapeHtml(dev.serial)}" data-device-width="${dev.width || 0}" data-device-height="${dev.height || 0}" ${vm.shotUrl ? `src="${vm.shotUrl}"` : ''} alt="${escapeHtml(dev.name)} live screen" />
+            <div class="preview-overlay-layer" data-overlay-serial="${escapeHtml(dev.serial)}">${vm.bboxesHtml}</div>
           </div>
           <div class="device-card__head">
             <div class="device-card__title-line">
               <h2 class="device-name">${escapeHtml(dev.name)}</h2>
-              <span class="device-sub mono">${escapeHtml(dev.browser)} · ${escapeHtml(dev.viewport)}</span>
+              <span class="device-sub mono">${escapeHtml(vm.subText)}</span>
             </div>
-            <span class="status-dot mono ${st.cls}">${st.label}</span>
+            <span class="status-dot mono ${vm.st.cls}">${vm.st.label}</span>
           </div>
-          ${metricsHtml}
+          <div class="${metricsClass}">${vm.metricsInnerHtml}</div>
           <div class="device-card__footer">
-            <div class="card-log mono" title="${escapeHtml(footerText)}">${escapeHtml(footerText)}</div>
+            <div class="card-log mono" title="${escapeHtml(vm.footerText)}">${escapeHtml(vm.footerText)}</div>
             <button type="button" class="btn btn-info btn-open-fullscreen" data-fullscreen-serial="${escapeHtml(dev.serial)}" aria-label="${escapeHtml(dev.name)} を全画面で操作">全画面で操作</button>
           </div>
         </article>`;
     })
     .join('');
+
+  els.gridView.dataset.renderedMode = state.mode;
+  state.renderCache.gridCardSigs = nextCardSigs;
+  state.renderCache.gridCardBboxSigs = nextBboxSigs;
 
   if (activeInGrid) {
     restoreFocusTarget(activeInGrid);
@@ -1333,41 +1549,40 @@ function renderCompareSyncScrollButton() {
 
 function renderCompareDiffStrip(leftDev, rightDev) {
   if (!els.compareDiffStrip) return;
+  let nextHtml;
   if (!leftDev || !rightDev) {
-    els.compareDiffStrip.innerHTML =
+    nextHtml =
       '<span class="device-sub mono">比較対象の端末を2台以上選択してください。</span>';
-    return;
-  }
+  } else {
+    const leftName = shortDeviceName(leftDev);
+    const rightName = shortDeviceName(rightDev);
+    const leftVp = formatViewportDpr(leftDev);
+    const rightVp = formatViewportDpr(rightDev);
 
-  const leftName = shortDeviceName(leftDev);
-  const rightName = shortDeviceName(rightDev);
-  const leftVp = formatViewportDpr(leftDev);
-  const rightVp = formatViewportDpr(rightDev);
+    const leftQa = Array.isArray(leftDev.qa_issues) ? leftDev.qa_issues.length : 0;
+    const rightQa = Array.isArray(rightDev.qa_issues) ? rightDev.qa_issues.length : 0;
+    const qaDiff = rightQa - leftQa;
+    const qaCls = qaDiff === 0 ? 'is-neutral' : qaDiff > 0 ? 'is-warn' : 'is-pass';
 
-  const leftQa = Array.isArray(leftDev.qa_issues) ? leftDev.qa_issues.length : 0;
-  const rightQa = Array.isArray(rightDev.qa_issues) ? rightDev.qa_issues.length : 0;
-  const qaDiff = rightQa - leftQa;
-  const qaCls = qaDiff === 0 ? 'is-neutral' : qaDiff > 0 ? 'is-warn' : 'is-pass';
+    const leftErr = getDeviceErrorTotals(leftDev);
+    const rightErr = getDeviceErrorTotals(rightDev);
+    const errDiff = rightErr.totalErr - leftErr.totalErr;
+    const errCls = errDiff === 0 ? 'is-neutral' : errDiff > 0 ? 'is-fail' : 'is-pass';
 
-  const leftErr = getDeviceErrorTotals(leftDev);
-  const rightErr = getDeviceErrorTotals(rightDev);
-  const errDiff = rightErr.totalErr - leftErr.totalErr;
-  const errCls = errDiff === 0 ? 'is-neutral' : errDiff > 0 ? 'is-fail' : 'is-pass';
+    const hasLeftLcp = typeof leftDev.lcp_sec === 'number' && Number.isFinite(leftDev.lcp_sec);
+    const hasRightLcp = typeof rightDev.lcp_sec === 'number' && Number.isFinite(rightDev.lcp_sec);
+    const leftLcpText = hasLeftLcp ? `${leftDev.lcp_sec.toFixed(1)}s` : '—';
+    const rightLcpText = hasRightLcp ? `${rightDev.lcp_sec.toFixed(1)}s` : '—';
+    const lcpDiff = hasLeftLcp && hasRightLcp ? rightDev.lcp_sec - leftDev.lcp_sec : null;
+    const lcpDeltaText = lcpDiff === null ? '—' : formatSignedDelta(lcpDiff, 's', 1);
+    const lcpCls =
+      lcpDiff === null || Math.abs(lcpDiff) < 0.05
+        ? 'is-neutral'
+        : lcpDiff > 0
+          ? 'is-warn'
+          : 'is-pass';
 
-  const hasLeftLcp = typeof leftDev.lcp_sec === 'number' && Number.isFinite(leftDev.lcp_sec);
-  const hasRightLcp = typeof rightDev.lcp_sec === 'number' && Number.isFinite(rightDev.lcp_sec);
-  const leftLcpText = hasLeftLcp ? `${leftDev.lcp_sec.toFixed(1)}s` : '—';
-  const rightLcpText = hasRightLcp ? `${rightDev.lcp_sec.toFixed(1)}s` : '—';
-  const lcpDiff = hasLeftLcp && hasRightLcp ? rightDev.lcp_sec - leftDev.lcp_sec : null;
-  const lcpDeltaText = lcpDiff === null ? '—' : formatSignedDelta(lcpDiff, 's', 1);
-  const lcpCls =
-    lcpDiff === null || Math.abs(lcpDiff) < 0.05
-      ? 'is-neutral'
-      : lcpDiff > 0
-        ? 'is-warn'
-        : 'is-pass';
-
-  els.compareDiffStrip.innerHTML = `
+    nextHtml = `
     <div class="compare-diff-pair" data-left-serial="${escapeHtml(leftDev.serial)}" data-right-serial="${escapeHtml(rightDev.serial)}">
       <span class="compare-diff-pair__name" title="${escapeHtml(leftDev.name)}">${escapeHtml(leftName)}</span>
       <span class="compare-diff-pair__vs mono">vs</span>
@@ -1395,66 +1610,32 @@ function renderCompareDiffStrip(leftDev, rightDev) {
       </span>
     </div>
   `;
+  }
+  if (state.renderCache.compareDiffHtml === nextHtml) return;
+  state.renderCache.compareDiffHtml = nextHtml;
+  els.compareDiffStrip.innerHTML = nextHtml;
 }
 
-function renderCompare() {
-  let activeCompareSelector = null;
-  if (
-    els.compareSlots &&
-    document.activeElement instanceof HTMLElement &&
-    els.compareSlots.contains(document.activeElement)
-  ) {
-    const active = document.activeElement;
-    if (active.matches('.compare-select[data-slot]')) {
-      activeCompareSelector = `.compare-select[data-slot="${CSS.escape(active.getAttribute('data-slot') || '')}"]`;
-    } else if (active.matches('.compare-slot[data-serial]')) {
-      activeCompareSelector = `.compare-slot[data-serial="${CSS.escape(active.getAttribute('data-serial') || '')}"]`;
-    }
-  }
-
-  if (!state.compareSerials.length && state.devices.length) {
-    state.compareSerials = state.devices.slice(0, 3).map((d) => d.serial);
-  }
-  const slotSerials = [0, 1, 2].map(
-    (slotIdx) => state.compareSerials[slotIdx] || state.devices[slotIdx]?.serial || ''
-  );
-  state.compareSerials = [...slotSerials];
-
-  renderCompareSyncScrollButton();
-  const leftDev = state.devices.find((d) => d.serial === slotSerials[0]) || null;
-  const rightDev = state.devices.find((d) => d.serial === slotSerials[1]) || null;
-  renderCompareDiffStrip(leftDev, rightDev);
-
-  const optionsHtml = (selectedSerial) =>
-    state.devices
-      .map(
-        (d) =>
-          `<option value="${escapeHtml(d.serial)}"${d.serial === selectedSerial ? ' selected' : ''}>${escapeHtml(d.name)} (${escapeHtml(d.viewport)})</option>`
-      )
-      .join('');
-
-  els.compareSlots.innerHTML = [0, 1, 2]
-    .map((slotIdx) => {
-      const serial = slotSerials[slotIdx];
-      const dev = state.devices.find((d) => d.serial === serial);
-      const shotUrl = serial ? getPreviewSrc(serial) : '';
-      const selected = serial && serial === state.selectedSerial ? ' is-selected' : '';
-      const st = dev ? statusMeta(dev) : null;
-      const errTotals = getDeviceErrorTotals(dev);
-      const qaIssues = dev?.qa_issues || [];
-      const hasQaError = qaIssues.some((issue) => issue.severity === 'error');
-      const consoleCls = errTotals.totalErr > 0 ? ' is-fail' : '';
-      const layoutCls = hasQaError ? ' is-fail' : qaIssues.length > 0 ? ' is-warn' : '';
-      const lcpLabel =
-        typeof dev?.lcp_sec === 'number' && Number.isFinite(dev.lcp_sec)
-          ? `${dev.lcp_sec.toFixed(1)}s`
-          : '—';
-      const latencyLabel =
-        typeof dev?.latency_ms === 'number' && Number.isFinite(dev.latency_ms)
-          ? `${dev.latency_ms}ms`
-          : '—';
-      const metricsHtml = dev
-        ? `
+function buildCompareSlotViewModel(slotIdx, serial) {
+  const dev = state.devices.find((d) => d.serial === serial);
+  const shotUrl = serial ? getPreviewSrc(serial) : '';
+  const isSelected = Boolean(serial && serial === state.selectedSerial);
+  const st = dev ? statusMeta(dev) : null;
+  const errTotals = getDeviceErrorTotals(dev);
+  const qaIssues = dev?.qa_issues || [];
+  const hasQaError = qaIssues.some((issue) => issue.severity === 'error');
+  const consoleCls = errTotals.totalErr > 0 ? ' is-fail' : '';
+  const layoutCls = hasQaError ? ' is-fail' : qaIssues.length > 0 ? ' is-warn' : '';
+  const lcpLabel =
+    typeof dev?.lcp_sec === 'number' && Number.isFinite(dev.lcp_sec)
+      ? `${dev.lcp_sec.toFixed(1)}s`
+      : '—';
+  const latencyLabel =
+    typeof dev?.latency_ms === 'number' && Number.isFinite(dev.latency_ms)
+      ? `${dev.latency_ms}ms`
+      : '—';
+  const metricsHtml = dev
+    ? `
           <div class="metrics-grid">
             <div class="metric-cell">
               <span class="metric-label">${escapeHtml(dev.protocol || 'Web')}</span>
@@ -1473,68 +1654,182 @@ function renderCompare() {
               <span class="metric-value mono">${escapeHtml(lcpLabel)} · ${state.scrollPercents[serial] ?? dev.scroll_percent ?? 0}%</span>
             </div>
           </div>`
-        : '';
-      const isSelected = Boolean(serial && serial === state.selectedSerial);
+    : '';
+  const bboxesHtml = renderBboxesHtml(qaIssues);
+  const slotSig = [
+    serial,
+    isSelected ? '1' : '0',
+    dev?.name || '',
+    dev?.width || 0,
+    dev?.height || 0,
+    st?.cls || '',
+    st?.label || '',
+    metricsHtml,
+    bboxesHtml,
+  ].join('\0');
+
+  return {
+    slotIdx,
+    serial,
+    dev,
+    shotUrl,
+    isSelected,
+    st,
+    metricsHtml,
+    bboxesHtml,
+    slotSig,
+  };
+}
+
+function renderCompare() {
+  if (!state.compareSerials.length && state.devices.length) {
+    state.compareSerials = state.devices.slice(0, 3).map((d) => d.serial);
+  }
+  const slotSerials = [0, 1, 2].map(
+    (slotIdx) => state.compareSerials[slotIdx] || state.devices[slotIdx]?.serial || ''
+  );
+  state.compareSerials = [...slotSerials];
+
+  renderCompareSyncScrollButton();
+  const leftDev = state.devices.find((d) => d.serial === slotSerials[0]) || null;
+  const rightDev = state.devices.find((d) => d.serial === slotSerials[1]) || null;
+  renderCompareDiffStrip(leftDev, rightDev);
+
+  const optionsSig = state.devices
+    .map((d) => `${d.serial}\0${d.name}\0${d.viewport}`)
+    .join('\n');
+  const existingSlots = els.compareSlots ? Array.from(els.compareSlots.children) : [];
+  const canPatchInPlace =
+    els.compareSlots?.dataset.optionsSig === optionsSig &&
+    existingSlots.length === 3 &&
+    [0, 1, 2].every(
+      (idx) =>
+        existingSlots[idx]?.matches('.compare-slot') &&
+        existingSlots[idx]?.getAttribute('data-serial') === slotSerials[idx]
+    );
+
+  if (canPatchInPlace) {
+    for (let slotIdx = 0; slotIdx < 3; slotIdx += 1) {
+      const slot = existingSlots[slotIdx];
+      const vm = buildCompareSlotViewModel(slotIdx, slotSerials[slotIdx]);
+      const img = slot.querySelector('img[data-preview-serial]');
+      if (img && vm.shotUrl && img.src !== vm.shotUrl) {
+        img.src = vm.shotUrl;
+      }
+      if (state.renderCache.compareSlotSigs[slotIdx] === vm.slotSig) {
+        continue;
+      }
+
+      slot.classList.toggle('is-selected', vm.isSelected);
+      slot.setAttribute('aria-current', vm.isSelected ? 'true' : 'false');
+      slot.setAttribute('aria-label', vm.dev?.name || `Compare slot ${slotIdx + 1}`);
+
+      const statusEl = slot.querySelector('.compare-slot__head .status-dot');
+      if (vm.st && statusEl) {
+        const nextCls = `status-dot mono ${vm.st.cls}`;
+        if (statusEl.className !== nextCls) statusEl.className = nextCls;
+        if (statusEl.textContent !== vm.st.label) statusEl.textContent = vm.st.label;
+      }
+
+      let dimsChanged = false;
+      if (img) {
+        const nextW = String(vm.dev?.width || 0);
+        const nextH = String(vm.dev?.height || 0);
+        if (img.getAttribute('data-device-width') !== nextW) {
+          img.setAttribute('data-device-width', nextW);
+          dimsChanged = true;
+        }
+        if (img.getAttribute('data-device-height') !== nextH) {
+          img.setAttribute('data-device-height', nextH);
+          dimsChanged = true;
+        }
+      }
+
+      if (state.renderCache.compareSlotBboxSigs[slotIdx] !== vm.bboxesHtml) {
+        const overlay = slot.querySelector('.preview-overlay-layer');
+        if (overlay) {
+          overlay.innerHTML = vm.bboxesHtml;
+        }
+        state.renderCache.compareSlotBboxSigs[slotIdx] = vm.bboxesHtml;
+        dimsChanged = true;
+      }
+      if (dimsChanged) {
+        syncPreviewOverlayForFrame(slot.querySelector('.compare-shot-wrap'));
+      }
+
+      const existingMetrics = slot.querySelector('.metrics-grid');
+      if (vm.metricsHtml) {
+        if (existingMetrics) {
+          existingMetrics.outerHTML = vm.metricsHtml;
+        } else {
+          slot.insertAdjacentHTML('beforeend', vm.metricsHtml);
+        }
+      } else if (existingMetrics) {
+        existingMetrics.remove();
+      }
+
+      state.renderCache.compareSlotSigs[slotIdx] = vm.slotSig;
+    }
+
+    for (const serial of state.compareSerials) {
+      if (serial && !state.previewObjectUrls[serial]) {
+        loadPreviewFrame(serial);
+      }
+    }
+    return;
+  }
+
+  let activeCompareSelector = null;
+  if (
+    els.compareSlots &&
+    document.activeElement instanceof HTMLElement &&
+    els.compareSlots.contains(document.activeElement)
+  ) {
+    const active = document.activeElement;
+    if (active.matches('.compare-select[data-slot]')) {
+      activeCompareSelector = `.compare-select[data-slot="${CSS.escape(active.getAttribute('data-slot') || '')}"]`;
+    } else if (active.matches('.compare-slot[data-serial]')) {
+      activeCompareSelector = `.compare-slot[data-serial="${CSS.escape(active.getAttribute('data-serial') || '')}"]`;
+    }
+  }
+
+  const optionsHtml = (selectedSerial) =>
+    state.devices
+      .map(
+        (d) =>
+          `<option value="${escapeHtml(d.serial)}"${d.serial === selectedSerial ? ' selected' : ''}>${escapeHtml(d.name)} (${escapeHtml(d.viewport)})</option>`
+      )
+      .join('');
+
+  const nextSlotSigs = {};
+  const nextSlotBboxSigs = {};
+
+  els.compareSlots.innerHTML = [0, 1, 2]
+    .map((slotIdx) => {
+      const vm = buildCompareSlotViewModel(slotIdx, slotSerials[slotIdx]);
+      nextSlotSigs[slotIdx] = vm.slotSig;
+      nextSlotBboxSigs[slotIdx] = vm.bboxesHtml;
+      const selected = vm.isSelected ? ' is-selected' : '';
       return `
-        <article class="compare-slot${selected}" data-slot="${slotIdx}" data-serial="${escapeHtml(serial)}" tabindex="0" aria-current="${isSelected ? 'true' : 'false'}" aria-label="${escapeHtml(dev?.name || `Compare slot ${slotIdx + 1}`)}">
+        <article class="compare-slot${selected}" data-slot="${slotIdx}" data-serial="${escapeHtml(vm.serial)}" tabindex="0" aria-current="${vm.isSelected ? 'true' : 'false'}" aria-label="${escapeHtml(vm.dev?.name || `Compare slot ${slotIdx + 1}`)}">
           <div class="compare-slot__head">
             <select class="control-select compare-select" data-slot="${slotIdx}" aria-label="Compare device ${slotIdx + 1}">
-              ${optionsHtml(serial)}
+              ${optionsHtml(vm.serial)}
             </select>
-            ${st ? `<span class="status-dot mono ${st.cls}">${st.label}</span>` : ''}
+            ${vm.st ? `<span class="status-dot mono ${vm.st.cls}">${vm.st.label}</span>` : ''}
           </div>
           <div class="compare-shot-wrap">
-            ${serial ? `<img data-preview-serial="${escapeHtml(serial)}" data-device-width="${dev?.width || 0}" data-device-height="${dev?.height || 0}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev?.name || serial)}" />` : ''}
-            <div class="preview-overlay-layer" data-overlay-serial="${escapeHtml(serial)}">${renderBboxesHtml(qaIssues)}</div>
+            ${vm.serial ? `<img data-preview-serial="${escapeHtml(vm.serial)}" data-device-width="${vm.dev?.width || 0}" data-device-height="${vm.dev?.height || 0}" ${vm.shotUrl ? `src="${vm.shotUrl}"` : ''} alt="${escapeHtml(vm.dev?.name || vm.serial)}" />` : ''}
+            <div class="preview-overlay-layer" data-overlay-serial="${escapeHtml(vm.serial)}">${vm.bboxesHtml}</div>
           </div>
-          ${metricsHtml}
+          ${vm.metricsHtml}
         </article>`;
     })
     .join('');
 
-  for (const sel of els.compareSlots.querySelectorAll('.compare-select')) {
-    sel.addEventListener('click', (e) => {
-      e.stopPropagation();
-    });
-    sel.addEventListener('change', (e) => {
-      const idx = Number(e.target.getAttribute('data-slot'));
-      const nextSerial = e.target.value;
-      const prevSerial = state.compareSerials[idx] || '';
-      const existingIdx = state.compareSerials.findIndex(
-        (serial, slotIndex) => slotIndex !== idx && serial === nextSerial
-      );
-      if (existingIdx !== -1) {
-        state.compareSerials[existingIdx] = prevSerial;
-      }
-      state.compareSerials[idx] = nextSerial;
-      renderCompare();
-    });
-  }
-
-  for (const slot of els.compareSlots.querySelectorAll('.compare-slot')) {
-    const choose = () => {
-      const serial = slot.getAttribute('data-serial');
-      if (!serial) return;
-      if (state.selectedSerial !== serial) {
-        state.selectedSerial = serial;
-        state.highlightedIssueId = null;
-      }
-      renderCompare();
-      renderInspector();
-      ensureInspection(state.selectedSerial);
-    };
-    slot.addEventListener('click', (e) => {
-      if (e.target.closest('select')) return;
-      choose();
-    });
-    slot.addEventListener('keydown', (e) => {
-      if (e.target.closest('select')) return;
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        choose();
-      }
-    });
-  }
+  els.compareSlots.dataset.optionsSig = optionsSig;
+  state.renderCache.compareSlotSigs = nextSlotSigs;
+  state.renderCache.compareSlotBboxSigs = nextSlotBboxSigs;
 
   if (activeCompareSelector) {
     const restored = els.compareSlots.querySelector(activeCompareSelector);
@@ -1625,14 +1920,68 @@ function renderAccordionSection({ key, title, badgeHtml, contentHtml }) {
   `;
 }
 
+function computeInspectorSignature(dev, inspect, job) {
+  return JSON.stringify([
+    dev.serial,
+    dev.name,
+    dev.os,
+    dev.browser,
+    dev.viewport,
+    dev.status,
+    dev.console_errors || 0,
+    dev.qa_issues || [],
+    dev.lock_state || null,
+    dev.usb_port,
+    dev.adb_reverse,
+    dev.shizuku_status,
+    dev.thermal_headroom,
+    dev.battery_pct,
+    dev.charging_cutoff_80,
+    dev.capabilities || [],
+    state.highlightedIssueId,
+    Boolean(state.reverifyInFlight[dev.serial]),
+    Boolean(state.inspectInFlight[dev.serial]) && !inspect,
+    state.consoleFilter,
+    state.streamTransport,
+    state.openAccordions,
+    job ? [job.id, job.status, job.layer, job.progress, job.logs] : null,
+    inspect
+      ? [inspect.url, inspect.cached, inspect.console_logs, inspect.network_logs]
+      : null,
+  ]);
+}
+
 function renderInspector() {
   const dev = getSelectedDevice();
   if (!dev) {
-    els.inspectorDeviceTitle.textContent = 'No devices';
-    els.inspectorDeviceMeta.textContent = '';
-    els.inspectorBody.innerHTML = '';
+    if (state.renderCache.inspectorSig !== '__empty__') {
+      state.renderCache.inspectorSig = '__empty__';
+      els.inspectorDeviceTitle.textContent = 'No devices';
+      els.inspectorDeviceMeta.textContent = '';
+      els.inspectorBody.innerHTML = '';
+    }
     return;
   }
+
+  const inspect = state.inspections[dev.serial];
+  const job = state.jobs.find((j) => j.serial === dev.serial);
+  const shotUrl = getPreviewSrc(dev.serial);
+  const nextInspectorSig = computeInspectorSignature(dev, inspect, job);
+
+  if (
+    state.renderCache.inspectorSig === nextInspectorSig &&
+    els.inspectorBody.childElementCount > 0
+  ) {
+    const touchImg = document.getElementById('touchStageImg');
+    if (touchImg && shotUrl && touchImg.src !== shotUrl) {
+      touchImg.src = shotUrl;
+    }
+    if (state.openAccordions['live-touch'] && !shotUrl) {
+      loadPreviewFrame(dev.serial);
+    }
+    return;
+  }
+  state.renderCache.inspectorSig = nextInspectorSig;
 
   let activeInspectorSelector = null;
   if (
@@ -1656,11 +2005,13 @@ function renderInspector() {
 
   const prevScrollTop = els.inspectorBody.scrollTop;
 
-  els.inspectorDeviceTitle.textContent = dev.name;
-  els.inspectorDeviceMeta.textContent = `${dev.serial} · ${dev.os} · ${dev.browser} · ${dev.viewport}`;
-
-  const inspect = state.inspections[dev.serial];
-  const job = state.jobs.find((j) => j.serial === dev.serial);
+  if (els.inspectorDeviceTitle.textContent !== dev.name) {
+    els.inspectorDeviceTitle.textContent = dev.name;
+  }
+  const nextMeta = `${dev.serial} · ${dev.os} · ${dev.browser} · ${dev.viewport}`;
+  if (els.inspectorDeviceMeta.textContent !== nextMeta) {
+    els.inspectorDeviceMeta.textContent = nextMeta;
+  }
 
   // 1. Visual QA accordion
   const issues = dev.qa_issues || [];
@@ -1835,7 +2186,6 @@ function renderInspector() {
   `;
 
   // 4. Live Touch accordion
-  const shotUrl = getPreviewSrc(dev.serial);
   const liveTouchBadge = `<span class="accordion-badge mono">${state.streamTransport === 'webrtc' ? 'WebRTC' : 'WS'}</span>`;
   const liveTouchContent = `
     <div class="touch-stage">
@@ -1932,11 +2282,12 @@ function renderInspector() {
 
   // Visual QA bindings
   document.getElementById('btnReverifyDevice')?.addEventListener('click', () => {
-    reverifyDevice(dev);
+    reverifyDevice(getSelectedDevice() || dev);
   });
 
   document.getElementById('btnVisualQaAudit')?.addEventListener('click', () => {
-    generateAndShowAuditModal([dev.serial]);
+    const currentDev = getSelectedDevice() || dev;
+    generateAndShowAuditModal([currentDev.serial]);
   });
 
   for (const row of els.inspectorBody.querySelectorAll('.issue-item[data-issue-id]')) {
@@ -1993,7 +2344,7 @@ function renderInspector() {
   });
 
   document.getElementById('btnOpenFullscreenTouch')?.addEventListener('click', () => {
-    openLiveTouchModal(dev);
+    openLiveTouchModal(getSelectedDevice() || dev);
   });
 
   document.getElementById('btnRefreshTouchShot')?.addEventListener('click', () => {
@@ -2478,7 +2829,10 @@ async function runLiveMonitorTick() {
 
   state.liveMonitorSweepInFlight = true;
   try {
-    await Promise.all(state.devices.map((d) => loadPreviewFrame(d.serial)));
+    const visibleSerials = getVisiblePreviewSerials();
+    if (visibleSerials.length > 0) {
+      await Promise.all(visibleSerials.map((serial) => loadPreviewFrame(serial)));
+    }
   } finally {
     state.liveMonitorSweepInFlight = false;
     if (state.liveMonitorEnabled && !document.hidden) {
@@ -2501,6 +2855,9 @@ const refreshScheduler = {
   lastLocalInspectHydrateAt: {},
 };
 
+let refreshAllInFlightPromise = null;
+let refreshAllFollowupOptions = null;
+
 async function loadHealth() {
   const health = await apiGet('/api/health').catch(() => null);
   if (health && typeof health.scrcpy_embed_base_url === 'string') {
@@ -2509,7 +2866,7 @@ async function loadHealth() {
   return health;
 }
 
-async function refreshAll({
+async function runRefreshAllOnce({
   refreshShots = false,
   shotSerials = null,
   forceInspectSelected = false,
@@ -2535,10 +2892,43 @@ async function refreshAll({
     ensureInspection(state.selectedSerial, { force: forceInspectSelected });
   }
   if (refreshShots) {
-    await Promise.all(devices.map((d) => loadPreviewFrame(d.serial)));
+    const visibleSerials = getVisiblePreviewSerials();
+    await Promise.all(visibleSerials.map((serial) => loadPreviewFrame(serial)));
   } else if (Array.isArray(shotSerials) && shotSerials.length > 0) {
     const uniqueSerials = [...new Set(shotSerials.filter(Boolean))];
     await Promise.all(uniqueSerials.map((serial) => loadPreviewFrame(serial)));
+  }
+}
+
+async function refreshAll(options = {}) {
+  if (refreshAllInFlightPromise) {
+    const next = refreshAllFollowupOptions || {
+      refreshShots: false,
+      shotSerials: [],
+      forceInspectSelected: false,
+    };
+    if (options.refreshShots) next.refreshShots = true;
+    if (Array.isArray(options.shotSerials)) {
+      for (const s of options.shotSerials) {
+        if (s && !next.shotSerials.includes(s)) next.shotSerials.push(s);
+      }
+    }
+    if (options.forceInspectSelected) next.forceInspectSelected = true;
+    refreshAllFollowupOptions = next;
+    await refreshAllInFlightPromise;
+    if (refreshAllFollowupOptions) {
+      const followup = refreshAllFollowupOptions;
+      refreshAllFollowupOptions = null;
+      return refreshAll(followup);
+    }
+    return;
+  }
+
+  refreshAllInFlightPromise = runRefreshAllOnce(options);
+  try {
+    await refreshAllInFlightPromise;
+  } finally {
+    refreshAllInFlightPromise = null;
   }
 }
 
@@ -2642,6 +3032,7 @@ async function syncAllDevices(url) {
     }
     refreshScheduler.forceInspectSelected = false;
     recordUrlHistory(targetUrl);
+    clearPreviewEtags(results.map((res) => res.serial));
     await scheduleRefresh({ refreshShots: true });
     showToast(`${results.length}台で ${targetUrl} を同期検証しました`, 'pass');
   } catch (err) {
@@ -2766,6 +3157,54 @@ function bindEvents() {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       selectGridDevice(card.getAttribute('data-serial'));
+    }
+  });
+
+  els.compareSlots?.addEventListener('change', (e) => {
+    const target = e.target;
+    if (!(target instanceof HTMLSelectElement) || !target.matches('.compare-select')) return;
+    const idx = Number(target.getAttribute('data-slot'));
+    const nextSerial = target.value;
+    const prevSerial = state.compareSerials[idx] || '';
+    const existingIdx = state.compareSerials.findIndex(
+      (serial, slotIndex) => slotIndex !== idx && serial === nextSerial
+    );
+    if (existingIdx !== -1) {
+      state.compareSerials[existingIdx] = prevSerial;
+    }
+    state.compareSerials[idx] = nextSerial;
+    renderCompare();
+  });
+
+  const chooseCompareSlot = (slot) => {
+    const serial = slot?.getAttribute('data-serial');
+    if (!serial) return;
+    if (state.selectedSerial !== serial) {
+      state.selectedSerial = serial;
+      state.highlightedIssueId = null;
+    }
+    renderCompare();
+    renderInspector();
+    ensureInspection(state.selectedSerial);
+  };
+
+  els.compareSlots?.addEventListener('click', (e) => {
+    const target = e.target;
+    if (!(target instanceof Element) || target.closest('select')) return;
+    const slot = target.closest('.compare-slot');
+    if (slot && els.compareSlots.contains(slot)) {
+      chooseCompareSlot(slot);
+    }
+  });
+
+  els.compareSlots?.addEventListener('keydown', (e) => {
+    const target = e.target;
+    if (!(target instanceof Element) || target.closest('select')) return;
+    const slot = target.closest('.compare-slot');
+    if (!slot || !els.compareSlots.contains(slot)) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      chooseCompareSlot(slot);
     }
   });
 
@@ -2917,6 +3356,7 @@ function bindEvents() {
         }
         renderAll();
       }
+      clearPreviewEtags();
       await scheduleRefresh({ refreshShots: true });
       showToast('Visual QA スキャン完了', 'warn');
     } catch (err) {
@@ -2972,6 +3412,7 @@ function bindEvents() {
         }
         renderAll();
       }
+      clearPreviewEtags(serials);
       await scheduleRefresh({ shotSerials: serials });
       showToast(`比較中の${serials.length}台で Visual QA スキャン完了`, 'warn');
     } catch (err) {
@@ -3042,9 +3483,8 @@ function bindEvents() {
           state.scrollPercents[res.serial] = Number(res.scroll_percent ?? pct);
         }
       }
-      await scheduleRefresh(
-        state.compareSyncScroll ? { refreshShots: true } : { shotSerials: targets }
-      );
+      clearPreviewEtags(targets);
+      await scheduleRefresh({ shotSerials: targets });
     } catch (err) {
       showToast(`同期スクロール失敗: ${err.message}`, 'fail');
     }

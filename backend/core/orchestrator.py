@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
 
@@ -144,14 +143,17 @@ class FleetOrchestrator:
         plans = self.plan_assignments(instruction, devices, assignments=assignments)
         created: list[FleetJobState] = []
 
+        prev_tasks: list[asyncio.Task[None]] = []
         for plan in plans:
-            serial = plan["serial"]
-            prev = self._tasks.get(serial)
+            prev = self._tasks.get(plan["serial"])
             if prev and not prev.done():
                 prev.cancel()
-                with suppress(asyncio.CancelledError, Exception):
-                    await prev
+                prev_tasks.append(prev)
+        if prev_tasks:
+            await asyncio.gather(*prev_tasks, return_exceptions=True)
 
+        for plan in plans:
+            serial = plan["serial"]
             job = FleetJobState(
                 job_id=f"job-{uuid.uuid4().hex[:8]}",
                 serial=serial,

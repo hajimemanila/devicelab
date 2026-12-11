@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import logging
 import os
@@ -60,6 +61,65 @@ def encode_preview_image(
             return buf.getvalue(), "image/jpeg"
         img.save(buf, format="PNG", optimize=True)
         return buf.getvalue(), "image/png"
+
+
+def compute_preview_etag(encoded: bytes) -> str:
+    """Compute a fast quoted ETag for encoded preview image bytes."""
+    digest = hashlib.blake2b(encoded, digest_size=16).hexdigest()
+    return f'"{digest}"'
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """Return True if an If-None-Match header matches the given quoted ETag."""
+    if not if_none_match:
+        return False
+    raw = if_none_match.strip()
+    if raw == "*":
+        return True
+    for candidate in raw.split(","):
+        token = candidate.strip()
+        if token.startswith("W/"):
+            token = token[2:].strip()
+        if token == etag:
+            return True
+    return False
+
+
+def _encode_preview_with_etag(
+    raw_png: bytes,
+    *,
+    max_edge: int = 480,
+    fmt: Literal["webp", "jpeg", "png"] = "webp",
+    quality: int = 75,
+) -> tuple[bytes, str, str]:
+    encoded, media_type = encode_preview_image(
+        raw_png, max_edge=max_edge, fmt=fmt, quality=quality
+    )
+    return encoded, media_type, compute_preview_etag(encoded)
+
+
+def _decode_and_encode_preview_b64(
+    screenshot_b64: str,
+    *,
+    max_edge: int = 480,
+    fmt: Literal["webp", "jpeg", "png"] = "webp",
+) -> tuple[bytes, str, str]:
+    raw_png = base64.b64decode(screenshot_b64)
+    return _encode_preview_with_etag(raw_png, max_edge=max_edge, fmt=fmt)
+
+
+def _read_index_html(index_path: Path) -> str | None:
+    if not index_path.exists():
+        return None
+    return index_path.read_text(encoding="utf-8")
+
+
+def _resolve_existing_bundle_path(output_root: Path, *parts: str) -> Path | None:
+    root = output_root.resolve()
+    target = root.joinpath(*parts).resolve()
+    if root not in target.parents or not target.is_file():
+        return None
+    return target
 
 
 class QaSyncRequest(BaseModel):
@@ -145,7 +205,7 @@ def create_app(
     app = FastAPI(title="DeviceLab API", version="0.1.0")
     app.state.runtime = runtime
     app.state.api_token = token
-    preview_cache: dict[tuple[str, int, str], tuple[float, bytes, str]] = {}
+    preview_cache: dict[tuple[str, int, str], tuple[float, bytes, str, str]] = {}
     preview_locks: dict[str, asyncio.Lock] = {}
     preview_lock_waiters: dict[str, int] = {}
     app.state.preview_locks = preview_locks
@@ -206,9 +266,9 @@ def create_app(
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
         index_path = FRONTEND_DIR / "index.html"
-        if not index_path.exists():
+        html = await asyncio.to_thread(_read_index_html, index_path)
+        if html is None:
             return HTMLResponse("<h1>DeviceLab</h1><p>Frontend not found.</p>")
-        html = index_path.read_text(encoding="utf-8")
         meta_tag = f'<meta name="devicelab-token" content="{token}">'
         if "</head>" in html:
             html = html.replace("</head>", f"  {meta_tag}\n</head>", 1)
@@ -265,17 +325,21 @@ def create_app(
         max_edge: int = Query(default=480, ge=0, le=2048),
         format: Literal["webp", "jpeg", "png"] = Query(default="webp"),
         fresh: bool = Query(default=False),
+        if_none_match: str | None = Header(default=None, alias="If-None-Match"),
     ) -> Response:
         clean = _safe_serial(serial)
         cache_key = (clean, max_edge, format)
         now = time.monotonic()
         if not fresh and cache_key in preview_cache:
-            ts, cached_bytes, cached_mime = preview_cache[cache_key]
+            ts, cached_bytes, cached_mime, cached_etag = preview_cache[cache_key]
             if now - ts < PREVIEW_CACHE_TTL_SEC:
+                headers = {"Cache-Control": "no-store", "ETag": cached_etag}
+                if _etag_matches(if_none_match, cached_etag):
+                    return Response(status_code=304, headers=headers)
                 return Response(
                     content=cached_bytes,
                     media_type=cached_mime,
-                    headers={"Cache-Control": "no-store"},
+                    headers=headers,
                 )
 
         try:
@@ -287,22 +351,28 @@ def create_app(
             async with _preview_lock(clean):
                 now = time.monotonic()
                 if not fresh and cache_key in preview_cache:
-                    ts, cached_bytes, cached_mime = preview_cache[cache_key]
+                    ts, cached_bytes, cached_mime, cached_etag = preview_cache[cache_key]
                     if now - ts < PREVIEW_CACHE_TTL_SEC:
+                        headers = {"Cache-Control": "no-store", "ETag": cached_etag}
+                        if _etag_matches(if_none_match, cached_etag):
+                            return Response(status_code=304, headers=headers)
                         return Response(
                             content=cached_bytes,
                             media_type=cached_mime,
-                            headers={"Cache-Control": "no-store"},
+                            headers=headers,
                         )
                 raw_png = await runtime.fleet.take_screenshot(clean)
-                encoded, media_type = await asyncio.to_thread(
-                    encode_preview_image, raw_png, max_edge=max_edge, fmt=format
+                encoded, media_type, etag = await asyncio.to_thread(
+                    _encode_preview_with_etag, raw_png, max_edge=max_edge, fmt=format
                 )
-                preview_cache[cache_key] = (time.monotonic(), encoded, media_type)
+                preview_cache[cache_key] = (time.monotonic(), encoded, media_type, etag)
+                headers = {"Cache-Control": "no-store", "ETag": etag}
+                if not fresh and _etag_matches(if_none_match, etag):
+                    return Response(status_code=304, headers=headers)
                 return Response(
                     content=encoded,
                     media_type=media_type,
-                    headers={"Cache-Control": "no-store"},
+                    headers=headers,
                 )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -381,22 +451,28 @@ def create_app(
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        for r in results:
-            async with _preview_lock(r.serial):
-                _invalidate_preview_cache(r.serial)
-                if r.screenshot_b64:
+        async def _seed_preview(res: Any) -> None:
+            async with _preview_lock(res.serial):
+                _invalidate_preview_cache(res.serial)
+                if res.screenshot_b64:
                     try:
-                        raw_png = base64.b64decode(r.screenshot_b64)
-                        encoded, media_type = await asyncio.to_thread(
-                            encode_preview_image, raw_png, max_edge=480, fmt="webp"
+                        encoded, media_type, etag = await asyncio.to_thread(
+                            _decode_and_encode_preview_b64,
+                            res.screenshot_b64,
+                            max_edge=480,
+                            fmt="webp",
                         )
-                        preview_cache[(r.serial, 480, "webp")] = (
+                        preview_cache[(res.serial, 480, "webp")] = (
                             time.monotonic(),
                             encoded,
                             media_type,
+                            etag,
                         )
                     except (ValueError, OSError):
-                        logger.debug("Skipping preview_cache seed for %s", r.serial)
+                        logger.debug("Skipping preview_cache seed for %s", res.serial)
+
+        if results:
+            await asyncio.gather(*(_seed_preview(r) for r in results))
         exclude = None if body.include_screenshot else {"screenshot_b64"}
         return [r.model_dump(exclude=exclude) for r in results]
 
@@ -448,7 +524,7 @@ def create_app(
     async def list_audit_bundles(
         limit: int = Query(default=20, ge=1, le=100),
     ) -> list[dict[str, Any]]:
-        return runtime.bundle_gen.list_bundles(limit=limit)
+        return await asyncio.to_thread(runtime.bundle_gen.list_bundles, limit=limit)
 
     @app.get("/api/audit-bundle/{bundle_id}/archive")
     async def get_audit_bundle_archive(bundle_id: str) -> FileResponse:
@@ -458,9 +534,10 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         archive_name = f"audit-bundle-{safe_id}.zip"
-        root = runtime.bundle_gen.output_root.resolve()
-        target = (root / safe_id / archive_name).resolve()
-        if root not in target.parents or not target.is_file():
+        target = await asyncio.to_thread(
+            _resolve_existing_bundle_path, runtime.bundle_gen.output_root, safe_id, archive_name
+        )
+        if target is None:
             raise HTTPException(status_code=404, detail="Audit bundle archive not found")
         return FileResponse(target, media_type="application/zip", filename=archive_name)
 
@@ -472,9 +549,10 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        root = runtime.bundle_gen.output_root.resolve()
-        target = (root / safe_id / safe_file).resolve()
-        if root not in target.parents or not target.is_file():
+        target = await asyncio.to_thread(
+            _resolve_existing_bundle_path, runtime.bundle_gen.output_root, safe_id, safe_file
+        )
+        if target is None:
             raise HTTPException(status_code=404, detail="Audit bundle file not found")
         return FileResponse(target)
 
