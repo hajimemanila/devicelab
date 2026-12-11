@@ -1875,25 +1875,104 @@ def test_wcag_landmarks_headings_tablists_accordions_and_labels(live_server_url:
             for prev_lvl, curr_lvl in zip(levels, levels[1:], strict=False):
                 assert curr_lvl <= prev_lvl + 1, structure["visibleHeadings"]
 
-            # 2. Tablist / tab / aria-selected semantics on workspace mode and view switchers
-            mode_tablist = page.locator('[role="tablist"][aria-label="Workspace mode"]')
-            assert mode_tablist.locator('[role="tab"]').count() == 2
-            assert page.get_attribute('[data-mode="qa"]', "aria-selected") == "true"
-            assert page.get_attribute('[data-mode="fleet"]', "aria-selected") == "false"
+            # 2. Toggle-group / aria-pressed semantics on workspace mode & view switchers,
+            #    plus toolbar/region roles on #gridToolbar & #compareDiffStrip
+            mode_group = page.locator('[role="group"][aria-label="Workspace mode"]')
+            assert mode_group.locator("button[data-mode]").count() == 2
+            assert mode_group.locator('[role="tab"]').count() == 0
+            assert page.get_attribute('[data-mode="qa"]', "aria-pressed") == "true"
+            assert page.get_attribute('[data-mode="fleet"]', "aria-pressed") == "false"
+            assert page.get_attribute('[data-mode="qa"]', "aria-selected") is None
+            assert page.get_attribute('[data-mode="qa"]', "aria-controls") is None
 
-            # ArrowRight keyboard navigation switches tab & updates aria-selected
-            page.locator('[data-mode="qa"]').focus()
-            page.keyboard.press("ArrowRight")
-            assert page.get_attribute('[data-mode="fleet"]', "aria-selected") == "true"
-            assert page.get_attribute('[data-mode="qa"]', "aria-selected") == "false"
+            # Keyboard Space/Enter activation switches mode & updates aria-pressed
+            page.locator('[data-mode="fleet"]').focus()
+            page.keyboard.press("Enter")
+            assert page.get_attribute('[data-mode="fleet"]', "aria-pressed") == "true"
+            assert page.get_attribute('[data-mode="qa"]', "aria-pressed") == "false"
             assert page.locator("#fleetBar").is_visible()
-            page.keyboard.press("ArrowLeft")
-            assert page.get_attribute('[data-mode="qa"]', "aria-selected") == "true"
+            page.locator('[data-mode="qa"]').focus()
+            page.keyboard.press("Space")
+            assert page.get_attribute('[data-mode="qa"]', "aria-pressed") == "true"
+            assert page.get_attribute('[data-mode="fleet"]', "aria-pressed") == "false"
 
-            view_tablist = page.locator('[role="tablist"][aria-label="View layout"]')
-            assert view_tablist.locator('[role="tab"]').count() == 2
-            assert page.get_attribute('[data-view="grid"]', "aria-selected") == "true"
-            assert page.get_attribute('[data-view="compare"]', "aria-selected") == "false"
+            view_group = page.locator('[role="group"][aria-label="View layout"]')
+            assert view_group.locator("button[data-view]").count() == 2
+            assert view_group.locator('[role="tab"]').count() == 0
+            assert page.get_attribute('[data-view="grid"]', "aria-pressed") == "true"
+            assert page.get_attribute('[data-view="compare"]', "aria-pressed") == "false"
+            assert page.get_attribute('[data-view="grid"]', "aria-selected") is None
+            assert page.get_attribute('[data-view="grid"]', "aria-controls") is None
+
+            assert page.get_attribute("#gridToolbar", "role") == "toolbar"
+            assert page.get_attribute("#gridToolbar", "aria-label") == "Grid Layout Controls"
+            assert page.get_attribute("#compareDiffStrip", "role") == "region"
+            assert page.get_attribute("#compareDiffStrip", "aria-live") == "polite"
+            assert (
+                page.get_attribute("#compareDiffStrip", "aria-label")
+                == "Left vs Right comparison summary"
+            )
+
+            page.locator('[data-view="compare"]').focus()
+            page.keyboard.press("Enter")
+            assert page.get_attribute('[data-view="compare"]', "aria-pressed") == "true"
+            assert page.get_attribute('[data-view="grid"]', "aria-pressed") == "false"
+            assert page.locator("#compareView").is_visible()
+            page.locator('[data-view="grid"]').focus()
+            page.keyboard.press("Space")
+            assert page.get_attribute('[data-view="grid"]', "aria-pressed") == "true"
+            assert page.get_attribute('[data-view="compare"]', "aria-pressed") == "false"
+
+            # 2b. Audit preview tablist, roving tabindex, and #auditModalBody tabpanel semantics
+            page.click("#btnAuditBundle")
+            page.wait_for_selector("#auditModal[open]", timeout=10_000)
+            audit_tablist = page.locator('[role="tablist"][aria-label="Audit preview tab"]')
+            assert audit_tablist.locator('[role="tab"]').count() == 3
+            assert page.get_attribute("#auditTabSheet", "aria-selected") == "true"
+            assert page.get_attribute("#auditTabSheet", "tabindex") == "0"
+            assert page.get_attribute("#auditTabMd", "aria-selected") == "false"
+            assert page.get_attribute("#auditTabMd", "tabindex") == "-1"
+            assert page.get_attribute("#auditTabJson", "aria-selected") == "false"
+            assert page.get_attribute("#auditTabJson", "tabindex") == "-1"
+            assert page.get_attribute("#auditModalBody", "role") == "tabpanel"
+            assert page.get_attribute("#auditModalBody", "tabindex") == "0"
+            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabSheet"
+
+            page.locator("#auditTabSheet").focus()
+            page.keyboard.press("ArrowRight")
+            assert page.evaluate("document.activeElement?.id") == "auditTabMd"
+            assert page.get_attribute("#auditTabMd", "aria-selected") == "true"
+            assert page.get_attribute("#auditTabMd", "tabindex") == "0"
+            assert page.get_attribute("#auditTabSheet", "tabindex") == "-1"
+            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabMd"
+
+            page.keyboard.press("End")
+            assert page.evaluate("document.activeElement?.id") == "auditTabJson"
+            assert page.get_attribute("#auditTabJson", "aria-selected") == "true"
+            assert page.get_attribute("#auditTabJson", "tabindex") == "0"
+            assert page.get_attribute("#auditTabMd", "tabindex") == "-1"
+            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabJson"
+
+            page.keyboard.press("ArrowLeft")
+            assert page.evaluate("document.activeElement?.id") == "auditTabMd"
+            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabMd"
+
+            page.keyboard.press("Home")
+            assert page.evaluate("document.activeElement?.id") == "auditTabSheet"
+            assert page.get_attribute("#auditTabSheet", "aria-selected") == "true"
+            assert page.get_attribute("#auditTabSheet", "tabindex") == "0"
+            assert page.get_attribute("#auditTabJson", "tabindex") == "-1"
+            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabSheet"
+
+            page.click("#auditTabJson")
+            assert page.get_attribute("#auditTabJson", "aria-selected") == "true"
+            assert page.get_attribute("#auditTabJson", "tabindex") == "0"
+            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabJson"
+
+            page.click("#auditTabSheet")
+            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabSheet"
+            page.click("#btnCloseAuditModal")
+            page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
 
             # 3. All 5 right-side inspector accordions have aria-expanded & aria-controls
             accordion_keys = ["visual-qa", "fleet-job", "console-net", "live-touch", "hardware"]

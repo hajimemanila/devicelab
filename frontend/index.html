@@ -11,9 +11,9 @@
   <header class="top-bar" aria-label="Primary Command Bar">
     <div class="top-bar__left">
       <h1 class="brand-wordmark">DeviceLab</h1>
-      <div class="seg-group" role="tablist" aria-label="Workspace mode">
-        <button type="button" class="seg-btn is-active" role="tab" data-mode="qa" aria-selected="true" aria-controls="qaBar">Web QA</button>
-        <button type="button" class="seg-btn" role="tab" data-mode="fleet" aria-selected="false" aria-controls="fleetBar">Fleet Dispatch</button>
+      <div class="seg-group" role="group" aria-label="Workspace mode">
+        <button type="button" class="seg-btn is-active" data-mode="qa" aria-pressed="true">Web QA</button>
+        <button type="button" class="seg-btn" data-mode="fleet" aria-pressed="false">Fleet Dispatch</button>
       </div>
       <span class="port-pill mono" id="portStatus">:8801 · MCP :8802</span>
     </div>
@@ -58,9 +58,9 @@
           <option value="5000">5s</option>
         </select>
       </div>
-      <div class="seg-group" role="tablist" aria-label="View layout">
-        <button type="button" class="seg-btn is-active" role="tab" data-view="grid" aria-selected="true" aria-controls="gridView">Grid</button>
-        <button type="button" class="seg-btn" role="tab" data-view="compare" aria-selected="false" aria-controls="compareView">Compare</button>
+      <div class="seg-group" role="group" aria-label="View layout">
+        <button type="button" class="seg-btn is-active" data-view="grid" aria-pressed="true">Grid</button>
+        <button type="button" class="seg-btn" data-view="compare" aria-pressed="false">Compare</button>
       </div>
       <div class="summary-strip mono" id="summaryStrip" aria-live="polite" aria-atomic="true">
         <span class="sum-pass">PASS 0</span>
@@ -107,7 +107,7 @@
 
   <div class="workspace-shell" id="workspaceShell">
     <main class="workspace" id="mainWorkspace" tabindex="-1" aria-label="Device Workspace">
-      <div class="grid-toolbar" id="gridToolbar" aria-label="Grid Layout Controls">
+      <div class="grid-toolbar" id="gridToolbar" role="toolbar" aria-label="Grid Layout Controls">
         <span class="grid-toolbar__meta mono" id="gridLayoutMeta" aria-live="polite">0台</span>
         <div class="grid-toolbar__right">
           <span class="control-label">表示レイアウト</span>
@@ -145,7 +145,7 @@
             <button type="button" class="btn btn-accent btn-sm" id="btnCompareAudit" title="比較中の端末を監査バンドル化">Compare Audit Bundle</button>
           </div>
         </div>
-        <div id="compareDiffStrip" class="compare-diff-strip" aria-live="polite" aria-label="Left vs Right comparison summary"></div>
+        <div id="compareDiffStrip" class="compare-diff-strip" role="region" aria-live="polite" aria-label="Left vs Right comparison summary"></div>
         <div class="compare-slots" id="compareSlots"></div>
       </section>
     </main>
@@ -211,9 +211,9 @@
         <div class="control-group">
           <span class="control-label">プレビュー</span>
           <div class="seg-group" role="tablist" aria-label="Audit preview tab">
-            <button type="button" class="seg-btn is-active" role="tab" data-preview="sheet" aria-selected="true" aria-controls="auditModalBody">Contact Sheet</button>
-            <button type="button" class="seg-btn" role="tab" data-preview="md" aria-selected="false" aria-controls="auditModalBody">fix-plan.md</button>
-            <button type="button" class="seg-btn" role="tab" data-preview="json" aria-selected="false" aria-controls="auditModalBody">audit-bundle.json</button>
+            <button type="button" id="auditTabSheet" class="seg-btn is-active" role="tab" data-preview="sheet" aria-selected="true" tabindex="0" aria-controls="auditModalBody">Contact Sheet</button>
+            <button type="button" id="auditTabMd" class="seg-btn" role="tab" data-preview="md" aria-selected="false" tabindex="-1" aria-controls="auditModalBody">fix-plan.md</button>
+            <button type="button" id="auditTabJson" class="seg-btn" role="tab" data-preview="json" aria-selected="false" tabindex="-1" aria-controls="auditModalBody">audit-bundle.json</button>
           </div>
         </div>
       </div>
@@ -222,7 +222,7 @@
       <div class="audit-summary-bar" id="auditSummaryBar"></div>
       <div class="audit-device-strip" id="auditDeviceStrip"></div>
     </section>
-    <div class="audit-modal__body" id="auditModalBody"></div>
+    <div class="audit-modal__body" id="auditModalBody" role="tabpanel" tabindex="0" aria-labelledby="auditTabSheet"></div>
     <div class="audit-modal__footer">
       <div class="audit-modal__actions">
         <a id="btnDownloadZip" class="btn btn-zip" download="audit-bundle.zip" href="#">ZIP ダウンロード</a>
