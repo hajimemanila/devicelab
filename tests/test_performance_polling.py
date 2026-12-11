@@ -432,3 +432,160 @@ def test_compare_view_live_polling_only_fetches_visible_slots(tmp_path: Path) ->
             if page is not None:
                 page.close()
             browser.close()
+
+
+@pytest.mark.ui
+def test_audit_modal_pauses_live_monitor_and_resumes_on_close(tmp_path: Path) -> None:
+    sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
+
+    with _run_mock_server(tmp_path, device_count=4) as base_url, sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.goto(base_url, wait_until="networkidle")
+            page.wait_for_function(
+                """() => {
+                    const sel = '#gridView img[data-preview-serial]';
+                    const imgs = [...document.querySelectorAll(sel)];
+                    return imgs.length === 4 && imgs.every((img) => img.src.startsWith('blob:'));
+                }""",
+                timeout=10_000,
+            )
+
+            # Open auditModal while Live Monitor is active
+            page.click("#btnAuditBundle")
+            page.wait_for_selector("#auditModal[open]", timeout=10_000)
+            # Allow any in-flight screenshot request started before modal open to finish
+            page.wait_for_timeout(250)
+
+            polled_serials: list[str] = []
+
+            def on_request(req: Any) -> None:
+                path = urlparse(req.url).path
+                if path.startswith("/api/devices/") and path.endswith("/screenshot"):
+                    polled_serials.append(path.split("/")[3])
+
+            page.on("request", on_request)
+
+            # Live Monitor must emit zero screenshot requests while auditModal is open
+            page.wait_for_timeout(3500)
+            assert polled_serials == [], (
+                f"Expected zero screenshot requests while auditModal is open, got {polled_serials}"
+            )
+
+            # Closing auditModal must automatically resume Live Monitor polling
+            page.click("#btnCloseAuditModal")
+            page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
+
+            deadline = time.monotonic() + 5.0
+            while len(polled_serials) < 4 and time.monotonic() < deadline:
+                page.wait_for_timeout(150)
+
+            assert len(polled_serials) >= 4, (
+                f"Expected Live Monitor to resume polling after auditModal close, "
+                f"got {polled_serials}"
+            )
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+
+@pytest.mark.ui
+def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(tmp_path: Path) -> None:
+    sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
+
+    with _run_mock_server(tmp_path, device_count=4) as base_url, sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 800, "height": 600})
+            page.goto(base_url, wait_until="networkidle")
+            page.wait_for_function(
+                "() => document.querySelectorAll('#gridView .device-card').length === 4",
+                timeout=10_000,
+            )
+
+            # Switch to row-scroll so the 4th card (mock-ipad-01) overflows offscreen
+            page.click('[data-grid-layout="row-scroll"]')
+            assert page.get_attribute("#gridView", "data-layout") == "row-scroll"
+            page.wait_for_timeout(300)
+
+            offscreen_serials = page.evaluate(
+                """() => {
+                    const grid = document.getElementById('gridView');
+                    const gr = grid.getBoundingClientRect();
+                    return [...grid.querySelectorAll('.device-card')]
+                        .filter((c) => c.getBoundingClientRect().left >= gr.right)
+                        .map((c) => c.getAttribute('data-serial'))
+                        .filter(Boolean);
+                }"""
+            )
+            assert "mock-ipad-01" in offscreen_serials, (
+                f"Expected mock-ipad-01 to be offscreen at 800x600, got {offscreen_serials}"
+            )
+
+            polled_serials: list[str] = []
+
+            def on_request(req: Any) -> None:
+                path = urlparse(req.url).path
+                if path.startswith("/api/devices/") and path.endswith("/screenshot"):
+                    polled_serials.append(path.split("/")[3])
+
+            page.on("request", on_request)
+
+            # Offscreen card must receive zero screenshot requests across Live ticks
+            page.wait_for_timeout(3500)
+            assert "mock-ipad-01" not in polled_serials, (
+                f"Offscreen card mock-ipad-01 should not be polled, got {polled_serials}"
+            )
+            visible_hits = [s for s in polled_serials if s != "mock-ipad-01"]
+            assert len(visible_hits) >= 3, (
+                f"Expected visible cards to keep polling in row-scroll, got {polled_serials}"
+            )
+
+            # Scroll #gridView horizontally to reveal mock-ipad-01
+            polled_serials.clear()
+            page.evaluate(
+                """() => {
+                    const grid = document.getElementById('gridView');
+                    grid.scrollLeft = grid.scrollWidth;
+                }"""
+            )
+
+            # Newly revealed card should load immediately and keep polling on Live ticks
+            deadline = time.monotonic() + 5.0
+            while polled_serials.count("mock-ipad-01") < 2 and time.monotonic() < deadline:
+                page.wait_for_timeout(150)
+
+            assert polled_serials.count("mock-ipad-01") >= 2, (
+                f"Expected revealed mock-ipad-01 to load and poll, got {polled_serials}"
+            )
+
+            # Switch row-scroll -> fit-all -> grid-2x2 -> compare -> grid
+            page.click('[data-grid-layout="fit-all"]')
+            assert page.get_attribute("#gridView", "data-layout") == "fit-all"
+            page.click('[data-grid-layout="grid-2x2"]')
+            assert page.get_attribute("#gridView", "data-layout") == "grid-2x2"
+            page.click('[data-view="compare"]')
+            page.wait_for_selector("#compareSlots .compare-slot", timeout=10_000)
+            page.click('[data-view="grid"]')
+            page.wait_for_selector("#gridView .device-card", timeout=10_000)
+            page.click('[data-grid-layout="fit-all"]')
+            page.wait_for_timeout(300)
+
+            # Confirm visible cards resume polling cleanly without duplicate timers
+            polled_serials.clear()
+            page.wait_for_timeout(2200)
+            assert len(polled_serials) >= 4, (
+                f"Expected visible cards to resume polling after switches, got {polled_serials}"
+            )
+            assert len(polled_serials) <= 8, (
+                f"Unexpected duplicate polling timers after view/layout switches: {polled_serials}"
+            )
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+

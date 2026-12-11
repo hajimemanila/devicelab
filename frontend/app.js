@@ -613,19 +613,155 @@ function clearPreviewEtags(serials = null) {
   }
 }
 
+const visibleGridSerials = new Set();
+let gridVisibilityObserver = null;
+let gridVisibilityObserverReady = false;
+const observedGridCards = new Set();
+
+function ensureGridVisibilityObserver() {
+  if (gridVisibilityObserver || typeof IntersectionObserver === 'undefined') {
+    return gridVisibilityObserver;
+  }
+  gridVisibilityObserver = new IntersectionObserver(
+    (entries) => {
+      gridVisibilityObserverReady = true;
+      for (const entry of entries) {
+        const serial = entry.target?.getAttribute?.('data-serial');
+        if (!serial) continue;
+        const wasVisible = visibleGridSerials.has(serial);
+        if (entry.isIntersecting) {
+          visibleGridSerials.add(serial);
+          if (
+            !wasVisible &&
+            state.view === 'grid' &&
+            !isBlockingModalOpen() &&
+            !document.hidden
+          ) {
+            loadPreviewFrame(serial);
+          }
+        } else {
+          visibleGridSerials.delete(serial);
+        }
+      }
+    },
+    { root: null, threshold: 0.01 }
+  );
+  return gridVisibilityObserver;
+}
+
+function syncGridCardVisibilityObserver({ reset = false } = {}) {
+  const observer = ensureGridVisibilityObserver();
+  const cards = els.gridView
+    ? Array.from(els.gridView.querySelectorAll('.device-card[data-serial]'))
+    : [];
+
+  if (!observer) {
+    observedGridCards.clear();
+    visibleGridSerials.clear();
+    gridVisibilityObserverReady = false;
+    return;
+  }
+
+  if (reset || cards.length === 0) {
+    observer.disconnect();
+    observedGridCards.clear();
+    visibleGridSerials.clear();
+    gridVisibilityObserverReady = false;
+  } else {
+    const activeCardSet = new Set(cards);
+    const activeSerialSet = new Set(
+      cards.map((card) => card.getAttribute('data-serial')).filter(Boolean)
+    );
+    for (const card of Array.from(observedGridCards)) {
+      if (!card.isConnected || !activeCardSet.has(card)) {
+        observer.unobserve(card);
+        observedGridCards.delete(card);
+      }
+    }
+    for (const serial of Array.from(visibleGridSerials)) {
+      if (!activeSerialSet.has(serial)) {
+        visibleGridSerials.delete(serial);
+      }
+    }
+  }
+
+  for (const card of cards) {
+    if (!observedGridCards.has(card)) {
+      observer.observe(card);
+      observedGridCards.add(card);
+    }
+  }
+}
+
+function getGridVisibleSerialsFallback() {
+  const allSerials = state.devices.map((d) => d.serial);
+  const grid = els.gridView;
+  if (!grid || grid.hidden) {
+    return [];
+  }
+  const gridRect = grid.getBoundingClientRect();
+  if (gridRect.width <= 0 || gridRect.height <= 0) {
+    return allSerials;
+  }
+  const viewportW = window.innerWidth || document.documentElement.clientWidth || 0;
+  const viewportH = window.innerHeight || document.documentElement.clientHeight || 0;
+  const clipLeft = Math.max(0, gridRect.left);
+  const clipTop = Math.max(0, gridRect.top);
+  const clipRight = viewportW > 0 ? Math.min(viewportW, gridRect.right) : gridRect.right;
+  const clipBottom = viewportH > 0 ? Math.min(viewportH, gridRect.bottom) : gridRect.bottom;
+  if (clipRight <= clipLeft || clipBottom <= clipTop) {
+    return [];
+  }
+
+  const cards = grid.querySelectorAll('.device-card[data-serial]');
+  if (!cards.length) {
+    return allSerials;
+  }
+  const visibleSet = new Set();
+  for (const card of cards) {
+    const serial = card.getAttribute('data-serial');
+    if (!serial) continue;
+    const rect = card.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    const interW = Math.min(rect.right, clipRight) - Math.max(rect.left, clipLeft);
+    const interH = Math.min(rect.bottom, clipBottom) - Math.max(rect.top, clipTop);
+    if (interW > 0 && interH > 0) {
+      const ratio = (interW * interH) / (rect.width * rect.height);
+      if (ratio >= 0.01) {
+        visibleSet.add(serial);
+      }
+    }
+  }
+  return allSerials.filter((serial) => visibleSet.has(serial));
+}
+
 function getVisiblePreviewSerials() {
+  const includeInspectorTouch =
+    Boolean(state.openAccordions['live-touch']) &&
+    !state.drawerCollapsed &&
+    Boolean(state.selectedSerial);
+
   if (state.view === 'compare') {
     const visible = new Set(state.compareSerials.filter(Boolean));
-    if (
-      state.openAccordions['live-touch'] &&
-      !state.drawerCollapsed &&
-      state.selectedSerial
-    ) {
+    if (includeInspectorTouch) {
       visible.add(state.selectedSerial);
     }
     return [...visible];
   }
-  return state.devices.map((d) => d.serial);
+
+  let gridSerials;
+  if (typeof IntersectionObserver !== 'undefined' && gridVisibilityObserverReady) {
+    gridSerials = state.devices
+      .map((d) => d.serial)
+      .filter((serial) => visibleGridSerials.has(serial));
+  } else {
+    gridSerials = getGridVisibleSerialsFallback();
+  }
+
+  if (includeInspectorTouch && !gridSerials.includes(state.selectedSerial)) {
+    gridSerials = [...gridSerials, state.selectedSerial];
+  }
+  return gridSerials;
 }
 
 function applyPreviewUrlToDom(serial, objectUrl) {
@@ -1431,9 +1567,10 @@ function renderGrid() {
       state.renderCache.gridCardSigs[dev.serial] = vm.cardSig;
     }
 
-    for (const dev of state.devices) {
-      if (!state.previewObjectUrls[dev.serial]) {
-        loadPreviewFrame(dev.serial);
+    syncGridCardVisibilityObserver({ reset: false });
+    for (const serial of getVisiblePreviewSerials()) {
+      if (!state.previewObjectUrls[serial]) {
+        loadPreviewFrame(serial);
       }
     }
     return;
@@ -1486,9 +1623,11 @@ function renderGrid() {
     restoreFocusTarget(activeInGrid);
   }
 
-  for (const dev of state.devices) {
-    if (!state.previewObjectUrls[dev.serial]) {
-      loadPreviewFrame(dev.serial);
+  syncGridCardVisibilityObserver({ reset: true });
+
+  for (const serial of getVisiblePreviewSerials()) {
+    if (!state.previewObjectUrls[serial]) {
+      loadPreviewFrame(serial);
     }
   }
 
@@ -2791,6 +2930,7 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
     renderAuditModalBody();
     await refreshAuditHistory(bundle.bundle_id);
     if (!els.auditModal.open) {
+      stopLiveMonitor();
       state.auditModalReturnFocus = pendingReturnFocus || captureFocusTarget();
       els.auditModal.showModal();
       if (!els.auditModal.contains(document.activeElement)) {
@@ -2836,13 +2976,17 @@ function isLiveModalOpen() {
   return Boolean(document.getElementById('liveTouchModal')?.open);
 }
 
+function isBlockingModalOpen() {
+  return Boolean(els.liveTouchModal?.open || els.auditModal?.open);
+}
+
 function scheduleLiveMonitor({ immediate = false } = {}) {
   stopLiveMonitor();
   if (
     !state.liveMonitorEnabled ||
     document.hidden ||
     state.liveMonitorSweepInFlight ||
-    isLiveModalOpen()
+    isBlockingModalOpen()
   ) {
     return;
   }
@@ -2856,7 +3000,7 @@ async function runLiveMonitorTick() {
     !state.liveMonitorEnabled ||
     document.hidden ||
     state.liveMonitorSweepInFlight ||
-    isLiveModalOpen()
+    isBlockingModalOpen()
   ) {
     return;
   }
@@ -2873,7 +3017,7 @@ async function runLiveMonitorTick() {
     }
   } finally {
     state.liveMonitorSweepInFlight = false;
-    if (state.liveMonitorEnabled && !document.hidden) {
+    if (state.liveMonitorEnabled && !document.hidden && !isBlockingModalOpen()) {
       scheduleLiveMonitor();
     }
   }
@@ -3546,6 +3690,9 @@ function bindEvents() {
     const returnFocus = state.auditModalReturnFocus;
     state.auditModalReturnFocus = null;
     restoreFocusTarget(returnFocus);
+    if (state.liveMonitorEnabled && !document.hidden && !isBlockingModalOpen()) {
+      scheduleLiveMonitor({ immediate: true });
+    }
   });
 
   els.auditHistorySelect?.addEventListener('change', (e) => {
@@ -3826,7 +3973,7 @@ function bindEvents() {
     state.liveTouchReturnFocus = null;
     resetLiveTouchModalState();
     restoreFocusTarget(returnFocus);
-    if (state.liveMonitorEnabled && !document.hidden) {
+    if (state.liveMonitorEnabled && !document.hidden && !isBlockingModalOpen()) {
       scheduleLiveMonitor({ immediate: true });
     }
   });
