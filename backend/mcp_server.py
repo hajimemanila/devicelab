@@ -192,12 +192,25 @@ def create_mcp_server(
 
             inspections = {}
             missing = []
+            stale = []
             for dev in devices:
                 cached = fleet.get_cached_inspect(dev.serial)
                 if cached and cached.url == clean_url:
                     inspections[dev.serial] = cached
+                    if fleet.is_inspect_screenshot_stale(dev.serial):
+                        stale.append(dev.serial)
                 else:
                     missing.append(dev.serial)
+            if stale:
+                refreshed_list = await asyncio.gather(
+                    *(fleet.refresh_stale_inspect_screenshot(s) for s in stale)
+                )
+                for serial, refreshed in zip(stale, refreshed_list, strict=True):
+                    if refreshed and refreshed.url == clean_url:
+                        inspections[serial] = refreshed
+                    else:
+                        inspections.pop(serial, None)
+                        missing.append(serial)
             if missing:
                 for res in await fleet.web_sync_and_inspect(missing, clean_url):
                     inspections[res.serial] = res

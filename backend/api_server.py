@@ -469,6 +469,17 @@ def create_app(
         clean_url = _safe_url(url)
         exclude = None if include_screenshot else {"screenshot_b64"}
         cached = runtime.fleet.get_cached_inspect(clean)
+        if (
+            cached
+            and cached.url == clean_url
+            and include_screenshot
+            and runtime.fleet.is_inspect_screenshot_stale(clean)
+        ):
+            try:
+                refreshed = await runtime.fleet.refresh_stale_inspect_screenshot(clean)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            cached = refreshed if refreshed and refreshed.url == clean_url else None
         if cached and cached.url == clean_url:
             payload = cached.model_dump(exclude=exclude)
             if cache_only:
@@ -588,12 +599,25 @@ def create_app(
 
         inspections = {}
         missing = []
+        stale = []
         for dev in devices:
             cached = runtime.fleet.get_cached_inspect(dev.serial)
             if cached and cached.url == clean_url:
                 inspections[dev.serial] = cached
+                if runtime.fleet.is_inspect_screenshot_stale(dev.serial):
+                    stale.append(dev.serial)
             else:
                 missing.append(dev.serial)
+        if stale:
+            refreshed_list = await asyncio.gather(
+                *(runtime.fleet.refresh_stale_inspect_screenshot(s) for s in stale)
+            )
+            for serial, refreshed in zip(stale, refreshed_list, strict=True):
+                if refreshed and refreshed.url == clean_url:
+                    inspections[serial] = refreshed
+                else:
+                    inspections.pop(serial, None)
+                    missing.append(serial)
         if missing:
             for res in await runtime.fleet.web_sync_and_inspect(missing, clean_url):
                 inspections[res.serial] = res
