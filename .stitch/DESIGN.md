@@ -16,21 +16,27 @@
 
 ## 2. Color Tokens & Semantic Palette
 
-すべてのコンポーネントは以下のトークンのみを使用し、WCAG AA（本文 4.5:1 以上）のコントラストを保つ。
+すべてのコンポーネントは以下のトークンのみを使用し、WCAG 2.2 AA（本文テキスト 4.5:1 以上、および SC 1.4.11 非テキストコントラスト：インタラクティブコントロール境界・アイコン 3.0:1 以上）を保つ。非インタラクティブなカード枠・セパレータには `--border` / `--border-strong` を維持し、操作可能な入力・セレクト・ボタン・セグメントコントロールには専用の `--control-border*` トークンを適用する。
 
 | Role | Token | Hex | Usage |
 | :--- | :--- | :--- | :--- |
 | **Canvas Background** | `--bg` | `#090d16` | アプリ最背面・モーダルプレビュー背景 |
 | **Primary Surface** | `--surface` | `#111827` | 端末カード・比較スロット・インスペクター基調 |
 | **Elevated Surface** | `--surface-elevated` | `#161f31` | ヘッダー・モーダルバー・ホバー状態 |
-| **Hairline Border** | `--border` | `#1f2b40` | カード枠・内部セパレータ（1px） |
-| **Strong Border** | `--border-strong` | `#334155` | フォーカス枠・アクティブ区切り |
+| **Hairline Border** | `--border` | `#1f2b40` | 非インタラクティブなカード枠・テレメトリ枠・内部セパレータ（1px） |
+| **Strong Border** | `--border-strong` | `#334155` | 非インタラクティブな強調区切り・ドロワー/モーダル外枠 |
+| **Interactive Control Border** | `--control-border` | `#64748b` | ニュートラル操作境界（`.seg-group`, `.control-input`, `.control-select`, `.btn`, `.btn-secondary`, `.btn-ghost`, `.btn-pin`, `.btn-live`, `.lt-shortcut-item`；対 `--surface-elevated` 3.46:1） |
+| **Interactive Control Border (Strong)** | `--control-border-strong` | `#94a3b8` | プライマリ／アクティブ操作境界（`.btn-primary`, `.seg-btn.is-active`；対 `--surface-elevated` 6.43:1） |
+| **Interactive Border: Info** | `--control-border-info` | `rgba(56, 189, 248, 0.75)` | Info系コントロール枠（`.btn-info`, `.btn-pin.is-pinned`, `.btn-sync-toggle.is-on`, `.audit-filter-chip`；対 `--surface-elevated` 4.95:1） |
+| **Interactive Border: Warn / VLM** | `--control-border-warn` | `rgba(167, 139, 250, 0.75)` | Visual QA / 監査バンドルCTA枠（`.btn-accent`；対 `--surface-elevated` 4.01:1） |
+| **Interactive Border: Pass / Live** | `--control-border-pass` | `rgba(16, 185, 129, 0.75)` | Live稼働中トグル枠（`.btn-live.is-on`；対 `--surface-elevated` 4.20:1） |
+| **Interactive Border: Fail / Danger** | `--control-border-fail` | `rgba(244, 63, 94, 0.85)` | 破壊的操作・VBUSリセット枠（`.btn-danger`；対 `--surface-elevated` 3.54:1） |
 | **Primary Text** | `--text` | `#f8fafc` | 端末名・見出し・主要値 |
 | **Muted Text** | `--text-muted` | `#94a3b8` | 補助ラベル・タイムスタンプ・メタ情報 |
 | **Semantic: PASS** | `--pass` | `#10b981` (`#34d399` text) | 正常・全項目パス・充電制御有効 |
 | **Semantic: Visual QA / VLM** | `--warn` | `#a78bfa` (`#c4b5fd` text) | VLM崩れ検知・バウンディングボックス・監査バンドルCTA |
 | **Semantic: Console Error / Fail** | `--fail` | `#f43f5e` (`#fb7185` text) | JS例外・4xx/5xx・重大崩れ・VBUSリセット |
-| **Semantic: Active / CDP / Info** | `--info` | `#38bdf8` | 選択中端末枠・CDP/WebKit応答・並列稼働中 |
+| **Semantic: Active / CDP / Info** | `--info` | `#38bdf8` | 選択中端末枠・2pxキーボードフォーカスリング・CDP/WebKit応答・並列稼働中 |
 
 ---
 
@@ -86,7 +92,7 @@
 ```text
 Design System: DeviceLab (Local Real-Device Lab & Fleet Orchestrator)
 Aesthetic: Precision dark developer instrument inspired by Linear, Vercel Dashboard, and Chrome DevTools. Zero marketing hero banner; open directly into the live workspace at y=0.
-Colors: Canvas #090d16, Surface #111827, Elevated #161f31, Hairline border #1f2b40 (1px), Text #f8fafc, Muted #94a3b8. Semantic accents only: Emerald #10b981 (PASS), Violet #a78bfa (Visual QA / VLM bbox / Audit Bundle), Rose #f43f5e (Console Error / VBUS Reset), Sky #38bdf8 (Selected device / CDP active / Fleet running).
+Colors: Canvas #090d16, Surface #111827, Elevated #161f31, Hairline border #1f2b40 (1px for non-interactive cards/dividers), Interactive control borders #64748b (neutral >=3.46:1) and #94a3b8 (primary/active >=6.43:1), Semantic interactive borders rgba(56,189,248,0.75) / rgba(167,139,250,0.75) / rgba(16,185,129,0.75) / rgba(244,63,94,0.85) (>=3.54:1), Text #f8fafc, Muted #94a3b8. Enforce WCAG 2.2 AA (>=4.5:1 text contrast and >=3.0:1 SC 1.4.11 non-text control boundary/icon contrast) with 2px #38bdf8 focus-visible rings. Semantic accents only: Emerald #10b981 (PASS), Violet #a78bfa (Visual QA / VLM bbox / Audit Bundle), Rose #f43f5e (Console Error / VBUS Reset), Sky #38bdf8 (Selected device / CDP active / Fleet running).
 Typography: Inter + Noto Sans JP for UI, JetBrains Mono with tabular-nums for viewports, latencies, logs, and status counts. Sentence case everywhere; no decorative uppercase eyebrows or badge clutter.
 Layout: Single-line sticky top command bar (Mode switch: Web QA | Fleet Dispatch, URL bar, Reload, Visual QA, Audit Bundle, View switch: Grid | Compare, live summary). Responsive 3-column device card grid handling both portrait phones and landscape tablets cleanly, with live VLM bounding-box overlays. Sticky collapsible bottom Inspector Drawer with 5 segmented tabs (Visual QA, Fleet Job, Console & Net, Live Touch, Hardware). Use connected segmented controls for all mode/filter/tab choices and in-page modals/toasts instead of browser dialogs.
 ```

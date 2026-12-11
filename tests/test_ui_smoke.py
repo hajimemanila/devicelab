@@ -2167,6 +2167,190 @@ def test_wcag_1280px_zero_horizontal_overflow_across_modes_and_views(
             browser.close()
 
 
+def test_wcag_nontext_contrast_interactive_control_borders(
+    live_server_url: str,
+) -> None:
+    """Verify WCAG 2.2 SC 1.4.11 (>= 3.0:1) border contrast across interactive controls."""
+    audit_js = r"""
+    () => {
+      function parseColor(str) {
+        if (!str || str === 'transparent' || str === 'none') return [0, 0, 0, 0];
+        const m = str.match(/rgba?\(([^)]+)\)/);
+        if (!m) return null;
+        const parts = m[1].split(',').map((s) => parseFloat(s.trim()));
+        return [parts[0], parts[1], parts[2], parts.length > 3 ? parts[3] : 1];
+      }
+      function composite(fg, bg) {
+        const a = fg[3];
+        return [
+          fg[0] * a + bg[0] * (1 - a),
+          fg[1] * a + bg[1] * (1 - a),
+          fg[2] * a + bg[2] * (1 - a),
+          1,
+        ];
+      }
+      function luminance([r, g, b]) {
+        const [rs, gs, bs] = [r, g, b].map((v) => {
+          const c = v / 255;
+          return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * rs + 0.7152 * gs + 0.0722 * bs;
+      }
+      function contrast(c1, c2) {
+        const l1 = luminance(c1);
+        const l2 = luminance(c2);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      }
+      function getEffectiveBg(el, includeSelf) {
+        const layers = [];
+        let cur = includeSelf ? el : el.parentElement;
+        while (cur && cur.nodeType === 1) {
+          const bg = parseColor(getComputedStyle(cur).backgroundColor);
+          if (bg && bg[3] > 0) {
+            layers.push(bg);
+            if (bg[3] >= 0.999) break;
+          }
+          cur = cur.parentElement;
+        }
+        let acc = [9, 13, 22, 1];
+        for (let i = layers.length - 1; i >= 0; i--) {
+          acc = composite(layers[i], acc);
+        }
+        return acc;
+      }
+      function isVisible(el) {
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) {
+          return false;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      }
+      const selector = [
+        '.seg-group',
+        '.seg-btn.is-active',
+        '.control-input',
+        '.control-select',
+        '.btn',
+        '.audit-filter-chip',
+        '.lt-shortcut-item',
+        '.lt-tool-btn.is-active',
+      ].join(', ');
+      const items = [];
+      for (const el of document.querySelectorAll(selector)) {
+        if (!isVisible(el)) continue;
+        if (
+          el.disabled
+          || el.getAttribute('aria-disabled') === 'true'
+          || el.classList.contains('is-disabled')
+        ) {
+          continue;
+        }
+        const cs = getComputedStyle(el);
+        const parentBg = getEffectiveBg(el, false);
+        const selfBg = getEffectiveBg(el, true);
+        let borderColor = parseColor(cs.borderTopColor);
+        const bw = parseFloat(cs.borderTopWidth) || 0;
+        if (el.classList.contains('seg-btn') && el.classList.contains('is-active')) {
+          const bsMatch = cs.boxShadow.match(/rgba?\([^)]+\)/);
+          if (bsMatch) borderColor = parseColor(bsMatch[0]);
+        } else if (bw === 0) {
+          continue;
+        }
+        if (!borderColor || borderColor[3] === 0) continue;
+        const borderRatio = contrast(composite(borderColor, parentBg), parentBg);
+        const textColor = parseColor(cs.color);
+        const textRatio = textColor ? contrast(composite(textColor, selfBg), selfBg) : null;
+        items.push({
+          id: el.id || '',
+          classes: el.className,
+          borderContrast: Number(borderRatio.toFixed(2)),
+          textContrast: textRatio ? Number(textRatio.toFixed(2)) : null,
+        });
+      }
+      return items;
+    }
+    """
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            page.goto(live_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+
+            # Verify non-interactive device card keeps subtle --border (#1f2b40)
+            unselected_card_border = page.evaluate(
+                """() => {
+                    const cards = Array.from(document.querySelectorAll('.device-card'));
+                    const card = cards.find((c) => !c.classList.contains('is-selected'));
+                    return card ? getComputedStyle(card).borderTopColor : null;
+                }"""
+            )
+            assert unselected_card_border == "rgb(31, 43, 64)", unselected_card_border
+
+            # Audit Web QA Grid (with Live ON)
+            views_results: dict[str, list[dict[str, object]]] = {}
+            views_results["web_qa_grid"] = page.evaluate(audit_js)
+
+            # Toggle Pin ON and Live OFF to audit both states
+            page.click("#btnPinUrl")
+            page.click("#btnLiveMonitor")
+            views_results["pinned_and_live_off"] = page.evaluate(audit_js)
+            page.click("#btnPinUrl")
+
+            # Fleet Dispatch Grid
+            page.click('[data-mode="fleet"]')
+            page.wait_for_selector("#fleetBar:not([hidden])", timeout=5_000)
+            views_results["fleet_dispatch"] = page.evaluate(audit_js)
+            page.click('[data-mode="qa"]')
+
+            # Compare View
+            page.click('[data-view="compare"]')
+            page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
+            views_results["compare"] = page.evaluate(audit_js)
+            page.click('[data-view="grid"]')
+            page.wait_for_selector("#gridView:not([hidden])", timeout=5_000)
+
+            # Inspector Hardware tab (includes .btn-danger)
+            page.click('[data-tab="hardware"]')
+            page.wait_for_selector("#accordion-panel-hardware:not([hidden])", timeout=5_000)
+            views_results["inspector_hardware"] = page.evaluate(audit_js)
+
+            # Audit Bundle Modal
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+                timeout=10_000,
+            ):
+                page.click("#btnAuditBundle")
+            page.wait_for_selector("#auditModal[open]", timeout=5_000)
+            views_results["audit_modal"] = page.evaluate(audit_js)
+            page.keyboard.press("Escape")
+            page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
+
+            # Live Touch Modal + Shortcuts Popover
+            page.locator(".btn-open-fullscreen").first.click()
+            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+            page.click('[data-lt-popover="shortcuts"]')
+            page.wait_for_selector("#liveTouchShortcutsPopover:not([hidden])", timeout=5_000)
+            views_results["live_touch_modal"] = page.evaluate(audit_js)
+
+            total_checked = 0
+            for view_name, items in views_results.items():
+                assert items, f"No controls audited in {view_name}"
+                for item in items:
+                    total_checked += 1
+                    assert float(item["borderContrast"]) >= 3.0, (view_name, item)
+                    if item["textContrast"] is not None:
+                        assert float(item["textContrast"]) >= 4.5, (view_name, item)
+            assert total_checked >= 47, f"Expected >= 47 controls audited, got {total_checked}"
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+
+
 
 
 
