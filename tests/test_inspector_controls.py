@@ -87,7 +87,14 @@ def test_lazy_hydration_and_console_net_error_filtering(live_server_url: str) ->
                     inspect_urls.append(res.url)
 
             page.on("response", on_response)
-            page.goto(live_server_url, wait_until="networkidle")
+            with page.expect_response(
+                lambda r: (
+                    "/api/devices/mock-android-01/inspect" in r.url
+                    and r.status == 200
+                ),
+                timeout=10_000,
+            ) as initial_inspect_resp:
+                page.goto(live_server_url, wait_until="networkidle")
             page.wait_for_selector(".device-card", timeout=10_000)
 
             # /api/devices must stay lightweight (no console_logs or network_logs arrays)
@@ -97,18 +104,27 @@ def test_lazy_hydration_and_console_net_error_filtering(live_server_url: str) ->
                 assert "network_logs" not in dev
 
             # Initial selected device (mock-android-01) uses cache_only=1 without forced navigation
+            assert "cache_only=1" in initial_inspect_resp.value.url
             assert any(
                 "/api/devices/mock-android-01/inspect" in u and "cache_only=1" in u
                 for u in inspect_urls
             )
 
             # Passive click on Xiaomi 15 uses cache_only=1 (does not force device navigation)
-            page.click('.device-card[data-serial="mock-android-02"]')
+            with page.expect_response(
+                lambda r: (
+                    "/api/devices/mock-android-02/inspect" in r.url
+                    and r.status == 200
+                ),
+                timeout=5_000,
+            ) as xiaomi_inspect_resp:
+                page.click('.device-card[data-serial="mock-android-02"]')
             page.wait_for_function(
                 "() => document.getElementById('inspectorDeviceMeta')"
                 "?.textContent.includes('mock-android-02')",
                 timeout=5_000,
             )
+            assert "cache_only=1" in xiaomi_inspect_resp.value.url
             assert any(
                 "/api/devices/mock-android-02/inspect" in u and "cache_only=1" in u
                 for u in inspect_urls
