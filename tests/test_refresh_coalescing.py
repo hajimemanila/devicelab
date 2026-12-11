@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 import uvicorn
@@ -85,7 +85,9 @@ def _run_mock_server(
     runtime.fleet.list_devices = _counted_list_devices
 
     port = _find_free_port()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    config = uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_level="error", loop="asyncio", http="h11"
+    )
     server = uvicorn.Server(config)
 
     thread = threading.Thread(target=server.run, daemon=True)
@@ -394,4 +396,215 @@ def test_fleet_dispatch_10_devices_coalesces_with_scoped_screenshots(tmp_path: P
                 f"Expected <= 1 screenshot per serial, got {shot_counts}"
             )
         finally:
+            browser.close()
+
+
+def test_reverify_device_deduplicates_screenshot_and_flushes_immediately(
+    tmp_path: Path,
+) -> None:
+    """reverifyDevice issues 1 non-fresh screenshot request, 1 take_screenshot, and updates blob."""
+    with (
+        _run_mock_server(tmp_path, device_count=4) as (base_url, app, _list_calls),
+        sync_playwright() as p,
+    ):
+        runtime = app.state.runtime
+        take_screenshot_calls = [0]
+        original_take_screenshot = runtime.fleet.take_screenshot
+
+        async def _counted_take_screenshot(serial: str) -> bytes:
+            take_screenshot_calls[0] += 1
+            return await original_take_screenshot(serial)
+
+        runtime.fleet.take_screenshot = _counted_take_screenshot
+
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.goto(base_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            _disable_live_monitor(page)
+
+            # Select mock-android-02 and ensure its initial preview blob is loaded
+            page.click('.device-card[data-serial="mock-android-02"]')
+            page.wait_for_selector("#btnReverifyDevice", timeout=5_000)
+            img_locator = page.locator(
+                '.device-card[data-serial="mock-android-02"] '
+                'img[data-preview-serial="mock-android-02"]'
+            )
+            page.wait_for_function(
+                """() => {
+                    const img = document.querySelector(
+                        '.device-card[data-serial="mock-android-02"] '
+                        + 'img[data-preview-serial="mock-android-02"]'
+                    );
+                    return Boolean(img && img.src && img.src.startsWith('blob:'));
+                }""",
+                timeout=5_000,
+            )
+            before_src = img_locator.get_attribute("src") or ""
+            assert before_src.startswith("blob:")
+            page.wait_for_timeout(200)
+
+            shot_requests: list[str] = []
+            shot_statuses: list[int] = []
+            follow_up_paths: list[str] = []
+            take_screenshot_calls[0] = 0
+
+            def on_request(req: Any) -> None:
+                parsed = urlparse(req.url)
+                if parsed.path.startswith("/api/"):
+                    if parsed.path.endswith("/screenshot"):
+                        shot_requests.append(req.url)
+                    if not (
+                        req.method == "POST"
+                        and parsed.path in {"/api/qa/sync", "/api/qa/visual"}
+                    ):
+                        follow_up_paths.append(parsed.path)
+
+            def on_response(res: Any) -> None:
+                parsed = urlparse(res.url)
+                if parsed.path.endswith("/screenshot"):
+                    shot_statuses.append(res.status)
+
+            page.on("request", on_request)
+            page.on("response", on_response)
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+                timeout=5_000,
+            ):
+                page.click("#btnReverifyDevice")
+
+            page.wait_for_function(
+                "() => Array.from(document.querySelectorAll('.toast'))"
+                ".some((el) => el.textContent.includes('再検証完了'))",
+                timeout=5_000,
+            )
+            page.wait_for_timeout(350)
+
+            assert len(shot_requests) == 1, f"Expected 1 screenshot request, got {shot_requests}"
+            shot_query = parse_qs(urlparse(shot_requests[0]).query)
+            assert "fresh" not in shot_query, f"Unexpected fresh query param: {shot_requests[0]}"
+            assert shot_statuses == [200], f"Expected [200] screenshot status, got {shot_statuses}"
+            assert take_screenshot_calls[0] == 1, (
+                f"Expected 1 backend take_screenshot call, got {take_screenshot_calls[0]}"
+            )
+
+            after_src = img_locator.get_attribute("src") or ""
+            assert after_src.startswith("blob:")
+            assert after_src != before_src, "Expected preview blob URL to update after reverify"
+
+            counts = Counter(follow_up_paths)
+            assert counts["/api/devices"] == 1, f"Expected 1 /api/devices call, got {counts}"
+            assert counts["/api/jobs"] == 1, f"Expected 1 /api/jobs call, got {counts}"
+            assert page.locator(".toast", has_text="再検証完了").first.is_visible()
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+
+def test_interactive_qa_actions_flush_immediately_without_duplicate_cycles(
+    tmp_path: Path,
+) -> None:
+    """syncAllDevices, btnVisualQa, and btnCompareVisualQa flush within 50ms with 0 extra cycles."""
+    with (
+        _run_mock_server(tmp_path, device_count=4) as (base_url, _app, _list_calls),
+        sync_playwright() as p,
+    ):
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.goto(base_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            _disable_live_monitor(page)
+            page.wait_for_timeout(200)
+
+            def run_and_assert_immediate(
+                *,
+                action_name: str,
+                click_selector: str,
+                post_path: str,
+                toast_substring: str,
+            ) -> None:
+                page.evaluate("document.querySelectorAll('.toast').forEach((el) => el.remove())")
+                post_response_ts: list[float] = []
+                devices_request_ts: list[float] = []
+                jobs_request_count = [0]
+
+                def on_request(req: Any) -> None:
+                    path = urlparse(req.url).path
+                    if req.method == "GET" and path == "/api/devices":
+                        devices_request_ts.append(time.perf_counter() * 1000.0)
+                    elif req.method == "GET" and path == "/api/jobs":
+                        jobs_request_count[0] += 1
+
+                def on_response(res: Any) -> None:
+                    path = urlparse(res.url).path
+                    if res.request.method == "POST" and path == post_path:
+                        post_response_ts.append(time.perf_counter() * 1000.0)
+
+                page.on("request", on_request)
+                page.on("response", on_response)
+                try:
+                    with page.expect_response(
+                        lambda r: r.request.method == "POST" and r.url.endswith(post_path),
+                        timeout=5_000,
+                    ):
+                        page.click(click_selector)
+
+                    page.wait_for_function(
+                        f"() => Array.from(document.querySelectorAll('.toast'))"
+                        f".some((el) => el.textContent.includes({toast_substring!r}))",
+                        timeout=5_000,
+                    )
+                    page.wait_for_timeout(350)
+                finally:
+                    page.remove_listener("request", on_request)
+                    page.remove_listener("response", on_response)
+
+                assert len(post_response_ts) == 1, f"{action_name}: expected 1 POST response"
+                assert len(devices_request_ts) == 1, (
+                    f"{action_name}: expected 1 GET /api/devices, got {len(devices_request_ts)}"
+                )
+                assert jobs_request_count[0] == 1, (
+                    f"{action_name}: expected 1 GET /api/jobs, got {jobs_request_count[0]}"
+                )
+                delay_ms = devices_request_ts[0] - post_response_ts[0]
+                assert delay_ms <= 50.0, (
+                    f"{action_name}: GET /api/devices started after {delay_ms:.2f}ms (> 50ms)"
+                )
+
+            # 1. syncAllDevices
+            run_and_assert_immediate(
+                action_name="syncAllDevices",
+                click_selector='#urlForm button[type="submit"]',
+                post_path="/api/qa/sync",
+                toast_substring="同期検証しました",
+            )
+
+            # 2. btnVisualQa
+            run_and_assert_immediate(
+                action_name="btnVisualQa",
+                click_selector="#btnVisualQa",
+                post_path="/api/qa/visual",
+                toast_substring="Visual QA スキャン完了",
+            )
+
+            # 3. btnCompareVisualQa (switch to Compare view first)
+            page.click('[data-view="compare"]')
+            page.wait_for_selector("#compareView:not([hidden])", timeout=5_000)
+            page.wait_for_selector("#btnCompareVisualQa", timeout=5_000)
+            page.wait_for_timeout(150)
+
+            run_and_assert_immediate(
+                action_name="btnCompareVisualQa",
+                click_selector="#btnCompareVisualQa",
+                post_path="/api/qa/visual",
+                toast_substring="Visual QA スキャン完了",
+            )
+        finally:
+            if page is not None:
+                page.close()
             browser.close()
