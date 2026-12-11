@@ -307,13 +307,47 @@ def create_app(
         serial: str,
         url: str = "http://localhost:3000/checkout",
         include_screenshot: bool = Query(default=False),
+        cache_only: bool = Query(default=False),
     ) -> dict[str, Any]:
         clean = _safe_serial(serial)
         clean_url = _safe_url(url)
         exclude = None if include_screenshot else {"screenshot_b64"}
         cached = runtime.fleet.get_cached_inspect(clean)
         if cached and cached.url == clean_url:
-            return cached.model_dump(exclude=exclude)
+            payload = cached.model_dump(exclude=exclude)
+            if cache_only:
+                payload["cached"] = True
+            return payload
+        if cache_only:
+            try:
+                dev = await runtime.fleet.get_device(clean)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            visual_qa = runtime.fleet.get_visual_qa_state(clean)
+            if visual_qa is not None and visual_qa.url == clean_url:
+                qa_issues = [i.model_dump() for i in visual_qa.qa_issues]
+                black_screen_detected = visual_qa.black_screen_detected
+            else:
+                qa_issues = []
+                black_screen_detected = False
+            payload = {
+                "serial": dev.serial,
+                "url": dev.current_url,
+                "latency_ms": dev.latency_ms,
+                "lcp_sec": dev.lcp_sec,
+                "console_logs": [],
+                "network_logs": [],
+                "network_requests": [],
+                "black_screen_detected": black_screen_detected,
+                "qa_issues": qa_issues,
+                "scroll_percent": runtime.fleet.get_scroll_percent(
+                    dev.serial, current_url=dev.current_url
+                ),
+                "cached": False,
+            }
+            if include_screenshot:
+                payload["screenshot_b64"] = ""
+            return payload
         try:
             results = await runtime.fleet.web_sync_and_inspect([clean], clean_url)
         except KeyError as exc:

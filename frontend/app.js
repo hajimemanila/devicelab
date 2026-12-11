@@ -231,6 +231,12 @@ function getActiveTargetUrl(serial = null) {
 function applyInspectionToDevice(serial, res) {
   const dev = state.devices.find((d) => d.serial === serial);
   if (!dev || !res) return;
+  if (res.cached === false) {
+    if (Array.isArray(res.qa_issues) && res.qa_issues.length > 0) {
+      dev.qa_issues = res.qa_issues;
+    }
+    return;
+  }
   dev.qa_issues = Array.isArray(res.qa_issues) ? res.qa_issues : [];
   dev.console_errors = (res.console_logs || []).filter((c) => c.level === 'error').length;
   dev.scroll_percent = res.scroll_percent ?? dev.scroll_percent ?? 0;
@@ -244,7 +250,7 @@ function applyInspectionToDevice(serial, res) {
   }
 }
 
-async function ensureInspection(serial, { force = false } = {}) {
+async function ensureInspection(serial, { force = false, cacheOnly = true } = {}) {
   if (!serial) return null;
   const url = getActiveTargetUrl(serial);
 
@@ -253,7 +259,7 @@ async function ensureInspection(serial, { force = false } = {}) {
   }
 
   const existing = state.inspectInFlight[serial];
-  if (!force && existing && existing.url === url) {
+  if (!force && existing && existing.url === url && existing.cacheOnly === cacheOnly) {
     return existing.promise;
   }
 
@@ -263,12 +269,15 @@ async function ensureInspection(serial, { force = false } = {}) {
   const promise = (async () => {
     try {
       const qs = new URLSearchParams({ url });
+      if (cacheOnly) {
+        qs.set('cache_only', '1');
+      }
       const res = await apiGet(`/api/devices/${encodeURIComponent(serial)}/inspect?${qs.toString()}`);
       if (state.inspectSeq[serial] !== seq) {
         return null;
       }
       state.inspections[serial] = res;
-      state.inspectHydratedUrl[serial] = res.url || url;
+      state.inspectHydratedUrl[serial] = res.cached === false ? url : res.url || url;
       applyInspectionToDevice(serial, res);
 
       renderSummary();
@@ -294,7 +303,7 @@ async function ensureInspection(serial, { force = false } = {}) {
     }
   })();
 
-  state.inspectInFlight[serial] = { url, seq, promise };
+  state.inspectInFlight[serial] = { url, cacheOnly, seq, promise };
   if (
     state.selectedSerial === serial &&
     (state.activeTab === 'console-net' || state.openAccordions['console-net']) &&
@@ -504,11 +513,38 @@ function getEmbedBaseUrl() {
   return `https://${location.hostname}:8450`;
 }
 
+function computeLiveTouchModalWidth(dev) {
+  const deviceKind =
+    dev?.device_kind === 'tablet' || dev?.form_factor === 'tablet' ? 'tablet' : 'phone';
+  const rawW = Number(dev?.viewport_width ?? dev?.width) || 0;
+  const rawH = Number(dev?.viewport_height ?? dev?.height) || 0;
+  const aspectRatio =
+    rawW > 0 && rawH > 0 ? rawW / rawH : deviceKind === 'tablet' ? 4 / 3 : 9 / 19.5;
+  return `clamp(380px, calc((90vh - 56px) * ${aspectRatio.toFixed(4)} + 76px), 94vw)`;
+}
+
+function resetLiveTouchModalState() {
+  if (els.liveTouchModal) {
+    els.liveTouchModal.style.removeProperty('--live-touch-modal-width');
+  }
+  if (els.liveTouchIframe) {
+    els.liveTouchIframe.src = 'about:blank';
+  }
+}
+
+function closeLiveTouchModal() {
+  if (els.liveTouchModal?.open) {
+    els.liveTouchModal.close();
+  }
+  resetLiveTouchModalState();
+}
+
 function openLiveTouchModal(dev) {
   stopLiveMonitor();
   const base = getEmbedBaseUrl();
   const isHttpsEmbed = base.startsWith('https://');
-  const deviceKind = dev.form_factor === 'tablet' ? 'tablet' : 'phone';
+  const deviceKind =
+    dev?.device_kind === 'tablet' || dev?.form_factor === 'tablet' ? 'tablet' : 'phone';
   const params = new URLSearchParams({
     device: dev.serial,
     audio: 'false',
@@ -518,6 +554,12 @@ function openLiveTouchModal(dev) {
     params.set('secure', 'true');
   }
   const embedUrl = `${base}/embed.html?${params.toString()}`;
+  if (els.liveTouchModal) {
+    els.liveTouchModal.style.setProperty(
+      '--live-touch-modal-width',
+      computeLiveTouchModalWidth(dev)
+    );
+  }
   if (els.liveTouchTitle) {
     els.liveTouchTitle.textContent = `${dev.name} (${dev.viewport}) — Live Touch`;
   }
@@ -2161,13 +2203,11 @@ function bindEvents() {
   });
 
   document.getElementById('btnCloseLiveTouch')?.addEventListener('click', () => {
-    els.liveTouchModal?.close();
+    closeLiveTouchModal();
   });
 
   els.liveTouchModal?.addEventListener('close', () => {
-    if (els.liveTouchIframe) {
-      els.liveTouchIframe.src = 'about:blank';
-    }
+    resetLiveTouchModalState();
     if (state.liveMonitorEnabled && !document.hidden) {
       scheduleLiveMonitor({ immediate: true });
     }
