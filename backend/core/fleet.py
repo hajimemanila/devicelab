@@ -22,6 +22,10 @@ from backend.core.models import (
 from backend.core.security import allow_write, validate_serial, validate_url
 
 
+def _b64_encode_ascii(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
 @dataclass
 class LockState:
     locked: bool = False
@@ -46,7 +50,7 @@ class DeviceSession:
 
     async def take_screenshot(self) -> bytes:
         png = await self.fleet.driver.take_screenshot(self.serial)
-        if is_black_screen(png):
+        if await asyncio.to_thread(is_black_screen, png):
             self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
         return png
 
@@ -161,7 +165,7 @@ class DeviceSession:
             same_url = dev.current_url == clean_url
             if same_url:
                 png = await self.fleet.driver.take_screenshot(self.serial)
-                if is_black_screen(png):
+                if await asyncio.to_thread(is_black_screen, png):
                     self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
                     self.fleet.set_visual_qa_state(
                         self.serial, clean_url, [], black_screen_detected=True
@@ -174,7 +178,7 @@ class DeviceSession:
             issues = await self.fleet.driver.run_visual_qa(self.serial, clean_url)
             if not same_url:
                 png = await self.fleet.driver.take_screenshot(self.serial)
-                if is_black_screen(png):
+                if await asyncio.to_thread(is_black_screen, png):
                     self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
                     self.fleet.set_visual_qa_state(
                         self.serial, clean_url, [], black_screen_detected=True
@@ -434,7 +438,7 @@ class Fleet:
             cached = self.get_cached_inspect(clean)
             if cached:
                 png = await sess.take_screenshot()
-                cached.screenshot_b64 = base64.b64encode(png).decode("ascii")
+                cached.screenshot_b64 = await asyncio.to_thread(_b64_encode_ascii, png)
         await self.broadcast("soft_keyboard_changed", res)
         return res
 
@@ -461,7 +465,7 @@ class Fleet:
             if cached:
                 png = await sess.take_screenshot()
                 cached.scroll_percent = res["scroll_percent"]
-                cached.screenshot_b64 = base64.b64encode(png).decode("ascii")
+                cached.screenshot_b64 = await asyncio.to_thread(_b64_encode_ascii, png)
             return res
 
     async def batch_actions(
