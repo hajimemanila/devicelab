@@ -1302,11 +1302,16 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
                 page.click('[data-lt-action="rotate_toggle"]')
             assert rotate_land_resp.value.status == 200
             assert rotate_land_resp.value.request.post_data_json["action"] == "rotate_toggle"
-            assert page.get_attribute("#liveTouchModal", "data-orientation") == "landscape"
+            page.wait_for_function(
+                "() => document.getElementById('liveTouchModal')"
+                ".dataset.orientation === 'landscape'",
+                timeout=5_000,
+            )
             assert (page.get_attribute("#liveTouchIframe", "src") or "") == iframe_src_before_rotate
+            min_landscape_width = max(900, width_off + 400)
             page.wait_for_function(
                 f"() => document.getElementById('liveTouchModal')"
-                f".getBoundingClientRect().width > {width_off + 400}",
+                f".getBoundingClientRect().width >= {min_landscape_width}",
                 timeout=3_000,
             )
             width_landscape = page.evaluate(
@@ -1323,7 +1328,11 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
                 page.keyboard.press("Alt+o")
             assert rotate_port_resp.value.status == 200
             assert rotate_port_resp.value.request.post_data_json["action"] == "rotate_toggle"
-            assert page.get_attribute("#liveTouchModal", "data-orientation") == "portrait"
+            page.wait_for_function(
+                "() => document.getElementById('liveTouchModal')"
+                ".dataset.orientation === 'portrait'",
+                timeout=5_000,
+            )
             page.wait_for_function(
                 f"() => Math.abs("
                 f"document.getElementById('liveTouchModal').getBoundingClientRect().width"
