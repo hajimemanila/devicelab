@@ -2200,6 +2200,33 @@ def test_wcag_keyboard_focus_visibility_navigation_and_restoration(
                 "focusInside": True,
             }, audit_a11y
 
+            # Tab from active preview tab (#auditTabSheet) into scrollable #auditModalBody
+            page.locator("#auditTabSheet").focus()
+            page.keyboard.press("Tab")
+            audit_body_focus = page.evaluate(
+                """() => {
+                    const el = document.activeElement;
+                    const cs = getComputedStyle(el);
+                    const rootCs = getComputedStyle(document.documentElement);
+                    return {
+                        id: el.id,
+                        matchesFocusVisible: el.matches(':focus-visible'),
+                        outlineStyle: cs.outlineStyle,
+                        outlineWidth: parseFloat(cs.outlineWidth) || 0,
+                        outlineColor: cs.outlineColor,
+                        outlineOffset: cs.outlineOffset,
+                        rootColorScheme: rootCs.colorScheme,
+                    };
+                }"""
+            )
+            assert audit_body_focus["id"] == "auditModalBody", audit_body_focus
+            assert audit_body_focus["matchesFocusVisible"], audit_body_focus
+            assert audit_body_focus["outlineStyle"] == "solid", audit_body_focus
+            assert audit_body_focus["outlineWidth"] >= 2.0, audit_body_focus
+            assert audit_body_focus["outlineColor"] == "rgb(56, 189, 248)", audit_body_focus
+            assert audit_body_focus["outlineOffset"] == "-2px", audit_body_focus
+            assert audit_body_focus["rootColorScheme"] == "dark", audit_body_focus
+
             page.keyboard.press("Escape")
             page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
             page.wait_for_function(

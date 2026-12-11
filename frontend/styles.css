@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #090d16;
   --surface: #111827;
   --surface-elevated: #161f31;
@@ -83,15 +84,7 @@ body {
 }
 
 /* Global keyboard focus visibility (WCAG 2.2 2.4.7 / 2.4.13) */
-.btn:focus-visible,
-.seg-btn:focus-visible,
-.control-input:focus-visible,
-.control-select:focus-visible,
-.audit-filter-chip:focus-visible,
-.lt-shortcut-item:focus-visible,
-input[type="checkbox"]:focus-visible,
-input[type="range"]:focus-visible,
-a:focus-visible {
+:focus-visible {
   outline: 2px solid var(--info);
   outline-offset: 2px;
 }
@@ -2044,6 +2037,11 @@ dialog.audit-modal::backdrop {
   overflow-y: auto;
   background: var(--bg);
   flex: 1 1 auto;
+}
+
+.audit-modal__body:focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: -2px;
 }
 
 .audit-modal__body pre {
