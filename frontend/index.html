@@ -84,7 +84,18 @@
 
   <div class="workspace-shell" id="workspaceShell">
     <main class="workspace">
-      <section id="gridView" class="device-grid" aria-label="Device Grid"></section>
+      <div class="grid-toolbar" id="gridToolbar" aria-label="Grid Layout Controls">
+        <span class="grid-toolbar__meta mono" id="gridLayoutMeta">0台</span>
+        <div class="grid-toolbar__right">
+          <span class="control-label">表示レイアウト</span>
+          <div class="seg-group" id="gridLayoutSwitcher" role="group" aria-label="Grid layout mode">
+            <button type="button" class="seg-btn" data-grid-layout="row-scroll" aria-pressed="false">横1列</button>
+            <button type="button" class="seg-btn" data-grid-layout="grid-2x2" aria-pressed="false">2×2</button>
+            <button type="button" class="seg-btn is-active" data-grid-layout="fit-all" aria-pressed="true">俯瞰</button>
+          </div>
+        </div>
+      </div>
+      <section id="gridView" class="device-grid" data-layout="fit-all" aria-label="Device Grid"></section>
 
       <section id="compareView" class="compare-view" hidden aria-label="Side-by-side Device Comparison">
         <div class="compare-toolbar">
