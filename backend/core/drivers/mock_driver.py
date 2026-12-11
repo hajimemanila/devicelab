@@ -618,6 +618,7 @@ class MockFleetDriver:
             black_screen_detected=black,
             qa_issues=issues,
             scroll_percent=self._scroll_positions.get(serial, 0),
+            soft_keyboard_visible=self._soft_keyboard_visible.get(serial, False),
         )
         self._last_inspect[serial] = result
         return result

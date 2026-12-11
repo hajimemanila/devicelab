@@ -271,7 +271,16 @@ def _draw_device_tile(
     )
     if net_err_count > 0:
         footer += f" · net={net_err_count}"
-    draw.text((x + 12, y + tile_h - 24), footer, fill=_MUTED, font=footer_font)
+    footer_x = x + 12
+    footer_y = y + tile_h - 24
+    draw.text((footer_x, footer_y), footer, fill=_MUTED, font=footer_font)
+    if inspect.black_screen_detected:
+        sep = " · "
+        hitl_label = "HITL (FLAG_SECURE)"
+        base_w = draw.textlength(footer, font=footer_font)
+        draw.text((footer_x + base_w, footer_y), sep, fill=_MUTED, font=footer_font)
+        sep_w = draw.textlength(sep, font=footer_font)
+        draw.text((footer_x + base_w + sep_w, footer_y), hitl_label, fill=_FAIL, font=footer_font)
 
 
 def _validate_positive_int(name: str, value: int | None) -> int | None:
@@ -460,6 +469,9 @@ class AuditBundleGenerator:
                     "protocol": dev.protocol or "",
                     "capabilities": list(dev.capabilities or []),
                     "status": dev_status,
+                    "blackScreenDetected": bool(res.black_screen_detected),
+                    "scrollPercent": max(0, min(100, int(res.scroll_percent or 0))),
+                    "softKeyboardVisible": bool(res.soft_keyboard_visible),
                     "latencyMs": res.latency_ms,
                     "lcpSec": res.lcp_sec,
                     "qaIssues": qa_issues,
@@ -490,6 +502,18 @@ class AuditBundleGenerator:
         safe_route_code = _md_inline_code(route, fallback="/")
         safe_target_url_code = _md_inline_code(target_url, fallback="(empty)")
         safe_target_url_text = _sanitize_md_text(target_url, fallback="(empty)")
+        viewport_notes: list[str] = []
+        for entry in payload["devices"]:
+            vp_parts: list[str] = []
+            scroll_pct = entry.get("scrollPercent")
+            if isinstance(scroll_pct, int) and not isinstance(scroll_pct, bool) and scroll_pct > 0:
+                vp_parts.append(f"scroll={scroll_pct}%")
+            if entry.get("softKeyboardVisible"):
+                vp_parts.append("keyboard=open")
+            if vp_parts:
+                vp_device = _sanitize_md_text(entry.get("device"), fallback="(unknown)")
+                viewport_notes.append(f"{vp_device} ({_md_inline_code(', '.join(vp_parts))})")
+
         md_lines: list[str] = [
             f"# DeviceLab Audit Report ({safe_route_code})",
             "",
@@ -501,10 +525,16 @@ class AuditBundleGenerator:
                 f"`ERR {summary_counts['err']}`"
             ),
             f"- Contact Sheets: {', '.join(_md_inline_code(f) for f in sheet_files) or 'none'}",
-            "",
-            "| Device | OS / Browser | Viewport | LCP | QA Issues | Console Err | Net Err |",
-            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: |",
         ]
+        if viewport_notes:
+            md_lines.append(f"- Viewport State: {'; '.join(viewport_notes)}")
+        md_lines.extend(
+            [
+                "",
+                "| Device | OS / Browser | Viewport | LCP | QA Issues | Console Err | Net Err |",
+                "| :--- | :--- | :--- | ---: | ---: | ---: | ---: |",
+            ]
+        )
         issue_details: list[str] = []
         for entry in payload["devices"]:
             lcp_display = _format_lcp(entry.get("lcpSec"))
@@ -521,6 +551,26 @@ class AuditBundleGenerator:
                 f"{len(entry['failedRequests'])} |"
             )
             device_label = _sanitize_md_text(entry.get("device"), fallback="(unknown)")
+            if entry.get("blackScreenDetected"):
+                hitl_vp_parts: list[str] = []
+                scroll_pct = entry.get("scrollPercent")
+                if (
+                    isinstance(scroll_pct, int)
+                    and not isinstance(scroll_pct, bool)
+                    and scroll_pct > 0
+                ):
+                    hitl_vp_parts.append(f"scroll={scroll_pct}%")
+                if entry.get("softKeyboardVisible"):
+                    hitl_vp_parts.append("keyboard=open")
+                hitl_ctx = (
+                    f" ({_md_inline_code(', '.join(hitl_vp_parts))})"
+                    if hitl_vp_parts
+                    else ""
+                )
+                issue_details.append(
+                    f"- **[HITL / FLAG_SECURE] {device_label}**{hitl_ctx}: "
+                    "Black screen detected (FLAG_SECURE); manual HITL verification required."
+                )
             for issue in entry["qaIssues"]:
                 conf = issue.get("confidence")
                 conf_str = f"{float(conf):.2f}" if isinstance(conf, (int, float)) else "N/A"

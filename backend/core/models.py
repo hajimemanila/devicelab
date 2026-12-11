@@ -104,6 +104,7 @@ class WebInspectResult(BaseModel):
     black_screen_detected: bool = False
     qa_issues: list[QaIssue] = Field(default_factory=list)
     scroll_percent: int = 0
+    soft_keyboard_visible: bool = False
 
 
 class ActionStep(BaseModel):
