@@ -297,3 +297,38 @@ def test_sync_scroll_refreshes_previews_when_live_paused_and_scoped_audit_persis
             if page is not None:
                 page.close()
             browser.close()
+
+
+def test_compare_toggle_hides_grid_toolbar_and_preserves_grid_layout_mode(
+    live_server_url: str,
+) -> None:
+    """Switching Grid -> Compare -> Grid hides grid sub-toolbar in Compare and preserves mode."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.goto(live_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+
+            assert page.locator("#gridToolbar").is_visible()
+            page.click('[data-grid-layout="row-scroll"]')
+            assert page.get_attribute("#gridView", "data-layout") == "row-scroll"
+
+            # Switch to Compare view: grid toolbar and grid view are hidden
+            page.click('[data-view="compare"]')
+            page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
+            assert not page.locator("#gridToolbar").is_visible()
+            assert not page.locator("#gridView").is_visible()
+            assert page.locator("#compareView").is_visible()
+
+            # Switch back to Grid view: row-scroll mode is preserved
+            page.click('[data-view="grid"]')
+            assert page.locator("#gridToolbar").is_visible()
+            assert page.locator("#gridView").is_visible()
+            assert page.get_attribute("#gridView", "data-layout") == "row-scroll"
+            assert page.get_attribute('[data-grid-layout="row-scroll"]', "aria-pressed") == "true"
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()

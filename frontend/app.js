@@ -1,9 +1,44 @@
 const apiToken =
   document.querySelector('meta[name="devicelab-token"]')?.getAttribute('content') || '';
 
+const GRID_LAYOUT_STORAGE_KEY = 'devicelab.gridLayout';
+const VALID_GRID_LAYOUTS = new Set(['row-scroll', 'grid-2x2', 'fit-all']);
+
+function loadStoredGridLayout() {
+  try {
+    const saved = window.localStorage.getItem(GRID_LAYOUT_STORAGE_KEY);
+    if (saved && VALID_GRID_LAYOUTS.has(saved)) {
+      return saved;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'fit-all';
+}
+
+function saveGridLayout(mode) {
+  try {
+    window.localStorage.setItem(GRID_LAYOUT_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+function computeFitAllGrid(deviceCount) {
+  const n = Math.max(0, Number(deviceCount) || 0);
+  if (n <= 2) return { cols: 2, rows: 1 };
+  if (n <= 4) return { cols: 2, rows: 2 };
+  if (n <= 6) return { cols: 3, rows: 2 };
+  if (n <= 9) return { cols: 3, rows: 3 };
+  const cols = Math.ceil(Math.sqrt(n));
+  const rows = Math.ceil(n / cols);
+  return { cols, rows };
+}
+
 const state = {
   mode: 'qa', // 'qa' | 'fleet'
   view: 'grid', // 'grid' | 'compare'
+  gridLayout: loadStoredGridLayout(), // 'row-scroll' | 'grid-2x2' | 'fit-all'
   activeTab: 'visual-qa',
   openAccordions: {
     'visual-qa': true,
@@ -44,6 +79,9 @@ const state = {
 
 const els = {
   workspaceShell: document.getElementById('workspaceShell'),
+  gridToolbar: document.getElementById('gridToolbar'),
+  gridLayoutMeta: document.getElementById('gridLayoutMeta'),
+  gridLayoutSwitcher: document.getElementById('gridLayoutSwitcher'),
   gridView: document.getElementById('gridView'),
   compareView: document.getElementById('compareView'),
   compareSlots: document.getElementById('compareSlots'),
@@ -334,6 +372,73 @@ function applyPreviewUrlToDom(serial, objectUrl) {
       img.src = objectUrl;
     }
   }
+  syncPreviewOverlayBounds();
+}
+
+function syncPreviewOverlayForFrame(frame) {
+  if (!frame) return;
+  const img = frame.querySelector('img[data-preview-serial]');
+  const overlay = frame.querySelector('.preview-overlay-layer');
+  if (!img || !overlay) return;
+
+  const containerW = frame.clientWidth;
+  const containerH = frame.clientHeight;
+  if (containerW <= 0 || containerH <= 0) return;
+
+  const natW = img.naturalWidth || Number(img.getAttribute('data-device-width')) || 0;
+  const natH = img.naturalHeight || Number(img.getAttribute('data-device-height')) || 0;
+  if (natW <= 0 || natH <= 0) {
+    overlay.style.left = '0px';
+    overlay.style.top = '0px';
+    overlay.style.width = `${containerW}px`;
+    overlay.style.height = `${containerH}px`;
+    return;
+  }
+
+  const containerAspect = containerW / containerH;
+  const imageAspect = natW / natH;
+  let renderedW;
+  let renderedH;
+  let offsetX;
+  let offsetY;
+
+  if (imageAspect > containerAspect) {
+    renderedW = containerW;
+    renderedH = containerW / imageAspect;
+    offsetX = 0;
+    offsetY = (containerH - renderedH) / 2;
+  } else {
+    renderedH = containerH;
+    renderedW = containerH * imageAspect;
+    offsetX = (containerW - renderedW) / 2;
+    offsetY = 0;
+  }
+
+  overlay.style.left = `${offsetX}px`;
+  overlay.style.top = `${offsetY}px`;
+  overlay.style.width = `${renderedW}px`;
+  overlay.style.height = `${renderedH}px`;
+}
+
+function syncPreviewOverlayBounds(root = document) {
+  const frames = root.querySelectorAll('.preview-frame, .compare-shot-wrap');
+  for (const frame of frames) {
+    syncPreviewOverlayForFrame(frame);
+  }
+}
+
+let previewOverlayResizeObserver = null;
+function ensurePreviewOverlayObserver() {
+  if (previewOverlayResizeObserver || typeof ResizeObserver === 'undefined') return;
+  previewOverlayResizeObserver = new ResizeObserver(() => {
+    syncPreviewOverlayBounds();
+  });
+  if (els.gridView) {
+    previewOverlayResizeObserver.observe(els.gridView);
+  }
+  if (els.compareSlots) {
+    previewOverlayResizeObserver.observe(els.compareSlots);
+  }
 }
 
 async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
@@ -448,55 +553,112 @@ function selectGridDevice(nextSerial) {
   ensureInspection(state.selectedSerial);
 }
 
+function shortProtocolLabel(protocol) {
+  const raw = String(protocol || '');
+  if (/webkit/i.test(raw)) return 'WK';
+  if (/cdp/i.test(raw)) return 'CDP';
+  return raw.slice(0, 4).toUpperCase() || 'CDP';
+}
+
+function applyGridLayout() {
+  const mode = VALID_GRID_LAYOUTS.has(state.gridLayout) ? state.gridLayout : 'fit-all';
+  state.gridLayout = mode;
+  if (els.gridView) {
+    els.gridView.setAttribute('data-layout', mode);
+    if (mode === 'fit-all') {
+      const { cols, rows } = computeFitAllGrid(state.devices.length);
+      els.gridView.style.setProperty('--grid-cols', String(cols));
+      els.gridView.style.setProperty('--grid-rows', String(rows));
+    } else if (mode === 'grid-2x2') {
+      els.gridView.style.setProperty('--grid-cols', '2');
+      els.gridView.style.setProperty('--grid-rows', '2');
+    } else {
+      els.gridView.style.removeProperty('--grid-cols');
+      els.gridView.style.removeProperty('--grid-rows');
+    }
+  }
+  for (const btn of document.querySelectorAll('[data-grid-layout]')) {
+    const active = btn.getAttribute('data-grid-layout') === mode;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  }
+  if (els.gridLayoutMeta) {
+    const count = state.devices.length;
+    if (mode === 'fit-all') {
+      const { cols, rows } = computeFitAllGrid(count);
+      els.gridLayoutMeta.textContent = `${count}台 · 俯瞰 ${cols}×${rows}`;
+    } else if (mode === 'grid-2x2') {
+      els.gridLayoutMeta.textContent = `${count}台 · 2×2`;
+    } else {
+      els.gridLayoutMeta.textContent = `${count}台 · 横1列`;
+    }
+  }
+  requestAnimationFrame(() => syncPreviewOverlayBounds(els.gridView));
+}
+
+function setGridLayout(mode) {
+  if (!VALID_GRID_LAYOUTS.has(mode)) return;
+  state.gridLayout = mode;
+  saveGridLayout(mode);
+  applyGridLayout();
+}
+
 function renderGrid() {
+  applyGridLayout();
   els.gridView.innerHTML = state.devices
     .map((dev) => {
       const selected = dev.serial === state.selectedSerial ? ' is-selected' : '';
-      const frameCls = dev.form_factor === 'tablet' ? 'is-tablet' : 'is-phone';
       const st = statusMeta(dev);
       const job = state.jobs.find((j) => j.serial === dev.serial);
-      const inspect = state.inspections[dev.serial];
       const shotUrl = getPreviewSrc(dev.serial);
+      const consoleErrors = dev.console_errors || 0;
+      const qaIssues = dev.qa_issues || [];
+      const hasQaError = qaIssues.some((issue) => issue.severity === 'error');
+      const errCls = consoleErrors > 0 ? ' is-fail' : '';
+      const qaCls = hasQaError ? ' is-fail' : qaIssues.length > 0 ? ' is-warn' : '';
+      const proto = shortProtocolLabel(dev.protocol);
 
       const metricsHtml =
         state.mode === 'fleet'
           ? `
-            <div class="metric-cell"><span class="metric-label">Job</span><span class="metric-value">${escapeHtml(job?.title || dev.active_job || 'Idle')}</span></div>
-            <div class="metric-cell"><span class="metric-label">Layer</span><span class="metric-value mono">${escapeHtml(job?.layer || 'deterministic')}</span></div>
-            <div class="metric-cell"><span class="metric-label">Progress</span><span class="metric-value mono">${job ? `${job.progress}% (${job.status})` : '0% (ready)'}</span></div>
-            <div class="metric-cell"><span class="metric-label">Session Lock</span><span class="metric-value mono">${dev.lock_state?.locked ? 'LOCKED' : 'FREE'}</span></div>
+            <div class="card-metrics card-metrics--fleet mono">
+              <div class="metric-pill"><span class="metric-pill__k">Job</span><span class="metric-pill__v">${escapeHtml(job?.title || dev.active_job || 'Idle')}</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">Layer</span><span class="metric-pill__v">${escapeHtml(job?.layer || 'deterministic')}</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">Prog</span><span class="metric-pill__v">${job ? `${job.progress}% (${job.status})` : '0% (ready)'}</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">Lock</span><span class="metric-pill__v">${dev.lock_state?.locked ? 'LOCKED' : 'FREE'}</span></div>
+            </div>
           `
           : `
-            <div class="metric-cell"><span class="metric-label">${escapeHtml(dev.protocol)}</span><span class="metric-value mono">${dev.latency_ms}ms</span></div>
-            <div class="metric-cell"><span class="metric-label">Console</span><span class="metric-value mono">${dev.console_errors || 0} err</span></div>
-            <div class="metric-cell"><span class="metric-label">Layout</span><span class="metric-value mono">${(dev.qa_issues || []).length} issues</span></div>
-            <div class="metric-cell"><span class="metric-label">LCP</span><span class="metric-value mono">${dev.lcp_sec.toFixed(1)}s</span></div>
+            <div class="card-metrics mono">
+              <div class="metric-pill"><span class="metric-pill__k">${escapeHtml(proto)}</span><span class="metric-pill__v">${dev.latency_ms}ms</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">ERR</span><span class="metric-pill__v${errCls}">${consoleErrors}</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">QA</span><span class="metric-pill__v${qaCls}">${qaIssues.length}</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">LCP</span><span class="metric-pill__v">${dev.lcp_sec.toFixed(1)}s</span></div>
+            </div>
           `;
 
-      const lastLog =
-        job?.logs?.[job.logs.length - 1] ||
-        inspect?.console_logs?.[inspect.console_logs.length - 1]?.message ||
-        `${dev.os} · ${dev.current_url}`;
+      const footerText =
+        state.mode === 'fleet'
+          ? job?.logs?.[job.logs.length - 1] || dev.current_url
+          : dev.current_url;
 
       return `
         <article class="device-card${selected}" data-serial="${escapeHtml(dev.serial)}" tabindex="0">
-          <div class="preview-frame ${frameCls}">
-            <img data-preview-serial="${escapeHtml(dev.serial)}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev.name)} live screen" />
-            ${renderBboxesHtml(dev.qa_issues)}
+          <div class="preview-frame">
+            <img data-preview-serial="${escapeHtml(dev.serial)}" data-device-width="${dev.width || 0}" data-device-height="${dev.height || 0}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev.name)} live screen" />
+            <div class="preview-overlay-layer" data-overlay-serial="${escapeHtml(dev.serial)}">${renderBboxesHtml(qaIssues)}</div>
           </div>
-          <div class="device-card__body">
-            <div class="device-card__head">
-              <div>
-                <h2 class="device-name">${escapeHtml(dev.name)}</h2>
-                <div class="device-sub mono">${escapeHtml(dev.browser)} · ${escapeHtml(dev.viewport)}</div>
-              </div>
-              <span class="status-dot mono ${st.cls}">${st.label}</span>
+          <div class="device-card__head">
+            <div class="device-card__title-line">
+              <h2 class="device-name">${escapeHtml(dev.name)}</h2>
+              <span class="device-sub mono">${escapeHtml(dev.browser)} · ${escapeHtml(dev.viewport)}</span>
             </div>
-            <div class="metrics-grid">${metricsHtml}</div>
-            <div class="kv-row" style="justify-content:space-between;">
-              <div class="card-log mono" style="flex:1 1 auto;">${escapeHtml(lastLog)}</div>
-              <button type="button" class="btn btn-info btn-open-fullscreen" data-fullscreen-serial="${escapeHtml(dev.serial)}" style="padding:3px 8px;font-size:11px;">全画面で操作</button>
-            </div>
+            <span class="status-dot mono ${st.cls}">${st.label}</span>
+          </div>
+          ${metricsHtml}
+          <div class="device-card__footer">
+            <div class="card-log mono" title="${escapeHtml(footerText)}">${escapeHtml(footerText)}</div>
+            <button type="button" class="btn btn-info btn-open-fullscreen" data-fullscreen-serial="${escapeHtml(dev.serial)}">全画面で操作</button>
           </div>
         </article>`;
     })
@@ -516,6 +678,9 @@ function renderGrid() {
       loadPreviewFrame(dev.serial);
     }
   }
+
+  syncPreviewOverlayBounds(els.gridView);
+  requestAnimationFrame(() => syncPreviewOverlayBounds(els.gridView));
 }
 
 function renderCompare() {
@@ -577,8 +742,8 @@ function renderCompare() {
             ${st ? `<span class="status-dot mono ${st.cls}">${st.label}</span>` : ''}
           </div>
           <div class="compare-shot-wrap">
-            ${serial ? `<img data-preview-serial="${escapeHtml(serial)}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev?.name || serial)}" />` : ''}
-            ${renderBboxesHtml(qaIssues)}
+            ${serial ? `<img data-preview-serial="${escapeHtml(serial)}" data-device-width="${dev?.width || 0}" data-device-height="${dev?.height || 0}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev?.name || serial)}" />` : ''}
+            <div class="preview-overlay-layer" data-overlay-serial="${escapeHtml(serial)}">${renderBboxesHtml(qaIssues)}</div>
           </div>
           ${metricsHtml}
         </article>`;
@@ -630,6 +795,9 @@ function renderCompare() {
       loadPreviewFrame(serial);
     }
   }
+
+  syncPreviewOverlayBounds(els.compareSlots);
+  requestAnimationFrame(() => syncPreviewOverlayBounds(els.compareSlots));
 }
 
 function setActiveInspectorTab(tabKey) {
@@ -1316,6 +1484,9 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
 
 function renderAll() {
   els.fleetBar.hidden = state.mode !== 'fleet';
+  if (els.gridToolbar) {
+    els.gridToolbar.hidden = state.view !== 'grid';
+  }
   els.gridView.hidden = state.view !== 'grid';
   els.compareView.hidden = state.view !== 'compare';
   renderSummary();
@@ -1662,6 +1833,23 @@ function bindEvents() {
     });
   }
 
+  for (const btn of document.querySelectorAll('[data-grid-layout]')) {
+    btn.addEventListener('click', () => {
+      setGridLayout(btn.getAttribute('data-grid-layout'));
+    });
+  }
+
+  const onPreviewImgLoad = (e) => {
+    const target = e.target;
+    if (target instanceof HTMLImageElement && target.hasAttribute('data-preview-serial')) {
+      syncPreviewOverlayForFrame(target.closest('.preview-frame, .compare-shot-wrap'));
+    }
+  };
+  els.gridView?.addEventListener('load', onPreviewImgLoad, true);
+  els.compareSlots?.addEventListener('load', onPreviewImgLoad, true);
+  window.addEventListener('resize', () => syncPreviewOverlayBounds());
+  ensurePreviewOverlayObserver();
+
   for (const btn of document.querySelectorAll('[data-tab]')) {
     btn.addEventListener('click', () => {
       const tabKey = btn.getAttribute('data-tab');
@@ -2003,6 +2191,7 @@ function bindEvents() {
 installDialogFallback();
 bindEvents();
 renderLiveControls();
+applyGridLayout();
 setupWebSocket();
 Promise.all([loadHealth(), refreshAll({ refreshShots: true })]).then(() => {
   scheduleLiveMonitor();

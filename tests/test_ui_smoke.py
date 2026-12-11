@@ -711,4 +711,281 @@ def test_visual_qa_and_sync_persist_across_live_refreshes(live_server_url: str) 
             browser.close()
 
 
+def test_grid_layout_switcher_modes_persistence_overlay_and_inspector_tabs(
+    fresh_server_url: str,
+) -> None:
+    """Verify 3-mode switcher, localStorage persistence, uniform cards, overlays, and tabs."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            page.goto(fresh_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            page.click("#btnLiveMonitor")
+
+            # 1. Default mode is fit-all (2x2 for 4 devices) with zero vertical scroll
+            assert page.get_attribute("#gridView", "data-layout") == "fit-all"
+            assert page.get_attribute('[data-grid-layout="fit-all"]', "aria-pressed") == "true"
+
+            # Run Visual QA so bounding boxes appear on portrait phone & verify overlay bounds
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+                timeout=5_000,
+            ):
+                page.click("#btnVisualQa")
+            page.wait_for_selector(
+                '.device-card[data-serial="mock-ios-01"] .qa-bbox[data-issue-id="ios-safe-area"]',
+                timeout=5_000,
+            )
+
+            fit_metrics = page.evaluate(
+                """() => {
+                    const grid = document.getElementById('gridView');
+                    const cards = [...grid.querySelectorAll('.device-card')].map((c) => {
+                        const r = c.getBoundingClientRect();
+                        return {
+                            serial: c.dataset.serial,
+                            w: Math.round(r.width),
+                            h: Math.round(r.height),
+                        };
+                    });
+                    const iosFrame = document.querySelector(
+                        '.device-card[data-serial="mock-ios-01"] .preview-frame'
+                    );
+                    const iosImg = iosFrame.querySelector('img');
+                    const iosOverlay = iosFrame.querySelector('.preview-overlay-layer');
+                    const iosBbox = iosFrame.querySelector('.qa-bbox');
+                    const fr = iosFrame.getBoundingClientRect();
+                    const ov = iosOverlay.getBoundingClientRect();
+                    const bb = iosBbox.getBoundingClientRect();
+                    const natW = iosImg.naturalWidth || Number(iosImg.dataset.deviceWidth);
+                    const natH = iosImg.naturalHeight || Number(iosImg.dataset.deviceHeight);
+                    const expectedW = Math.min(fr.width, fr.height * (natW / natH));
+                    return {
+                        scrollH: grid.scrollHeight,
+                        clientH: grid.clientHeight,
+                        cards,
+                        frameW: fr.width,
+                        overlayW: ov.width,
+                        expectedW,
+                        overlayInsideFrame: ov.left >= fr.left - 1 && ov.right <= fr.right + 1,
+                        bboxInsideOverlay:
+                            bb.left >= ov.left - 2
+                            && bb.right <= ov.right + 2
+                            && bb.top >= ov.top - 2
+                            && bb.bottom <= ov.bottom + 2,
+                    };
+                }"""
+            )
+            assert fit_metrics["scrollH"] <= fit_metrics["clientH"] + 1, fit_metrics
+            widths = {c["w"] for c in fit_metrics["cards"]}
+            heights = {c["h"] for c in fit_metrics["cards"]}
+            assert len(widths) == 1, fit_metrics["cards"]
+            assert len(heights) == 1, fit_metrics["cards"]
+            assert fit_metrics["overlayInsideFrame"], fit_metrics
+            assert fit_metrics["bboxInsideOverlay"], fit_metrics
+            # Portrait phone overlay tracks rendered contain width, not full letterboxed container
+            assert abs(fit_metrics["overlayW"] - fit_metrics["expectedW"]) <= 3, fit_metrics
+            assert fit_metrics["overlayW"] < fit_metrics["frameW"] - 20, fit_metrics
+
+            # 2. Switch to row-scroll (横1列): single horizontal row with uniform dimensions
+            page.click('[data-grid-layout="row-scroll"]')
+            assert page.get_attribute("#gridView", "data-layout") == "row-scroll"
+            assert page.get_attribute('[data-grid-layout="row-scroll"]', "aria-pressed") == "true"
+            assert page.evaluate("localStorage.getItem('devicelab.gridLayout')") == "row-scroll"
+
+            row_metrics = page.evaluate(
+                """() => {
+                    const grid = document.getElementById('gridView');
+                    const cards = [...grid.querySelectorAll('.device-card')].map((c) => {
+                        const r = c.getBoundingClientRect();
+                        return {
+                            w: Math.round(r.width),
+                            h: Math.round(r.height),
+                            top: Math.round(r.top),
+                        };
+                    });
+                    return {
+                        docScrollWidth: document.documentElement.scrollWidth,
+                        viewportWidth: window.innerWidth,
+                        scrollW: grid.scrollWidth,
+                        clientW: grid.clientWidth,
+                        cards,
+                    };
+                }"""
+            )
+            assert row_metrics["docScrollWidth"] <= row_metrics["viewportWidth"], row_metrics
+            assert row_metrics["scrollW"] > row_metrics["clientW"], row_metrics
+            assert len({c["w"] for c in row_metrics["cards"]}) == 1, row_metrics
+            assert len({c["h"] for c in row_metrics["cards"]}) == 1, row_metrics
+            assert len({c["top"] for c in row_metrics["cards"]}) == 1, row_metrics
+
+            # 3. Switch to grid-2x2 and verify localStorage persistence across reload
+            page.click('[data-grid-layout="grid-2x2"]')
+            assert page.get_attribute("#gridView", "data-layout") == "grid-2x2"
+            assert page.evaluate("localStorage.getItem('devicelab.gridLayout')") == "grid-2x2"
+
+            page.reload(wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            assert page.get_attribute("#gridView", "data-layout") == "grid-2x2"
+            assert page.get_attribute('[data-grid-layout="grid-2x2"]', "aria-pressed") == "true"
+
+            # 4. Right-side inspector top 5 tabs fit completely at 340px and 420px panel widths
+            for panel_width in (340, 420):
+                tab_metrics = page.evaluate(
+                    """(w) => {
+                        const drawer = document.getElementById('inspectorDrawer');
+                        drawer.style.transition = 'none';
+                        drawer.style.flex = `0 0 ${w}px`;
+                        drawer.style.width = `${w}px`;
+                        void drawer.offsetWidth;
+                        const wrap = document.querySelector('.inspector-tabs');
+                        const wr = wrap.getBoundingClientRect();
+                        const tabs = [...wrap.querySelectorAll('[data-tab]')].map((b) => {
+                            const br = b.getBoundingClientRect();
+                            return {
+                                key: b.dataset.tab,
+                                left: br.left,
+                                right: br.right,
+                                scrollW: b.scrollWidth,
+                                clientW: b.clientWidth,
+                            };
+                        });
+                        return {
+                            panelWidth: Math.round(drawer.getBoundingClientRect().width),
+                            wrapScrollW: wrap.scrollWidth,
+                            wrapClientW: wrap.clientWidth,
+                            wrapLeft: wr.left,
+                            wrapRight: wr.right,
+                            tabs,
+                        };
+                    }""",
+                    panel_width,
+                )
+                assert tab_metrics["panelWidth"] == panel_width, tab_metrics
+                assert tab_metrics["wrapScrollW"] <= tab_metrics["wrapClientW"] + 1, tab_metrics
+                assert len(tab_metrics["tabs"]) == 5, tab_metrics
+                for tab in tab_metrics["tabs"]:
+                    assert tab["left"] >= tab_metrics["wrapLeft"] - 1, (panel_width, tab)
+                    assert tab["right"] <= tab_metrics["wrapRight"] + 1, (panel_width, tab)
+                    assert tab["scrollW"] <= tab["clientW"] + 1, (panel_width, tab)
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+
+def test_fit_all_3col_no_clipped_metrics_and_grid_2x2_scroll_with_8_devices(
+    tmp_path: Path,
+) -> None:
+    """With 8 mixed devices, fit-all uses 3x3 with no clipped pills; grid-2x2 scrolls vertically."""
+    from copy import deepcopy
+
+    from backend.api_server import create_app
+
+    app = create_app(driver_mode="mock", output_dir=tmp_path)
+    driver = app.state.runtime.fleet.driver
+    templates = list(driver._devices.values())  # noqa: SLF001
+    for idx in range(4):
+        tpl = deepcopy(templates[idx % len(templates)])
+        tpl.serial = f"mock-extra-{idx + 1:02d}"
+        tpl.name = f"Extra {tpl.name.replace(' (Mock)', '')} #{idx + 1}"
+        driver._devices[tpl.serial] = tpl  # noqa: SLF001
+
+    port = _find_free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10.0
+    while not server.started:
+        if time.monotonic() > deadline:
+            server.should_exit = True
+            raise RuntimeError("Timed out waiting for 8-device server")
+        time.sleep(0.05)
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = None
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                page.goto(f"http://127.0.0.1:{port}", wait_until="networkidle")
+                page.wait_for_function(
+                    "() => document.querySelectorAll('.device-card').length === 8",
+                    timeout=10_000,
+                )
+                page.click("#btnLiveMonitor")
+
+                fit8 = page.evaluate(
+                    """() => {
+                        const grid = document.getElementById('gridView');
+                        const cards = [...grid.querySelectorAll('.device-card')];
+                        const clipped = [];
+                        for (const card of cards) {
+                            const cr = card.getBoundingClientRect();
+                            for (const pill of card.querySelectorAll('.metric-pill')) {
+                                const pr = pill.getBoundingClientRect();
+                                const rightClip = pr.right > cr.right - 6;
+                                const textClip = pill.scrollWidth > pill.clientWidth + 1;
+                                if (rightClip || textClip) {
+                                    clipped.push({
+                                        serial: card.dataset.serial,
+                                        text: pill.innerText,
+                                    });
+                                }
+                            }
+                        }
+                        const rects = cards.map((c) => c.getBoundingClientRect());
+                        const widths = [...new Set(rects.map((r) => Math.round(r.width)))];
+                        const heights = [...new Set(rects.map((r) => Math.round(r.height)))];
+                        return {
+                            scrollH: grid.scrollHeight,
+                            clientH: grid.clientHeight,
+                            cols: getComputedStyle(grid)
+                                .gridTemplateColumns.split(' ')
+                                .filter(Boolean).length,
+                            rows: getComputedStyle(grid)
+                                .gridTemplateRows.split(' ')
+                                .filter(Boolean).length,
+                            widths,
+                            heights,
+                            clipped,
+                        };
+                    }"""
+                )
+                assert fit8["cols"] == 3, fit8
+                assert fit8["rows"] == 3, fit8
+                assert fit8["scrollH"] <= fit8["clientH"] + 1, fit8
+                assert len(fit8["widths"]) == 1, fit8
+                assert len(fit8["heights"]) == 1, fit8
+                assert fit8["clipped"] == [], fit8
+
+                # Switch to grid-2x2: 2 cols, first 4 fit 1 screen, 5th-8th scroll vertically
+                page.click('[data-grid-layout="grid-2x2"]')
+                g2x2 = page.evaluate(
+                    """() => {
+                        const grid = document.getElementById('gridView');
+                        return {
+                            scrollH: grid.scrollHeight,
+                            clientH: grid.clientHeight,
+                            cols: getComputedStyle(grid)
+                                .gridTemplateColumns.split(' ')
+                                .filter(Boolean).length,
+                        };
+                    }"""
+                )
+                assert g2x2["cols"] == 2, g2x2
+                assert g2x2["scrollH"] > g2x2["clientH"] + 50, g2x2
+            finally:
+                if page is not None:
+                    page.close()
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+
+
 
