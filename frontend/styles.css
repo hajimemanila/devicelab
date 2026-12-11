@@ -1772,6 +1772,8 @@ dialog.live-touch-modal {
   max-width: 94vw;
   height: 90vh;
   max-height: 90vh;
+  overflow: hidden;
+  transition: width 180ms ease;
 }
 
 dialog.live-touch-modal[open] {
@@ -1799,6 +1801,7 @@ dialog.live-touch-modal::backdrop {
   padding: 10px 14px;
   background: var(--surface-elevated);
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .live-touch-modal__footer {
@@ -1849,15 +1852,18 @@ dialog.live-touch-modal::backdrop {
   flex-direction: row;
   align-items: stretch;
   gap: 8px;
-  padding: 10px;
+  padding: 0;
 }
 
 .live-touch-iframe {
   flex: 1 1 auto;
   min-width: 0;
   height: 100%;
+  margin: 0;
+  padding: 0;
+  display: block;
   border: 0;
-  border-radius: 8px;
+  border-radius: 0;
   background: var(--bg);
 }
 
@@ -1879,8 +1885,9 @@ dialog.live-touch-modal::backdrop {
   gap: 4px;
   padding: 6px 4px;
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border: 0;
+  border-left: 1px solid var(--border);
+  border-radius: 0;
   scrollbar-width: thin;
 }
 

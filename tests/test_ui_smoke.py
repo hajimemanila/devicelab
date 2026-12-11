@@ -1126,18 +1126,56 @@ def test_live_touch_modal_responsive_aspect_fit_width(live_server_url: str) -> N
                 """() => {
                     const modal = document.getElementById('liveTouchModal');
                     const header = modal.querySelector('.live-touch-modal__header');
+                    const stage = document.getElementById('liveTouchStage');
+                    const iframe = document.getElementById('liveTouchIframe');
                     const rect = modal.getBoundingClientRect();
+                    const stageRect = stage.getBoundingClientRect();
+                    const iframeRect = iframe.getBoundingClientRect();
+                    const iframeStyle = getComputedStyle(iframe);
                     return {
                         cssVar: modal.style.getPropertyValue('--live-touch-modal-width').trim(),
+                        orientation: modal.dataset.orientation,
                         width: rect.width,
                         height: rect.height,
+                        stageHeight: stageRect.height,
+                        iframeHeight: iframeRect.height,
+                        iframeWidth: iframeRect.width,
+                        iframePadTop: parseFloat(iframeStyle.paddingTop) || 0,
+                        iframePadBottom: parseFloat(iframeStyle.paddingBottom) || 0,
+                        iframeMarginTop: parseFloat(iframeStyle.marginTop) || 0,
+                        iframeMarginBottom: parseFloat(iframeStyle.marginBottom) || 0,
                         headerOverflow: header.scrollWidth > header.clientWidth + 1,
                     };
                 }"""
             )
-            assert phone_metrics["cssVar"].startswith("clamp(380px,"), phone_metrics
-            assert 380 <= phone_metrics["width"] <= 500, phone_metrics
+            assert phone_metrics["cssVar"].startswith("clamp(340px,"), phone_metrics
+            assert phone_metrics["orientation"] == "portrait", phone_metrics
+            assert 340 <= phone_metrics["width"] <= 460, phone_metrics
+            assert abs(phone_metrics["iframeHeight"] - phone_metrics["stageHeight"]) <= 1, (
+                phone_metrics
+            )
+            expected_stream_w = phone_metrics["stageHeight"] * (412 / 915)
+            assert abs(phone_metrics["iframeWidth"] - expected_stream_w) <= 3, phone_metrics
+            assert phone_metrics["iframePadTop"] == 0 and phone_metrics["iframePadBottom"] == 0
+            assert (
+                phone_metrics["iframeMarginTop"] == 0 and phone_metrics["iframeMarginBottom"] == 0
+            )
             assert not phone_metrics["headerOverflow"], phone_metrics
+
+            # Resizing browser window recomputes --live-touch-modal-width for the open modal
+            page.set_viewport_size({"width": 1440, "height": 720})
+            page.wait_for_function(
+                f"() => document.getElementById('liveTouchModal')"
+                f".style.getPropertyValue('--live-touch-modal-width').trim()"
+                f" !== {phone_metrics['cssVar']!r}",
+                timeout=5_000,
+            )
+            resized_css_var = page.evaluate(
+                "document.getElementById('liveTouchModal')"
+                ".style.getPropertyValue('--live-touch-modal-width').trim()"
+            )
+            assert resized_css_var.startswith("clamp(340px,"), resized_css_var
+            page.set_viewport_size({"width": 1440, "height": 900})
 
             # Close via button resets --live-touch-modal-width
             page.click("#btnCloseLiveTouch")
@@ -1158,13 +1196,15 @@ def test_live_touch_modal_responsive_aspect_fit_width(live_server_url: str) -> N
                     const rect = modal.getBoundingClientRect();
                     return {
                         cssVar: modal.style.getPropertyValue('--live-touch-modal-width').trim(),
+                        orientation: modal.dataset.orientation,
                         width: rect.width,
                         height: rect.height,
                         headerOverflow: header.scrollWidth > header.clientWidth + 1,
                     };
                 }"""
             )
-            assert tablet_metrics["cssVar"].startswith("clamp(380px,"), tablet_metrics
+            assert tablet_metrics["cssVar"].startswith("clamp(340px,"), tablet_metrics
+            assert tablet_metrics["orientation"] == "landscape", tablet_metrics
             assert tablet_metrics["cssVar"] != phone_metrics["cssVar"]
             assert tablet_metrics["width"] > phone_metrics["width"] + 400, (
                 phone_metrics,
@@ -1220,25 +1260,76 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
                 "document.getElementById('liveTouchModal').getBoundingClientRect().width"
             )
 
-            # Toggle 詳細バー ON -> toolbar=0 omitted and modal widens
+            # Toggle 詳細バー ON -> toolbar=0 omitted and modal widens by ~60px
             page.click("#btnLiveTouchNativeBar")
             assert page.get_attribute("#btnLiveTouchNativeBar", "aria-pressed") == "true"
             iframe_src_on = page.get_attribute("#liveTouchIframe", "src") or ""
             qs_on = parse_qs(urlparse(iframe_src_on).query)
             assert qs_on.get("device") == ["mock-android-01"]
             assert "toolbar" not in qs_on
+            page.wait_for_function(
+                f"() => document.getElementById('liveTouchModal')"
+                f".getBoundingClientRect().width >= {width_off + 55}",
+                timeout=3_000,
+            )
             width_on = page.evaluate(
                 "document.getElementById('liveTouchModal').getBoundingClientRect().width"
             )
-            assert width_on > width_off + 40
+            assert abs((width_on - width_off) - 60) <= 5, (width_off, width_on)
 
-            # Toggle 詳細バー back OFF via Alt+T hotkey
+            # Toggle 詳細バー back OFF via Alt+T hotkey -> width shrinks back accurately
             page.keyboard.press("Alt+t")
             assert page.get_attribute("#btnLiveTouchNativeBar", "aria-pressed") == "false"
             qs_off_again = parse_qs(
                 urlparse(page.get_attribute("#liveTouchIframe", "src") or "").query
             )
             assert qs_off_again.get("toolbar") == ["0"]
+            page.wait_for_function(
+                f"() => Math.abs("
+                f"document.getElementById('liveTouchModal').getBoundingClientRect().width"
+                f" - {width_off}) <= 2",
+                timeout=3_000,
+            )
+
+            # Rotate toggle (toolbar click) dynamically expands portrait phone to landscape width
+            assert page.get_attribute("#liveTouchModal", "data-orientation") == "portrait"
+            iframe_src_before_rotate = page.get_attribute("#liveTouchIframe", "src") or ""
+            with page.expect_response(
+                lambda r: r.request.method == "POST"
+                and r.url.endswith("/api/devices/mock-android-01/action"),
+                timeout=5_000,
+            ) as rotate_land_resp:
+                page.click('[data-lt-action="rotate_toggle"]')
+            assert rotate_land_resp.value.status == 200
+            assert rotate_land_resp.value.request.post_data_json["action"] == "rotate_toggle"
+            assert page.get_attribute("#liveTouchModal", "data-orientation") == "landscape"
+            assert (page.get_attribute("#liveTouchIframe", "src") or "") == iframe_src_before_rotate
+            page.wait_for_function(
+                f"() => document.getElementById('liveTouchModal')"
+                f".getBoundingClientRect().width > {width_off + 400}",
+                timeout=3_000,
+            )
+            width_landscape = page.evaluate(
+                "document.getElementById('liveTouchModal').getBoundingClientRect().width"
+            )
+            assert width_landscape >= 900, (width_off, width_landscape)
+
+            # Second rotate_toggle via Alt+O hotkey shrinks back to portrait width
+            with page.expect_response(
+                lambda r: r.request.method == "POST"
+                and r.url.endswith("/api/devices/mock-android-01/action"),
+                timeout=5_000,
+            ) as rotate_port_resp:
+                page.keyboard.press("Alt+o")
+            assert rotate_port_resp.value.status == 200
+            assert rotate_port_resp.value.request.post_data_json["action"] == "rotate_toggle"
+            assert page.get_attribute("#liveTouchModal", "data-orientation") == "portrait"
+            page.wait_for_function(
+                f"() => Math.abs("
+                f"document.getElementById('liveTouchModal').getBoundingClientRect().width"
+                f" - {width_off}) <= 2",
+                timeout=3_000,
+            )
 
             # Android hardware/statusbar/input/Visual QA buttons are enabled
             for selector in (
