@@ -82,44 +82,48 @@
     </form>
   </section>
 
-  <main class="workspace">
-    <section id="gridView" class="device-grid" aria-label="Device Grid"></section>
+  <div class="workspace-shell" id="workspaceShell">
+    <main class="workspace">
+      <section id="gridView" class="device-grid" aria-label="Device Grid"></section>
 
-    <section id="compareView" class="compare-view" hidden aria-label="Side-by-side Device Comparison">
-      <div class="compare-toolbar">
-        <div class="compare-scroll-wrap">
-          <label for="syncScrollSlider" class="mono">同期スクロール</label>
-          <input id="syncScrollSlider" type="range" min="0" max="100" value="0" />
-          <span id="syncScrollValue" class="mono">0%</span>
-          <div class="seg-group compare-scroll-presets" role="group" aria-label="Scroll presets">
-            <button type="button" class="seg-btn is-active mono" data-scroll-preset="0" aria-pressed="true">0%</button>
-            <button type="button" class="seg-btn mono" data-scroll-preset="50" aria-pressed="false">50%</button>
-            <button type="button" class="seg-btn mono" data-scroll-preset="100" aria-pressed="false">100%</button>
+      <section id="compareView" class="compare-view" hidden aria-label="Side-by-side Device Comparison">
+        <div class="compare-toolbar">
+          <div class="compare-scroll-wrap">
+            <label for="syncScrollSlider" class="mono">同期スクロール</label>
+            <input id="syncScrollSlider" type="range" min="0" max="100" value="0" />
+            <span id="syncScrollValue" class="mono">0%</span>
+            <div class="seg-group compare-scroll-presets" role="group" aria-label="Scroll presets">
+              <button type="button" class="seg-btn is-active mono" data-scroll-preset="0" aria-pressed="true">0%</button>
+              <button type="button" class="seg-btn mono" data-scroll-preset="50" aria-pressed="false">50%</button>
+              <button type="button" class="seg-btn mono" data-scroll-preset="100" aria-pressed="false">100%</button>
+            </div>
           </div>
+          <button type="button" class="btn btn-accent" id="btnCompareAudit">この比較を監査バンドル化</button>
         </div>
-        <button type="button" class="btn btn-accent" id="btnCompareAudit">この比較を監査バンドル化</button>
-      </div>
-      <div class="compare-slots" id="compareSlots"></div>
-    </section>
-  </main>
+        <div class="compare-slots" id="compareSlots"></div>
+      </section>
+    </main>
 
-  <section class="inspector-drawer" id="inspectorDrawer" aria-label="Device Inspector">
-    <div class="inspector-header">
-      <div class="inspector-header__left">
-        <span class="inspector-device-title" id="inspectorDeviceTitle">Select a device</span>
+    <aside class="inspector-drawer" id="inspectorDrawer" aria-label="Device Inspector">
+      <div class="inspector-header">
+        <div class="inspector-header__top">
+          <span class="inspector-device-title" id="inspectorDeviceTitle">Select a device</span>
+          <button type="button" class="btn btn-ghost btn-sm mono" id="btnToggleDrawer" aria-expanded="true">折りたたむ</button>
+        </div>
         <span class="inspector-device-meta mono" id="inspectorDeviceMeta"></span>
       </div>
-      <div class="seg-group" role="group" aria-label="Inspector Tabs">
-        <button type="button" class="seg-btn is-active" data-tab="visual-qa" aria-pressed="true">Visual QA</button>
-        <button type="button" class="seg-btn" data-tab="fleet-job" aria-pressed="false">Fleet Job</button>
-        <button type="button" class="seg-btn" data-tab="console-net" aria-pressed="false">Console &amp; Net</button>
-        <button type="button" class="seg-btn" data-tab="live-touch" aria-pressed="false">Live Touch</button>
-        <button type="button" class="seg-btn" data-tab="hardware" aria-pressed="false">Hardware</button>
+      <div class="inspector-tabs" role="navigation" aria-label="Inspector section quick jump">
+        <div class="seg-group inspector-tabs__group" role="group" aria-label="Inspector Tabs">
+          <button type="button" class="seg-btn is-active" data-tab="visual-qa" aria-pressed="true">Visual QA</button>
+          <button type="button" class="seg-btn" data-tab="fleet-job" aria-pressed="false">Fleet Job</button>
+          <button type="button" class="seg-btn" data-tab="console-net" aria-pressed="false">Console &amp; Net</button>
+          <button type="button" class="seg-btn" data-tab="live-touch" aria-pressed="false">Live Touch</button>
+          <button type="button" class="seg-btn" data-tab="hardware" aria-pressed="false">Hardware</button>
+        </div>
       </div>
-      <button type="button" class="btn btn-ghost mono" id="btnToggleDrawer" aria-expanded="true">折りたたむ</button>
-    </div>
-    <div class="inspector-body" id="inspectorBody"></div>
-  </section>
+      <div class="inspector-body" id="inspectorBody"></div>
+    </aside>
+  </div>
 
   <dialog id="auditModal" class="audit-modal" closedby="any" aria-labelledby="auditModalTitle">
     <div class="audit-modal__header">

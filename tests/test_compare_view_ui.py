@@ -109,15 +109,20 @@ def test_compare_view_layout_and_responsive_breakpoints(
                     const firstShot = slots[0]
                         ?.querySelector('.compare-shot-wrap')
                         ?.getBoundingClientRect();
+                    const slotsRect = slotsWrap.getBoundingClientRect();
+                    const drawerRect = drawer.getBoundingClientRect();
                     return {
                         viewportWidth: window.innerWidth,
+                        viewportHeight: window.innerHeight,
                         docScrollWidth: document.documentElement.scrollWidth,
                         gridDisplay: getComputedStyle(grid).display,
                         cols,
                         toolbarBottom: toolbar.getBoundingClientRect().bottom,
-                        slotsTop: slotsWrap.getBoundingClientRect().top,
+                        slotsTop: slotsRect.top,
+                        slotsRight: slotsRect.right,
                         firstShotBottom: firstShot ? firstShot.bottom : 0,
-                        drawerTop: drawer.getBoundingClientRect().top,
+                        drawerLeft: drawerRect.left,
+                        drawerTop: drawerRect.top,
                         slotCount: slots.length,
                     };
                 }"""
@@ -130,7 +135,8 @@ def test_compare_view_layout_and_responsive_breakpoints(
             assert metrics["slotsTop"] >= metrics["toolbarBottom"] - 1, metrics
 
             if viewport == (1280, 800):
-                assert metrics["firstShotBottom"] <= metrics["drawerTop"], metrics
+                assert metrics["slotsRight"] <= metrics["drawerLeft"] + 1, metrics
+                assert metrics["firstShotBottom"] <= metrics["viewportHeight"], metrics
         finally:
             if page is not None:
                 page.close()
