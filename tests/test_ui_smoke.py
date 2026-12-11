@@ -1636,25 +1636,38 @@ def test_compare_view_diff_strip_swap_sync_toggle_and_inspector_selection(
             page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
             page.wait_for_selector("#compareDiffStrip", timeout=5_000)
 
-            # Set Left = mock-ios-01 (portrait phone) and Right = mock-ipad-01 (landscape tablet)
+            # Set Slot 0 = mock-ios-01 (portrait phone), Slot 1 = mock-ipad-01 (landscape tablet)
             page.locator('.compare-select[data-slot="0"]').select_option("mock-ios-01")
             page.locator('.compare-select[data-slot="1"]').select_option("mock-ipad-01")
+            slot2_serial = page.locator('.compare-select[data-slot="2"]').input_value()
 
             diff_text = page.locator("#compareDiffStrip").inner_text()
-            assert "393×852 @3x vs 1180×820 @2x" in diff_text
+            assert "基準" in diff_text
+            assert "iPhone 15 Pro" in diff_text
+            assert "393×852" in diff_text
+            assert "iPad Air" in diff_text
             assert "QA" in diff_text
             assert "ERR" in diff_text
             assert "LCP" in diff_text
+            assert page.locator("#compareDiffStrip .compare-diff-target").count() == 2
 
-            # Swap (左右入替) flips Left and Right panes and updates the diff strip
+            # Rotate (スロット回転) cycles [slot0, slot1, slot2] -> [slot1, slot2, slot0]
+            assert page.locator("#btnCompareSwap").inner_text().strip() == "スロット回転"
             page.click("#btnCompareSwap")
             assert page.locator('.compare-select[data-slot="0"]').input_value() == "mock-ipad-01"
-            assert page.locator('.compare-select[data-slot="1"]').input_value() == "mock-ios-01"
-            swapped_diff = page.locator("#compareDiffStrip").inner_text()
-            assert "1180×820 @2x vs 393×852 @3x" in swapped_diff
+            assert page.locator('.compare-select[data-slot="1"]').input_value() == slot2_serial
+            assert page.locator('.compare-select[data-slot="2"]').input_value() == "mock-ios-01"
+            rotated_diff = page.locator("#compareDiffStrip").inner_text()
+            assert (
+                page.locator("#compareDiffStrip .compare-diff-baseline").get_attribute(
+                    "data-baseline-serial"
+                )
+                == "mock-ipad-01"
+            )
+            assert "1180×820" in rotated_diff
 
             # Clicking either Compare pane updates the right-side Device Inspector selection
-            right_slot = page.locator('#compareSlots .compare-slot[data-slot="1"]')
+            right_slot = page.locator('#compareSlots .compare-slot[data-slot="2"]')
             right_slot.click()
             assert "mock-ios-01" in page.locator("#inspectorDeviceMeta").inner_text()
 
