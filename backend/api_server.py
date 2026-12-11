@@ -9,6 +9,7 @@ import io
 import logging
 import os
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -35,6 +36,8 @@ from backend.core.security import (
 logger = logging.getLogger("devicelab.api")
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 PREVIEW_CACHE_TTL_SEC = 0.8
+PREVIEW_CACHE_MAX_ENTRIES = 64
+PREVIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
 
 def encode_preview_image(
@@ -207,17 +210,64 @@ def create_app(
     app = FastAPI(title="DeviceLab API", version="0.1.0")
     app.state.runtime = runtime
     app.state.api_token = token
-    preview_cache: dict[tuple[str, int, str], tuple[float, bytes, str, str]] = {}
+    preview_cache: OrderedDict[tuple[str, int, str], tuple[float, bytes, str, str]] = OrderedDict()
+    preview_cache_bytes = 0
     preview_locks: dict[str, asyncio.Lock] = {}
     preview_lock_waiters: dict[str, int] = {}
+    app.state.preview_cache = preview_cache
     app.state.preview_locks = preview_locks
 
+    def _evict_preview_key(key: tuple[str, int, str]) -> None:
+        nonlocal preview_cache_bytes
+        entry = preview_cache.pop(key, None)
+        if entry is not None:
+            preview_cache_bytes = max(0, preview_cache_bytes - len(entry[1]))
+
+    def _prune_expired_preview_cache(now: float) -> None:
+        ttl = PREVIEW_CACHE_TTL_SEC
+        expired_keys = [k for k, v in preview_cache.items() if now - v[0] >= ttl]
+        for key in expired_keys:
+            _evict_preview_key(key)
+
+    def _put_preview_cache(
+        cache_key: tuple[str, int, str],
+        encoded: bytes,
+        media_type: str,
+        etag: str,
+        *,
+        now: float | None = None,
+    ) -> None:
+        nonlocal preview_cache_bytes
+        ts = time.monotonic() if now is None else now
+        _prune_expired_preview_cache(ts)
+        _evict_preview_key(cache_key)
+        max_entries = PREVIEW_CACHE_MAX_ENTRIES
+        max_bytes = PREVIEW_CACHE_MAX_BYTES
+        entry_bytes = len(encoded)
+        if (
+            PREVIEW_CACHE_TTL_SEC <= 0
+            or max_entries <= 0
+            or max_bytes <= 0
+            or entry_bytes > max_bytes
+        ):
+            return
+        while preview_cache and (
+            len(preview_cache) >= max_entries
+            or preview_cache_bytes + entry_bytes > max_bytes
+        ):
+            _, evicted = preview_cache.popitem(last=False)
+            preview_cache_bytes = max(0, preview_cache_bytes - len(evicted[1]))
+        preview_cache[cache_key] = (ts, encoded, media_type, etag)
+        preview_cache_bytes += entry_bytes
+
     def _invalidate_preview_cache(serial: str | None = None) -> None:
+        nonlocal preview_cache_bytes
         if serial is None:
             preview_cache.clear()
+            preview_cache_bytes = 0
             return
         for key in [k for k in preview_cache if k[0] == serial]:
-            preview_cache.pop(key, None)
+            _evict_preview_key(key)
 
     @asynccontextmanager
     async def _preview_lock(serial: str) -> AsyncIterator[None]:
@@ -335,6 +385,7 @@ def create_app(
         if not fresh and cache_key in preview_cache:
             ts, cached_bytes, cached_mime, cached_etag = preview_cache[cache_key]
             if now - ts < PREVIEW_CACHE_TTL_SEC:
+                preview_cache.move_to_end(cache_key)
                 headers = {"Cache-Control": "no-store", "ETag": cached_etag}
                 if _etag_matches(if_none_match, cached_etag):
                     return Response(status_code=304, headers=headers)
@@ -343,6 +394,7 @@ def create_app(
                     media_type=cached_mime,
                     headers=headers,
                 )
+            _evict_preview_key(cache_key)
 
         try:
             await runtime.fleet.get_device(clean)
@@ -355,6 +407,7 @@ def create_app(
                 if not fresh and cache_key in preview_cache:
                     ts, cached_bytes, cached_mime, cached_etag = preview_cache[cache_key]
                     if now - ts < PREVIEW_CACHE_TTL_SEC:
+                        preview_cache.move_to_end(cache_key)
                         headers = {"Cache-Control": "no-store", "ETag": cached_etag}
                         if _etag_matches(if_none_match, cached_etag):
                             return Response(status_code=304, headers=headers)
@@ -363,11 +416,12 @@ def create_app(
                             media_type=cached_mime,
                             headers=headers,
                         )
+                    _evict_preview_key(cache_key)
                 raw_png = await runtime.fleet.take_screenshot(clean)
                 encoded, media_type, etag = await asyncio.to_thread(
                     _encode_preview_with_etag, raw_png, max_edge=max_edge, fmt=format
                 )
-                preview_cache[cache_key] = (time.monotonic(), encoded, media_type, etag)
+                _put_preview_cache(cache_key, encoded, media_type, etag)
                 headers = {"Cache-Control": "no-store", "ETag": etag}
                 if not fresh and _etag_matches(if_none_match, etag):
                     return Response(status_code=304, headers=headers)
@@ -466,8 +520,8 @@ def create_app(
                             max_edge=480,
                             fmt="webp",
                         )
-                        preview_cache[(res.serial, 480, "webp")] = (
-                            time.monotonic(),
+                        _put_preview_cache(
+                            (res.serial, 480, "webp"),
                             encoded,
                             media_type,
                             etag,
