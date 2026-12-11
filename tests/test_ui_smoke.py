@@ -1832,6 +1832,341 @@ def test_audit_bundle_modal_summary_breakdown_and_actions_mixed_os(
             browser.close()
 
 
+def test_wcag_landmarks_headings_tablists_accordions_and_labels(live_server_url: str) -> None:
+    """Verify WCAG 2.2 landmarks, heading hierarchy, tablists, 5 accordions, and labels."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.goto(live_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            page.click("#btnLiveMonitor")
+
+            # 1. Landmarks & single h1 -> h2 -> h3 heading hierarchy
+            structure = page.evaluate(
+                """() => {
+                    const header = document.querySelector('header');
+                    const main = document.querySelector('main');
+                    const inspector = document.querySelector('aside#inspectorDrawer');
+                    const visibleHeadings = [...document.querySelectorAll('h1, h2, h3, h4, h5, h6')]
+                        .filter((el) => !el.closest('dialog:not([open])'))
+                        .map((el) => ({
+                            level: Number(el.tagName[1]),
+                            text: el.textContent.trim(),
+                        }));
+                    const allH1s = [...document.querySelectorAll('h1')].length;
+                    return {
+                        hasHeader: Boolean(header && header.getAttribute('aria-label')),
+                        hasMain: Boolean(main && main.getAttribute('aria-label')),
+                        hasInspector: Boolean(inspector && inspector.getAttribute('aria-label')),
+                        allH1s,
+                        visibleHeadings,
+                    };
+                }"""
+            )
+            assert structure["hasHeader"]
+            assert structure["hasMain"]
+            assert structure["hasInspector"]
+            assert structure["allH1s"] == 1
+            levels = [h["level"] for h in structure["visibleHeadings"]]
+            assert levels[0] == 1
+            assert 2 in levels and 3 in levels
+            for prev_lvl, curr_lvl in zip(levels, levels[1:], strict=False):
+                assert curr_lvl <= prev_lvl + 1, structure["visibleHeadings"]
+
+            # 2. Tablist / tab / aria-selected semantics on workspace mode and view switchers
+            mode_tablist = page.locator('[role="tablist"][aria-label="Workspace mode"]')
+            assert mode_tablist.locator('[role="tab"]').count() == 2
+            assert page.get_attribute('[data-mode="qa"]', "aria-selected") == "true"
+            assert page.get_attribute('[data-mode="fleet"]', "aria-selected") == "false"
+
+            # ArrowRight keyboard navigation switches tab & updates aria-selected
+            page.locator('[data-mode="qa"]').focus()
+            page.keyboard.press("ArrowRight")
+            assert page.get_attribute('[data-mode="fleet"]', "aria-selected") == "true"
+            assert page.get_attribute('[data-mode="qa"]', "aria-selected") == "false"
+            assert page.locator("#fleetBar").is_visible()
+            page.keyboard.press("ArrowLeft")
+            assert page.get_attribute('[data-mode="qa"]', "aria-selected") == "true"
+
+            view_tablist = page.locator('[role="tablist"][aria-label="View layout"]')
+            assert view_tablist.locator('[role="tab"]').count() == 2
+            assert page.get_attribute('[data-view="grid"]', "aria-selected") == "true"
+            assert page.get_attribute('[data-view="compare"]', "aria-selected") == "false"
+
+            # 3. All 5 right-side inspector accordions have aria-expanded & aria-controls
+            accordion_keys = ["visual-qa", "fleet-job", "console-net", "live-touch", "hardware"]
+            for key in accordion_keys:
+                trigger = page.locator(f'[data-accordion-toggle="{key}"]')
+                assert trigger.count() == 1
+                assert trigger.get_attribute("aria-controls") == f"accordion-panel-{key}"
+                assert trigger.get_attribute("aria-expanded") in {"true", "false"}
+                panel = page.locator(f"#accordion-panel-{key}")
+                assert panel.count() == 1
+                assert panel.get_attribute("role") == "region"
+
+            # Keyboard toggle on Hardware accordion updates aria-expanded & preserves focus
+            hw_trigger = page.locator('[data-accordion-toggle="hardware"]')
+            assert hw_trigger.get_attribute("aria-expanded") == "false"
+            hw_trigger.focus()
+            page.keyboard.press("Enter")
+            assert (
+                page.get_attribute('[data-accordion-toggle="hardware"]', "aria-expanded")
+                == "true"
+            )
+            focused_toggle = page.evaluate(
+                "document.activeElement?.getAttribute('data-accordion-toggle')"
+            )
+            assert focused_toggle == "hardware"
+
+            # 4. Icon-only buttons in .live-touch-toolbar and modal headers have aria-label,
+            #    and all decorative SVGs have aria-hidden="true"
+            toolbar_audit = page.evaluate(
+                """() => {
+                    const ltBtns = [
+                        ...document.querySelectorAll('.live-touch-toolbar .lt-tool-btn'),
+                    ];
+                    const missingLabels = ltBtns
+                        .filter((b) => !(b.getAttribute('aria-label') || '').trim())
+                        .map((b) => b.outerHTML);
+                    const svgsWithoutHidden = [...document.querySelectorAll('svg')]
+                        .filter((s) => s.getAttribute('aria-hidden') !== 'true')
+                        .map((s) => s.outerHTML);
+                    const closeBtns = [
+                        document.getElementById('btnCloseAuditModal'),
+                        document.getElementById('btnCloseLiveTouch'),
+                        ...document.querySelectorAll('[data-lt-close-popover]'),
+                    ];
+                    const missingCloseLabels = closeBtns
+                        .filter((b) => !b || !(b.getAttribute('aria-label') || '').trim())
+                        .length;
+                    return {
+                        toolbarCount: ltBtns.length,
+                        missingLabels,
+                        svgsWithoutHidden,
+                        missingCloseLabels,
+                    };
+                }"""
+            )
+            assert toolbar_audit["toolbarCount"] >= 10
+            assert toolbar_audit["missingLabels"] == []
+            assert toolbar_audit["svgsWithoutHidden"] == []
+            assert toolbar_audit["missingCloseLabels"] == 0
+
+            # 5. Programmatic labels on key form inputs & selects
+            labeled_controls = page.evaluate(
+                """() => {
+                    const ids = [
+                        'routePreset',
+                        'targetUrlInput',
+                        'liveIntervalSelect',
+                        'fleetPreset',
+                        'fleetInstruction',
+                        'syncScrollSlider',
+                        'auditHistorySelect',
+                        'liveTouchTextInput',
+                    ];
+                    return ids.map((id) => {
+                        const el = document.getElementById(id);
+                        const hasLabel = Boolean(
+                            el && (
+                                document.querySelector(`label[for="${id}"]`) ||
+                                (el.getAttribute('aria-label') || '').trim()
+                            )
+                        );
+                        return { id, hasLabel };
+                    });
+                }"""
+            )
+            assert all(item["hasLabel"] for item in labeled_controls), labeled_controls
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+
+def test_wcag_keyboard_focus_visibility_navigation_and_restoration(
+    live_server_url: str,
+) -> None:
+    """Verify :focus-visible rings, nested card keyboard activation, and dialog/popover focus."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.goto(live_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            page.click("#btnLiveMonitor")
+
+            # 1. Keyboard Tab triggers visible :focus-visible outline on interactive controls
+            page.locator("#targetUrlInput").focus()
+            page.keyboard.press("Tab")
+            focus_style = page.evaluate(
+                """() => {
+                    const el = document.activeElement;
+                    const cs = getComputedStyle(el);
+                    return {
+                        id: el.id,
+                        matchesFocusVisible: el.matches(':focus-visible'),
+                        outlineStyle: cs.outlineStyle,
+                        outlineWidth: parseFloat(cs.outlineWidth) || 0,
+                    };
+                }"""
+            )
+            assert focus_style["id"] == "btnPinUrl", focus_style
+            assert focus_style["matchesFocusVisible"], focus_style
+            assert focus_style["outlineStyle"] != "none", focus_style
+            assert focus_style["outlineWidth"] >= 2.0, focus_style
+
+            # 2. Device card keyboard selection preserves focus and shows :focus-visible ring
+            second_card = page.locator('.device-card[data-serial="mock-android-02"]')
+            second_card.focus()
+            page.keyboard.press("Space")
+            assert page.get_attribute(
+                '.device-card[data-serial="mock-android-02"]', "aria-current"
+            ) == "true"
+            assert (
+                page.evaluate("document.activeElement?.getAttribute('data-serial')")
+                == "mock-android-02"
+            )
+
+            # 3. Pressing Enter on nested .btn-open-fullscreen opens #liveTouchModal
+            #    without colliding with card selection
+            first_fs_btn = page.locator(
+                '.device-card[data-serial="mock-android-01"] .btn-open-fullscreen'
+            )
+            first_fs_btn.focus()
+            page.keyboard.press("Enter")
+            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+            # Selected device remains mock-android-02 (no card selection collision)
+            assert (
+                page.locator(".device-card.is-selected").get_attribute("data-serial")
+                == "mock-android-02"
+            )
+
+            # Modal has dialog semantics & focus moved inside
+            modal_a11y = page.evaluate(
+                """() => {
+                    const m = document.getElementById('liveTouchModal');
+                    return {
+                        role: m.getAttribute('role'),
+                        ariaModal: m.getAttribute('aria-modal'),
+                        ariaLabelledby: m.getAttribute('aria-labelledby'),
+                        focusInside: m.contains(document.activeElement),
+                    };
+                }"""
+            )
+            assert modal_a11y == {
+                "role": "dialog",
+                "ariaModal": "true",
+                "ariaLabelledby": "liveTouchTitle",
+                "focusInside": True,
+            }, modal_a11y
+
+            # 4. Open Live Touch shortcuts popover via keyboard, then Escape restores trigger focus
+            shortcuts_btn = page.locator('[data-lt-popover="shortcuts"]')
+            shortcuts_btn.focus()
+            page.keyboard.press("Enter")
+            page.wait_for_selector("#liveTouchShortcutsPopover:not([hidden])", timeout=5_000)
+            page.wait_for_function(
+                "() => document.getElementById('liveTouchShortcutsPopover')"
+                ".contains(document.activeElement)",
+                timeout=5_000,
+            )
+            assert shortcuts_btn.get_attribute("aria-expanded") == "true"
+
+            page.keyboard.press("Escape")
+            assert not page.locator("#liveTouchShortcutsPopover").is_visible()
+            assert shortcuts_btn.get_attribute("aria-expanded") == "false"
+            assert (
+                page.evaluate("document.activeElement?.getAttribute('data-lt-popover')")
+                == "shortcuts"
+            )
+
+            # 5. Second Escape closes #liveTouchModal and restores focus to .btn-open-fullscreen
+            page.keyboard.press("Escape")
+            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+            page.wait_for_function(
+                "() => document.activeElement?.getAttribute('data-fullscreen-serial')"
+                " === 'mock-android-01'",
+                timeout=5_000,
+            )
+
+            # 6. #auditModal dialog semantics, tablist preview, and Escape focus restoration
+            audit_btn = page.locator("#btnAuditBundle")
+            audit_btn.focus()
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+                timeout=10_000,
+            ):
+                page.keyboard.press("Enter")
+            page.wait_for_selector("#auditModal[open]", timeout=5_000)
+            audit_a11y = page.evaluate(
+                """() => {
+                    const m = document.getElementById('auditModal');
+                    return {
+                        role: m.getAttribute('role'),
+                        ariaModal: m.getAttribute('aria-modal'),
+                        ariaLabelledby: m.getAttribute('aria-labelledby'),
+                        focusInside: m.contains(document.activeElement),
+                    };
+                }"""
+            )
+            assert audit_a11y == {
+                "role": "dialog",
+                "ariaModal": "true",
+                "ariaLabelledby": "auditModalTitle",
+                "focusInside": True,
+            }, audit_a11y
+
+            page.keyboard.press("Escape")
+            page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
+            page.wait_for_function(
+                "() => document.activeElement?.id === 'btnAuditBundle'",
+                timeout=5_000,
+            )
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+
+def test_wcag_1280px_zero_horizontal_overflow_across_modes_and_views(
+    live_server_url: str,
+) -> None:
+    """Verify zero horizontal document overflow at 1280px across Web QA/Fleet and Grid/Compare."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.goto(live_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            page.click("#btnLiveMonitor")
+
+            for mode in ("qa", "fleet"):
+                page.click(f'[data-mode="{mode}"]')
+                for view in ("grid", "compare"):
+                    page.click(f'[data-view="{view}"]')
+                    if view == "compare":
+                        page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
+                    else:
+                        page.wait_for_selector("#gridView:not([hidden])", timeout=5_000)
+                    metrics = page.evaluate(
+                        """() => ({
+                            innerWidth: window.innerWidth,
+                            scrollWidth: document.documentElement.scrollWidth,
+                        })"""
+                    )
+                    assert metrics["scrollWidth"] <= metrics["innerWidth"], (mode, view, metrics)
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+
 
 
 

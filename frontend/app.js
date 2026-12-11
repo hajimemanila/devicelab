@@ -133,7 +133,43 @@ const state = {
   liveTouchReportedOrientation: null, // 'portrait' | 'landscape' | null
   liveTouchManualOrientationOverride: false,
   liveTouchOpenPopover: null, // 'text' | 'shortcuts' | 'hotkeys' | null
+  liveTouchReturnFocus: null,
+  auditModalReturnFocus: null,
 };
+
+function captureFocusTarget(el = document.activeElement) {
+  if (!(el instanceof HTMLElement) || el === document.body) {
+    return null;
+  }
+  let fallbackSelector = null;
+  if (el.id) {
+    fallbackSelector = `#${CSS.escape(el.id)}`;
+  } else if (el.matches('.btn-open-fullscreen[data-fullscreen-serial]')) {
+    const serial = el.getAttribute('data-fullscreen-serial');
+    if (serial) {
+      fallbackSelector = `.btn-open-fullscreen[data-fullscreen-serial="${CSS.escape(serial)}"]`;
+    }
+  } else if (el.matches('.device-card[data-serial]')) {
+    const serial = el.getAttribute('data-serial');
+    if (serial) {
+      fallbackSelector = `.device-card[data-serial="${CSS.escape(serial)}"]`;
+    }
+  }
+  return { el, fallbackSelector };
+}
+
+function restoreFocusTarget(target) {
+  if (!target) return;
+  const candidate =
+    target.el && target.el.isConnected
+      ? target.el
+      : target.fallbackSelector
+        ? document.querySelector(target.fallbackSelector)
+        : null;
+  if (candidate instanceof HTMLElement && !candidate.hasAttribute('disabled')) {
+    candidate.focus({ preventScroll: true });
+  }
+}
 
 const els = {
   workspaceShell: document.getElementById('workspaceShell'),
@@ -865,7 +901,8 @@ function syncLiveTouchToolbarCapabilities(dev) {
   }
 }
 
-function closeLiveTouchPopovers() {
+function closeLiveTouchPopovers({ restoreFocus = false } = {}) {
+  const prevPopover = state.liveTouchOpenPopover;
   state.liveTouchOpenPopover = null;
   if (!els.liveTouchModal) return;
   for (const panel of els.liveTouchModal.querySelectorAll('[data-lt-popover-panel]')) {
@@ -875,12 +912,18 @@ function closeLiveTouchPopovers() {
     btn.classList.remove('is-active');
     btn.setAttribute('aria-expanded', 'false');
   }
+  if (restoreFocus && prevPopover) {
+    const trigger = els.liveTouchModal.querySelector(`[data-lt-popover="${CSS.escape(prevPopover)}"]`);
+    if (trigger instanceof HTMLElement && !trigger.disabled) {
+      trigger.focus({ preventScroll: true });
+    }
+  }
 }
 
 function toggleLiveTouchPopover(name) {
   if (!name || !els.liveTouchModal) return;
   if (state.liveTouchOpenPopover === name) {
-    closeLiveTouchPopovers();
+    closeLiveTouchPopovers({ restoreFocus: true });
     return;
   }
   const dev = getLiveTouchDevice();
@@ -897,9 +940,19 @@ function toggleLiveTouchPopover(name) {
     trigger.classList.add('is-active');
     trigger.setAttribute('aria-expanded', 'true');
   }
-  if (name === 'text' && els.liveTouchTextInput) {
-    requestAnimationFrame(() => els.liveTouchTextInput.focus());
-  }
+  requestAnimationFrame(() => {
+    if (state.liveTouchOpenPopover !== name) return;
+    if (name === 'text' && els.liveTouchTextInput) {
+      els.liveTouchTextInput.focus();
+      return;
+    }
+    const focusTarget =
+      panel.querySelector('.lt-shortcut-item:not(:disabled)') ||
+      panel.querySelector('[data-lt-close-popover]');
+    if (focusTarget instanceof HTMLElement) {
+      focusTarget.focus();
+    }
+  });
 }
 
 function applyLiveTouchEmbed(dev) {
@@ -987,7 +1040,7 @@ async function dispatchLiveTouchAction(action, extraParams = {}) {
       updateLiveTouchModalWidth(dev);
     }
     if (action === 'open_url' || action === 'open_settings' || action === 'close_statusbar') {
-      closeLiveTouchPopovers();
+      closeLiveTouchPopovers({ restoreFocus: true });
     }
   } catch (err) {
     showToast(`操作失敗 (${action}): ${err.message}`, 'fail');
@@ -1016,7 +1069,7 @@ async function sendLiveTouchText() {
       els.liveTouchTextInput.value = '';
     }
     showToast('テキストを送信しました', 'pass');
-    closeLiveTouchPopovers();
+    closeLiveTouchPopovers({ restoreFocus: true });
   } catch (err) {
     showToast(`テキスト送信失敗: ${err.message}`, 'fail');
   }
@@ -1047,6 +1100,9 @@ function closeLiveTouchModal() {
 }
 
 function openLiveTouchModal(dev) {
+  if (!els.liveTouchModal?.open) {
+    state.liveTouchReturnFocus = captureFocusTarget();
+  }
   stopLiveMonitor();
   state.liveTouchSerial = dev.serial;
   state.liveTouchNativeBar = false;
@@ -1077,6 +1133,9 @@ function openLiveTouchModal(dev) {
   if (els.liveTouchModal) {
     void els.liveTouchModal.offsetWidth;
     els.liveTouchModal.style.removeProperty('transition');
+    if (!els.liveTouchModal.contains(document.activeElement)) {
+      document.getElementById('btnCloseLiveTouch')?.focus();
+    }
   }
 }
 
@@ -1141,10 +1200,16 @@ function setGridLayout(mode) {
 }
 
 function renderGrid() {
+  const activeInGrid =
+    els.gridView && document.activeElement instanceof HTMLElement && els.gridView.contains(document.activeElement)
+      ? captureFocusTarget(document.activeElement)
+      : null;
+
   applyGridLayout();
   els.gridView.innerHTML = state.devices
     .map((dev) => {
-      const selected = dev.serial === state.selectedSerial ? ' is-selected' : '';
+      const isSelected = dev.serial === state.selectedSerial;
+      const selected = isSelected ? ' is-selected' : '';
       const st = statusMeta(dev);
       const job = state.jobs.find((j) => j.serial === dev.serial);
       const shotUrl = getPreviewSrc(dev.serial);
@@ -1180,7 +1245,7 @@ function renderGrid() {
           : dev.current_url;
 
       return `
-        <article class="device-card${selected}" data-serial="${escapeHtml(dev.serial)}" tabindex="0">
+        <article class="device-card${selected}" data-serial="${escapeHtml(dev.serial)}" tabindex="0" aria-current="${isSelected ? 'true' : 'false'}" aria-label="${escapeHtml(dev.name)} (${st.label})">
           <div class="preview-frame">
             <img data-preview-serial="${escapeHtml(dev.serial)}" data-device-width="${dev.width || 0}" data-device-height="${dev.height || 0}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev.name)} live screen" />
             <div class="preview-overlay-layer" data-overlay-serial="${escapeHtml(dev.serial)}">${renderBboxesHtml(qaIssues)}</div>
@@ -1195,19 +1260,14 @@ function renderGrid() {
           ${metricsHtml}
           <div class="device-card__footer">
             <div class="card-log mono" title="${escapeHtml(footerText)}">${escapeHtml(footerText)}</div>
-            <button type="button" class="btn btn-info btn-open-fullscreen" data-fullscreen-serial="${escapeHtml(dev.serial)}">全画面で操作</button>
+            <button type="button" class="btn btn-info btn-open-fullscreen" data-fullscreen-serial="${escapeHtml(dev.serial)}" aria-label="${escapeHtml(dev.name)} を全画面で操作">全画面で操作</button>
           </div>
         </article>`;
     })
     .join('');
 
-  for (const card of els.gridView.querySelectorAll('.device-card')) {
-    card.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        selectGridDevice(card.getAttribute('data-serial'));
-      }
-    });
+  if (activeInGrid) {
+    restoreFocusTarget(activeInGrid);
   }
 
   for (const dev of state.devices) {
@@ -1338,6 +1398,20 @@ function renderCompareDiffStrip(leftDev, rightDev) {
 }
 
 function renderCompare() {
+  let activeCompareSelector = null;
+  if (
+    els.compareSlots &&
+    document.activeElement instanceof HTMLElement &&
+    els.compareSlots.contains(document.activeElement)
+  ) {
+    const active = document.activeElement;
+    if (active.matches('.compare-select[data-slot]')) {
+      activeCompareSelector = `.compare-select[data-slot="${CSS.escape(active.getAttribute('data-slot') || '')}"]`;
+    } else if (active.matches('.compare-slot[data-serial]')) {
+      activeCompareSelector = `.compare-slot[data-serial="${CSS.escape(active.getAttribute('data-serial') || '')}"]`;
+    }
+  }
+
   if (!state.compareSerials.length && state.devices.length) {
     state.compareSerials = state.devices.slice(0, 3).map((d) => d.serial);
   }
@@ -1400,8 +1474,9 @@ function renderCompare() {
             </div>
           </div>`
         : '';
+      const isSelected = Boolean(serial && serial === state.selectedSerial);
       return `
-        <article class="compare-slot${selected}" data-slot="${slotIdx}" data-serial="${escapeHtml(serial)}" tabindex="0">
+        <article class="compare-slot${selected}" data-slot="${slotIdx}" data-serial="${escapeHtml(serial)}" tabindex="0" aria-current="${isSelected ? 'true' : 'false'}" aria-label="${escapeHtml(dev?.name || `Compare slot ${slotIdx + 1}`)}">
           <div class="compare-slot__head">
             <select class="control-select compare-select" data-slot="${slotIdx}" aria-label="Compare device ${slotIdx + 1}">
               ${optionsHtml(serial)}
@@ -1461,6 +1536,13 @@ function renderCompare() {
     });
   }
 
+  if (activeCompareSelector) {
+    const restored = els.compareSlots.querySelector(activeCompareSelector);
+    if (restored instanceof HTMLElement) {
+      restored.focus({ preventScroll: true });
+    }
+  }
+
   for (const serial of state.compareSerials) {
     if (serial && !state.previewObjectUrls[serial]) {
       loadPreviewFrame(serial);
@@ -1512,22 +1594,31 @@ function focusAccordionSection(tabKey) {
 
 function renderAccordionSection({ key, title, badgeHtml, contentHtml }) {
   const isOpen = Boolean(state.openAccordions[key]);
+  const safeKey = escapeHtml(key);
   return `
-    <section class="accordion-section${isOpen ? ' is-open' : ''}" data-accordion-section="${escapeHtml(key)}">
-      <button
-        type="button"
-        class="accordion-header"
-        data-accordion-toggle="${escapeHtml(key)}"
-        aria-expanded="${isOpen}"
-        aria-controls="accordion-panel-${escapeHtml(key)}"
+    <section class="accordion-section${isOpen ? ' is-open' : ''}" data-accordion-section="${safeKey}">
+      <h3 class="accordion-heading">
+        <button
+          type="button"
+          class="accordion-header"
+          id="accordion-trigger-${safeKey}"
+          data-accordion-toggle="${safeKey}"
+          aria-expanded="${isOpen}"
+          aria-controls="accordion-panel-${safeKey}"
+        >
+          <span class="accordion-header__left">
+            <span class="accordion-chevron" aria-hidden="true">${isOpen ? '▼' : '▶'}</span>
+            <span class="accordion-title">${escapeHtml(title)}</span>
+          </span>
+          <span class="accordion-header__badges">${badgeHtml}</span>
+        </button>
+      </h3>
+      <div
+        id="accordion-panel-${safeKey}"
+        class="accordion-content"
+        role="region"
+        aria-labelledby="accordion-trigger-${safeKey}"${isOpen ? '' : ' hidden'}
       >
-        <span class="accordion-header__left">
-          <span class="accordion-chevron" aria-hidden="true">${isOpen ? '▼' : '▶'}</span>
-          <span class="accordion-title">${escapeHtml(title)}</span>
-        </span>
-        <span class="accordion-header__badges">${badgeHtml}</span>
-      </button>
-      <div id="accordion-panel-${escapeHtml(key)}" class="accordion-content"${isOpen ? '' : ' hidden'}>
         ${contentHtml}
       </div>
     </section>
@@ -1541,6 +1632,26 @@ function renderInspector() {
     els.inspectorDeviceMeta.textContent = '';
     els.inspectorBody.innerHTML = '';
     return;
+  }
+
+  let activeInspectorSelector = null;
+  if (
+    els.inspectorBody &&
+    document.activeElement instanceof HTMLElement &&
+    els.inspectorBody.contains(document.activeElement)
+  ) {
+    const active = document.activeElement;
+    if (active.id) {
+      activeInspectorSelector = `#${CSS.escape(active.id)}`;
+    } else if (active.matches('[data-accordion-toggle]')) {
+      activeInspectorSelector = `[data-accordion-toggle="${CSS.escape(active.getAttribute('data-accordion-toggle') || '')}"]`;
+    } else if (active.matches('.issue-item[data-issue-id]')) {
+      activeInspectorSelector = `.issue-item[data-issue-id="${CSS.escape(active.getAttribute('data-issue-id') || '')}"]`;
+    } else if (active.matches('[data-console-filter]')) {
+      activeInspectorSelector = `[data-console-filter="${CSS.escape(active.getAttribute('data-console-filter') || '')}"]`;
+    } else if (active.matches('[data-stream]')) {
+      activeInspectorSelector = `[data-stream="${CSS.escape(active.getAttribute('data-stream') || '')}"]`;
+    }
   }
 
   const prevScrollTop = els.inspectorBody.scrollTop;
@@ -1565,7 +1676,7 @@ function renderInspector() {
     : '0 issues detected';
 
   const issueListHtml = issues.length
-    ? `<div class="issue-list" role="list">
+    ? `<div class="issue-list">
         ${issues
           .map((i) => {
             const isSelected = state.highlightedIssueId === i.id;
@@ -1731,8 +1842,8 @@ function renderInspector() {
       <img id="touchStageImg" class="touch-canvas-img" data-preview-serial="${escapeHtml(dev.serial)}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev.name)} touch screen" />
       <div class="touch-stage__controls">
         <div class="seg-group" role="group" aria-label="Stream transport">
-          <button type="button" class="seg-btn ${state.streamTransport === 'webcodecs' ? 'is-active' : ''}" data-stream="webcodecs">WebCodecs (WS)</button>
-          <button type="button" class="seg-btn ${state.streamTransport === 'webrtc' ? 'is-active' : ''}" data-stream="webrtc">WebRTC (外部HITL)</button>
+          <button type="button" class="seg-btn ${state.streamTransport === 'webcodecs' ? 'is-active' : ''}" data-stream="webcodecs" aria-pressed="${state.streamTransport === 'webcodecs'}">WebCodecs (WS)</button>
+          <button type="button" class="seg-btn ${state.streamTransport === 'webrtc' ? 'is-active' : ''}" data-stream="webrtc" aria-pressed="${state.streamTransport === 'webrtc'}">WebRTC (外部HITL)</button>
         </div>
         <div class="kv-row">
           <button type="button" class="btn btn-info btn-sm" id="btnOpenFullscreenTouch">全画面で操作</button>
@@ -1794,6 +1905,13 @@ function renderInspector() {
   ].join('');
 
   els.inspectorBody.scrollTop = prevScrollTop;
+
+  if (activeInspectorSelector) {
+    const restored = els.inspectorBody.querySelector(activeInspectorSelector);
+    if (restored instanceof HTMLElement && !restored.hasAttribute('disabled')) {
+      restored.focus({ preventScroll: true });
+    }
+  }
 
   // Accordion disclosure toggles (multi-open supported)
   for (const toggleBtn of els.inspectorBody.querySelectorAll('[data-accordion-toggle]')) {
@@ -2264,6 +2382,7 @@ function renderAuditModalBody() {
 }
 
 async function generateAndShowAuditModal(serials = state.auditSerials) {
+  const pendingReturnFocus = !els.auditModal?.open ? captureFocusTarget() : null;
   try {
     const normalizedSerials =
       Array.isArray(serials) && serials.filter(Boolean).length
@@ -2283,7 +2402,11 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
     renderAuditModalBody();
     await refreshAuditHistory(bundle.bundle_id);
     if (!els.auditModal.open) {
+      state.auditModalReturnFocus = pendingReturnFocus || captureFocusTarget();
       els.auditModal.showModal();
+      if (!els.auditModal.contains(document.activeElement)) {
+        document.getElementById('btnCloseAuditModal')?.focus();
+      }
     }
   } catch (err) {
     showToast(`監査バンドル生成失敗: ${err.message}`, 'fail');
@@ -2634,13 +2757,44 @@ function bindEvents() {
     }
   });
 
+  els.gridView?.addEventListener('keydown', (e) => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+    const card = target.closest('.device-card');
+    if (!card || !els.gridView.contains(card)) return;
+    if (target !== card && target.closest('button, a, input, select, textarea')) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      selectGridDevice(card.getAttribute('data-serial'));
+    }
+  });
+
+  for (const tablist of document.querySelectorAll('[role="tablist"]')) {
+    tablist.addEventListener('keydown', (e) => {
+      const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+      if (!tabs.length) return;
+      const idx = tabs.indexOf(document.activeElement);
+      if (idx === -1) return;
+      let nextIdx = -1;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = tabs.length - 1;
+      if (nextIdx !== -1) {
+        e.preventDefault();
+        tabs[nextIdx].focus();
+        tabs[nextIdx].click();
+      }
+    });
+  }
+
   for (const btn of document.querySelectorAll('[data-mode]')) {
     btn.addEventListener('click', () => {
       state.mode = btn.getAttribute('data-mode');
       for (const b of document.querySelectorAll('[data-mode]')) {
         const active = b === btn;
         b.classList.toggle('is-active', active);
-        b.setAttribute('aria-pressed', String(active));
+        b.setAttribute('aria-selected', String(active));
       }
       renderAll();
     });
@@ -2652,7 +2806,7 @@ function bindEvents() {
       for (const b of document.querySelectorAll('[data-view]')) {
         const active = b === btn;
         b.classList.toggle('is-active', active);
-        b.setAttribute('aria-pressed', String(active));
+        b.setAttribute('aria-selected', String(active));
       }
       renderAll();
     });
@@ -2869,6 +3023,7 @@ function bindEvents() {
   async function syncCompareScroll(percent) {
     const pct = Math.max(0, Math.min(100, Number(percent) || 0));
     els.syncScrollSlider.value = String(pct);
+    els.syncScrollSlider.setAttribute('aria-valuetext', `${pct}%`);
     els.syncScrollValue.textContent = `${pct}%`;
     syncScrollPresetButtons(pct);
     const compared = [...new Set(state.compareSerials.filter(Boolean))];
@@ -2896,6 +3051,7 @@ function bindEvents() {
   }
 
   els.syncScrollSlider.addEventListener('input', (e) => {
+    els.syncScrollSlider.setAttribute('aria-valuetext', `${e.target.value}%`);
     els.syncScrollValue.textContent = `${e.target.value}%`;
     syncScrollPresetButtons(e.target.value);
   });
@@ -2912,6 +3068,12 @@ function bindEvents() {
 
   document.getElementById('btnCloseAuditModal').addEventListener('click', () => {
     els.auditModal.close();
+  });
+
+  els.auditModal?.addEventListener('close', () => {
+    const returnFocus = state.auditModalReturnFocus;
+    state.auditModalReturnFocus = null;
+    restoreFocusTarget(returnFocus);
   });
 
   els.auditHistorySelect?.addEventListener('change', (e) => {
@@ -2960,7 +3122,7 @@ function bindEvents() {
       for (const b of document.querySelectorAll('[data-preview]')) {
         const active = b === btn;
         b.classList.toggle('is-active', active);
-        b.setAttribute('aria-pressed', String(active));
+        b.setAttribute('aria-selected', String(active));
       }
       renderAuditModalBody();
     });
@@ -3086,7 +3248,7 @@ function bindEvents() {
 
     const closeBtn = target.closest('[data-lt-close-popover]');
     if (closeBtn) {
-      closeLiveTouchPopovers();
+      closeLiveTouchPopovers({ restoreFocus: true });
       return;
     }
 
@@ -3128,7 +3290,7 @@ function bindEvents() {
   els.liveTouchModal?.addEventListener('cancel', (e) => {
     if (state.liveTouchOpenPopover) {
       e.preventDefault();
-      closeLiveTouchPopovers();
+      closeLiveTouchPopovers({ restoreFocus: true });
     }
   });
 
@@ -3138,7 +3300,7 @@ function bindEvents() {
     if (e.key === 'Escape' && state.liveTouchOpenPopover) {
       e.preventDefault();
       e.stopPropagation();
-      closeLiveTouchPopovers();
+      closeLiveTouchPopovers({ restoreFocus: true });
       return;
     }
 
@@ -3192,7 +3354,10 @@ function bindEvents() {
   });
 
   els.liveTouchModal?.addEventListener('close', () => {
+    const returnFocus = state.liveTouchReturnFocus;
+    state.liveTouchReturnFocus = null;
     resetLiveTouchModalState();
+    restoreFocusTarget(returnFocus);
     if (state.liveMonitorEnabled && !document.hidden) {
       scheduleLiveMonitor({ immediate: true });
     }

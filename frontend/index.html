@@ -7,12 +7,13 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
+  <a href="#mainWorkspace" class="skip-link">メインコンテンツへ移動</a>
   <header class="top-bar" aria-label="Primary Command Bar">
     <div class="top-bar__left">
-      <span class="brand-wordmark">DeviceLab</span>
-      <div class="seg-group" role="group" aria-label="Workspace mode">
-        <button type="button" class="seg-btn is-active" data-mode="qa" aria-pressed="true">Web QA</button>
-        <button type="button" class="seg-btn" data-mode="fleet" aria-pressed="false">Fleet Dispatch</button>
+      <h1 class="brand-wordmark">DeviceLab</h1>
+      <div class="seg-group" role="tablist" aria-label="Workspace mode">
+        <button type="button" class="seg-btn is-active" role="tab" data-mode="qa" aria-selected="true" aria-controls="qaBar">Web QA</button>
+        <button type="button" class="seg-btn" role="tab" data-mode="fleet" aria-selected="false" aria-controls="fleetBar">Fleet Dispatch</button>
       </div>
       <span class="port-pill mono" id="portStatus">:8801 · MCP :8802</span>
     </div>
@@ -57,11 +58,11 @@
           <option value="5000">5s</option>
         </select>
       </div>
-      <div class="seg-group" role="group" aria-label="View layout">
-        <button type="button" class="seg-btn is-active" data-view="grid" aria-pressed="true">Grid</button>
-        <button type="button" class="seg-btn" data-view="compare" aria-pressed="false">Compare</button>
+      <div class="seg-group" role="tablist" aria-label="View layout">
+        <button type="button" class="seg-btn is-active" role="tab" data-view="grid" aria-selected="true" aria-controls="gridView">Grid</button>
+        <button type="button" class="seg-btn" role="tab" data-view="compare" aria-selected="false" aria-controls="compareView">Compare</button>
       </div>
-      <div class="summary-strip mono" id="summaryStrip" aria-live="polite">
+      <div class="summary-strip mono" id="summaryStrip" aria-live="polite" aria-atomic="true">
         <span class="sum-pass">PASS 0</span>
         <span class="sum-warn">QA 0</span>
         <span class="sum-fail">ERR 0</span>
@@ -105,9 +106,9 @@
   </section>
 
   <div class="workspace-shell" id="workspaceShell">
-    <main class="workspace">
+    <main class="workspace" id="mainWorkspace" tabindex="-1" aria-label="Device Workspace">
       <div class="grid-toolbar" id="gridToolbar" aria-label="Grid Layout Controls">
-        <span class="grid-toolbar__meta mono" id="gridLayoutMeta">0台</span>
+        <span class="grid-toolbar__meta mono" id="gridLayoutMeta" aria-live="polite">0台</span>
         <div class="grid-toolbar__right">
           <span class="control-label">表示レイアウト</span>
           <div class="seg-group" id="gridLayoutSwitcher" role="group" aria-label="Grid layout mode">
@@ -130,7 +131,7 @@
               title="比較端末の同期スクロールを切替"
             >同期スクロール: ON</button>
             <label for="syncScrollSlider" class="visually-hidden">同期スクロール位置</label>
-            <input id="syncScrollSlider" type="range" min="0" max="100" value="0" />
+            <input id="syncScrollSlider" type="range" min="0" max="100" value="0" aria-valuetext="0%" />
             <span id="syncScrollValue" class="mono">0%</span>
             <div class="seg-group compare-scroll-presets" role="group" aria-label="Scroll presets">
               <button type="button" class="seg-btn is-active mono" data-scroll-preset="0" aria-pressed="true">0%</button>
@@ -152,27 +153,27 @@
     <aside class="inspector-drawer" id="inspectorDrawer" aria-label="Device Inspector">
       <div class="inspector-header">
         <div class="inspector-header__top">
-          <span class="inspector-device-title" id="inspectorDeviceTitle">Select a device</span>
-          <button type="button" class="btn btn-ghost btn-sm mono" id="btnToggleDrawer" aria-expanded="true">折りたたむ</button>
+          <h2 class="inspector-device-title" id="inspectorDeviceTitle">Select a device</h2>
+          <button type="button" class="btn btn-ghost btn-sm mono" id="btnToggleDrawer" aria-expanded="true" aria-controls="inspectorBody">折りたたむ</button>
         </div>
         <span class="inspector-device-meta mono" id="inspectorDeviceMeta"></span>
       </div>
       <div class="inspector-tabs" role="navigation" aria-label="Inspector section quick jump">
         <div class="seg-group inspector-tabs__group" role="group" aria-label="Inspector Tabs">
-          <button type="button" class="seg-btn is-active" data-tab="visual-qa" aria-pressed="true">Visual QA</button>
-          <button type="button" class="seg-btn" data-tab="fleet-job" aria-pressed="false">Fleet Job</button>
-          <button type="button" class="seg-btn" data-tab="console-net" aria-pressed="false">Console &amp; Net</button>
-          <button type="button" class="seg-btn" data-tab="live-touch" aria-pressed="false">Live Touch</button>
-          <button type="button" class="seg-btn" data-tab="hardware" aria-pressed="false">Hardware</button>
+          <button type="button" class="seg-btn is-active" data-tab="visual-qa" aria-pressed="true" aria-controls="accordion-panel-visual-qa">Visual QA</button>
+          <button type="button" class="seg-btn" data-tab="fleet-job" aria-pressed="false" aria-controls="accordion-panel-fleet-job">Fleet Job</button>
+          <button type="button" class="seg-btn" data-tab="console-net" aria-pressed="false" aria-controls="accordion-panel-console-net">Console &amp; Net</button>
+          <button type="button" class="seg-btn" data-tab="live-touch" aria-pressed="false" aria-controls="accordion-panel-live-touch">Live Touch</button>
+          <button type="button" class="seg-btn" data-tab="hardware" aria-pressed="false" aria-controls="accordion-panel-hardware">Hardware</button>
         </div>
       </div>
       <div class="inspector-body" id="inspectorBody"></div>
     </aside>
   </div>
 
-  <dialog id="auditModal" class="audit-modal" closedby="any" aria-labelledby="auditModalTitle">
+  <dialog id="auditModal" class="audit-modal" closedby="any" role="dialog" aria-modal="true" aria-labelledby="auditModalTitle">
     <div class="audit-modal__header">
-      <h1 id="auditModalTitle">監査バンドル出力 (devicelab.audit_bundle.v1)</h1>
+      <h2 id="auditModalTitle">監査バンドル出力 (devicelab.audit_bundle.v1)</h2>
       <div class="audit-modal__header-right">
         <div class="audit-history-wrap">
           <label for="auditHistorySelect" class="control-label">履歴</label>
@@ -180,7 +181,7 @@
             <option value="">履歴なし</option>
           </select>
         </div>
-        <button type="button" class="btn btn-ghost" id="btnCloseAuditModal" aria-label="閉じる">✕</button>
+        <button type="button" class="btn btn-ghost" id="btnCloseAuditModal" aria-label="閉じる"><span aria-hidden="true">✕</span></button>
       </div>
     </div>
     <div class="audit-modal__controls">
@@ -209,10 +210,10 @@
       <div class="audit-modal__controls-row">
         <div class="control-group">
           <span class="control-label">プレビュー</span>
-          <div class="seg-group" role="group" aria-label="Audit preview tab">
-            <button type="button" class="seg-btn is-active" data-preview="sheet" aria-pressed="true">Contact Sheet</button>
-            <button type="button" class="seg-btn" data-preview="md" aria-pressed="false">fix-plan.md</button>
-            <button type="button" class="seg-btn" data-preview="json" aria-pressed="false">audit-bundle.json</button>
+          <div class="seg-group" role="tablist" aria-label="Audit preview tab">
+            <button type="button" class="seg-btn is-active" role="tab" data-preview="sheet" aria-selected="true" aria-controls="auditModalBody">Contact Sheet</button>
+            <button type="button" class="seg-btn" role="tab" data-preview="md" aria-selected="false" aria-controls="auditModalBody">fix-plan.md</button>
+            <button type="button" class="seg-btn" role="tab" data-preview="json" aria-selected="false" aria-controls="auditModalBody">audit-bundle.json</button>
           </div>
         </div>
       </div>
@@ -237,10 +238,10 @@
     </div>
   </dialog>
 
-  <dialog id="liveTouchModal" class="live-touch-modal" closedby="any" aria-labelledby="liveTouchTitle">
+  <dialog id="liveTouchModal" class="live-touch-modal" closedby="any" role="dialog" aria-modal="true" aria-labelledby="liveTouchTitle">
     <div class="live-touch-modal__header">
       <div class="live-touch-modal__title-wrap">
-        <h1 id="liveTouchTitle">Live Touch</h1>
+        <h2 id="liveTouchTitle">Live Touch</h2>
         <span class="port-pill mono" id="liveTouchStatusPill">ws-scrcpy-web</span>
       </div>
       <div class="live-touch-modal__nav">
@@ -252,7 +253,7 @@
           title="ws-scrcpy-web の詳細バーを表示/非表示 (Alt+T)"
         >詳細バー</button>
         <a id="liveTouchExternalLink" class="btn btn-secondary btn-sm" href="#" target="_blank" rel="noopener noreferrer">別タブで開く</a>
-        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseLiveTouch" aria-label="閉じる">✕</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseLiveTouch" aria-label="閉じる"><span aria-hidden="true">✕</span></button>
       </div>
     </div>
     <div id="liveTouchHttpsNotice" class="live-touch-notice" hidden>
@@ -495,7 +496,7 @@
       >
         <div class="lt-popover__header">
           <span class="lt-popover__title">テキスト送信</span>
-          <button type="button" class="btn btn-ghost btn-sm lt-popover__close" data-lt-close-popover aria-label="閉じる">✕</button>
+          <button type="button" class="btn btn-ghost btn-sm lt-popover__close" data-lt-close-popover aria-label="閉じる"><span aria-hidden="true">✕</span></button>
         </div>
         <form id="liveTouchTextForm" class="lt-popover__body">
           <label for="liveTouchTextInput" class="visually-hidden">送信するテキスト</label>
@@ -524,7 +525,7 @@
       >
         <div class="lt-popover__header">
           <span class="lt-popover__title">⚡ ショートカット</span>
-          <button type="button" class="btn btn-ghost btn-sm lt-popover__close" data-lt-close-popover aria-label="閉じる">✕</button>
+          <button type="button" class="btn btn-ghost btn-sm lt-popover__close" data-lt-close-popover aria-label="閉じる"><span aria-hidden="true">✕</span></button>
         </div>
         <div class="lt-popover__body lt-shortcuts-list">
           <button
@@ -577,7 +578,7 @@
       >
         <div class="lt-popover__header">
           <span class="lt-popover__title">？ キーボードショートカット</span>
-          <button type="button" class="btn btn-ghost btn-sm lt-popover__close" data-lt-close-popover aria-label="閉じる">✕</button>
+          <button type="button" class="btn btn-ghost btn-sm lt-popover__close" data-lt-close-popover aria-label="閉じる"><span aria-hidden="true">✕</span></button>
         </div>
         <div class="lt-popover__body">
           <dl class="lt-hotkey-list">
@@ -598,10 +599,10 @@
         </div>
       </div>
     </div>
-    <div class="toast-stack live-touch-toast-stack" id="liveTouchToastStack" aria-live="polite"></div>
+    <div class="toast-stack live-touch-toast-stack" id="liveTouchToastStack" role="status" aria-live="polite" aria-atomic="false"></div>
   </dialog>
 
-  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+  <div class="toast-stack" id="toastStack" role="status" aria-live="polite" aria-atomic="false"></div>
 
   <script type="module" src="/static/app.js"></script>
 </body>

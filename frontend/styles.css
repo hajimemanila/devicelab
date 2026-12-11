@@ -54,6 +54,46 @@ body {
   white-space: nowrap;
 }
 
+.skip-link {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 100;
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: var(--surface-elevated);
+  color: var(--text);
+  border: 1px solid var(--info);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  transform: translateY(-200%);
+}
+
+.skip-link:focus-visible {
+  transform: translateY(0);
+  outline: 2px solid var(--info);
+  outline-offset: 2px;
+}
+
+/* Global keyboard focus visibility (WCAG 2.2 2.4.7 / 2.4.13) */
+.btn:focus-visible,
+.seg-btn:focus-visible,
+.control-input:focus-visible,
+.control-select:focus-visible,
+.audit-filter-chip:focus-visible,
+.lt-shortcut-item:focus-visible,
+input[type="checkbox"]:focus-visible,
+input[type="range"]:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: 2px;
+}
+
+.workspace:focus-visible {
+  outline: none;
+}
+
 /* Sticky single-line Top Command Bar */
 .top-bar {
   position: sticky;
@@ -119,6 +159,7 @@ body {
 }
 
 .brand-wordmark {
+  margin: 0;
   font-size: 15px;
   font-weight: 700;
   letter-spacing: -0.015em;
@@ -180,8 +221,12 @@ body {
   border-radius: 6px;
   padding: 6px 10px;
   font-size: 12px;
-  outline: none;
   transition: border-color 150ms var(--ease);
+}
+
+.control-input::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
 }
 
 .control-input {
@@ -625,6 +670,11 @@ body {
 
 .device-card:hover {
   background: var(--surface-elevated);
+}
+
+.device-card:focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: -2px;
 }
 
 .device-card.is-selected {
@@ -1076,6 +1126,11 @@ body {
   background: var(--surface-elevated);
 }
 
+.compare-slot:focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: -2px;
+}
+
 .compare-slot.is-selected {
   border-color: var(--info);
   box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.35);
@@ -1176,6 +1231,7 @@ body {
 }
 
 .inspector-device-title {
+  margin: 0;
   font-size: 14px;
   font-weight: 600;
   color: var(--text);
@@ -1257,6 +1313,10 @@ body {
   white-space: nowrap;
 }
 
+.inspector-tabs__group .seg-btn:focus-visible {
+  outline-offset: -2px;
+}
+
 /* Independent Vertical Scrolling Body */
 .inspector-body {
   flex: 1 1 auto;
@@ -1274,6 +1334,12 @@ body {
 
 .accordion-section.is-focused {
   background: rgba(56, 189, 248, 0.05);
+}
+
+.accordion-heading {
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
 }
 
 .accordion-header {
@@ -1297,8 +1363,8 @@ body {
 }
 
 .accordion-header:focus-visible {
-  outline: 1px solid var(--info);
-  outline-offset: -1px;
+  outline: 2px solid var(--info);
+  outline-offset: -2px;
 }
 
 .accordion-header__left {
@@ -1487,7 +1553,7 @@ body {
 }
 
 .issue-item:focus-visible {
-  outline: 1px solid var(--info);
+  outline: 2px solid var(--info);
   outline-offset: 1px;
 }
 
@@ -1695,7 +1761,7 @@ dialog.audit-modal::backdrop {
   border-top: 1px solid var(--border);
 }
 
-.audit-modal__header h1 {
+.audit-modal__header h2 {
   margin: 0;
   font-size: 14px;
   font-weight: 600;
@@ -2073,7 +2139,7 @@ dialog.live-touch-modal::backdrop {
   flex-shrink: 0;
 }
 
-.live-touch-modal__header h1 {
+.live-touch-modal__header h2 {
   margin: 0;
   font-size: 14px;
   font-weight: 600;
