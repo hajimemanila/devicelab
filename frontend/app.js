@@ -128,6 +128,9 @@ const state = {
   scrcpyEmbedBaseUrl: '',
   liveTouchSerial: null,
   liveTouchNativeBar: false,
+  liveTouchOrientation: null, // 'portrait' | 'landscape' | null
+  liveTouchReportedOrientation: null, // 'portrait' | 'landscape' | null
+  liveTouchManualOrientationOverride: false,
   liveTouchOpenPopover: null, // 'text' | 'shortcuts' | 'hotkeys' | null
 };
 
@@ -702,17 +705,120 @@ function buildLiveTouchEmbedUrl(dev, { nativeBar = false } = {}) {
   return `${base}/embed.html?${params.toString()}`;
 }
 
-function computeLiveTouchModalWidth(dev, { nativeBar = false } = {}) {
+function getDeviceDefaultOrientation(dev) {
+  const rawW = Number(dev?.viewport_width ?? dev?.width) || 0;
+  const rawH = Number(dev?.viewport_height ?? dev?.height) || 0;
+  if (rawW > 0 && rawH > 0) {
+    return rawW > rawH ? 'landscape' : 'portrait';
+  }
+  const deviceKind =
+    dev?.device_kind === 'tablet' || dev?.form_factor === 'tablet' ? 'tablet' : 'phone';
+  return deviceKind === 'tablet' ? 'landscape' : 'portrait';
+}
+
+function getDeviceAspectRatio(dev, orientation = null) {
   const deviceKind =
     dev?.device_kind === 'tablet' || dev?.form_factor === 'tablet' ? 'tablet' : 'phone';
   const rawW = Number(dev?.viewport_width ?? dev?.width) || 0;
   const rawH = Number(dev?.viewport_height ?? dev?.height) || 0;
-  const aspectRatio =
+  const baseRatio =
     rawW > 0 && rawH > 0 ? rawW / rawH : deviceKind === 'tablet' ? 4 / 3 : 9 / 19.5;
-  // Base chrome: 24px (stage padding + gap) + 52px (.live-touch-toolbar) = 76px;
-  // plus ~60px when ws-scrcpy-web native bar (詳細バー) is enabled.
-  const extraWidth = nativeBar ? 136 : 76;
-  return `clamp(380px, calc((90vh - 56px) * ${aspectRatio.toFixed(4)} + ${extraWidth}px), 94vw)`;
+  const targetOrientation = orientation || getDeviceDefaultOrientation(dev);
+  if (targetOrientation === 'landscape') {
+    return baseRatio >= 1 ? baseRatio : 1 / baseRatio;
+  }
+  return baseRatio <= 1 ? baseRatio : 1 / baseRatio;
+}
+
+function computeLiveTouchModalWidth(
+  dev,
+  { nativeBar = false, orientation = null } = {}
+) {
+  const FALLBACK_HEADER_HEIGHT = 52;
+  const DEFAULT_TOOLBAR_WIDTH = 48;
+  const NATIVE_BAR_WIDTH = 60;
+  // 2px modal border (1px left + 1px right) + 8px stage flex gap
+  const BORDER_AND_GAP_SLACK = 10;
+
+  const aspectRatio = getDeviceAspectRatio(dev, orientation);
+
+  let stageHeight = 0;
+  if (els.liveTouchModal?.open && els.liveTouchStage) {
+    const stageRect = els.liveTouchStage.getBoundingClientRect();
+    const stageStyle = window.getComputedStyle(els.liveTouchStage);
+    const padY =
+      (parseFloat(stageStyle.paddingTop) || 0) +
+      (parseFloat(stageStyle.paddingBottom) || 0);
+    stageHeight = Math.max(0, stageRect.height - padY);
+  }
+  if (stageHeight <= 0) {
+    const headerEl = els.liveTouchModal?.querySelector('.live-touch-modal__header');
+    const measuredHeader =
+      els.liveTouchModal?.open && headerEl
+        ? headerEl.getBoundingClientRect().height
+        : 0;
+    const headerHeight = measuredHeader > 0 ? measuredHeader : FALLBACK_HEADER_HEIGHT;
+    stageHeight = Math.max(200, window.innerHeight * 0.9 - headerHeight);
+  }
+
+  let customToolbarWidth = DEFAULT_TOOLBAR_WIDTH;
+  if (els.liveTouchModal?.open && els.liveTouchToolbar) {
+    const measuredToolbarWidth = els.liveTouchToolbar.getBoundingClientRect().width;
+    if (measuredToolbarWidth > 0) {
+      customToolbarWidth = measuredToolbarWidth;
+    }
+  }
+
+  const streamWidth = stageHeight * aspectRatio;
+  const nativeBarWidth = nativeBar ? NATIVE_BAR_WIDTH : 0;
+  const totalWidth = Math.round(
+    streamWidth + customToolbarWidth + nativeBarWidth + BORDER_AND_GAP_SLACK
+  );
+  return `clamp(340px, ${totalWidth}px, 94vw)`;
+}
+
+function updateLiveTouchModalWidth(dev) {
+  if (!dev || !els.liveTouchModal) return;
+  const orientation = state.liveTouchOrientation || getDeviceDefaultOrientation(dev);
+  els.liveTouchModal.dataset.orientation = orientation;
+  els.liveTouchModal.style.setProperty(
+    '--live-touch-modal-width',
+    computeLiveTouchModalWidth(dev, {
+      nativeBar: state.liveTouchNativeBar,
+      orientation,
+    })
+  );
+}
+
+function syncLiveTouchOrientationFromDevice(dev) {
+  if (!dev || !isLiveModalOpen()) return;
+  const nextReported = getDeviceDefaultOrientation(dev);
+  const prevReported = state.liveTouchReportedOrientation;
+  state.liveTouchReportedOrientation = nextReported;
+
+  if (prevReported === null) {
+    if (!state.liveTouchOrientation) {
+      state.liveTouchOrientation = nextReported;
+      updateLiveTouchModalWidth(dev);
+    }
+    return;
+  }
+
+  if (nextReported === prevReported) {
+    // Device polling has not reported an orientation change; preserve any manual rotate_toggle.
+    return;
+  }
+
+  if (state.liveTouchManualOrientationOverride) {
+    state.liveTouchManualOrientationOverride = false;
+    if (nextReported === state.liveTouchOrientation) {
+      updateLiveTouchModalWidth(dev);
+      return;
+    }
+  }
+
+  state.liveTouchOrientation = nextReported;
+  updateLiveTouchModalWidth(dev);
 }
 
 function renderLiveTouchNativeBarToggle() {
@@ -790,12 +896,7 @@ function toggleLiveTouchPopover(name) {
 function applyLiveTouchEmbed(dev) {
   if (!dev) return;
   const embedUrl = buildLiveTouchEmbedUrl(dev, { nativeBar: state.liveTouchNativeBar });
-  if (els.liveTouchModal) {
-    els.liveTouchModal.style.setProperty(
-      '--live-touch-modal-width',
-      computeLiveTouchModalWidth(dev, { nativeBar: state.liveTouchNativeBar })
-    );
-  }
+  updateLiveTouchModalWidth(dev);
   if (els.liveTouchStatusPill) {
     els.liveTouchStatusPill.textContent = `ws-scrcpy-web · ${new URL(embedUrl).host}`;
   }
@@ -864,6 +965,18 @@ async function dispatchLiveTouchAction(action, extraParams = {}) {
       action,
       params,
     });
+    if (
+      action === 'rotate_toggle' &&
+      isLiveModalOpen() &&
+      state.liveTouchSerial === dev.serial
+    ) {
+      const current = state.liveTouchOrientation || getDeviceDefaultOrientation(dev);
+      const nextOrientation = current === 'landscape' ? 'portrait' : 'landscape';
+      state.liveTouchOrientation = nextOrientation;
+      state.liveTouchManualOrientationOverride =
+        nextOrientation !== state.liveTouchReportedOrientation;
+      updateLiveTouchModalWidth(dev);
+    }
     if (action === 'open_url' || action === 'open_settings' || action === 'close_statusbar') {
       closeLiveTouchPopovers();
     }
@@ -903,10 +1016,14 @@ async function sendLiveTouchText() {
 function resetLiveTouchModalState() {
   state.liveTouchSerial = null;
   state.liveTouchNativeBar = false;
+  state.liveTouchOrientation = null;
+  state.liveTouchReportedOrientation = null;
+  state.liveTouchManualOrientationOverride = false;
   closeLiveTouchPopovers();
   renderLiveTouchNativeBarToggle();
   if (els.liveTouchModal) {
     els.liveTouchModal.style.removeProperty('--live-touch-modal-width');
+    delete els.liveTouchModal.dataset.orientation;
   }
   if (els.liveTouchIframe) {
     els.liveTouchIframe.src = 'about:blank';
@@ -924,6 +1041,10 @@ function openLiveTouchModal(dev) {
   stopLiveMonitor();
   state.liveTouchSerial = dev.serial;
   state.liveTouchNativeBar = false;
+  const initialOrientation = getDeviceDefaultOrientation(dev);
+  state.liveTouchOrientation = initialOrientation;
+  state.liveTouchReportedOrientation = initialOrientation;
+  state.liveTouchManualOrientationOverride = false;
   closeLiveTouchPopovers();
   if (els.liveTouchTitle) {
     els.liveTouchTitle.textContent = `${dev.name} (${dev.viewport}) — Live Touch`;
@@ -937,9 +1058,16 @@ function openLiveTouchModal(dev) {
     els.liveTouchHttpsUrl.href = `https://${location.hostname}:8449/`;
   }
   syncLiveTouchToolbarCapabilities(dev);
-  applyLiveTouchEmbed(dev);
+  if (els.liveTouchModal) {
+    els.liveTouchModal.style.transition = 'none';
+  }
   if (els.liveTouchModal && !els.liveTouchModal.open) {
     els.liveTouchModal.showModal();
+  }
+  applyLiveTouchEmbed(dev);
+  if (els.liveTouchModal) {
+    void els.liveTouchModal.offsetWidth;
+    els.liveTouchModal.style.removeProperty('transition');
   }
 }
 
@@ -1997,6 +2125,7 @@ async function refreshAll({
     const activeDev = getLiveTouchDevice();
     if (activeDev) {
       syncLiveTouchToolbarCapabilities(activeDev);
+      syncLiveTouchOrientationFromDevice(activeDev);
     }
   }
   if (state.selectedSerial) {
@@ -2717,6 +2846,22 @@ function bindEvents() {
     if (state.liveMonitorEnabled && !document.hidden) {
       scheduleLiveMonitor({ immediate: true });
     }
+  });
+
+  let liveTouchResizeRaf = null;
+  window.addEventListener('resize', () => {
+    if (!isLiveModalOpen()) return;
+    if (liveTouchResizeRaf !== null) {
+      cancelAnimationFrame(liveTouchResizeRaf);
+    }
+    liveTouchResizeRaf = requestAnimationFrame(() => {
+      liveTouchResizeRaf = null;
+      if (!isLiveModalOpen()) return;
+      const activeDev = getLiveTouchDevice();
+      if (activeDev) {
+        updateLiveTouchModalWidth(activeDev);
+      }
+    });
   });
 
   window.addEventListener('message', (event) => {

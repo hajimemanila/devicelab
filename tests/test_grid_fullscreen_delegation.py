@@ -199,6 +199,21 @@ def test_grid_card_selection_keyboard_and_inspector_live_touch(live_server_url: 
             page.goto(live_server_url, wait_until="networkidle")
             page.wait_for_selector(".device-card", timeout=10_000)
 
+            # Pause live monitor so periodic screenshot ticks do not add noise
+            page.click("#btnLiveMonitor")
+
+            # Track #gridView innerHTML replacements so async ensureInspection()
+            # re-renders finish before the next card focus() + press() sequence.
+            page.evaluate(
+                """() => {
+                    window.__gridRenderCount = 0;
+                    const grid = document.getElementById('gridView');
+                    new MutationObserver((records) => {
+                        window.__gridRenderCount += records.length;
+                    }).observe(grid, { childList: true });
+                }"""
+            )
+
             cards = page.locator(".device-card")
             serial_0 = cards.nth(0).get_attribute("data-serial")
             serial_1 = cards.nth(1).get_attribute("data-serial")
@@ -206,16 +221,36 @@ def test_grid_card_selection_keyboard_and_inspector_live_touch(live_server_url: 
             assert serial_0 and serial_1 and serial_2
 
             # Click card 1 selects device 1 via delegated click handler
-            page.click(f'.device-card[data-serial="{serial_1}"] .device-name')
+            before_renders = page.evaluate("window.__gridRenderCount")
+            with page.expect_response(
+                lambda r: f"/api/devices/{serial_1}/inspect" in r.url and r.ok,
+                timeout=10_000,
+            ):
+                page.click(f'.device-card[data-serial="{serial_1}"] .device-name')
+            page.wait_for_function(
+                "(expected) => window.__gridRenderCount >= expected",
+                arg=before_renders + 2,
+                timeout=5_000,
+            )
             assert serial_1 in (page.locator("#inspectorDeviceMeta").text_content() or "")
             assert (
                 page.locator(".device-card.is-selected").get_attribute("data-serial") == serial_1
             )
 
             # Keyboard Enter on card 2 selects device 2
+            before_renders = page.evaluate("window.__gridRenderCount")
             card_2 = page.locator(f'.device-card[data-serial="{serial_2}"]')
-            card_2.focus()
-            card_2.press("Enter")
+            with page.expect_response(
+                lambda r: f"/api/devices/{serial_2}/inspect" in r.url and r.ok,
+                timeout=10_000,
+            ):
+                card_2.focus()
+                card_2.press("Enter")
+            page.wait_for_function(
+                "(expected) => window.__gridRenderCount >= expected",
+                arg=before_renders + 2,
+                timeout=5_000,
+            )
             assert serial_2 in (page.locator("#inspectorDeviceMeta").text_content() or "")
             assert (
                 page.locator(".device-card.is-selected").get_attribute("data-serial") == serial_2
