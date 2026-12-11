@@ -65,6 +65,8 @@ def test_visual_qa_url_change_replaces_stale_issues_and_evicts_inspect_cache(
     assert synced["mock-ios-01"]["qa_issues"][0]["id"] == "ios-safe-area"
     assert synced["mock-android-02"]["qa_issues"][0]["id"] == "android-horizontal-overflow"
     assert synced["mock-android-02"]["console_errors"] == 1
+    assert synced["mock-android-02"]["network_errors"] == 1
+    assert synced["mock-android-01"]["network_errors"] == 0
 
     # Switch to /pricing via Visual QA only
     vqa_resp = client.post(
@@ -78,6 +80,7 @@ def test_visual_qa_url_change_replaces_stale_issues_and_evicts_inspect_cache(
     assert [i["id"] for i in devices["mock-ios-01"]["qa_issues"]] == ["ios-table-clip"]
     assert devices["mock-android-02"]["qa_issues"] == []
     assert devices["mock-android-02"]["console_errors"] == 0
+    assert devices["mock-android-02"]["network_errors"] == 0
     assert devices["mock-android-02"]["status"] == DeviceStatus.IDLE
     assert app.state.runtime.fleet.get_cached_inspect("mock-ios-01") is None
     assert app.state.runtime.fleet.get_cached_inspect("mock-android-02") is None
