@@ -7,6 +7,7 @@ import json
 import threading
 import time
 import zipfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +16,17 @@ import pytest
 from PIL import Image, ImageDraw
 
 from backend.api_server import create_app
-from backend.core.audit_bundle import AuditBundleGenerator, _format_tile_meta_lines, _load_font
+from backend.core.audit_bundle import (
+    DEFAULT_MAX_AUDIT_BUNDLES,
+    DEFAULT_MAX_AUDIT_BYTES,
+    AuditBundleGenerator,
+    _directory_size_bytes,
+    _format_tile_meta_lines,
+    _load_font,
+)
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
+from backend.core.runtime import create_fleet_runtime
 
 
 async def test_audit_bundle_single_sheet_and_schema(tmp_path: Path) -> None:
@@ -312,3 +321,227 @@ async def test_audit_bundle_persists_scope_serials_and_handles_legacy_bundles(
     assert by_id["bundle-legacy"]["serials"] is None
     assert by_id["bundle-legacy"]["bundle_dir"] == str(legacy_dir.resolve())
     assert by_id["bundle-legacy"]["contactSheetFiles"] == []
+
+
+def test_audit_bundle_generator_validates_retention_parameters(tmp_path: Path) -> None:
+    for bad_int in (0, -1, True, False, "5"):
+        with pytest.raises(ValueError, match="max_bundles"):
+            AuditBundleGenerator(output_root=tmp_path, max_bundles=bad_int)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_total_bytes"):
+            AuditBundleGenerator(output_root=tmp_path, max_total_bytes=bad_int)  # type: ignore[arg-type]
+
+    for bad_age in (0, -10, True, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="max_age_sec"):
+            AuditBundleGenerator(output_root=tmp_path, max_age_sec=bad_age)  # type: ignore[arg-type]
+
+
+async def test_audit_bundle_evicts_oldest_over_max_bundles_and_preserves_non_bundles(
+    tmp_path: Path,
+) -> None:
+    output_dir = tmp_path / "bundles"
+    output_dir.mkdir()
+    outside_dir = tmp_path / "outside-target"
+    outside_dir.mkdir()
+    sentinel = outside_dir / "keep.txt"
+    sentinel.write_text("do-not-delete", encoding="utf-8")
+    (outside_dir / "audit-bundle.json").write_text(
+        json.dumps({"generatedAt": "2020-01-01T00:00:00+00:00"}),
+        encoding="utf-8",
+    )
+
+    # Non-bundle file, non-bundle directory, and symlink pointing outside output_root
+    non_bundle_file = output_dir / "notes.txt"
+    non_bundle_file.write_text("keep", encoding="utf-8")
+    non_bundle_dir = output_dir / "scratch"
+    non_bundle_dir.mkdir()
+    (non_bundle_dir / "readme.txt").write_text("keep", encoding="utf-8")
+    symlink_dir = output_dir / "bundle-symlink"
+    symlink_dir.symlink_to(outside_dir, target_is_directory=True)
+
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    url = "http://localhost:3000/checkout"
+    devices = await fleet.list_devices()
+    inspections = {r.serial: r for r in await fleet.web_sync_and_inspect(None, url)}
+
+    gen = AuditBundleGenerator(output_root=output_dir, max_bundles=3, max_total_bytes=None)
+    created_ids: list[str] = []
+    for idx in range(5):
+        bundle = gen.generate(
+            devices,
+            inspections,
+            target_url=url,
+            scope="issues",
+            sheet_mode="single",
+            bundle_id=f"bundle-0{idx}",
+        )
+        created_ids.append(bundle["bundle_id"])
+        time.sleep(0.01)
+
+    remaining_ids = [item["bundle_id"] for item in gen.list_bundles(limit=20)]
+    assert remaining_ids == list(reversed(created_ids[-3:]))
+    assert not (output_dir / "bundle-00").exists()
+    assert not (output_dir / "bundle-01").exists()
+    assert non_bundle_file.is_file()
+    assert (non_bundle_dir / "readme.txt").is_file()
+    assert symlink_dir.is_symlink()
+    assert sentinel.is_file()
+
+
+async def test_audit_bundle_enforces_max_total_bytes_and_preserves_newest(tmp_path: Path) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    url = "http://localhost:3000/checkout"
+    devices = await fleet.list_devices()
+    inspections = {r.serial: r for r in await fleet.web_sync_and_inspect(None, url)}
+
+    # Measure one bundle size first
+    probe_gen = AuditBundleGenerator(output_root=tmp_path / "probe", max_bundles=10)
+    probe = probe_gen.generate(
+        devices, inspections, target_url=url, scope="issues", sheet_mode="single", bundle_id="probe"
+    )
+    single_size = _directory_size_bytes(Path(probe["bundle_dir"]))
+    assert single_size > 0
+
+    quota_dir = tmp_path / "quota"
+    quota_bytes = single_size * 2 + 1024
+    gen = AuditBundleGenerator(output_root=quota_dir, max_bundles=50, max_total_bytes=quota_bytes)
+
+    created_ids: list[str] = []
+    for idx in range(4):
+        bundle = gen.generate(
+            devices,
+            inspections,
+            target_url=url,
+            scope="issues",
+            sheet_mode="single",
+            bundle_id=f"quota-0{idx}",
+        )
+        created_ids.append(bundle["bundle_id"])
+        time.sleep(0.01)
+
+    remaining = gen.list_bundles(limit=20)
+    assert [item["bundle_id"] for item in remaining] == ["quota-03", "quota-02"]
+    total_bytes = sum(_directory_size_bytes(Path(item["bundle_dir"])) for item in remaining)
+    assert total_bytes <= quota_bytes
+
+    # Even when max_total_bytes is smaller than a single bundle, the newly generated one survives
+    tiny_gen = AuditBundleGenerator(output_root=quota_dir, max_bundles=50, max_total_bytes=1)
+    newest = tiny_gen.generate(
+        devices,
+        inspections,
+        target_url=url,
+        scope="issues",
+        sheet_mode="single",
+        bundle_id="quota-newest",
+    )
+    assert [item["bundle_id"] for item in tiny_gen.list_bundles(limit=20)] == [newest["bundle_id"]]
+    assert Path(newest["archive_path"]).is_file()
+
+
+async def test_audit_bundle_enforces_max_age_sec(tmp_path: Path) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    url = "http://localhost:3000/checkout"
+    devices = await fleet.list_devices()
+    inspections = {r.serial: r for r in await fleet.web_sync_and_inspect(None, url)}
+
+    old_dir = tmp_path / "bundle-expired"
+    old_dir.mkdir()
+    expired_ts = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+    (old_dir / "audit-bundle.json").write_text(
+        json.dumps(
+            {
+                "schema": "devicelab.audit_bundle.v1",
+                "generatedAt": expired_ts,
+                "targetUrl": url,
+                "route": "/checkout",
+                "scope": "issues",
+                "sheetMode": "single",
+                "contactSheetFiles": [],
+                "devices": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    gen = AuditBundleGenerator(output_root=tmp_path, max_bundles=50, max_age_sec=60)
+    fresh = gen.generate(
+        devices,
+        inspections,
+        target_url=url,
+        scope="issues",
+        sheet_mode="single",
+        bundle_id="bundle-fresh",
+    )
+    assert not old_dir.exists()
+    assert [item["bundle_id"] for item in gen.list_bundles(limit=20)] == [fresh["bundle_id"]]
+
+
+def test_create_fleet_runtime_wires_audit_quota_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DEVICELAB_MAX_AUDIT_BUNDLES", raising=False)
+    monkeypatch.delenv("DEVICELAB_MAX_AUDIT_BYTES", raising=False)
+    default_rt = create_fleet_runtime(driver_mode="mock", output_dir=tmp_path)
+    assert default_rt.bundle_gen.max_bundles == DEFAULT_MAX_AUDIT_BUNDLES
+    assert default_rt.bundle_gen.max_total_bytes == DEFAULT_MAX_AUDIT_BYTES
+
+    monkeypatch.setenv("DEVICELAB_MAX_AUDIT_BUNDLES", "7")
+    monkeypatch.setenv("DEVICELAB_MAX_AUDIT_BYTES", "1048576")
+    custom_rt = create_fleet_runtime(driver_mode="mock", output_dir=tmp_path)
+    assert custom_rt.bundle_gen.max_bundles == 7
+    assert custom_rt.bundle_gen.max_total_bytes == 1048576
+
+    monkeypatch.setenv("DEVICELAB_MAX_AUDIT_BUNDLES", "0")
+    with pytest.raises(ValueError, match="DEVICELAB_MAX_AUDIT_BUNDLES"):
+        create_fleet_runtime(driver_mode="mock", output_dir=tmp_path)
+
+    monkeypatch.setenv("DEVICELAB_MAX_AUDIT_BUNDLES", "5")
+    monkeypatch.setenv("DEVICELAB_MAX_AUDIT_BYTES", "not-a-number")
+    with pytest.raises(ValueError, match="DEVICELAB_MAX_AUDIT_BYTES"):
+        create_fleet_runtime(driver_mode="mock", output_dir=tmp_path)
+
+
+async def test_api_audit_bundle_enforces_max_bundles_and_returns_404_for_evicted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DEVICELAB_MAX_AUDIT_BUNDLES", "3")
+    token = "audit-quota-http-token"
+    app = create_app(driver_mode="mock", api_token=token, output_dir=tmp_path)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        bundle_ids: list[str] = []
+        for _ in range(5):
+            resp = await client.post(
+                "/api/audit-bundle",
+                json={
+                    "url": "http://localhost:3000/checkout",
+                    "scope": "issues",
+                    "sheet_mode": "single",
+                },
+                headers=headers,
+            )
+            assert resp.status_code == 200
+            bundle_ids.append(resp.json()["bundle_id"])
+            await asyncio.sleep(0.01)
+
+        persisted_dirs = [p for p in tmp_path.iterdir() if p.is_dir()]
+        assert len(persisted_dirs) == 3
+
+        list_resp = await client.get("/api/audit-bundles?limit=20")
+        assert list_resp.status_code == 200
+        listed_ids = [item["bundle_id"] for item in list_resp.json()]
+        assert listed_ids == list(reversed(bundle_ids[-3:]))
+
+        evicted_id = bundle_ids[0]
+        archive_404 = await client.get(f"/api/audit-bundle/{evicted_id}/archive")
+        assert archive_404.status_code == 404
+        file_404 = await client.get(f"/api/audit-bundle/{evicted_id}/file/audit-bundle.json")
+        assert file_404.status_code == 404
+
+        newest_id = bundle_ids[-1]
+        archive_200 = await client.get(f"/api/audit-bundle/{newest_id}/archive")
+        assert archive_200.status_code == 200

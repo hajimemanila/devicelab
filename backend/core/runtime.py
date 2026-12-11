@@ -6,7 +6,11 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from backend.core.audit_bundle import AuditBundleGenerator
+from backend.core.audit_bundle import (
+    DEFAULT_MAX_AUDIT_BUNDLES,
+    DEFAULT_MAX_AUDIT_BYTES,
+    AuditBundleGenerator,
+)
 from backend.core.drivers.android_adb import AndroidAdbDriver
 from backend.core.drivers.base import DeviceDriver, PowerDriver
 from backend.core.drivers.ios_webkit import IosWebKitDriver
@@ -27,12 +31,27 @@ class FleetRuntime:
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent.parent.parent / "audit_output"
 
 
+def _parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 def create_fleet_runtime(
     driver_mode: str | None = None,
     output_dir: Path | str | None = None,
 ) -> FleetRuntime:
     """Instantiate driver, Fleet, FleetOrchestrator, and AuditBundleGenerator."""
     resolved_output = output_dir or os.environ.get("DEVICELAB_OUTPUT_DIR") or DEFAULT_OUTPUT_DIR
+    max_bundles = _parse_positive_int_env("DEVICELAB_MAX_AUDIT_BUNDLES", DEFAULT_MAX_AUDIT_BUNDLES)
+    max_bytes = _parse_positive_int_env("DEVICELAB_MAX_AUDIT_BYTES", DEFAULT_MAX_AUDIT_BYTES)
     mode = (driver_mode or os.environ.get("DEVICELAB_DRIVER", "mock")).strip().lower()
     power_driver: PowerDriver | None = None
     driver: DeviceDriver
@@ -50,7 +69,11 @@ def create_fleet_runtime(
 
     fleet = Fleet(driver=driver, power_driver=power_driver)
     orchestrator = FleetOrchestrator(fleet=fleet)
-    bundle_gen = AuditBundleGenerator(output_root=resolved_output)
+    bundle_gen = AuditBundleGenerator(
+        output_root=resolved_output,
+        max_bundles=max_bundles,
+        max_total_bytes=max_bytes,
+    )
     return FleetRuntime(
         driver_mode=mode,
         fleet=fleet,
