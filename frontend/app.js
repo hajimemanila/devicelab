@@ -2,7 +2,56 @@ const apiToken =
   document.querySelector('meta[name="devicelab-token"]')?.getAttribute('content') || '';
 
 const GRID_LAYOUT_STORAGE_KEY = 'devicelab.gridLayout';
+const URL_HISTORY_STORAGE_KEY = 'devicelab.urlHistory';
+const PINNED_URLS_STORAGE_KEY = 'devicelab.pinnedUrls';
+const DEFAULT_TARGET_URL = 'http://localhost:3000';
+const MAX_URL_HISTORY = 12;
 const VALID_GRID_LAYOUTS = new Set(['row-scroll', 'grid-2x2', 'fit-all']);
+
+function normalizeUrlEntry(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  return trimmed;
+}
+
+function loadStoredUrlList(storageKey, maxItems = MAX_URL_HISTORY) {
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of parsed) {
+      const normalized = normalizeUrlEntry(item);
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      out.push(normalized);
+      if (out.length >= maxItems) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function saveStoredUrlList(storageKey, items) {
+  try {
+    window.localStorage.setItem(storageKey, JSON.stringify(items));
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+function formatUrlOptionLabel(url) {
+  try {
+    const parsed = new URL(url);
+    const pathPart = `${parsed.pathname === '/' ? '' : parsed.pathname}${parsed.search}${parsed.hash}`;
+    return `${parsed.host}${pathPart || '/'}`;
+  } catch {
+    return url;
+  }
+}
 
 function loadStoredGridLayout() {
   try {
@@ -39,6 +88,8 @@ const state = {
   mode: 'qa', // 'qa' | 'fleet'
   view: 'grid', // 'grid' | 'compare'
   gridLayout: loadStoredGridLayout(), // 'row-scroll' | 'grid-2x2' | 'fit-all'
+  urlHistory: loadStoredUrlList(URL_HISTORY_STORAGE_KEY, MAX_URL_HISTORY),
+  pinnedUrls: loadStoredUrlList(PINNED_URLS_STORAGE_KEY, 50),
   activeTab: 'visual-qa',
   openAccordions: {
     'visual-qa': true,
@@ -88,6 +139,8 @@ const els = {
   gridView: document.getElementById('gridView'),
   compareView: document.getElementById('compareView'),
   compareSlots: document.getElementById('compareSlots'),
+  qaBar: document.getElementById('qaBar'),
+  qaClearCache: document.getElementById('qaClearCache'),
   fleetBar: document.getElementById('fleetBar'),
   fleetForm: document.getElementById('fleetForm'),
   fleetPreset: document.getElementById('fleetPreset'),
@@ -95,6 +148,7 @@ const els = {
   urlForm: document.getElementById('urlForm'),
   routePreset: document.getElementById('routePreset'),
   targetUrlInput: document.getElementById('targetUrlInput'),
+  btnPinUrl: document.getElementById('btnPinUrl'),
   summaryStrip: document.getElementById('summaryStrip'),
   inspectorDrawer: document.getElementById('inspectorDrawer'),
   inspectorDeviceTitle: document.getElementById('inspectorDeviceTitle'),
@@ -239,7 +293,103 @@ function getActiveTargetUrl(serial = null) {
   const inputUrl = els.targetUrlInput?.value.trim();
   if (inputUrl) return inputUrl;
   const dev = serial ? state.devices.find((d) => d.serial === serial) : getSelectedDevice();
-  return dev?.current_url || 'http://localhost:3000/checkout';
+  return dev?.current_url || DEFAULT_TARGET_URL;
+}
+
+function syncPinButtonState() {
+  if (!els.btnPinUrl || !els.targetUrlInput) return;
+  const currentUrl = normalizeUrlEntry(els.targetUrlInput.value);
+  const pinned = Boolean(currentUrl) && state.pinnedUrls.includes(currentUrl);
+  els.btnPinUrl.classList.toggle('is-pinned', pinned);
+  els.btnPinUrl.setAttribute('aria-pressed', String(pinned));
+  const label = pinned ? 'このURLのピン留めを解除' : '現在のURLをピン留め';
+  els.btnPinUrl.setAttribute('aria-label', label);
+  els.btnPinUrl.title = label;
+}
+
+function renderUrlPresetSelect() {
+  if (!els.routePreset) return;
+  const currentUrl = normalizeUrlEntry(els.targetUrlInput?.value || '');
+  const pinnedSet = new Set(state.pinnedUrls);
+  const recentUnpinned = state.urlHistory.filter((u) => !pinnedSet.has(u));
+
+  els.routePreset.innerHTML = '';
+
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent =
+    state.pinnedUrls.length || state.urlHistory.length ? '履歴 / ピン' : '履歴なし';
+  els.routePreset.appendChild(placeholder);
+
+  if (state.pinnedUrls.length > 0) {
+    const pinnedGroup = document.createElement('optgroup');
+    pinnedGroup.label = '★ ピン留め';
+    for (const url of state.pinnedUrls) {
+      const opt = document.createElement('option');
+      opt.value = url;
+      opt.textContent = `★ ${formatUrlOptionLabel(url)}`;
+      pinnedGroup.appendChild(opt);
+    }
+    els.routePreset.appendChild(pinnedGroup);
+  }
+
+  if (recentUnpinned.length > 0) {
+    const historyGroup = document.createElement('optgroup');
+    historyGroup.label = '最近の履歴';
+    for (const url of recentUnpinned) {
+      const opt = document.createElement('option');
+      opt.value = url;
+      opt.textContent = formatUrlOptionLabel(url);
+      historyGroup.appendChild(opt);
+    }
+    els.routePreset.appendChild(historyGroup);
+  }
+
+  const hasCurrent =
+    Boolean(currentUrl) &&
+    (pinnedSet.has(currentUrl) || recentUnpinned.includes(currentUrl));
+  els.routePreset.value = hasCurrent ? currentUrl : '';
+  syncPinButtonState();
+}
+
+function recordUrlHistory(rawUrl) {
+  const url = normalizeUrlEntry(rawUrl);
+  if (!url) return;
+  state.urlHistory = [url, ...state.urlHistory.filter((item) => item !== url)].slice(
+    0,
+    MAX_URL_HISTORY
+  );
+  saveStoredUrlList(URL_HISTORY_STORAGE_KEY, state.urlHistory);
+  renderUrlPresetSelect();
+}
+
+function togglePinUrl(rawUrl) {
+  const url = normalizeUrlEntry(rawUrl);
+  if (!url) {
+    showToast('ピン留めするURLを入力してください', 'warn');
+    return;
+  }
+  const exists = state.pinnedUrls.includes(url);
+  if (exists) {
+    state.pinnedUrls = state.pinnedUrls.filter((item) => item !== url);
+    saveStoredUrlList(PINNED_URLS_STORAGE_KEY, state.pinnedUrls);
+    renderUrlPresetSelect();
+    showToast(`ピン留めを解除しました: ${formatUrlOptionLabel(url)}`, 'info');
+  } else {
+    state.pinnedUrls = [url, ...state.pinnedUrls];
+    saveStoredUrlList(PINNED_URLS_STORAGE_KEY, state.pinnedUrls);
+    renderUrlPresetSelect();
+    showToast(`ピン留めしました: ${formatUrlOptionLabel(url)}`, 'pass');
+  }
+}
+
+function initUrlControls() {
+  const initialUrl =
+    state.urlHistory[0] || state.pinnedUrls[0] || DEFAULT_TARGET_URL;
+  if (els.targetUrlInput) {
+    els.targetUrlInput.value = initialUrl;
+  }
+  renderUrlPresetSelect();
 }
 
 function applyInspectionToDevice(serial, res) {
@@ -352,6 +502,7 @@ async function reverifyDevice(dev) {
     });
     const latestIssues = visualMap?.[dev.serial] || [];
     const syncItem = Array.isArray(syncResults) ? syncResults[0] : null;
+    recordUrlHistory(url);
     if (syncItem) {
       syncItem.qa_issues = latestIssues;
       state.inspectSeq[dev.serial] = (state.inspectSeq[dev.serial] || 0) + 1;
@@ -1732,6 +1883,9 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
 }
 
 function renderAll() {
+  if (els.qaBar) {
+    els.qaBar.hidden = state.mode !== 'qa';
+  }
   els.fleetBar.hidden = state.mode !== 'fleet';
   if (els.gridToolbar) {
     els.gridToolbar.hidden = state.view !== 'grid';
@@ -1930,11 +2084,17 @@ function scheduleRefresh({
 }
 
 async function syncAllDevices(url) {
+  const targetUrl = normalizeUrlEntry(url);
+  if (!targetUrl) {
+    showToast('対象URLを入力してください', 'warn');
+    return;
+  }
+  const clearCache = Boolean(els.qaClearCache?.checked);
   try {
     refreshScheduler.localQaSyncInFlight += 1;
     let results;
     try {
-      results = await apiPost('/api/qa/sync', { url, clear_cache: false });
+      results = await apiPost('/api/qa/sync', { url: targetUrl, clear_cache: clearCache });
     } finally {
       refreshScheduler.localQaSyncInFlight = Math.max(0, refreshScheduler.localQaSyncInFlight - 1);
     }
@@ -1945,12 +2105,13 @@ async function syncAllDevices(url) {
       if (typeof res.scroll_percent === 'number') {
         state.scrollPercents[res.serial] = res.scroll_percent;
       }
-      state.inspectHydratedUrl[res.serial] = res.url || url;
+      state.inspectHydratedUrl[res.serial] = res.url || targetUrl;
       refreshScheduler.lastLocalInspectHydrateAt[res.serial] = now;
     }
     refreshScheduler.forceInspectSelected = false;
+    recordUrlHistory(targetUrl);
     await scheduleRefresh({ refreshShots: true });
-    showToast(`${results.length}台で ${url} を同期検証しました`, 'pass');
+    showToast(`${results.length}台で ${targetUrl} を同期検証しました`, 'pass');
   } catch (err) {
     showToast(`同期失敗: ${err.message}`, 'fail');
   }
@@ -2127,8 +2288,24 @@ function bindEvents() {
   });
 
   els.routePreset.addEventListener('change', () => {
-    els.targetUrlInput.value = els.routePreset.value;
-    syncAllDevices(els.targetUrlInput.value);
+    const selectedUrl = normalizeUrlEntry(els.routePreset.value);
+    if (!selectedUrl) return;
+    els.targetUrlInput.value = selectedUrl;
+    syncPinButtonState();
+    syncAllDevices(selectedUrl);
+  });
+
+  els.targetUrlInput.addEventListener('input', () => {
+    syncPinButtonState();
+    const currentUrl = normalizeUrlEntry(els.targetUrlInput.value);
+    const matchesOption = Array.from(els.routePreset.options).some(
+      (opt) => opt.value && opt.value === currentUrl
+    );
+    els.routePreset.value = matchesOption ? currentUrl : '';
+  });
+
+  els.btnPinUrl?.addEventListener('click', () => {
+    togglePinUrl(els.targetUrlInput.value);
   });
 
   // IME-safe Enter handling for URL and Fleet forms
@@ -2151,6 +2328,7 @@ function bindEvents() {
     try {
       const url = els.targetUrlInput.value.trim();
       const visualMap = await apiPost('/api/qa/visual', { url });
+      recordUrlHistory(url);
       if (visualMap && typeof visualMap === 'object') {
         for (const dev of state.devices) {
           if (Object.prototype.hasOwnProperty.call(visualMap, dev.serial)) {
@@ -2557,6 +2735,7 @@ function bindEvents() {
 }
 
 installDialogFallback();
+initUrlControls();
 bindEvents();
 renderLiveControls();
 applyGridLayout();

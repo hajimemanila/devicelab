@@ -18,25 +18,32 @@
     </div>
 
     <form class="top-bar__center" id="urlForm">
-      <label for="routePreset" class="visually-hidden">Route preset</label>
-      <select id="routePreset" class="control-select mono" aria-label="Route preset">
-        <option value="http://localhost:3000/checkout">/checkout</option>
-        <option value="http://localhost:3000/pricing">/pricing</option>
-        <option value="http://localhost:3000/dashboard">/dashboard</option>
-        <option value="http://localhost:3000/secure-pay">/secure-pay (FLAG_SECURE)</option>
+      <label for="routePreset" class="visually-hidden">URL history and bookmarks</label>
+      <select id="routePreset" class="control-select mono" aria-label="URL履歴・ピン留め">
+        <option value="">履歴 / ピン</option>
       </select>
       <label for="targetUrlInput" class="visually-hidden">Target URL</label>
       <input
         id="targetUrlInput"
         class="control-input mono"
         type="url"
-        value="http://localhost:3000/checkout"
-        placeholder="http://localhost:3000/checkout"
+        value="http://localhost:3000"
+        placeholder="http://localhost:3000"
         required
       />
-      <button type="submit" class="btn btn-primary" id="btnReloadAll">全端末リロード</button>
-      <button type="button" class="btn btn-secondary" id="btnVisualQa">Visual QA</button>
-      <button type="button" class="btn btn-accent" id="btnAuditBundle">監査バンドル</button>
+      <button
+        type="button"
+        class="btn btn-pin"
+        id="btnPinUrl"
+        aria-pressed="false"
+        aria-label="現在のURLをピン留め"
+        title="現在のURLをピン留め"
+      >
+        <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 2.6l2.2 4.5 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5-3.6-3.5 5-.7L10 2.6z" />
+        </svg>
+      </button>
+      <button type="submit" class="btn btn-primary" id="btnReloadAll">全端末で開く</button>
     </form>
 
     <div class="top-bar__right">
@@ -62,21 +69,36 @@
     </div>
   </header>
 
-  <section class="fleet-bar" id="fleetBar" hidden aria-label="Fleet Dispatch Controls">
+  <section class="mode-bar qa-bar" id="qaBar" aria-label="Web QA Controls">
+    <div class="qa-bar__content">
+      <div class="qa-bar__left">
+        <span class="qa-bar__label">Web QA 一括操作:</span>
+        <button type="button" class="btn btn-secondary" id="btnVisualQa">Visual QA</button>
+        <button type="button" class="btn btn-accent" id="btnAuditBundle">監査バンドル</button>
+        <label class="qa-bar__toggle">
+          <input type="checkbox" id="qaClearCache" />
+          <span>キャッシュクリア</span>
+        </label>
+      </div>
+      <span class="qa-bar__hint">対象URLに対して全端末一括で検証・監査バンドル生成を実行</span>
+    </div>
+  </section>
+
+  <section class="mode-bar fleet-bar" id="fleetBar" hidden aria-label="Fleet Dispatch Controls">
     <form class="fleet-bar__form" id="fleetForm">
       <label for="fleetPreset" class="visually-hidden">Fleet prompt preset</label>
       <select id="fleetPreset" class="control-select" aria-label="Fleet prompt preset">
         <option value="">プリセットを選択...</option>
-        <option value="全端末で /checkout の導線・クーポン入力・safe-area崩れを並列検証">チェックアウト並列検証</option>
-        <option value="全端末で定常巡回ヘルスチェックを実行">定常巡回ヘルスチェック</option>
-        <option value="iOS と Android で /pricing の比較QAを実行">料金ページ比較QA</option>
+        <option value="現在の対象URLで全端末のレイアウト崩れ・tap領域・safe-areaを並列検証">全端末 Visual QA 並列検証</option>
+        <option value="全端末でコンソールエラー・HTTPエラー・表示崩れのヘルスチェックを実行">全端末ヘルスチェック</option>
+        <option value="モバイルとタブレットで現在URLのレスポンシブ比較QAを実行">レスポンシブ比較 QA</option>
       </select>
       <label for="fleetInstruction" class="visually-hidden">Fleet dispatch instruction</label>
       <input
         id="fleetInstruction"
         class="control-input"
         type="text"
-        placeholder="自然言語で並列タスクを指示（例: 全端末でチェックアウト導線とsafe-area崩れを検証）"
+        placeholder="自然言語で並列タスクを指示（例: 現在の対象URLで全端末のレイアウト崩れとsafe-areaを検証）"
       />
       <button type="submit" class="btn btn-info" id="btnDispatchFleet">並列振り分け実行</button>
     </form>

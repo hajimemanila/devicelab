@@ -131,6 +131,7 @@ def test_lazy_hydration_and_console_net_error_filtering(live_server_url: str) ->
             )
 
             # Explicit sync populates inspection cache for all devices
+            page.fill("#targetUrlInput", "http://localhost:3000/checkout")
             with page.expect_response(
                 lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
                 timeout=10_000,
@@ -193,6 +194,7 @@ def test_visual_qa_highlight_audit_export_and_single_device_reverify(
             page.wait_for_selector(".device-card", timeout=10_000)
 
             # Run explicit Visual QA so QA-01 (iPhone) and QA-02 (Xiaomi) issues are populated
+            page.fill("#targetUrlInput", "http://localhost:3000/checkout")
             with page.expect_response(
                 lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
                 timeout=10_000,
