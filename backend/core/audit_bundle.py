@@ -5,7 +5,11 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
+import os
 import re
+import shutil
+import threading
 import uuid
 import zipfile
 from datetime import UTC, datetime
@@ -33,6 +37,9 @@ _DETERMINISTIC_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 _MD_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 _MD_BACKTICK_RUN_RE = re.compile(r"`+")
 _MD_TABLE_PIPE_RE = re.compile(r"(\\*)\|")
+
+DEFAULT_MAX_AUDIT_BUNDLES = 50
+DEFAULT_MAX_AUDIT_BYTES = 256 * 1024 * 1024  # 256 MiB
 
 _FONT_CANDIDATES_REGULAR = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -267,12 +274,80 @@ def _draw_device_tile(
     draw.text((x + 12, y + tile_h - 24), footer, fill=_MUTED, font=footer_font)
 
 
+def _validate_positive_int(name: str, value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _validate_positive_number(name: str, value: int | float | None) -> float | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(f"{name} must be a positive number")
+    return float(value)
+
+
+def _directory_size_bytes(directory: Path) -> int:
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(directory, followlinks=False):
+        base = Path(dirpath)
+        for fname in filenames:
+            fpath = base / fname
+            try:
+                if fpath.is_symlink():
+                    continue
+                total += fpath.lstat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _parse_bundle_timestamp(json_path: Path) -> tuple[float, float] | None:
+    try:
+        mtime = json_path.stat().st_mtime
+    except OSError:
+        return None
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return (mtime, mtime)
+    generated_at = data.get("generatedAt") if isinstance(data, dict) else None
+    if isinstance(generated_at, str) and generated_at.strip():
+        try:
+            dt = datetime.fromisoformat(generated_at.strip())
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return (dt.timestamp(), mtime)
+        except ValueError:
+            pass
+    return (mtime, mtime)
+
+
 class AuditBundleGenerator:
     """Generates PNG contact sheets, devicelab.audit_bundle.v1 JSON, and fix-plan.md."""
 
-    def __init__(self, output_root: Path | str = "audit_output") -> None:
+    def __init__(
+        self,
+        output_root: Path | str = "audit_output",
+        *,
+        max_bundles: int | None = DEFAULT_MAX_AUDIT_BUNDLES,
+        max_total_bytes: int | None = DEFAULT_MAX_AUDIT_BYTES,
+        max_age_sec: int | float | None = None,
+    ) -> None:
         self.output_root = Path(output_root)
         self.output_root.mkdir(parents=True, exist_ok=True)
+        self.max_bundles = _validate_positive_int("max_bundles", max_bundles)
+        self.max_total_bytes = _validate_positive_int("max_total_bytes", max_total_bytes)
+        self.max_age_sec = _validate_positive_number("max_age_sec", max_age_sec)
+        self._prune_lock = threading.Lock()
 
     def generate(
         self,
@@ -507,6 +582,8 @@ class AuditBundleGenerator:
                 info.external_attr = 0o644 << 16
                 zf.writestr(info, (bundle_dir / member).read_bytes())
 
+        self._prune_old_bundles(keep_id=clean_id)
+
         return {
             "bundle_id": clean_id,
             "bundle_dir": str(bundle_dir),
@@ -519,6 +596,100 @@ class AuditBundleGenerator:
             "audit_json": payload,
         }
 
+    def _prune_old_bundles(self, *, keep_id: str | None = None) -> list[str]:
+        """Evict expired or excess audit bundle directories oldest-first."""
+        if (
+            self.max_bundles is None
+            and self.max_total_bytes is None
+            and self.max_age_sec is None
+        ):
+            return []
+
+        deleted: list[str] = []
+        with self._prune_lock:
+            root = self.output_root.resolve()
+            if not root.is_dir():
+                return []
+
+            # (sort_ts, mtime, bundle_id, resolved_dir, size_bytes)
+            bundles: list[tuple[float, float, str, Path, int]] = []
+            try:
+                entries = list(root.iterdir())
+            except OSError:
+                return []
+
+            for entry in entries:
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                try:
+                    safe_id = validate_safe_filename(entry.name)
+                except ValueError:
+                    continue
+                try:
+                    resolved_entry = entry.resolve()
+                except OSError:
+                    continue
+                if resolved_entry.parent != root:
+                    continue
+                json_candidate = entry / "audit-bundle.json"
+                if json_candidate.is_symlink() or not json_candidate.is_file():
+                    continue
+                try:
+                    resolved_json = json_candidate.resolve()
+                except OSError:
+                    continue
+                if resolved_json.parent != resolved_entry:
+                    continue
+                timestamps = _parse_bundle_timestamp(resolved_json)
+                if timestamps is None:
+                    continue
+                sort_ts, mtime = timestamps
+                size_bytes = _directory_size_bytes(resolved_entry)
+                bundles.append((sort_ts, mtime, safe_id, resolved_entry, size_bytes))
+
+            if not bundles:
+                return []
+
+            bundles.sort(key=lambda item: (item[0], item[1], item[2]))
+            now_ts = datetime.now(UTC).timestamp()
+
+            to_delete: list[tuple[str, Path]] = []
+            remaining: list[tuple[float, float, str, Path, int]] = []
+            for item in bundles:
+                sort_ts, _mtime, safe_id, resolved_entry, _size_bytes = item
+                if (
+                    self.max_age_sec is not None
+                    and safe_id != keep_id
+                    and (now_ts - sort_ts) > self.max_age_sec
+                ):
+                    to_delete.append((safe_id, resolved_entry))
+                else:
+                    remaining.append(item)
+
+            kept_count = len(remaining)
+            kept_bytes = sum(item[4] for item in remaining)
+            for _sort_ts, _mtime, safe_id, resolved_entry, size_bytes in remaining:
+                over_count = self.max_bundles is not None and kept_count > self.max_bundles
+                over_bytes = self.max_total_bytes is not None and kept_bytes > self.max_total_bytes
+                if not over_count and not over_bytes:
+                    break
+                if safe_id == keep_id:
+                    continue
+                to_delete.append((safe_id, resolved_entry))
+                kept_count -= 1
+                kept_bytes -= size_bytes
+
+            for safe_id, resolved_entry in to_delete:
+                if resolved_entry.parent != root or resolved_entry.is_symlink():
+                    continue
+                try:
+                    shutil.rmtree(resolved_entry)
+                    deleted.append(safe_id)
+                except FileNotFoundError:
+                    continue
+
+        return deleted
+
     def list_bundles(self, *, limit: int = 20) -> list[dict[str, Any]]:
         """List recent audit bundle summaries under output_root sorted newest first."""
         root = self.output_root.resolve()
@@ -527,7 +698,7 @@ class AuditBundleGenerator:
 
         records: list[tuple[str, float, dict[str, Any]]] = []
         for entry in root.iterdir():
-            if not entry.is_dir():
+            if entry.is_symlink() or not entry.is_dir():
                 continue
             try:
                 safe_id = validate_safe_filename(entry.name)
@@ -578,7 +749,12 @@ class AuditBundleGenerator:
                     summary_counts[st.lower()] += 1
             archive_name = f"audit-bundle-{safe_id}.zip"
             archive_path = entry / archive_name
-            file_count = sum(1 for p in entry.iterdir() if p.is_file())
+            try:
+                file_count = sum(1 for p in entry.iterdir() if p.is_file())
+                has_archive = archive_path.is_file()
+                mtime = json_path.stat().st_mtime
+            except OSError:
+                continue
             summary = {
                 "bundle_id": safe_id,
                 "bundle_dir": str(json_path.parent),
@@ -592,11 +768,11 @@ class AuditBundleGenerator:
                 "summary": summary_counts,
                 "contactSheetCount": len(sheet_files),
                 "fileCount": file_count,
-                "hasArchive": archive_path.is_file(),
-                "archiveFilename": archive_name if archive_path.is_file() else None,
+                "hasArchive": has_archive,
+                "archiveFilename": archive_name if has_archive else None,
                 "contactSheetFiles": sheet_files,
             }
-            records.append((generated_at, json_path.stat().st_mtime, summary))
+            records.append((generated_at, mtime, summary))
 
         records.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return [item[2] for item in records[: max(0, limit)]]
