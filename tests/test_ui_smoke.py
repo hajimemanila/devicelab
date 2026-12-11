@@ -2375,6 +2375,230 @@ def test_wcag_320px_reflow_grid_toolbar_and_audit_modal(
             browser.close()
 
 
+def test_wcag_focus_not_obscured_and_sticky_scroll_padding(
+    live_server_url: str,
+) -> None:
+    """Verify WCAG 2.2 SC 2.4.11 focus visibility and sticky scroll-padding-top sync."""
+    inspect_focus_js = """() => {
+        const el = document.activeElement;
+        if (!el || el === document.body || el === document.documentElement) {
+            return { active: false };
+        }
+        const topBar = document.querySelector('.top-bar');
+        const topBarStyle = getComputedStyle(topBar);
+        const topBarRect = topBar.getBoundingClientRect();
+        const rect = el.getBoundingClientRect();
+        const inTopBar = topBar.contains(el);
+        const effectiveTop = (
+            !inTopBar && topBarStyle.position === 'sticky'
+                ? Math.max(0, topBarRect.bottom)
+                : 0
+        );
+        const visTop = Math.max(rect.top, effectiveTop);
+        const visBottom = Math.min(rect.bottom, window.innerHeight);
+        const visLeft = Math.max(rect.left, 0);
+        const visRight = Math.min(rect.right, window.innerWidth);
+        const unobscuredHeight = Math.max(0, visBottom - visTop);
+        const visibleWidth = Math.max(0, visRight - visLeft);
+        const cx = Math.min(Math.max((visLeft + visRight) / 2, 1), window.innerWidth - 1);
+        const cy = Math.min(Math.max((visTop + visBottom) / 2, 1), window.innerHeight - 1);
+        const hit = document.elementFromPoint(cx, cy);
+        const coveredByTopBar = Boolean(
+            !inTopBar && hit && topBar.contains(hit)
+        );
+        const isCardContainer = el.classList.contains('device-card');
+        const fullyInViewport = (
+            rect.width > 0
+            && rect.height > 0
+            && rect.top >= -1
+            && rect.bottom <= window.innerHeight + 1
+            && rect.left >= -1
+            && rect.right <= window.innerWidth + 1
+        );
+        const obscuredByStickyHeader = Boolean(
+            !inTopBar
+            && topBarStyle.position === 'sticky'
+            && rect.top < topBarRect.bottom - 1
+        );
+        return {
+            active: true,
+            tag: el.tagName,
+            id: el.id || '',
+            className: typeof el.className === 'string' ? el.className : '',
+            dataTab: el.getAttribute('data-tab') || '',
+            dataGridLayout: el.getAttribute('data-grid-layout') || '',
+            inTopBar,
+            isCardContainer,
+            fullyInViewport,
+            unobscuredHeight: Math.round(unobscuredHeight),
+            visibleWidth: Math.round(visibleWidth),
+            coveredByTopBar,
+            obscuredByStickyHeader,
+            topBarPosition: topBarStyle.position,
+            rectTop: Math.round(rect.top),
+            rectBottom: Math.round(rect.bottom),
+            topBarBottom: Math.round(topBarRect.bottom),
+            viewportHeight: window.innerHeight,
+        };
+    }"""
+
+    def check_tab_traversal(
+        page: object,
+        key: str,
+        stop_pred: object,
+        max_steps: int = 60,
+    ) -> list[dict[str, object]]:
+        visited: list[dict[str, object]] = []
+        for _ in range(max_steps):
+            info = page.evaluate(inspect_focus_js)
+            assert info["active"], info
+            visited.append(info)
+            assert int(info["unobscuredHeight"]) > 0, info
+            assert int(info["visibleWidth"]) > 0, info
+            if not info["isCardContainer"]:
+                assert info["fullyInViewport"], info
+            assert not info["coveredByTopBar"], info
+            assert not info["obscuredByStickyHeader"], info
+            if stop_pred(info):
+                break
+            page.keyboard.press(key)
+        return visited
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            # 1. 320x640 mobile viewport: static .top-bar, 0px overflow, zero obscured controls
+            page = browser.new_page(viewport={"width": 320, "height": 640})
+            page.goto(live_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            page.click("#btnLiveMonitor")
+
+            mobile_state = page.evaluate(
+                """() => {
+                    const topBar = document.querySelector('.top-bar');
+                    const rootStyle = document.documentElement.style;
+                    return {
+                        position: getComputedStyle(topBar).position,
+                        stickyOffset: rootStyle.getPropertyValue('--sticky-top-offset').trim(),
+                        scrollWidth: document.documentElement.scrollWidth,
+                        innerWidth: window.innerWidth,
+                    };
+                }"""
+            )
+            assert mobile_state["position"] == "static", mobile_state
+            assert mobile_state["stickyOffset"] == "0px", mobile_state
+            assert mobile_state["scrollWidth"] == mobile_state["innerWidth"] == 320, mobile_state
+
+            page.locator("#accordion-trigger-visual-qa").scroll_into_view_if_needed()
+            page.locator("#accordion-trigger-visual-qa").focus()
+            mobile_visited = check_tab_traversal(
+                page,
+                "Shift+Tab",
+                lambda item: bool(item["inTopBar"]),
+            )
+            assert any(item["inTopBar"] for item in mobile_visited), mobile_visited
+            assert any(item["id"] == "btnToggleDrawer" for item in mobile_visited), mobile_visited
+            assert len({item["dataTab"] for item in mobile_visited if item["dataTab"]}) == 5, (
+                mobile_visited
+            )
+            assert any(
+                "btn-open-fullscreen" in str(item["className"]) for item in mobile_visited
+            ), mobile_visited
+            assert len(
+                {item["dataGridLayout"] for item in mobile_visited if item["dataGridLayout"]}
+            ) == 3, mobile_visited
+
+            # Forward Tab back down to #btnToggleDrawer on 320x640
+            mobile_forward = check_tab_traversal(
+                page,
+                "Tab",
+                lambda item: item["id"] == "btnToggleDrawer",
+            )
+            assert any(item["id"] == "btnToggleDrawer" for item in mobile_forward), mobile_forward
+
+            # 2. 1024x600 tablet viewport: static .top-bar, zero obscured controls
+            page.set_viewport_size({"width": 1024, "height": 600})
+            page.wait_for_function(
+                """() => {
+                    const pos = getComputedStyle(document.querySelector('.top-bar')).position;
+                    const off = document.documentElement.style
+                        .getPropertyValue('--sticky-top-offset')
+                        .trim();
+                    return pos === 'static' && off === '0px';
+                }""",
+                timeout=5_000,
+            )
+            page.locator("#btnToggleDrawer").scroll_into_view_if_needed()
+            page.locator("#btnToggleDrawer").focus()
+            tablet_visited = check_tab_traversal(
+                page,
+                "Shift+Tab",
+                lambda item: bool(item["inTopBar"]),
+            )
+            assert any(item["inTopBar"] for item in tablet_visited), tablet_visited
+            assert any(
+                "btn-open-fullscreen" in str(item["className"]) for item in tablet_visited
+            ), tablet_visited
+            assert len(
+                {item["dataGridLayout"] for item in tablet_visited if item["dataGridLayout"]}
+            ) == 3, tablet_visited
+
+            # 3. 1280x800 and 1440x900 desktop: sticky .top-bar + synced scroll-padding-top
+            for width, height in ((1280, 800), (1440, 900)):
+                page.set_viewport_size({"width": width, "height": height})
+                page.wait_for_function(
+                    """() => {
+                        const topBar = document.querySelector('.top-bar');
+                        const h = Math.ceil(topBar.getBoundingClientRect().height);
+                        const expected = `${h + 8}px`;
+                        const off = document.documentElement.style
+                            .getPropertyValue('--sticky-top-offset')
+                            .trim();
+                        return getComputedStyle(topBar).position === 'sticky' && off === expected;
+                    }""",
+                    timeout=5_000,
+                )
+                desktop_state = page.evaluate(
+                    """() => {
+                        const topBar = document.querySelector('.top-bar');
+                        const h = Math.ceil(topBar.getBoundingClientRect().height);
+                        const expected = `${h + 8}px`;
+                        const root = document.documentElement;
+                        return {
+                            position: getComputedStyle(topBar).position,
+                            expected,
+                            stickyOffset: root.style.getPropertyValue('--sticky-top-offset').trim(),
+                            scrollPaddingTop: getComputedStyle(root).scrollPaddingTop,
+                        };
+                    }"""
+                )
+                assert desktop_state["position"] == "sticky", (width, height, desktop_state)
+                assert desktop_state["stickyOffset"] == desktop_state["expected"], (
+                    width,
+                    height,
+                    desktop_state,
+                )
+                assert desktop_state["scrollPaddingTop"] == desktop_state["expected"], (
+                    width,
+                    height,
+                    desktop_state,
+                )
+
+            page.set_viewport_size({"width": 1280, "height": 800})
+            page.locator("#accordion-trigger-visual-qa").focus()
+            desktop_visited = check_tab_traversal(
+                page,
+                "Shift+Tab",
+                lambda item: bool(item["inTopBar"]),
+            )
+            assert any(item["inTopBar"] for item in desktop_visited), desktop_visited
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+
 def test_wcag_nontext_contrast_interactive_control_borders(
     live_server_url: str,
 ) -> None:
