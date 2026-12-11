@@ -865,6 +865,84 @@ async def test_android_driver_visual_qa_evaluates_cdp_and_reuses_recent_inspect(
     assert driver._current_urls["mock-android-01"] == "http://localhost:3000/pricing"
 
 
+@pytest.mark.asyncio
+async def test_android_driver_perform_action_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+    driver = AndroidAdbDriver()
+    adb_calls: list[tuple[str, ...]] = []
+    unlock_calls: list[str] = []
+    power_state = {"asleep": True, "user_rotation": "0"}
+
+    async def _fake_adb(serial: str, *args: str, timeout: float = 15.0):
+        adb_calls.append((serial, *args))
+        if args == ("shell", "dumpsys", "power"):
+            wake_val = "Asleep" if power_state["asleep"] else "Awake"
+            return subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=f"mWakefulness={wake_val}\n", stderr=""
+            )
+        if args == ("shell", "settings", "get", "system", "user_rotation"):
+            return subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=f"{power_state['user_rotation']}\n", stderr=""
+            )
+        if args == ("shell", "wm", "size"):
+            return subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="Physical size: 1080x2400\n", stderr=""
+            )
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    async def _fake_unlock(serial: str) -> None:
+        unlock_calls.append(serial)
+
+    monkeypatch.setattr(driver, "_adb", _fake_adb)
+    monkeypatch.setattr(driver, "unlock", _fake_unlock)
+
+    # wake_or_power when asleep -> calls safe unlock()
+    woke_res = await driver.perform_action("mock-android-01", "wake_or_power")
+    assert woke_res["woke"] is True
+    assert unlock_calls == ["mock-android-01"]
+
+    # wake_or_power when awake -> sends KEYCODE_POWER
+    power_state["asleep"] = False
+    sleep_res = await driver.perform_action("mock-android-01", "wake_or_power")
+    assert sleep_res["woke"] is False
+    assert ("mock-android-01", "shell", "input", "keyevent", "KEYCODE_POWER") in adb_calls
+
+    # statusbar & settings
+    await driver.perform_action("mock-android-01", "open_notifications")
+    await driver.perform_action("mock-android-01", "open_quick_settings")
+    await driver.perform_action("mock-android-01", "close_statusbar")
+    await driver.perform_action("mock-android-01", "open_settings")
+    assert ("mock-android-01", "shell", "cmd", "statusbar", "expand-notifications") in adb_calls
+    assert ("mock-android-01", "shell", "cmd", "statusbar", "expand-settings") in adb_calls
+    assert ("mock-android-01", "shell", "cmd", "statusbar", "collapse") in adb_calls
+    assert (
+        "mock-android-01",
+        "shell",
+        "am",
+        "start",
+        "-a",
+        "android.settings.SETTINGS",
+    ) in adb_calls
+
+    # rotate_toggle: 0 -> 1, then 1 -> 0
+    rot1 = await driver.perform_action("mock-android-01", "rotate_toggle")
+    assert rot1["user_rotation"] == 1
+    assert rot1["accelerometer_rotation"] == 0
+    power_state["user_rotation"] = "1"
+    rot2 = await driver.perform_action("mock-android-01", "rotate_toggle")
+    assert rot2["user_rotation"] == 0
+    assert rot2["accelerometer_rotation"] == 1
+
+    # swipe_prev / swipe_next
+    await driver.perform_action("mock-android-01", "swipe_prev")
+    await driver.perform_action("mock-android-01", "swipe_next")
+    assert (
+        "mock-android-01", "shell", "input", "swipe", "216", "1200", "864", "1200", "220"
+    ) in adb_calls
+    assert (
+        "mock-android-01", "shell", "input", "swipe", "864", "1200", "216", "1200", "220"
+    ) in adb_calls
+
+
 def test_static_repo_hygiene() -> None:
     forbidden_serial = "".join(["b279", "5d00"])
     forbidden_port = "".join(["87", "99"])

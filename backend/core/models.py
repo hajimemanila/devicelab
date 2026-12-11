@@ -44,6 +44,7 @@ class DeviceInfo(BaseModel):
     lcp_sec: float = 0.0
     current_url: str = "http://localhost:3000/checkout"
     active_job: str | None = None
+    capabilities: list[str] = Field(default_factory=list)
 
 
 class UiNode(BaseModel):

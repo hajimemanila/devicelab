@@ -466,6 +466,16 @@ class AndroidAdbDriver:
             thermal_headroom=parse_thermal_headroom(thermal_res.stdout),
             shizuku_status=_parse_shizuku_status(shizuku_res),
             current_url=self._current_urls.get(serial, "http://localhost:3000/checkout"),
+            capabilities=[
+                "live_touch",
+                "swipe",
+                "keyevent",
+                "input_text",
+                "statusbar",
+                "rotation",
+                "wake",
+                "visual_qa",
+            ],
         )
 
     async def list_devices(self) -> list[DeviceInfo]:
@@ -637,6 +647,104 @@ class AndroidAdbDriver:
         await self._adb(serial, "shell", "input", "keyevent", clean_code)
         self._invalidate_qa_cache(serial)
         return {"status": "ok", "serial": serial, "keycode": clean_code}
+
+    async def _is_screen_off(self, serial: str) -> bool:
+        res = await self._adb(serial, "shell", "dumpsys", "power")
+        out = res.stdout
+        return (
+            "mWakefulness=Asleep" in out
+            or "mWakefulness=Dozing" in out
+            or "Display Power: state=OFF" in out
+        )
+
+    async def perform_action(
+        self, serial: str, action: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        clean_action = action.strip()
+        payload = params or {}
+
+        keycode_map = {
+            "nav_back": "KEYCODE_BACK",
+            "nav_home": "KEYCODE_HOME",
+            "nav_recents": "KEYCODE_APP_SWITCH",
+            "volume_up": "KEYCODE_VOLUME_UP",
+            "volume_down": "KEYCODE_VOLUME_DOWN",
+        }
+        if clean_action in keycode_map:
+            res = await self.keyevent(clean, keycode_map[clean_action])
+            return {"status": "ok", "serial": clean, "action": clean_action, **res}
+
+        if clean_action == "wake_or_power":
+            if await self._is_screen_off(clean):
+                await self.unlock(clean)
+                self._invalidate_qa_cache(clean)
+                return {"status": "ok", "serial": clean, "action": clean_action, "woke": True}
+            await self.keyevent(clean, "KEYCODE_POWER")
+            return {"status": "ok", "serial": clean, "action": clean_action, "woke": False}
+
+        statusbar_map = {
+            "open_notifications": "expand-notifications",
+            "open_quick_settings": "expand-settings",
+            "close_statusbar": "collapse",
+        }
+        if clean_action in statusbar_map:
+            await self._adb(clean, "shell", "cmd", "statusbar", statusbar_map[clean_action])
+            self._invalidate_qa_cache(clean)
+            return {"status": "ok", "serial": clean, "action": clean_action}
+
+        if clean_action == "swipe_prev":
+            res = await self.swipe(clean, 20.0, 50.0, 80.0, 50.0, duration_ms=220)
+            return {"status": "ok", "serial": clean, "action": clean_action, **res}
+
+        if clean_action == "swipe_next":
+            res = await self.swipe(clean, 80.0, 50.0, 20.0, 50.0, duration_ms=220)
+            return {"status": "ok", "serial": clean, "action": clean_action, **res}
+
+        if clean_action == "rotate_toggle":
+            rot_res = await self._adb(clean, "shell", "settings", "get", "system", "user_rotation")
+            cur_rot = rot_res.stdout.strip()
+            if cur_rot in {"0", "2"}:
+                await self._adb(
+                    clean, "shell", "settings", "put", "system", "accelerometer_rotation", "0"
+                )
+                await self._adb(clean, "shell", "settings", "put", "system", "user_rotation", "1")
+                next_rot, next_accel = 1, 0
+            else:
+                await self._adb(clean, "shell", "settings", "put", "system", "user_rotation", "0")
+                await self._adb(
+                    clean, "shell", "settings", "put", "system", "accelerometer_rotation", "1"
+                )
+                next_rot, next_accel = 0, 1
+            self._invalidate_qa_cache(clean)
+            return {
+                "status": "ok",
+                "serial": clean,
+                "action": clean_action,
+                "user_rotation": next_rot,
+                "accelerometer_rotation": next_accel,
+            }
+
+        if clean_action == "open_settings":
+            await self._adb(clean, "shell", "am", "start", "-a", "android.settings.SETTINGS")
+            self._invalidate_qa_cache(clean)
+            return {"status": "ok", "serial": clean, "action": clean_action}
+
+        if clean_action == "open_url":
+            raw_url = payload.get("url")
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                raise ValueError("open_url action requires params.url")
+            clean_url = validate_url(raw_url)
+            res = await self.web_open_and_inspect(clean, clean_url)
+            return {
+                "status": "ok",
+                "serial": clean,
+                "action": clean_action,
+                "url": res.url,
+                "latency_ms": res.latency_ms,
+            }
+
+        raise ValueError(f"Unsupported action: {action!r}")
 
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
         clamped = max(0, min(100, int(percent)))

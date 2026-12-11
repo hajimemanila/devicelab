@@ -50,6 +50,36 @@ _MOCK_XML = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
+_ANDROID_CAPABILITIES = [
+    "live_touch",
+    "swipe",
+    "keyevent",
+    "input_text",
+    "statusbar",
+    "rotation",
+    "wake",
+    "visual_qa",
+]
+_IOS_CAPABILITIES = ["visual_qa"]
+
+_SUPPORTED_ACTIONS = {
+    "nav_back",
+    "nav_home",
+    "nav_recents",
+    "volume_up",
+    "volume_down",
+    "wake_or_power",
+    "open_notifications",
+    "open_quick_settings",
+    "close_statusbar",
+    "swipe_prev",
+    "swipe_next",
+    "rotate_toggle",
+    "open_settings",
+    "open_url",
+}
+
+
 def _build_initial_devices() -> dict[str, DeviceInfo]:
     return {
         "mock-android-01": DeviceInfo(
@@ -73,6 +103,7 @@ def _build_initial_devices() -> dict[str, DeviceInfo]:
             latency_ms=42,
             lcp_sec=0.9,
             current_url="http://localhost:3000/checkout",
+            capabilities=list(_ANDROID_CAPABILITIES),
         ),
         "mock-android-02": DeviceInfo(
             serial="mock-android-02",
@@ -95,6 +126,7 @@ def _build_initial_devices() -> dict[str, DeviceInfo]:
             latency_ms=56,
             lcp_sec=1.3,
             current_url="http://localhost:3000/checkout",
+            capabilities=list(_ANDROID_CAPABILITIES),
         ),
         "mock-ios-01": DeviceInfo(
             serial="mock-ios-01",
@@ -117,6 +149,7 @@ def _build_initial_devices() -> dict[str, DeviceInfo]:
             latency_ms=84,
             lcp_sec=1.1,
             current_url="http://localhost:3000/checkout",
+            capabilities=list(_IOS_CAPABILITIES),
         ),
         "mock-ipad-01": DeviceInfo(
             serial="mock-ipad-01",
@@ -139,6 +172,7 @@ def _build_initial_devices() -> dict[str, DeviceInfo]:
             latency_ms=61,
             lcp_sec=0.8,
             current_url="http://localhost:3000/checkout",
+            capabilities=list(_IOS_CAPABILITIES),
         ),
     }
 
@@ -468,6 +502,34 @@ class MockFleetDriver:
         clean_code = validate_keycode(keycode)
         self._tap_history[serial].append({"keyevent": clean_code})
         return {"status": "ok", "serial": serial, "keycode": clean_code}
+
+    async def perform_action(
+        self, serial: str, action: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        await self._maybe_delay()
+        dev = self._require_device(serial)
+        clean_action = action.strip()
+        if clean_action not in _SUPPORTED_ACTIONS:
+            raise ValueError(f"Unsupported action: {action!r}")
+        if "safari" in dev.browser.lower() or "ios" in serial.lower():
+            raise NotImplementedError(f"Action {clean_action!r} is not supported on iOS devices")
+
+        payload = params or {}
+        if clean_action == "swipe_prev":
+            await self.swipe(serial, 20.0, 50.0, 80.0, 50.0, duration_ms=220)
+        elif clean_action == "swipe_next":
+            await self.swipe(serial, 80.0, 50.0, 20.0, 50.0, duration_ms=220)
+        elif clean_action == "open_url":
+            raw_url = payload.get("url")
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                raise ValueError("open_url action requires params.url")
+            clean_url = validate_url(raw_url)
+            dev.current_url = clean_url
+            self._tap_history[serial].append({"action": clean_action, "url": clean_url})
+            return {"status": "ok", "serial": serial, "action": clean_action, "url": clean_url}
+
+        self._tap_history[serial].append({"action": clean_action})
+        return {"status": "ok", "serial": serial, "action": clean_action}
 
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
         await self._maybe_delay()

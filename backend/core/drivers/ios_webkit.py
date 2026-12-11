@@ -54,6 +54,7 @@ class IosWebKitDriver:
             height=852,
             form_factor=DeviceFormFactor.PHONE,
             protocol="WebKit Inspector",
+            capabilities=["visual_qa"],
         )
 
     async def take_screenshot(self, serial: str) -> bytes:

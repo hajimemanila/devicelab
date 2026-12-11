@@ -439,3 +439,85 @@ def test_device_inspect_cache_only_does_not_navigate_when_uncached(
     assert other_data["url"] == url
 
 
+def test_device_capabilities_and_unified_action_endpoint(tmp_path: Path) -> None:
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    client = TestClient(app)
+
+    devices = {d["serial"]: d for d in client.get("/api/devices").json()}
+    expected_android_caps = [
+        "live_touch",
+        "swipe",
+        "keyevent",
+        "input_text",
+        "statusbar",
+        "rotation",
+        "wake",
+        "visual_qa",
+    ]
+    assert devices["mock-android-01"]["capabilities"] == expected_android_caps
+    assert devices["mock-android-02"]["capabilities"] == expected_android_caps
+    assert devices["mock-ios-01"]["capabilities"] == ["visual_qa"]
+    assert devices["mock-ipad-01"]["capabilities"] == ["visual_qa"]
+
+    # Auth required
+    unauth = client.post("/api/devices/mock-android-01/action", json={"action": "nav_home"})
+    assert unauth.status_code == 401
+
+    # Supported actions succeed on Android mock
+    for action_name in (
+        "nav_back",
+        "nav_home",
+        "nav_recents",
+        "volume_up",
+        "volume_down",
+        "wake_or_power",
+        "open_notifications",
+        "open_quick_settings",
+        "close_statusbar",
+        "swipe_prev",
+        "swipe_next",
+        "rotate_toggle",
+        "open_settings",
+    ):
+        resp = client.post(
+            "/api/devices/mock-android-01/action",
+            json={"action": action_name},
+            headers=AUTH_HEADERS,
+        )
+        assert resp.status_code == 200, f"{action_name} failed: {resp.text}"
+        assert resp.json()["status"] == "ok"
+        assert resp.json()["action"] == action_name
+
+    open_url_resp = client.post(
+        "/api/devices/mock-android-01/action",
+        json={"action": "open_url", "params": {"url": "http://localhost:3000/pricing"}},
+        headers=AUTH_HEADERS,
+    )
+    assert open_url_resp.status_code == 200
+    assert open_url_resp.json()["url"] == "http://localhost:3000/pricing"
+
+    # Validation errors return 400
+    bad_action = client.post(
+        "/api/devices/mock-android-01/action",
+        json={"action": "nonexistent_action"},
+        headers=AUTH_HEADERS,
+    )
+    assert bad_action.status_code == 400
+
+    missing_url = client.post(
+        "/api/devices/mock-android-01/action",
+        json={"action": "open_url", "params": {}},
+        headers=AUTH_HEADERS,
+    )
+    assert missing_url.status_code == 400
+
+    # iOS mock returns 501 for unsupported actions
+    ios_action = client.post(
+        "/api/devices/mock-ios-01/action",
+        json={"action": "open_notifications"},
+        headers=AUTH_HEADERS,
+    )
+    assert ios_action.status_code == 501
+
+
+

@@ -102,6 +102,14 @@ class DeviceSession:
     async def keyevent(self, keycode: str | int) -> dict[str, Any]:
         return await self.fleet.driver.keyevent(self.serial, keycode)
 
+    async def perform_action(
+        self, action: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        action_fn = getattr(self.fleet.driver, "perform_action", None)
+        if not callable(action_fn):
+            raise NotImplementedError("Driver does not support unified device actions")
+        return await action_fn(self.serial, action, params=params)
+
     async def set_scroll(self, percent: int) -> dict[str, Any]:
         return await self.fleet.driver.set_scroll(self.serial, percent)
 
@@ -433,6 +441,16 @@ class Fleet:
     async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
         async with self.session(serial, "keyevent") as sess:
             return await sess.keyevent(keycode)
+
+    async def perform_action(
+        self, serial: str, action: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        action_fn = getattr(self.driver, "perform_action", None)
+        if not callable(action_fn):
+            raise NotImplementedError("Driver does not support unified device actions")
+        async with self.session(clean, f"action:{action}") as sess:
+            return await sess.perform_action(action, params=params)
 
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
         clean = validate_serial(serial)

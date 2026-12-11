@@ -118,6 +118,11 @@ class SoftKeyboardRequest(BaseModel):
     visible: bool | None = None
 
 
+class DeviceActionRequest(BaseModel):
+    action: str = Field(min_length=1)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 class VbusCycleRequest(BaseModel):
     delay_sec: int = Field(default=3, ge=3, le=10)
 
@@ -547,6 +552,20 @@ def create_app(
             return res
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/devices/{serial}/action", dependencies=[Depends(require_auth)])
+    async def action_device(serial: str, body: DeviceActionRequest) -> dict[str, Any]:
+        clean = _safe_serial(serial)
+        try:
+            res = await runtime.fleet.perform_action(clean, body.action, params=body.params)
+            _invalidate_preview_cache(clean)
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except NotImplementedError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
