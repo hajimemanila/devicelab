@@ -19,7 +19,7 @@ from backend.core.orchestrator import FleetOrchestrator
 from backend.core.runtime import create_fleet_runtime
 from backend.core.security import (
     generate_api_token,
-    validate_serial,
+    validate_serials,
     validate_url,
     verify_bearer_token,
 )
@@ -182,10 +182,11 @@ def create_mcp_server(
             serials: list[str] | None = None,
         ) -> dict[str, Any]:
             clean_url = validate_url(url)
-            devices = await fleet.list_devices()
             clean_serials: list[str] | None = None
             if serials:
-                clean_serials = list(dict.fromkeys(validate_serial(s) for s in serials))
+                clean_serials = validate_serials(serials)
+            devices = await fleet.list_devices()
+            if clean_serials is not None:
                 allowed = set(clean_serials)
                 devices = [d for d in devices if d.serial in allowed]
 

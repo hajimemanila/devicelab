@@ -22,6 +22,7 @@ from backend.core.audit_bundle import AuditBundleGenerator
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
 from backend.core.orchestrator import FleetOrchestrator
+from backend.core.security import MAX_SERIALS_PER_REQUEST
 from backend.mcp_server import (
     BearerAuthMiddleware,
     create_mcp_http_app,
@@ -493,4 +494,122 @@ def test_mcp_main_transport_dispatch_and_safe_logging(
         assert port in (8812, 8813)
 
     assert secret_token not in caplog.text
+
+
+async def test_mcp_serials_and_batch_actions_bounds(tmp_path: Path) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    mcp = create_mcp_server(
+        fleet,
+        FleetOrchestrator(fleet),
+        AuditBundleGenerator(output_root=tmp_path),
+    )
+
+    oversized = ["mock-android-01"] * (MAX_SERIALS_PER_REQUEST + 1)
+    for tool_name, args in (
+        ("web_sync_and_inspect", {"serials": oversized, "url": "http://localhost:3000/checkout"}),
+        ("run_visual_qa", {"serials": oversized, "url": "http://localhost:3000/checkout"}),
+        ("export_audit_bundle", {"serials": oversized, "url": "http://localhost:3000/checkout"}),
+    ):
+        with pytest.raises(Exception, match="Too many serials"):
+            await mcp.call_tool(tool_name, args)
+    assert fleet._locks == {}
+
+    # Exceeding step count or cumulative wait rejects before acquiring session lock
+    with pytest.raises(Exception, match="Too many batch steps"):
+        await mcp.call_tool(
+            "batch_actions",
+            {
+                "serial": "mock-android-01",
+                "steps": [{"action": "wait", "seconds": 0.0}] * 120,
+                "return_ui_tree": False,
+            },
+        )
+    with pytest.raises(Exception, match="Total wait duration"):
+        await mcp.call_tool(
+            "batch_actions",
+            {
+                "serial": "mock-android-01",
+                "steps": [{"action": "wait", "seconds": 10.0}] * 4,
+                "return_ui_tree": False,
+            },
+        )
+    assert fleet._locks == {}
+
+    # Deduplicated web_sync_and_inspect runs once per unique serial
+    _, sync_res = await mcp.call_tool(
+        "web_sync_and_inspect",
+        {"serials": ["mock-android-01"] * 5, "url": "http://localhost:3000/checkout"},
+    )
+    assert len(sync_res["result"]) == 1
+    assert sync_res["result"][0]["serial"] == "mock-android-01"
+
+
+async def test_mcp_streamable_http_rejects_oversized_batch_actions(tmp_path: Path) -> None:
+    token = "test-mcp-bounds-secret-token"
+    port = _pick_free_port()
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    mcp = create_mcp_server(
+        fleet,
+        FleetOrchestrator(fleet),
+        AuditBundleGenerator(output_root=tmp_path),
+        host="127.0.0.1",
+        port=port,
+    )
+    app = create_mcp_http_app(mcp, transport="streamable-http", api_token=token)
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Authorization": f"Bearer {token}",
+    }
+
+    async with _run_asgi_server(app, port) as base_url, httpx.AsyncClient(
+        base_url=base_url, timeout=5.0
+    ) as client:
+        init_resp = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "1.0"},
+                },
+            },
+            headers=headers,
+        )
+        assert init_resp.status_code == 200
+        session_id = init_resp.headers.get("mcp-session-id")
+        if session_id:
+            headers["mcp-session-id"] = session_id
+
+        await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            headers=headers,
+        )
+
+        call_resp = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "batch_actions",
+                    "arguments": {
+                        "serial": "mock-android-01",
+                        "steps": [{"action": "wait", "seconds": 0.0}] * 120,
+                        "return_ui_tree": False,
+                    },
+                },
+            },
+            headers=headers,
+        )
+        assert call_resp.status_code == 200
+        call_data = _parse_mcp_http_response(call_resp)
+        assert call_data["result"]["isError"] is True
+        assert fleet._locks == {}
 
