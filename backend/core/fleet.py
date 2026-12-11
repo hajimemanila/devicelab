@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -19,7 +20,14 @@ from backend.core.models import (
     UiNode,
     WebInspectResult,
 )
-from backend.core.security import allow_write, validate_serial, validate_url
+from backend.core.security import (
+    MAX_BATCH_STEPS,
+    MAX_BATCH_WAIT_SEC,
+    allow_write,
+    validate_serial,
+    validate_serials,
+    validate_url,
+)
 
 
 def _b64_encode_ascii(data: bytes) -> str:
@@ -372,7 +380,7 @@ class Fleet:
 
     async def resolve_serials(self, serials: list[str] | None) -> list[str]:
         if serials:
-            return [validate_serial(s) for s in serials]
+            return validate_serials(serials)
         return [d.serial for d in await self.list_devices()]
 
     async def take_screenshot(self, serial: str) -> bytes:
@@ -475,10 +483,25 @@ class Fleet:
         return_ui_tree: bool = True,
     ) -> dict[str, Any]:
         """Execute multiple deterministic steps under a single Fleet.session(serial) lock."""
+        if len(steps) > MAX_BATCH_STEPS:
+            raise ValueError(
+                f"Too many batch steps: {len(steps)} exceeds maximum of {MAX_BATCH_STEPS}"
+            )
         parsed_steps = [
             step if isinstance(step, ActionStep) else ActionStep.model_validate(step)
             for step in steps
         ]
+        total_wait_sec = 0.0
+        for step in parsed_steps:
+            if step.action == "wait":
+                if not math.isfinite(step.seconds) or step.seconds < 0.0:
+                    raise ValueError(f"Invalid wait duration: {step.seconds!r}")
+                total_wait_sec += step.seconds
+        if total_wait_sec > MAX_BATCH_WAIT_SEC:
+            raise ValueError(
+                f"Total wait duration {total_wait_sec:.2f}s exceeds maximum of "
+                f"{MAX_BATCH_WAIT_SEC:.2f}s"
+            )
         results: list[dict[str, Any]] = []
         async with self.session(serial, "batch_actions") as sess:
             for idx, step in enumerate(parsed_steps):

@@ -22,10 +22,12 @@ from pydantic import BaseModel, Field
 
 from backend.core.runtime import create_fleet_runtime
 from backend.core.security import (
+    MAX_SERIALS_PER_REQUEST,
     generate_api_token,
     validate_keycode,
     validate_safe_filename,
     validate_serial,
+    validate_serials,
     validate_url,
     verify_bearer_token,
 )
@@ -124,21 +126,21 @@ def _resolve_existing_bundle_path(output_root: Path, *parts: str) -> Path | None
 
 class QaSyncRequest(BaseModel):
     url: str = "http://localhost:3000/checkout"
-    serials: list[str] | None = None
+    serials: list[str] | None = Field(default=None, max_length=MAX_SERIALS_PER_REQUEST)
     clear_cache: bool = False
     include_screenshot: bool = False
 
 
 class VisualQaRequest(BaseModel):
     url: str = "http://localhost:3000/checkout"
-    serials: list[str] | None = None
+    serials: list[str] | None = Field(default=None, max_length=MAX_SERIALS_PER_REQUEST)
 
 
 class AuditBundleRequest(BaseModel):
     url: str = "http://localhost:3000/checkout"
     scope: Literal["issues", "all"] = "issues"
     sheet_mode: Literal["single", "per_device"] = "single"
-    serials: list[str] | None = None
+    serials: list[str] | None = Field(default=None, max_length=MAX_SERIALS_PER_REQUEST)
 
 
 class FleetDispatchRequest(BaseModel):
@@ -449,6 +451,8 @@ def create_app(
             results = await runtime.fleet.web_sync_and_inspect(
                 body.serials, clean_url, clear_cache=body.clear_cache
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         async def _seed_preview(res: Any) -> None:
@@ -481,6 +485,8 @@ def create_app(
         clean_url = _safe_url(body.url)
         try:
             mapping = await runtime.fleet.run_visual_qa(body.serials, clean_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         for serial in mapping:
@@ -490,10 +496,14 @@ def create_app(
     @app.post("/api/audit-bundle", dependencies=[Depends(require_auth)])
     async def create_audit_bundle(body: AuditBundleRequest) -> dict[str, Any]:
         clean_url = _safe_url(body.url)
-        devices = await runtime.fleet.list_devices()
         clean_serials: list[str] | None = None
         if body.serials:
-            clean_serials = list(dict.fromkeys(_safe_serial(s) for s in body.serials))
+            try:
+                clean_serials = validate_serials(body.serials)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        devices = await runtime.fleet.list_devices()
+        if clean_serials is not None:
             allowed = set(clean_serials)
             devices = [d for d in devices if d.serial in allowed]
 
