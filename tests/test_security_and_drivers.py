@@ -11,6 +11,7 @@ import types
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -941,6 +942,102 @@ async def test_android_driver_perform_action_commands(monkeypatch: pytest.Monkey
     assert (
         "mock-android-01", "shell", "input", "swipe", "864", "1200", "216", "1200", "220"
     ) in adb_calls
+
+
+def test_http_security_headers_middleware(tmp_path: Path) -> None:
+    app = create_app(driver_mode="mock", api_token="headers-test-token", output_dir=tmp_path)
+
+    @app.get("/api/_test-custom-csp")
+    async def _custom_csp() -> api_server.Response:
+        return api_server.Response(
+            content="ok",
+            media_type="text/plain",
+            headers={"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'"},
+        )
+
+    client = TestClient(app)
+    auth_headers = {"Authorization": "Bearer headers-test-token"}
+
+    def _assert_security_headers(
+        resp: Any, *, expected_csp: str = "frame-ancestors 'none'"
+    ) -> None:
+        assert resp.headers.get("x-frame-options") == "DENY"
+        assert resp.headers.get("content-security-policy") == expected_csp
+        assert resp.headers.get("x-content-type-options") == "nosniff"
+
+    # Dashboard HTML, JSON API health, and static JS asset
+    for route in ("/", "/api/health", "/static/app.js"):
+        resp = client.get(route)
+        assert resp.status_code == 200
+        _assert_security_headers(resp)
+
+    # Audit bundle archive and file downloads
+    bundle_resp = client.post(
+        "/api/audit-bundle",
+        json={"url": "http://localhost:3000/checkout", "scope": "issues", "sheet_mode": "single"},
+        headers=auth_headers,
+    )
+    assert bundle_resp.status_code == 200
+    _assert_security_headers(bundle_resp)
+    bundle_data = bundle_resp.json()
+
+    archive_resp = client.get(f"/api/audit-bundle/{bundle_data['bundle_id']}/archive")
+    assert archive_resp.status_code == 200
+    _assert_security_headers(archive_resp)
+
+    file_resp = client.get(
+        f"/api/audit-bundle/{bundle_data['bundle_id']}/file/{bundle_data['contact_sheet_files'][0]}"
+    )
+    assert file_resp.status_code == 200
+    _assert_security_headers(file_resp)
+
+    # 4xx error responses (401 unauthorized, 404 not found, 400 invalid serial, 422 validation)
+    unauth_resp = client.post("/api/qa/sync", json={"url": "http://localhost:3000/checkout"})
+    assert unauth_resp.status_code == 401
+    _assert_security_headers(unauth_resp)
+
+    not_found_resp = client.get("/api/does-not-exist")
+    assert not_found_resp.status_code == 404
+    _assert_security_headers(not_found_resp)
+
+    bad_serial_resp = client.get("/api/devices/bad;serial/screenshot")
+    assert bad_serial_resp.status_code == 400
+    _assert_security_headers(bad_serial_resp)
+
+    validation_resp = client.post(
+        "/api/devices/mock-android-01/scroll",
+        json={"percent": 999},
+        headers=auth_headers,
+    )
+    assert validation_resp.status_code == 422
+    _assert_security_headers(validation_resp)
+
+    # Screenshot preview preserves Cache-Control and ETag on both 200 and 304 responses
+    shot_resp = client.get("/api/devices/mock-android-01/screenshot")
+    assert shot_resp.status_code == 200
+    assert shot_resp.headers.get("cache-control") == "no-store"
+    etag = shot_resp.headers.get("etag")
+    assert etag
+    _assert_security_headers(shot_resp)
+
+    not_modified_resp = client.get(
+        "/api/devices/mock-android-01/screenshot", headers={"If-None-Match": etag}
+    )
+    assert not_modified_resp.status_code == 304
+    assert not_modified_resp.headers.get("cache-control") == "no-store"
+    assert not_modified_resp.headers.get("etag") == etag
+    _assert_security_headers(not_modified_resp)
+
+    # Route-specific Content-Security-Policy header is preserved
+    custom_csp_resp = client.get("/api/_test-custom-csp")
+    assert custom_csp_resp.status_code == 200
+    _assert_security_headers(
+        custom_csp_resp, expected_csp="default-src 'self'; frame-ancestors 'none'"
+    )
+
+    # WebSocket upgrade on /ws/events remains unaffected
+    with client.websocket_connect("/ws/events?token=headers-test-token") as ws:
+        assert ws is not None
 
 
 def test_static_repo_hygiene() -> None:

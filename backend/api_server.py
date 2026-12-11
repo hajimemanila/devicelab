@@ -19,6 +19,8 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel, Field
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.core.runtime import create_fleet_runtime
 from backend.core.security import (
@@ -33,6 +35,28 @@ from backend.core.security import (
 logger = logging.getLogger("devicelab.api")
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 PREVIEW_CACHE_TTL_SEC = 0.8
+
+
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware attaching defensive HTTP security headers to all HTTP responses."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_security_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("X-Frame-Options", "DENY")
+                headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
 
 
 def encode_preview_image(
@@ -203,6 +227,7 @@ def create_app(
     logger.info("DeviceLab API ready (driver=%s, token=%s...)", runtime.driver_mode, token[:6])
 
     app = FastAPI(title="DeviceLab API", version="0.1.0")
+    app.add_middleware(SecurityHeadersMiddleware)
     app.state.runtime = runtime
     app.state.api_token = token
     preview_cache: dict[tuple[str, int, str], tuple[float, bytes, str, str]] = {}
