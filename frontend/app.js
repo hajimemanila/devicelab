@@ -2662,7 +2662,45 @@ function renderAuditOverview(bundle) {
     .join('');
 }
 
+function syncToggleGroupButtons(selector, activeBtn) {
+  for (const b of document.querySelectorAll(selector)) {
+    const active = b === activeBtn;
+    b.classList.toggle('is-active', active);
+    b.setAttribute('aria-pressed', String(active));
+  }
+}
+
+function syncTablistState(tablist, activeTab = null) {
+  if (!tablist) return;
+  const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+  if (!tabs.length) return;
+  const selectedTab =
+    (activeTab && tabs.includes(activeTab) ? activeTab : null) ||
+    tabs.find((tab) => tab.getAttribute('aria-selected') === 'true' || tab.classList.contains('is-active')) ||
+    tabs[0];
+  for (const tab of tabs) {
+    const active = tab === selectedTab;
+    tab.classList.toggle('is-active', active);
+    tab.setAttribute('aria-selected', String(active));
+    tab.setAttribute('tabindex', active ? '0' : '-1');
+  }
+  const panelId = selectedTab.getAttribute('aria-controls');
+  if (panelId && selectedTab.id) {
+    const panel = document.getElementById(panelId);
+    if (panel) {
+      panel.setAttribute('aria-labelledby', selectedTab.id);
+    }
+  }
+}
+
 function renderAuditModalBody() {
+  const activePreviewTab = document.querySelector(
+    `[role="tablist"][aria-label="Audit preview tab"] [data-preview="${CSS.escape(state.auditPreviewTab)}"]`
+  );
+  if (activePreviewTab) {
+    syncTablistState(activePreviewTab.closest('[role="tablist"]'), activePreviewTab);
+  }
+
   const b = state.lastBundle;
   if (!b) return;
 
@@ -3209,6 +3247,7 @@ function bindEvents() {
   });
 
   for (const tablist of document.querySelectorAll('[role="tablist"]')) {
+    syncTablistState(tablist);
     tablist.addEventListener('keydown', (e) => {
       const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
       if (!tabs.length) return;
@@ -3221,6 +3260,7 @@ function bindEvents() {
       else if (e.key === 'End') nextIdx = tabs.length - 1;
       if (nextIdx !== -1) {
         e.preventDefault();
+        syncTablistState(tablist, tabs[nextIdx]);
         tabs[nextIdx].focus();
         tabs[nextIdx].click();
       }
@@ -3230,11 +3270,7 @@ function bindEvents() {
   for (const btn of document.querySelectorAll('[data-mode]')) {
     btn.addEventListener('click', () => {
       state.mode = btn.getAttribute('data-mode');
-      for (const b of document.querySelectorAll('[data-mode]')) {
-        const active = b === btn;
-        b.classList.toggle('is-active', active);
-        b.setAttribute('aria-selected', String(active));
-      }
+      syncToggleGroupButtons('[data-mode]', btn);
       renderAll();
     });
   }
@@ -3242,11 +3278,7 @@ function bindEvents() {
   for (const btn of document.querySelectorAll('[data-view]')) {
     btn.addEventListener('click', () => {
       state.view = btn.getAttribute('data-view');
-      for (const b of document.querySelectorAll('[data-view]')) {
-        const active = b === btn;
-        b.classList.toggle('is-active', active);
-        b.setAttribute('aria-selected', String(active));
-      }
+      syncToggleGroupButtons('[data-view]', btn);
       renderAll();
     });
   }
@@ -3559,11 +3591,7 @@ function bindEvents() {
   for (const btn of document.querySelectorAll('[data-preview]')) {
     btn.addEventListener('click', () => {
       state.auditPreviewTab = btn.getAttribute('data-preview');
-      for (const b of document.querySelectorAll('[data-preview]')) {
-        const active = b === btn;
-        b.classList.toggle('is-active', active);
-        b.setAttribute('aria-selected', String(active));
-      }
+      syncTablistState(btn.closest('[role="tablist"]'), btn);
       renderAuditModalBody();
     });
   }

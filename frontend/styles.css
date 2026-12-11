@@ -186,7 +186,9 @@ a:focus-visible {
 /* Segmented Controls */
 .seg-group {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
+  max-width: 100%;
   background: var(--bg);
   border: 1px solid var(--control-border);
   border-radius: 7px;
@@ -654,6 +656,20 @@ a:focus-visible {
   .top-bar__center .control-input {
     min-width: 0;
     width: 100%;
+  }
+
+  .grid-toolbar {
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .grid-toolbar__meta {
+    white-space: normal;
+  }
+
+  .grid-toolbar__right {
+    flex-wrap: wrap;
+    max-width: 100%;
   }
 }
 
@@ -1754,9 +1770,11 @@ dialog.audit-modal::backdrop {
 .audit-modal__header,
 .audit-modal__footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
   padding: 12px 16px;
   background: var(--surface-elevated);
   border-bottom: 1px solid var(--border);
@@ -1771,6 +1789,7 @@ dialog.audit-modal::backdrop {
   margin: 0;
   font-size: 14px;
   font-weight: 600;
+  min-width: 0;
   white-space: nowrap;
 }
 
@@ -1778,16 +1797,21 @@ dialog.audit-modal::backdrop {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .audit-history-wrap {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .audit-history-select {
-  max-width: 300px;
+  min-width: 0;
+  max-width: min(300px, 100%);
   padding: 5px 10px;
   font-size: 11.5px;
 }
@@ -1796,6 +1820,7 @@ dialog.audit-modal::backdrop {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
   padding: 12px 16px;
   border-bottom: 1px solid var(--border);
 }
@@ -1806,6 +1831,7 @@ dialog.audit-modal::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
 }
 
 .audit-modal__controls-left {
@@ -1813,6 +1839,8 @@ dialog.audit-modal::backdrop {
   flex-wrap: wrap;
   align-items: center;
   gap: 16px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .audit-filter-chip {
@@ -1854,8 +1882,11 @@ dialog.audit-modal::backdrop {
 
 .control-group {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .control-label {
@@ -1896,7 +1927,7 @@ dialog.audit-modal::backdrop {
 .audit-summary-bar__url {
   color: var(--text);
   font-weight: 500;
-  max-width: 340px;
+  max-width: min(340px, 100%);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1904,24 +1935,23 @@ dialog.audit-modal::backdrop {
 
 .audit-summary-bar__badges {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
   flex-shrink: 0;
 }
 
 .audit-device-strip {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(192px, 1fr));
   align-items: stretch;
   gap: 8px;
-  overflow-x: auto;
   padding-bottom: 2px;
-  scrollbar-width: thin;
 }
 
 .audit-device-chip {
-  flex: 1 0 192px;
-  min-width: 192px;
-  max-width: 240px;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -2061,6 +2091,37 @@ dialog.audit-modal::backdrop {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 720px) {
+  .audit-modal__header h2 {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .audit-modal__header-right {
+    flex-wrap: wrap;
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .audit-history-wrap {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .audit-history-select {
+    flex: 1 1 auto;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .audit-device-strip {
+    grid-template-columns: 1fr;
+  }
 }
 
 .btn-zip {
