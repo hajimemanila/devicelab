@@ -77,6 +77,9 @@ def _measure_top_bar(page: Any) -> dict[str, Any]:
             const right = document.querySelector('.top-bar__right');
             const portStatus = document.getElementById('portStatus');
             const routePreset = document.getElementById('routePreset');
+            const pinBtn = document.getElementById('btnPinUrl');
+            const qaBar = document.getElementById('qaBar');
+            const fleetBar = document.getElementById('fleetBar');
             const gridBtn = document.querySelector('[data-view="grid"]');
             const compareBtn = document.querySelector('[data-view="compare"]');
             const summaryStrip = document.getElementById('summaryStrip');
@@ -105,6 +108,15 @@ def _measure_top_bar(page: Any) -> dict[str, Any]:
                 rightRect: rectOf(right),
                 portStatusDisplay: getComputedStyle(portStatus).display,
                 routePresetRect: rectOf(routePreset),
+                pinBtnRect: rectOf(pinBtn),
+                qaBarHidden: qaBar.hidden,
+                qaBarRect: rectOf(qaBar),
+                qaBarScrollWidth: qaBar.scrollWidth,
+                qaBarClientWidth: qaBar.clientWidth,
+                fleetBarHidden: fleetBar.hidden,
+                fleetBarRect: rectOf(fleetBar),
+                fleetBarScrollWidth: fleetBar.scrollWidth,
+                fleetBarClientWidth: fleetBar.clientWidth,
                 gridRect: rectOf(gridBtn),
                 compareRect: rectOf(compareBtn),
                 summaryRect: rectOf(summaryStrip),
@@ -130,8 +142,9 @@ def test_top_bar_single_line_no_overflow_on_desktop(
 
             metrics = _measure_top_bar(page)
 
-            # Zero horizontal overflow on both top-bar and document
+            # Zero horizontal overflow on top-bar, qa-bar, and document
             assert metrics["topBarScrollWidth"] <= metrics["topBarClientWidth"], metrics
+            assert metrics["qaBarScrollWidth"] <= metrics["qaBarClientWidth"], metrics
             assert metrics["docScrollWidth"] <= metrics["viewportWidth"], metrics
 
             # Single-line sticky top bar: left, center, right share the same horizontal row
@@ -140,9 +153,15 @@ def test_top_bar_single_line_no_overflow_on_desktop(
             assert abs(metrics["leftRect"]["top"] - metrics["rightRect"]["top"]) <= 8, metrics
             assert abs(metrics["centerRect"]["top"] - metrics["rightRect"]["top"]) <= 8, metrics
 
-            # Port status pill hidden at <= 1560px and routePreset width constrained
+            # Port status pill hidden at <= 1560px, routePreset <= 120px, pin button visible
             assert metrics["portStatusDisplay"] == "none", metrics
             assert metrics["routePresetRect"]["width"] <= 120, metrics
+            assert metrics["pinBtnRect"]["width"] > 0 and metrics["pinBtnRect"]["height"] > 0
+
+            # Tier 2 in QA mode: #qaBar visible, #fleetBar hidden
+            assert metrics["qaBarHidden"] is False, metrics
+            assert metrics["fleetBarHidden"] is True, metrics
+            assert 36 <= metrics["qaBarRect"]["height"] <= 54, metrics
 
             # Grid, Compare, and summaryStrip stay fully inside the viewport
             for key in ("gridRect", "compareRect", "summaryRect"):
@@ -151,11 +170,17 @@ def test_top_bar_single_line_no_overflow_on_desktop(
                 assert rect["left"] >= 0, (key, metrics)
                 assert rect["right"] <= width + 0.5, (key, metrics)
 
-            # Switching to Fleet Dispatch keeps RUN / VLM / ERR visible with zero overflow
+            # Switching to Fleet Dispatch swaps #qaBar -> #fleetBar with zero layout jump
             page.click('[data-mode="fleet"]')
             page.wait_for_selector("#fleetBar:not([hidden])", timeout=5_000)
             fleet_metrics = _measure_top_bar(page)
+            assert fleet_metrics["qaBarHidden"] is True, fleet_metrics
+            assert fleet_metrics["fleetBarHidden"] is False, fleet_metrics
             assert fleet_metrics["topBarScrollWidth"] <= fleet_metrics["topBarClientWidth"]
+            assert fleet_metrics["fleetBarScrollWidth"] <= fleet_metrics["fleetBarClientWidth"]
+            assert (
+                abs(fleet_metrics["fleetBarRect"]["height"] - metrics["qaBarRect"]["height"]) <= 2
+            )
             assert fleet_metrics["summaryRect"]["right"] <= width + 0.5
             assert "RUN" in fleet_metrics["summaryText"]
             assert "VLM" in fleet_metrics["summaryText"]

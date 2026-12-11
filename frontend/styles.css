@@ -95,6 +95,29 @@ body {
   white-space: nowrap;
 }
 
+.btn-pin {
+  background: var(--bg);
+  color: var(--text-muted);
+  border-color: var(--border);
+  padding: 6px 8px;
+  flex-shrink: 0;
+}
+
+.btn-pin:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.btn-pin.is-pinned {
+  color: var(--info);
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.btn-pin.is-pinned svg {
+  fill: currentColor;
+}
+
 .brand-wordmark {
   font-size: 15px;
   font-weight: 700;
@@ -287,24 +310,84 @@ body {
 .sum-fail { color: var(--fail-text); }
 .sum-info { color: var(--info); }
 
-/* Fleet Dispatch Bar */
+/* Tier 2 Mode Context Sub-bar (Web QA / Fleet Dispatch) */
+.mode-bar,
+.qa-bar,
 .fleet-bar {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  padding: 8px 16px;
+  padding: 6px 16px;
+}
+
+.qa-bar__content {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.qa-bar__left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.qa-bar__label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.qa-bar__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  padding: 0 4px;
+}
+
+.qa-bar__toggle:hover {
+  color: var(--text);
+}
+
+.qa-bar__toggle input[type="checkbox"] {
+  accent-color: var(--info);
+  margin: 0;
+  cursor: pointer;
+}
+
+.qa-bar__hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .fleet-bar__form {
   display: flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
+  min-width: 0;
 }
 
 /* 2-Column Workspace Shell & Device Grid */
 .workspace-shell {
   display: flex;
   align-items: stretch;
-  min-height: calc(100vh - 52px);
+  min-height: calc(100vh - 96px);
 }
 
 .workspace {
@@ -396,6 +479,8 @@ body {
   }
 
   .top-bar,
+  .mode-bar,
+  .qa-bar,
   .fleet-bar {
     flex-shrink: 0;
   }
@@ -449,6 +534,14 @@ body {
     padding: 5px 9px;
   }
 
+  .top-bar .btn-pin {
+    padding: 5px 7px;
+  }
+
+  .mode-bar {
+    padding: 6px 12px;
+  }
+
   .top-bar .btn-live {
     padding: 5px 7px;
   }
@@ -497,6 +590,14 @@ body {
     flex-wrap: wrap;
     max-width: 100%;
     min-width: 0;
+  }
+
+  .qa-bar__hint {
+    display: none;
+  }
+
+  .fleet-bar__form {
+    flex-wrap: wrap;
   }
 
   .top-bar__center .control-input {
@@ -936,8 +1037,8 @@ body {
 /* Right-Side Docked Device Inspector Panel */
 .inspector-drawer {
   position: sticky;
-  top: 52px;
-  height: calc(100vh - 52px);
+  top: 96px;
+  height: calc(100vh - 96px);
   flex: 0 0 clamp(360px, 30vw, 420px);
   width: clamp(360px, 30vw, 420px);
   z-index: 20;
@@ -2014,7 +2115,7 @@ dialog.live-touch-modal::backdrop {
 /* Non-blocking Toast Stack */
 .toast-stack {
   position: fixed;
-  top: 62px;
+  top: 104px;
   right: 16px;
   z-index: 50;
   display: flex;

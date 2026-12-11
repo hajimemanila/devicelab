@@ -276,7 +276,8 @@ def test_visual_qa_button_updates_views_and_refreshes_screenshots(
 
             page.on("response", _capture_shot)
 
-            # Click Visual QA on fresh dashboard (/checkout)
+            # Click Visual QA on /checkout
+            page.fill("#targetUrlInput", "http://localhost:3000/checkout")
             with page.expect_response(
                 lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
                 timeout=5_000,
@@ -545,6 +546,7 @@ def test_right_side_inspector_accordions_quick_jump_and_collapse(live_server_url
             layout = page.evaluate(
                 """() => {
                     const topBar = document.querySelector('.top-bar').getBoundingClientRect();
+                    const qaBar = document.getElementById('qaBar').getBoundingClientRect();
                     const grid = document.getElementById('gridView').getBoundingClientRect();
                     const drawer = document.getElementById('inspectorDrawer');
                     const inspector = drawer.getBoundingClientRect();
@@ -556,6 +558,7 @@ def test_right_side_inspector_accordions_quick_jump_and_collapse(live_server_url
                         viewportHeight: window.innerHeight,
                         docScrollWidth: document.documentElement.scrollWidth,
                         topBarBottom: topBar.bottom,
+                        modeBarBottom: qaBar.bottom,
                         gridRight: grid.right,
                         gridCols,
                         inspectorLeft: inspector.left,
@@ -570,7 +573,7 @@ def test_right_side_inspector_accordions_quick_jump_and_collapse(live_server_url
             assert layout["gridCols"] == 2, layout
             assert layout["inspectorLeft"] >= layout["gridRight"] - 1, layout
             assert 350 <= layout["inspectorWidth"] <= 430, layout
-            assert abs(layout["inspectorTop"] - layout["topBarBottom"]) <= 4, layout
+            assert abs(layout["inspectorTop"] - layout["modeBarBottom"]) <= 4, layout
             assert abs(layout["inspectorBottom"] - layout["viewportHeight"]) <= 4, layout
 
             # 2. Default accordion state: Visual QA & Fleet Job open; others collapsed with badges
@@ -729,6 +732,7 @@ def test_grid_layout_switcher_modes_persistence_overlay_and_inspector_tabs(
             assert page.get_attribute('[data-grid-layout="fit-all"]', "aria-pressed") == "true"
 
             # Run Visual QA so bounding boxes appear on portrait phone & verify overlay bounds
+            page.fill("#targetUrlInput", "http://localhost:3000/checkout")
             with page.expect_response(
                 lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
                 timeout=5_000,
@@ -1062,6 +1066,7 @@ def test_card_selection_uses_cache_only_inspect_and_explicit_actions_run_active_
                 assert sync_calls == []
 
                 # Explicit "Visual QA" triggers active visual scan
+                page.fill("#targetUrlInput", "http://localhost:3000/checkout")
                 with page.expect_response(
                     lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
                     timeout=5_000,
@@ -1289,7 +1294,7 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
             assert open_url_resp.value.status == 200
             open_url_payload = open_url_resp.value.request.post_data_json
             assert open_url_payload["action"] == "open_url"
-            assert open_url_payload["params"]["url"] == "http://localhost:3000/checkout"
+            assert open_url_payload["params"]["url"] == "http://localhost:3000"
             assert not page.locator("#liveTouchShortcutsPopover").is_visible()
 
             # Text input popover submits POST /api/devices/mock-android-01/input-text
@@ -1366,6 +1371,130 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
             if page is not None:
                 page.close()
             browser.close()
+
+
+def test_url_history_bookmarks_and_two_tier_mode_bars(fresh_server_url: str) -> None:
+    """Verify URL history/bookmark persistence in localStorage and 2-tier mode sub-bars."""
+    import json
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            page.goto(fresh_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            page.click("#btnLiveMonitor")
+
+            # 1. Fresh state: default URL is http://localhost:3000 with no prototype routes
+            assert page.input_value("#targetUrlInput") == "http://localhost:3000"
+            preset_values = page.eval_on_selector_all(
+                "#routePreset option", "opts => opts.map(o => o.value)"
+            )
+            for legacy_route in ("/checkout", "/pricing", "/dashboard", "/secure-pay"):
+                assert not any(legacy_route in val for val in preset_values), preset_values
+
+            # 2. Tier 2 in QA mode: #qaBar visible with QA actions; #fleetBar hidden
+            assert page.locator("#qaBar").is_visible()
+            assert not page.locator("#fleetBar").is_visible()
+            assert page.locator("#qaBar #btnVisualQa").is_visible()
+            assert page.locator("#qaBar #btnAuditBundle").is_visible()
+
+            # 3. Sync a URL -> recorded in localStorage history; pin it via #btnPinUrl
+            url_one = "http://localhost:3000/checkout"
+            page.fill("#targetUrlInput", url_one)
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
+                timeout=5_000,
+            ) as sync_one:
+                page.click("#btnReloadAll")
+            assert sync_one.value.status == 200
+
+            page.click("#btnPinUrl")
+            assert page.get_attribute("#btnPinUrl", "aria-pressed") == "true"
+
+            # 4. Run Visual QA on a second URL -> prepended to history (newest first)
+            url_two = "http://localhost:3000/pricing"
+            page.fill("#targetUrlInput", url_two)
+            assert page.get_attribute("#btnPinUrl", "aria-pressed") == "false"
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+                timeout=5_000,
+            ) as vqa_two:
+                page.click("#btnVisualQa")
+            assert vqa_two.value.status == 200
+
+            stored_history = json.loads(
+                page.evaluate("localStorage.getItem('devicelab.urlHistory')") or "[]"
+            )
+            stored_pinned = json.loads(
+                page.evaluate("localStorage.getItem('devicelab.pinnedUrls')") or "[]"
+            )
+            assert stored_history[:2] == [url_two, url_one]
+            assert stored_pinned == [url_one]
+
+            # 5. Reload page -> restores most recently used URL & bookmarks from localStorage
+            page.reload(wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            page.click("#btnLiveMonitor")
+            assert page.input_value("#targetUrlInput") == url_two
+
+            reloaded_options = page.eval_on_selector_all(
+                "#routePreset option", "opts => opts.map(o => o.value)"
+            )
+            assert url_one in reloaded_options
+            assert url_two in reloaded_options
+
+            # 6. Selecting a URL from #routePreset populates #targetUrlInput & triggers sync
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
+                timeout=5_000,
+            ) as preset_sync:
+                page.select_option("#routePreset", url_one)
+            assert preset_sync.value.status == 200
+            assert preset_sync.value.request.post_data_json["url"] == url_one
+            assert page.input_value("#targetUrlInput") == url_one
+            assert page.get_attribute("#btnPinUrl", "aria-pressed") == "true"
+
+            # Unpin via #btnPinUrl persists to localStorage
+            page.click("#btnPinUrl")
+            assert page.get_attribute("#btnPinUrl", "aria-pressed") == "false"
+            assert (
+                json.loads(page.evaluate("localStorage.getItem('devicelab.pinnedUrls')") or "[]")
+                == []
+            )
+
+            # 7. Switch to Fleet Dispatch -> #qaBar hidden, #fleetBar visible, URL-agnostic presets
+            page.click('[data-mode="fleet"]')
+            assert not page.locator("#qaBar").is_visible()
+            assert page.locator("#fleetBar").is_visible()
+
+            fleet_preset_vals = page.eval_on_selector_all(
+                "#fleetPreset option", "opts => opts.map(o => o.value)"
+            )
+            expected_preset = (
+                "現在の対象URLで全端末のレイアウト崩れ・tap領域・safe-areaを並列検証"
+            )
+            assert expected_preset in fleet_preset_vals
+            assert not any("/checkout" in v or "/pricing" in v for v in fleet_preset_vals)
+
+            page.select_option("#fleetPreset", expected_preset)
+            assert page.input_value("#fleetInstruction") == expected_preset
+
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/fleet/dispatch"),
+                timeout=5_000,
+            ) as dispatch_resp:
+                page.click("#btnDispatchFleet")
+            assert dispatch_resp.value.status == 200
+            dispatch_payload = dispatch_resp.value.request.post_data_json
+            assert dispatch_payload["instruction"] == expected_preset
+            assert dispatch_payload["target_url"] == url_one
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
 
 
 
