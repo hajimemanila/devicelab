@@ -183,6 +183,7 @@ function restoreFocusTarget(target) {
 }
 
 const els = {
+  topBar: document.querySelector('.top-bar'),
   workspaceShell: document.getElementById('workspaceShell'),
   gridToolbar: document.getElementById('gridToolbar'),
   gridLayoutMeta: document.getElementById('gridLayoutMeta'),
@@ -710,6 +711,31 @@ function ensurePreviewOverlayObserver() {
   if (els.compareSlots) {
     previewOverlayResizeObserver.observe(els.compareSlots);
   }
+}
+
+function syncStickyTopOffset() {
+  const topBar = els.topBar || document.querySelector('.top-bar');
+  if (!topBar) return;
+  const isSticky = window.getComputedStyle(topBar).position === 'sticky';
+  const offset = isSticky ? `${Math.ceil(topBar.getBoundingClientRect().height) + 8}px` : '0px';
+  document.documentElement.style.setProperty('--sticky-top-offset', offset);
+}
+
+let stickyTopOffsetResizeObserver = null;
+let stickyTopOffsetResizeBound = false;
+function ensureStickyTopOffsetObserver() {
+  const topBar = els.topBar || document.querySelector('.top-bar');
+  if (!topBar) return;
+  syncStickyTopOffset();
+  if (!stickyTopOffsetResizeBound) {
+    stickyTopOffsetResizeBound = true;
+    window.addEventListener('resize', syncStickyTopOffset, { passive: true });
+  }
+  if (stickyTopOffsetResizeObserver || typeof ResizeObserver === 'undefined') return;
+  stickyTopOffsetResizeObserver = new ResizeObserver(() => {
+    syncStickyTopOffset();
+  });
+  stickyTopOffsetResizeObserver.observe(topBar);
 }
 
 async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
@@ -3865,6 +3891,7 @@ function bindEvents() {
 installDialogFallback();
 initUrlControls();
 bindEvents();
+ensureStickyTopOffsetObserver();
 renderLiveControls();
 applyGridLayout();
 setupWebSocket();
