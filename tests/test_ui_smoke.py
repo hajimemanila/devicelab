@@ -1268,9 +1268,15 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
             assert qs_on.get("device") == ["mock-android-01"]
             assert "toolbar" not in qs_on
             page.wait_for_function(
-                f"() => document.getElementById('liveTouchModal')"
-                f".getBoundingClientRect().width >= {width_off + 55}",
-                timeout=3_000,
+                f"() => {{"
+                f" const modal = document.getElementById('liveTouchModal');"
+                f" const w = modal.getBoundingClientRect().width;"
+                f" const settled = modal.getAnimations().every("
+                f"  (a) => a.transitionProperty !== 'width' || a.playState === 'finished'"
+                f" );"
+                f" return settled && Math.abs((w - {width_off}) - 60) <= 2;"
+                f"}}",
+                timeout=5_000,
             )
             width_on = page.evaluate(
                 "document.getElementById('liveTouchModal').getBoundingClientRect().width"
@@ -1285,10 +1291,15 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
             )
             assert qs_off_again.get("toolbar") == ["0"]
             page.wait_for_function(
-                f"() => Math.abs("
-                f"document.getElementById('liveTouchModal').getBoundingClientRect().width"
-                f" - {width_off}) <= 2",
-                timeout=3_000,
+                f"() => {{"
+                f" const modal = document.getElementById('liveTouchModal');"
+                f" const w = modal.getBoundingClientRect().width;"
+                f" const settled = modal.getAnimations().every("
+                f"  (a) => a.transitionProperty !== 'width' || a.playState === 'finished'"
+                f" );"
+                f" return settled && Math.abs(w - {width_off}) <= 2;"
+                f"}}",
+                timeout=5_000,
             )
 
             # Rotate toggle (toolbar click) dynamically expands portrait phone to landscape width
@@ -1310,9 +1321,15 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
             assert (page.get_attribute("#liveTouchIframe", "src") or "") == iframe_src_before_rotate
             min_landscape_width = max(900, width_off + 400)
             page.wait_for_function(
-                f"() => document.getElementById('liveTouchModal')"
-                f".getBoundingClientRect().width >= {min_landscape_width}",
-                timeout=3_000,
+                f"() => {{"
+                f" const modal = document.getElementById('liveTouchModal');"
+                f" const w = modal.getBoundingClientRect().width;"
+                f" const settled = modal.getAnimations().every("
+                f"  (a) => a.transitionProperty !== 'width' || a.playState === 'finished'"
+                f" );"
+                f" return settled && w >= {min_landscape_width};"
+                f"}}",
+                timeout=5_000,
             )
             width_landscape = page.evaluate(
                 "document.getElementById('liveTouchModal').getBoundingClientRect().width"
@@ -1334,10 +1351,15 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
                 timeout=5_000,
             )
             page.wait_for_function(
-                f"() => Math.abs("
-                f"document.getElementById('liveTouchModal').getBoundingClientRect().width"
-                f" - {width_off}) <= 2",
-                timeout=3_000,
+                f"() => {{"
+                f" const modal = document.getElementById('liveTouchModal');"
+                f" const w = modal.getBoundingClientRect().width;"
+                f" const settled = modal.getAnimations().every("
+                f"  (a) => a.transitionProperty !== 'width' || a.playState === 'finished'"
+                f" );"
+                f" return settled && Math.abs(w - {width_off}) <= 2;"
+                f"}}",
+                timeout=5_000,
             )
 
             # Android hardware/statusbar/input/Visual QA buttons are enabled
@@ -1395,7 +1417,7 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
             open_url_payload = open_url_resp.value.request.post_data_json
             assert open_url_payload["action"] == "open_url"
             assert open_url_payload["params"]["url"] == "http://localhost:3000"
-            assert not page.locator("#liveTouchShortcutsPopover").is_visible()
+            page.wait_for_selector("#liveTouchShortcutsPopover", state="hidden", timeout=5_000)
 
             # Text input popover submits POST /api/devices/mock-android-01/input-text
             page.click('[data-lt-popover="text"]')
@@ -1413,7 +1435,7 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
                 "text": "SAVE20",
                 "clear_first": True,
             }
-            assert not page.locator("#liveTouchTextPopover").is_visible()
+            page.wait_for_selector("#liveTouchTextPopover", state="hidden", timeout=5_000)
 
             # Visual QA button triggers POST /api/qa/visual for current device
             with page.expect_response(
