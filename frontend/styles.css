@@ -1667,7 +1667,8 @@ dialog.live-touch-modal {
   border: 1px solid var(--border-strong);
   border-radius: 12px;
   padding: 0;
-  width: min(960px, 94vw);
+  width: var(--live-touch-modal-width, min(520px, 94vw));
+  max-width: 94vw;
   height: 90vh;
   max-height: 90vh;
 }
@@ -1711,10 +1712,31 @@ dialog.live-touch-modal::backdrop {
   gap: 8px;
 }
 
+.live-touch-modal__title-wrap {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.live-touch-modal__nav {
+  flex-shrink: 0;
+}
+
 .live-touch-modal__header h1 {
   margin: 0;
   font-size: 14px;
   font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-touch-modal__title-wrap .port-pill {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .live-touch-modal__stage {

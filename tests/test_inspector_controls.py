@@ -96,16 +96,34 @@ def test_lazy_hydration_and_console_net_error_filtering(live_server_url: str) ->
                 assert "console_logs" not in dev
                 assert "network_logs" not in dev
 
-            # Initial selected device (mock-android-01) is hydrated automatically
-            assert any("/api/devices/mock-android-01/inspect" in u for u in inspect_urls)
+            # Initial selected device (mock-android-01) uses cache_only=1 without forced navigation
+            assert any(
+                "/api/devices/mock-android-01/inspect" in u and "cache_only=1" in u
+                for u in inspect_urls
+            )
 
-            # Select Xiaomi 15 HyperOS (Mock) without clicking 全端末リロード
+            # Passive click on Xiaomi 15 uses cache_only=1 (does not force device navigation)
             page.click('.device-card[data-serial="mock-android-02"]')
+            page.wait_for_function(
+                "() => document.getElementById('inspectorDeviceMeta')"
+                "?.textContent.includes('mock-android-02')",
+                timeout=5_000,
+            )
+            assert any(
+                "/api/devices/mock-android-02/inspect" in u and "cache_only=1" in u
+                for u in inspect_urls
+            )
+
+            # Explicit sync populates inspection cache for all devices
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
+                timeout=10_000,
+            ):
+                page.click("#btnReloadAll")
             page.wait_for_selector(
                 '.issue-item[data-issue-id="android-horizontal-overflow"]',
                 timeout=10_000,
             )
-            assert any("/api/devices/mock-android-02/inspect" in u for u in inspect_urls)
 
             # Switch to Console & Net tab
             page.click('[data-tab="console-net"]')
@@ -158,7 +176,14 @@ def test_visual_qa_highlight_audit_export_and_single_device_reverify(
             page.goto(live_server_url, wait_until="networkidle")
             page.wait_for_selector(".device-card", timeout=10_000)
 
-            # Hydrate iPhone 15 Pro first so QA-01 box is also visible for dimming check
+            # Run explicit Visual QA so QA-01 (iPhone) and QA-02 (Xiaomi) issues are populated
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+                timeout=10_000,
+            ):
+                page.click("#btnVisualQa")
+
+            # Select iPhone 15 Pro first so QA-01 box is confirmed in inspector
             page.click('.device-card[data-serial="mock-ios-01"]')
             page.wait_for_selector('.issue-item[data-issue-id="ios-safe-area"]', timeout=10_000)
 

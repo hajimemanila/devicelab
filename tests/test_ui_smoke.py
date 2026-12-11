@@ -987,5 +987,202 @@ def test_fit_all_3col_no_clipped_metrics_and_grid_2x2_scroll_with_8_devices(
         thread.join(timeout=5.0)
 
 
+def test_card_selection_uses_cache_only_inspect_and_explicit_actions_run_active_checks(
+    tmp_path: Path,
+) -> None:
+    """Card clicks send cache_only=1 (no forced navigation); explicit actions still sync/verify."""
+    from urllib.parse import parse_qs, urlparse
+
+    from backend.api_server import create_app
+
+    app = create_app(driver_mode="mock", output_dir=tmp_path)
+    fleet = app.state.runtime.fleet
+    sync_calls: list[tuple[list[str] | None, str, bool]] = []
+    original_sync = fleet.web_sync_and_inspect
+
+    async def spy_sync(
+        serials: list[str] | None, url: str, *, clear_cache: bool = False
+    ) -> list[object]:
+        sync_calls.append((serials, url, clear_cache))
+        return await original_sync(serials, url, clear_cache=clear_cache)
+
+    fleet.web_sync_and_inspect = spy_sync  # type: ignore[method-assign]
+
+    port = _find_free_port()
+    config = uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_level="error", loop="asyncio", http="h11"
+    )
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10.0
+    while not server.started:
+        if time.monotonic() > deadline:
+            server.should_exit = True
+            raise RuntimeError("Timed out waiting for cache_only UI smoke server")
+        time.sleep(0.05)
+
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = None
+            try:
+                page = browser.new_page(viewport={"width": 1440, "height": 900})
+                inspect_requests: list[str] = []
+
+                def on_request(req: object) -> None:
+                    url_str = getattr(req, "url", "")
+                    if "/inspect" in url_str:
+                        inspect_requests.append(url_str)
+
+                page.on("request", on_request)
+                page.goto(base_url, wait_until="networkidle")
+                page.wait_for_selector(".device-card", timeout=10_000)
+
+                # Pause Live monitor to avoid background noise
+                page.click("#btnLiveMonitor")
+
+                # Click multiple device cards -> every inspect request must include cache_only=1
+                for serial in ("mock-android-02", "mock-ios-01", "mock-ipad-01"):
+                    with page.expect_response(
+                        lambda r, s=serial: f"/api/devices/{s}/inspect" in r.url,
+                        timeout=5_000,
+                    ) as resp_info:
+                        page.click(f'.device-card[data-serial="{serial}"]')
+                    assert resp_info.value.status == 200
+                    assert resp_info.value.json()["cached"] is False
+
+                assert len(inspect_requests) >= 4
+                for req_url in inspect_requests:
+                    qs = parse_qs(urlparse(req_url).query)
+                    assert qs.get("cache_only") == ["1"], req_url
+
+                # Zero forced web_sync_and_inspect calls from passive hydration / card clicks
+                assert sync_calls == []
+
+                # Explicit "Visual QA" triggers active visual scan
+                with page.expect_response(
+                    lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+                    timeout=5_000,
+                ) as vqa_resp:
+                    page.click("#btnVisualQa")
+                assert vqa_resp.value.status == 200
+                page.wait_for_selector(
+                    '.device-card[data-serial="mock-android-02"] .qa-bbox',
+                    timeout=5_000,
+                )
+
+                # Explicit "全端末リロード" triggers active web_sync_and_inspect
+                with page.expect_response(
+                    lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
+                    timeout=5_000,
+                ) as sync_resp:
+                    page.click("#btnReloadAll")
+                assert sync_resp.value.status == 200
+                assert len(sync_calls) == 1
+
+                # Select mock-android-02 and verify explicit "修正を再検証" runs sync + visual QA
+                page.click('.device-card[data-serial="mock-android-02"]')
+                page.wait_for_selector("#btnReverifyDevice", timeout=5_000)
+                with page.expect_response(
+                    lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
+                    timeout=5_000,
+                ) as rev_sync:
+                    page.click("#btnReverifyDevice")
+                assert rev_sync.value.status == 200
+                assert len(sync_calls) == 2
+                assert sync_calls[-1][0] == ["mock-android-02"]
+                assert sync_calls[-1][2] is True
+            finally:
+                if page is not None:
+                    page.close()
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+
+def test_live_touch_modal_responsive_aspect_fit_width(live_server_url: str) -> None:
+    """Portrait phone opens compact vertical modal; landscape tablet opens wide modal."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            page.goto(live_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            page.click("#btnLiveMonitor")
+
+            # 1. Portrait phone (Pixel 8 Pro: 412x915)
+            page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+            phone_metrics = page.evaluate(
+                """() => {
+                    const modal = document.getElementById('liveTouchModal');
+                    const header = modal.querySelector('.live-touch-modal__header');
+                    const rect = modal.getBoundingClientRect();
+                    return {
+                        cssVar: modal.style.getPropertyValue('--live-touch-modal-width').trim(),
+                        width: rect.width,
+                        height: rect.height,
+                        headerOverflow: header.scrollWidth > header.clientWidth + 1,
+                    };
+                }"""
+            )
+            assert phone_metrics["cssVar"].startswith("clamp(380px,"), phone_metrics
+            assert 380 <= phone_metrics["width"] <= 500, phone_metrics
+            assert not phone_metrics["headerOverflow"], phone_metrics
+
+            # Close via button resets --live-touch-modal-width
+            page.click("#btnCloseLiveTouch")
+            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+            reset_after_btn = page.evaluate(
+                "document.getElementById('liveTouchModal')"
+                ".style.getPropertyValue('--live-touch-modal-width')"
+            )
+            assert reset_after_btn == ""
+
+            # 2. Landscape tablet (iPad Air 11: 1180x820)
+            page.click('.device-card[data-serial="mock-ipad-01"] .btn-open-fullscreen')
+            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+            tablet_metrics = page.evaluate(
+                """() => {
+                    const modal = document.getElementById('liveTouchModal');
+                    const header = modal.querySelector('.live-touch-modal__header');
+                    const rect = modal.getBoundingClientRect();
+                    return {
+                        cssVar: modal.style.getPropertyValue('--live-touch-modal-width').trim(),
+                        width: rect.width,
+                        height: rect.height,
+                        headerOverflow: header.scrollWidth > header.clientWidth + 1,
+                    };
+                }"""
+            )
+            assert tablet_metrics["cssVar"].startswith("clamp(380px,"), tablet_metrics
+            assert tablet_metrics["cssVar"] != phone_metrics["cssVar"]
+            assert tablet_metrics["width"] > phone_metrics["width"] + 400, (
+                phone_metrics,
+                tablet_metrics,
+            )
+            assert tablet_metrics["width"] >= 900, tablet_metrics
+            assert tablet_metrics["width"] <= 1440 * 0.94 + 2, tablet_metrics
+            assert not tablet_metrics["headerOverflow"], tablet_metrics
+
+            # Close via Escape key also resets --live-touch-modal-width
+            page.keyboard.press("Escape")
+            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+            page.wait_for_function(
+                "() => document.getElementById('liveTouchModal')"
+                ".style.getPropertyValue('--live-touch-modal-width') === ''",
+                timeout=5_000,
+            )
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+
+
 
 

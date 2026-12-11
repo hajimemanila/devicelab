@@ -361,3 +361,81 @@ def test_screenshot_disconnect_evicts_preview_and_fleet_locks(
     assert serial not in fleet._locks
     assert serial not in fleet._lock_states
 
+
+def test_device_inspect_cache_only_does_not_navigate_when_uncached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    client = TestClient(app)
+    fleet = app.state.runtime.fleet
+    sync_calls: list[tuple[list[str] | None, str]] = []
+    original_sync = fleet.web_sync_and_inspect
+
+    async def spy_sync(
+        serials: list[str] | None, url: str, *, clear_cache: bool = False
+    ) -> list[Any]:
+        sync_calls.append((serials, url))
+        return await original_sync(serials, url, clear_cache=clear_cache)
+
+    monkeypatch.setattr(fleet, "web_sync_and_inspect", spy_sync)
+
+    # Uncached request with cache_only=1 must NOT invoke web_sync_and_inspect
+    url = "http://localhost:3000/checkout"
+    miss = client.get(
+        "/api/devices/mock-android-02/inspect",
+        params={"url": url, "cache_only": "1"},
+    )
+    assert miss.status_code == 200
+    assert sync_calls == []
+    miss_data = miss.json()
+    assert miss_data["serial"] == "mock-android-02"
+    assert miss_data["cached"] is False
+    assert miss_data["qa_issues"] == []
+    assert miss_data["console_logs"] == []
+    assert miss_data["network_logs"] == []
+    assert miss_data["network_requests"] == []
+    assert "screenshot_b64" not in miss_data
+
+    # Unknown serial with cache_only=1 returns 404 without leaking locks
+    before_locks = len(fleet._locks)
+    unknown = client.get(
+        "/api/devices/unknown-cache-only-99/inspect",
+        params={"url": url, "cache_only": "1"},
+    )
+    assert unknown.status_code == 404
+    assert len(fleet._locks) == before_locks
+
+    # Explicit sync populates cache
+    sync_resp = client.post(
+        "/api/qa/sync",
+        json={"url": url, "serials": ["mock-android-02"]},
+        headers=AUTH_HEADERS,
+    )
+    assert sync_resp.status_code == 200
+    assert len(sync_calls) == 1
+
+    # Matching cached request returns cached payload without calling web_sync_and_inspect again
+    hit = client.get(
+        "/api/devices/mock-android-02/inspect",
+        params={"url": url, "cache_only": "1"},
+    )
+    assert hit.status_code == 200
+    assert len(sync_calls) == 1
+    hit_data = hit.json()
+    assert hit_data["cached"] is True
+    assert len(hit_data["console_logs"]) >= 1
+    assert len(hit_data["network_logs"]) >= 1
+    assert len(hit_data["qa_issues"]) >= 1
+
+    # Different URL with cache_only=1 still does NOT navigate
+    other = client.get(
+        "/api/devices/mock-android-02/inspect",
+        params={"url": "http://localhost:3000/pricing", "cache_only": "1"},
+    )
+    assert other.status_code == 200
+    assert len(sync_calls) == 1
+    other_data = other.json()
+    assert other_data["cached"] is False
+    assert other_data["url"] == url
+
+
