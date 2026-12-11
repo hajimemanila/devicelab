@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import gc
 import io
 import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 import types
 import zipfile
 from dataclasses import dataclass
@@ -550,6 +552,157 @@ def test_live_screenshot_decoupled_from_inspect_cache_after_qa_sync(
     assert sheet_resp.headers["content-type"] == "image/png"
     with Image.open(io.BytesIO(sheet_resp.content)) as sheet_img:
         assert sheet_img.width > 0 and sheet_img.height > 0
+
+
+def test_preview_cache_lru_and_byte_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer test-secret-token"}
+    serial = "mock-android-01"
+    other_serial = "mock-ios-01"
+
+    driver = app.state.runtime.fleet.driver
+    screenshot_calls: list[str] = []
+    solid_png = _make_solid_png((80, 140, 210))
+
+    async def fake_take_screenshot(target_serial: str) -> bytes:
+        screenshot_calls.append(target_serial)
+        return solid_png
+
+    monkeypatch.setattr(driver, "take_screenshot", fake_take_screenshot)
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 10.0)
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_MAX_ENTRIES", 3)
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_MAX_BYTES", 16 * 1024 * 1024)
+
+    # Fill cache to max entries (3)
+    for edge in (200, 201, 202):
+        resp = client.get(f"/api/devices/{serial}/screenshot?max_edge={edge}&format=webp")
+        assert resp.status_code == 200
+    assert len(screenshot_calls) == 3
+    assert len(app.state.preview_cache) == 3
+
+    # Touch max_edge=200 so it becomes MRU; max_edge=201 is now LRU
+    hit_resp = client.get(f"/api/devices/{serial}/screenshot?max_edge=200&format=webp")
+    assert hit_resp.status_code == 200
+    assert len(screenshot_calls) == 3
+
+    # Adding max_edge=203 evicts LRU entry (201) while keeping 200
+    resp_203 = client.get(f"/api/devices/{serial}/screenshot?max_edge=203&format=webp")
+    assert resp_203.status_code == 200
+    assert len(app.state.preview_cache) == 3
+    assert (serial, 201, "webp") not in app.state.preview_cache
+    assert (serial, 200, "webp") in app.state.preview_cache
+
+    # Re-reading 200 is still a cache hit
+    hit_again = client.get(f"/api/devices/{serial}/screenshot?max_edge=200&format=webp")
+    assert hit_again.status_code == 200
+    assert len(screenshot_calls) == 4
+
+    # Enforce PREVIEW_CACHE_MAX_BYTES cap
+    single_len = len(resp_203.content)
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_MAX_ENTRIES", 64)
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_MAX_BYTES", single_len * 2 + 16)
+    for edge in range(300, 305):
+        r = client.get(f"/api/devices/{serial}/screenshot?max_edge={edge}&format=webp")
+        assert r.status_code == 200
+    total_cached_bytes = sum(len(v[1]) for v in app.state.preview_cache.values())
+    assert total_cached_bytes <= api_server.PREVIEW_CACHE_MAX_BYTES
+    assert len(app.state.preview_cache) <= 2
+
+    # Single image larger than PREVIEW_CACHE_MAX_BYTES is served (200) but not cached
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_MAX_BYTES", max(1, single_len - 1))
+    oversized = client.get(f"/api/devices/{serial}/screenshot?max_edge=310&format=webp")
+    assert oversized.status_code == 200
+    assert len(oversized.content) > api_server.PREVIEW_CACHE_MAX_BYTES
+    assert (serial, 310, "webp") not in app.state.preview_cache
+
+    # Invalidation subtracts removed entry bytes so another device can fill up to the byte limit
+    probe = client.get(f"/api/devices/{serial}/screenshot?max_edge=400&format=webp")
+    assert probe.status_code == 200
+    edge400_len = len(probe.content)
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_MAX_BYTES", edge400_len * 2 + 64)
+    for edge in (400, 401):
+        assert (
+            client.get(f"/api/devices/{serial}/screenshot?max_edge={edge}&format=webp").status_code
+            == 200
+        )
+    assert len(app.state.preview_cache) == 2
+
+    mut = client.post(
+        f"/api/devices/{serial}/touch",
+        json={"x_pct": 50, "y_pct": 50},
+        headers=headers,
+    )
+    assert mut.status_code == 200
+    assert all(k[0] != serial for k in app.state.preview_cache)
+
+    for edge in (400, 401):
+        assert (
+            client.get(
+                f"/api/devices/{other_serial}/screenshot?max_edge={edge}&format=webp"
+            ).status_code
+            == 200
+        )
+    assert len(app.state.preview_cache) == 2
+
+
+def test_preview_cache_bounds_memory_and_prunes_expired_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
+    client = TestClient(app)
+    driver = app.state.runtime.fleet.driver
+
+    # Build a detailed 256x256 PNG so encoded PNG payloads are non-trivial (~30-60KB each)
+    img = Image.new("RGB", (256, 256))
+    pixels = [
+        ((x * 7 + y * 13) % 256, (x * 11 ^ y * 5) % 256, (x * 3 + y * 17) % 256)
+        for y in range(256)
+        for x in range(256)
+    ]
+    img.putdata(pixels)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    detailed_png = buf.getvalue()
+
+    async def fake_take_screenshot(target_serial: str) -> bytes:
+        return detailed_png
+
+    monkeypatch.setattr(driver, "take_screenshot", fake_take_screenshot)
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.2)
+
+    serials = [d["serial"] for d in client.get("/api/devices").json()]
+    assert len(serials) >= 2
+    per_device = (api_server.PREVIEW_CACHE_MAX_ENTRIES // len(serials)) + 4
+
+    tracemalloc.start()
+    try:
+        gc.collect()
+        before_bytes, _ = tracemalloc.get_traced_memory()
+        total_payload_bytes = 0
+
+        for serial in serials:
+            for edge in range(500, 500 + per_device):
+                r = client.get(f"/api/devices/{serial}/screenshot?max_edge={edge}&format=png")
+                assert r.status_code == 200
+                total_payload_bytes += len(r.content)
+
+        assert len(app.state.preview_cache) <= api_server.PREVIEW_CACHE_MAX_ENTRIES
+        cached_bytes = sum(len(v[1]) for v in app.state.preview_cache.values())
+        assert cached_bytes <= api_server.PREVIEW_CACHE_MAX_BYTES
+
+        time.sleep(api_server.PREVIEW_CACHE_TTL_SEC + 0.15)
+        r = client.get(f"/api/devices/{serials[0]}/screenshot?max_edge=480&format=webp")
+        assert r.status_code == 200
+        assert len(app.state.preview_cache) == 1
+
+        gc.collect()
+        after_bytes, _ = tracemalloc.get_traced_memory()
+        assert (after_bytes - before_bytes) < int(total_payload_bytes * 0.65)
+    finally:
+        tracemalloc.stop()
 
 
 def test_swipe_keyevent_and_health_embed_url(
