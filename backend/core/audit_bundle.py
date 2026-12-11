@@ -66,10 +66,39 @@ def _format_tile_meta_lines(
     max_width: int,
 ) -> list[str]:
     """Return 1 or 2 untruncated metadata lines that fit within max_width."""
-    full_meta = f"{device.os} · {device.browser} · {device.viewport}"
+    os_label = device.os or "Unknown OS"
+    browser_label = device.browser or "Unknown Browser"
+    viewport_label = device.viewport or f"{device.width}x{device.height}"
+    full_meta = f"{os_label} · {browser_label} · {viewport_label}"
     if draw.textlength(full_meta, font=font) <= max_width:
         return [full_meta]
-    return [f"{device.os} · {device.browser}", device.viewport]
+    return [f"{os_label} · {browser_label}", viewport_label]
+
+
+def _classify_device_status(
+    *,
+    qa_issue_count: int,
+    console_error_count: int,
+    net_error_count: int,
+    black_screen: bool = False,
+) -> str:
+    if black_screen or console_error_count > 0 or net_error_count > 0:
+        return "ERR"
+    if qa_issue_count > 0:
+        return "QA"
+    return "PASS"
+
+
+def _format_lcp(value: float | int | None) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{float(value):.1f}s"
+    return "N/A"
+
+
+def _format_latency(value: int | float | None) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{int(round(value))}ms"
+    return "N/A"
 
 
 def _draw_device_tile(
@@ -96,15 +125,22 @@ def _draw_device_tile(
 
     # Tile header
     draw.rectangle([x + 1, y + 1, x + tile_w - 1, y + header_h], fill=_ELEVATED)
-    draw.text((x + 12, y + 10), device.name, fill=_TEXT, font=title_font)
+    draw.text((x + 12, y + 10), device.name or device.serial, fill=_TEXT, font=title_font)
     for idx, line in enumerate(meta_lines):
         draw.text((x + 12, y + 29 + idx * 14), line, fill=_MUTED, font=meta_font)
 
-    err_count = sum(1 for c in inspect.console_logs if c.level == "error")
-    net_err_count = sum(1 for n in inspect.network_logs if n.status >= 400)
-    has_error = err_count > 0 or net_err_count > 0
-    status_color = _FAIL if has_error else (_WARN if inspect.qa_issues else _PASS)
-    status_label = "ERR" if has_error else ("QA" if inspect.qa_issues else "PASS")
+    console_logs = inspect.console_logs or []
+    network_logs = inspect.network_logs or []
+    qa_issues = inspect.qa_issues or []
+    err_count = sum(1 for c in console_logs if c.level == "error")
+    net_err_count = sum(1 for n in network_logs if n.status >= 400)
+    status_label = _classify_device_status(
+        qa_issue_count=len(qa_issues),
+        console_error_count=err_count,
+        net_error_count=net_err_count,
+        black_screen=bool(inspect.black_screen_detected),
+    )
+    status_color = _FAIL if status_label == "ERR" else (_WARN if status_label == "QA" else _PASS)
     badge_x1 = x + tile_w - 60
     badge_y1 = y + 10
     badge_x2 = x + tile_w - 12
@@ -124,33 +160,56 @@ def _draw_device_tile(
     shot_box_w = tile_w - 24
     shot_box_h = tile_h - header_h - 46
 
+    shot_drawn = False
     if inspect.screenshot_b64:
-        raw = base64.b64decode(inspect.screenshot_b64)
-        with Image.open(io.BytesIO(raw)) as shot:
-            shot_rgb = shot.convert("RGB")
-            ratio = min(shot_box_w / shot_rgb.width, shot_box_h / shot_rgb.height)
-            nw = max(1, int(shot_rgb.width * ratio))
-            nh = max(1, int(shot_rgb.height * ratio))
-            resized = shot_rgb.resize((nw, nh))
-            px = shot_box_x + (shot_box_w - nw) // 2
-            py = shot_box_y + (shot_box_h - nh) // 2
-            canvas.paste(resized, (px, py))
+        try:
+            raw = base64.b64decode(inspect.screenshot_b64)
+            with Image.open(io.BytesIO(raw)) as shot:
+                shot_rgb = shot.convert("RGB")
+                ratio = min(shot_box_w / shot_rgb.width, shot_box_h / shot_rgb.height)
+                nw = max(1, int(shot_rgb.width * ratio))
+                nh = max(1, int(shot_rgb.height * ratio))
+                resized = shot_rgb.resize((nw, nh))
+                px = shot_box_x + (shot_box_w - nw) // 2
+                py = shot_box_y + (shot_box_h - nh) // 2
+                canvas.paste(resized, (px, py))
+                shot_drawn = True
 
-            # Overlay VLM QA bounding boxes directly onto screenshot
-            for issue in inspect.qa_issues:
-                bx1 = px + int(nw * (issue.bbox.left / 100.0))
-                by1 = py + int(nh * (issue.bbox.top / 100.0))
-                bx2 = bx1 + max(10, int(nw * (issue.bbox.width / 100.0)))
-                by2 = by1 + max(10, int(nh * (issue.bbox.height / 100.0)))
-                color = _FAIL if issue.severity == "error" else _WARN
-                draw.rectangle([bx1, by1, bx2, by2], outline=color, width=2)
-                draw.rectangle([bx1, max(py, by1 - 15), bx1 + 48, by1], fill=color)
-                draw.text((bx1 + 4, max(py, by1 - 14)), issue.label, fill=_BG, font=badge_font)
+                # Overlay VLM QA bounding boxes directly onto screenshot
+                for issue in qa_issues:
+                    bx1 = px + int(nw * (issue.bbox.left / 100.0))
+                    by1 = py + int(nh * (issue.bbox.top / 100.0))
+                    bx2 = bx1 + max(10, int(nw * (issue.bbox.width / 100.0)))
+                    by2 = by1 + max(10, int(nh * (issue.bbox.height / 100.0)))
+                    color = _FAIL if issue.severity == "error" else _WARN
+                    draw.rectangle([bx1, by1, bx2, by2], outline=color, width=2)
+                    draw.rectangle([bx1, max(py, by1 - 15), bx1 + 48, by1], fill=color)
+                    draw.text(
+                        (bx1 + 4, max(py, by1 - 14)), issue.label, fill=_BG, font=badge_font
+                    )
+        except (ValueError, OSError):
+            shot_drawn = False
+
+    if not shot_drawn:
+        draw.rounded_rectangle(
+            [shot_box_x, shot_box_y, shot_box_x + shot_box_w, shot_box_y + shot_box_h],
+            radius=6,
+            fill=_BG,
+            outline=_BORDER,
+        )
+        placeholder = "No screenshot available"
+        tw = draw.textlength(placeholder, font=meta_font)
+        draw.text(
+            (shot_box_x + (shot_box_w - tw) / 2, shot_box_y + shot_box_h / 2 - 6),
+            placeholder,
+            fill=_MUTED,
+            font=meta_font,
+        )
 
     # Footer telemetry
     footer = (
-        f"LCP {inspect.lcp_sec:.1f}s · {inspect.latency_ms}ms · "
-        f"issues={len(inspect.qa_issues)} · err={err_count}"
+        f"LCP {_format_lcp(inspect.lcp_sec)} · {_format_latency(inspect.latency_ms)} · "
+        f"issues={len(qa_issues)} · err={err_count}"
     )
     if net_err_count > 0:
         footer += f" · net={net_err_count}"
@@ -242,6 +301,47 @@ class AuditBundleGenerator:
                 sheet_files.append(fname)
 
         route = urlparse(target_url).path or "/"
+        summary_counts = {"pass": 0, "qa": 0, "err": 0}
+        device_entries: list[dict[str, Any]] = []
+
+        for dev, res in selected:
+            qa_issues = [issue.model_dump() for issue in (res.qa_issues or [])]
+            console_errors = [
+                c.model_dump() for c in (res.console_logs or []) if c.level == "error"
+            ]
+            failed_requests = [n.model_dump() for n in (res.network_logs or []) if n.status >= 400]
+            dev_status = _classify_device_status(
+                qa_issue_count=len(qa_issues),
+                console_error_count=len(console_errors),
+                net_error_count=len(failed_requests),
+                black_screen=bool(res.black_screen_detected),
+            )
+            if dev_status == "ERR":
+                summary_counts["err"] += 1
+            elif dev_status == "QA":
+                summary_counts["qa"] += 1
+            else:
+                summary_counts["pass"] += 1
+
+            device_entries.append(
+                {
+                    "device": dev.name or dev.serial,
+                    "serial": dev.serial,
+                    "os": dev.os or "",
+                    "browser": dev.browser or "",
+                    "viewport": dev.viewport or f"{dev.width}x{dev.height}",
+                    "formFactor": str(dev.form_factor),
+                    "protocol": dev.protocol or "",
+                    "capabilities": list(dev.capabilities or []),
+                    "status": dev_status,
+                    "latencyMs": res.latency_ms,
+                    "lcpSec": res.lcp_sec,
+                    "qaIssues": qa_issues,
+                    "consoleErrors": console_errors,
+                    "failedRequests": failed_requests,
+                }
+            )
+
         payload: dict[str, Any] = {
             "schema": "devicelab.audit_bundle.v1",
             "generatedAt": datetime.now(UTC).isoformat(),
@@ -251,29 +351,12 @@ class AuditBundleGenerator:
             "sheetMode": sheet_mode,
             "serials": normalized_serials,
             "contactSheetFiles": sheet_files,
-            "devices": [],
+            "summary": {
+                "deviceCount": len(device_entries),
+                **summary_counts,
+            },
+            "devices": device_entries,
         }
-
-        for dev, res in selected:
-            payload["devices"].append(
-                {
-                    "device": dev.name,
-                    "serial": dev.serial,
-                    "os": dev.os,
-                    "browser": dev.browser,
-                    "viewport": dev.viewport,
-                    "protocol": dev.protocol,
-                    "latencyMs": res.latency_ms,
-                    "lcpSec": res.lcp_sec,
-                    "qaIssues": [issue.model_dump() for issue in res.qa_issues],
-                    "consoleErrors": [
-                        c.model_dump() for c in res.console_logs if c.level == "error"
-                    ],
-                    "failedRequests": [
-                        n.model_dump() for n in res.network_logs if n.status >= 400
-                    ],
-                }
-            )
 
         json_path = bundle_dir / "audit-bundle.json"
         json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -283,6 +366,11 @@ class AuditBundleGenerator:
             "",
             f"- Target URL: `{target_url}`",
             f"- Scope: `{scope}` / Sheet Mode: `{sheet_mode}`",
+            (
+                f"- Summary: `{len(device_entries)}` device(s) · "
+                f"`PASS {summary_counts['pass']}` / `QA {summary_counts['qa']}` / "
+                f"`ERR {summary_counts['err']}`"
+            ),
             f"- Contact Sheets: {', '.join(f'`{f}`' for f in sheet_files) or 'none'}",
             "",
             "| Device | OS / Browser | Viewport | LCP | QA Issues | Console Err | Net Err |",
@@ -290,16 +378,20 @@ class AuditBundleGenerator:
         ]
         issue_details: list[str] = []
         for entry in payload["devices"]:
+            lcp_display = _format_lcp(entry.get("lcpSec"))
+            os_browser = " / ".join(p for p in (entry.get("os"), entry.get("browser")) if p) or "—"
             md_lines.append(
-                f"| {entry['device']} | {entry['os']} / {entry['browser']} | "
-                f"`{entry['viewport']}` | {entry['lcpSec']}s | "
+                f"| {entry['device']} | {os_browser} | "
+                f"`{entry['viewport']}` | {lcp_display} | "
                 f"{len(entry['qaIssues'])} | {len(entry['consoleErrors'])} | "
                 f"{len(entry['failedRequests'])} |"
             )
             for issue in entry["qaIssues"]:
+                conf = issue.get("confidence")
+                conf_str = f"{float(conf):.2f}" if isinstance(conf, (int, float)) else "N/A"
                 issue_details.append(
                     f"- **[{issue['label']}] {entry['device']}** (`{issue['selector']}`, "
-                    f"conf={issue['confidence']:.2f}): {issue['title']} -> "
+                    f"conf={conf_str}): {issue['title']} -> "
                     f"Fix: `{issue['suggestion']}`"
                 )
             for err in entry["consoleErrors"]:
@@ -394,6 +486,24 @@ class AuditBundleGenerator:
                 f for f in (data.get("contactSheetFiles") or []) if isinstance(f, str)
             ]
             devices = data.get("devices") or []
+            raw_summary = data.get("summary")
+            if isinstance(raw_summary, dict):
+                summary_counts = {
+                    "pass": int(raw_summary.get("pass", 0) or 0),
+                    "qa": int(raw_summary.get("qa", 0) or 0),
+                    "err": int(raw_summary.get("err", 0) or 0),
+                }
+            else:
+                summary_counts = {"pass": 0, "qa": 0, "err": 0}
+                for dev_entry in devices:
+                    if not isinstance(dev_entry, dict):
+                        continue
+                    st = _classify_device_status(
+                        qa_issue_count=len(dev_entry.get("qaIssues") or []),
+                        console_error_count=len(dev_entry.get("consoleErrors") or []),
+                        net_error_count=len(dev_entry.get("failedRequests") or []),
+                    )
+                    summary_counts[st.lower()] += 1
             archive_name = f"audit-bundle-{safe_id}.zip"
             archive_path = entry / archive_name
             file_count = sum(1 for p in entry.iterdir() if p.is_file())
@@ -407,6 +517,7 @@ class AuditBundleGenerator:
                 "sheetMode": str(data.get("sheetMode") or "single"),
                 "serials": serials,
                 "deviceCount": len(devices),
+                "summary": summary_counts,
                 "contactSheetCount": len(sheet_files),
                 "fileCount": file_count,
                 "hasArchive": archive_path.is_file(),

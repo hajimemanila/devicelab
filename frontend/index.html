@@ -123,7 +123,14 @@
       <section id="compareView" class="compare-view" hidden aria-label="Side-by-side Device Comparison">
         <div class="compare-toolbar">
           <div class="compare-scroll-wrap">
-            <label for="syncScrollSlider" class="mono">同期スクロール</label>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm btn-sync-toggle is-on mono"
+              id="btnCompareSyncScroll"
+              aria-pressed="true"
+              title="比較端末の同期スクロールを切替"
+            >同期スクロール: ON</button>
+            <label for="syncScrollSlider" class="visually-hidden">同期スクロール位置</label>
             <input id="syncScrollSlider" type="range" min="0" max="100" value="0" aria-valuetext="0%" />
             <span id="syncScrollValue" class="mono">0%</span>
             <div class="seg-group compare-scroll-presets" role="group" aria-label="Scroll presets">
@@ -132,8 +139,13 @@
               <button type="button" class="seg-btn mono" data-scroll-preset="100" aria-pressed="false">100%</button>
             </div>
           </div>
-          <button type="button" class="btn btn-accent" id="btnCompareAudit">この比較を監査バンドル化</button>
+          <div class="compare-toolbar__actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="btnCompareSwap" title="左と右の比較端末を入れ替え">左右入替</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnCompareVisualQa" title="比較中の端末に対して Visual QA を実行">Compare Visual QA</button>
+            <button type="button" class="btn btn-accent btn-sm" id="btnCompareAudit" title="比較中の端末を監査バンドル化">Compare Audit Bundle</button>
+          </div>
         </div>
+        <div id="compareDiffStrip" class="compare-diff-strip" aria-live="polite" aria-label="Left vs Right comparison summary"></div>
         <div class="compare-slots" id="compareSlots"></div>
       </section>
     </main>
@@ -206,13 +218,18 @@
         </div>
       </div>
     </div>
+    <section class="audit-modal__overview" id="auditModalOverview" aria-label="Audit bundle summary">
+      <div class="audit-summary-bar" id="auditSummaryBar"></div>
+      <div class="audit-device-strip" id="auditDeviceStrip"></div>
+    </section>
     <div class="audit-modal__body" id="auditModalBody"></div>
     <div class="audit-modal__footer">
       <div class="audit-modal__actions">
-        <a id="btnDownloadZip" class="btn btn-zip" download="audit-bundle.zip" href="#">ZIP一括保存</a>
+        <a id="btnDownloadZip" class="btn btn-zip" download="audit-bundle.zip" href="#">ZIP ダウンロード</a>
+        <button type="button" class="btn btn-accent" id="btnCopyMd">Markdown コピー</button>
+        <button type="button" class="btn btn-secondary" id="btnAuditReloadLatest">最新履歴から再表示</button>
         <a id="btnDownloadPng" class="btn btn-secondary" download="contact-sheet.png" href="#">PNG保存</a>
         <button type="button" class="btn btn-secondary" id="btnDownloadJson">JSON保存</button>
-        <button type="button" class="btn btn-accent" id="btnCopyMd">fix-plan.md コピー</button>
         <button type="button" class="btn btn-info" id="btnSendMcp">MCPペイロードをコピー</button>
       </div>
       <form method="dialog">

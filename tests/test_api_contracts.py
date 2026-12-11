@@ -520,4 +520,149 @@ def test_device_capabilities_and_unified_action_endpoint(tmp_path: Path) -> None
     assert ios_action.status_code == 501
 
 
+def test_audit_bundle_mixed_os_and_partial_telemetry_resilience(tmp_path: Path) -> None:
+    """Audit Bundle generation handles mixed Android + iOS capabilities and partial telemetry."""
+    import zipfile
+
+    from PIL import Image
+
+    from backend.core.audit_bundle import AuditBundleGenerator
+    from backend.core.models import (
+        BBox,
+        ConsoleEntry,
+        DeviceFormFactor,
+        DeviceInfo,
+        QaIssue,
+        WebInspectResult,
+    )
+
+    android_dev = DeviceInfo(
+        serial="mock-android-02",
+        name="Xiaomi 15 HyperOS (Mock)",
+        os="Android 17 (SDK 37)",
+        browser="Chrome 134",
+        viewport="393x873 · 3x",
+        width=393,
+        height=873,
+        dpr=3.0,
+        form_factor=DeviceFormFactor.PHONE,
+        protocol="Playwright CDP",
+        capabilities=["live_touch", "swipe", "keyevent", "visual_qa"],
+    )
+    ios_dev = DeviceInfo(
+        serial="mock-ios-partial",
+        name="iPhone 15 Pro (Partial)",
+        os="iOS 18.4",
+        browser="Safari 18",
+        viewport="393x852 · 3x",
+        width=393,
+        height=852,
+        dpr=3.0,
+        form_factor=DeviceFormFactor.PHONE,
+        protocol="WebKit Inspector",
+        capabilities=["visual_qa"],
+    )
+    ipad_dev = DeviceInfo(
+        serial="mock-ipad-partial",
+        name="iPad Air 11 (Partial)",
+        os="iPadOS 18.4",
+        browser="Safari 18",
+        viewport="1180x820 · 2x",
+        width=1180,
+        height=820,
+        dpr=2.0,
+        form_factor=DeviceFormFactor.TABLET,
+        protocol="WebKit Inspector",
+        capabilities=["visual_qa"],
+    )
+
+    inspections = {
+        android_dev.serial: WebInspectResult(
+            serial=android_dev.serial,
+            url="http://localhost:3000/checkout",
+            latency_ms=52,
+            lcp_sec=1.3,
+            console_logs=[ConsoleEntry(level="error", message="TypeError: null", source="app.js")],
+            network_logs=[],
+            screenshot_b64="not-valid-base64!!!",
+            qa_issues=[],
+        ),
+        ios_dev.serial: WebInspectResult(
+            serial=ios_dev.serial,
+            url="http://localhost:3000/checkout",
+            latency_ms=0,
+            lcp_sec=0.0,
+            console_logs=[],
+            network_logs=[],
+            screenshot_b64="",
+            qa_issues=[
+                QaIssue(
+                    id="ios-safe-area",
+                    label="QA-01",
+                    severity="warn",
+                    title="Safe-area overlap",
+                    selector="footer.cta",
+                    bbox=BBox(left=4, top=82, width=92, height=14),
+                    confidence=0.92,
+                    suggestion="Add env(safe-area-inset-bottom)",
+                )
+            ],
+        ),
+        ipad_dev.serial: WebInspectResult(
+            serial=ipad_dev.serial,
+            url="http://localhost:3000/checkout",
+            latency_ms=61,
+            lcp_sec=0.8,
+            console_logs=[],
+            network_logs=[],
+            screenshot_b64="",
+            qa_issues=[],
+        ),
+    }
+
+    gen = AuditBundleGenerator(output_root=tmp_path)
+    bundle = gen.generate(
+        [android_dev, ios_dev, ipad_dev],
+        inspections,
+        target_url="http://localhost:3000/checkout",
+        scope="all",
+        sheet_mode="single",
+        bundle_id="bundle-mixed-os",
+    )
+
+    audit_json = bundle["audit_json"]
+    assert audit_json["schema"] == "devicelab.audit_bundle.v1"
+    assert audit_json["summary"] == {"deviceCount": 3, "pass": 1, "qa": 1, "err": 1}
+
+    by_serial = {d["serial"]: d for d in audit_json["devices"]}
+    assert by_serial["mock-android-02"]["status"] == "ERR"
+    assert by_serial["mock-ios-partial"]["status"] == "QA"
+    assert by_serial["mock-ios-partial"]["capabilities"] == ["visual_qa"]
+    assert by_serial["mock-ipad-partial"]["status"] == "PASS"
+    assert by_serial["mock-ipad-partial"]["formFactor"] == "tablet"
+
+    # Contact sheet PNG renders cleanly even with empty/corrupt screenshots
+    png_path = Path(bundle["bundle_dir"]) / "contact-sheet-all.png"
+    assert png_path.is_file()
+    with Image.open(png_path) as img:
+        assert img.format == "PNG"
+        assert img.width > 300 and img.height > 300
+
+    assert "PASS 1" in bundle["fix_plan_md"]
+    assert "QA 1" in bundle["fix_plan_md"]
+    assert "ERR 1" in bundle["fix_plan_md"]
+
+    with zipfile.ZipFile(bundle["archive_path"], "r") as zf:
+        assert set(zf.namelist()) == {
+            "audit-bundle.json",
+            "contact-sheet-all.png",
+            "fix-plan.md",
+        }
+
+    listed = gen.list_bundles()
+    assert listed[0]["bundle_id"] == "bundle-mixed-os"
+    assert listed[0]["summary"] == {"pass": 1, "qa": 1, "err": 1}
+
+
+
 
