@@ -55,10 +55,13 @@ class DeviceSession:
         self.fleet = fleet
         self.serial = serial
         self.operation = operation
+        self.last_black_screen_detected: bool = False
 
     async def take_screenshot(self) -> bytes:
         png = await self.fleet.driver.take_screenshot(self.serial)
-        if await asyncio.to_thread(is_black_screen, png):
+        black = await asyncio.to_thread(is_black_screen, png)
+        self.last_black_screen_detected = black
+        if black:
             self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
         return png
 
@@ -153,7 +156,14 @@ class DeviceSession:
         if cached and cached.url != clean_url:
             self.fleet.evict_cached_inspect(self.serial)
             cached = None
-        if not fresh and cached and cached.url == clean_url and cached.black_screen_detected:
+        is_stale = self.fleet.is_inspect_screenshot_stale(self.serial)
+        if (
+            not fresh
+            and not is_stale
+            and cached
+            and cached.url == clean_url
+            and cached.black_screen_detected
+        ):
             self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
             self.fleet.set_visual_qa_state(
                 self.serial, clean_url, [], black_screen_detected=True
@@ -162,6 +172,7 @@ class DeviceSession:
 
         has_cached_verdict = (
             not fresh
+            and not is_stale
             and cached is not None
             and cached.url == clean_url
             and bool(cached.screenshot_b64)
@@ -221,6 +232,7 @@ class Fleet:
         self._lock_states: dict[str, LockState] = {}
         self._lock_waiters: dict[str, int] = {}
         self._inspect_cache: dict[str, WebInspectResult] = {}
+        self._stale_inspect_screenshots: set[str] = set()
         self._visual_qa_cache: dict[str, VisualQaState] = {}
         self._status_overrides: dict[str, DeviceStatus] = {}
         self._job_titles: dict[str, str | None] = {}
@@ -255,13 +267,41 @@ class Fleet:
         self._job_titles[validate_serial(serial)] = title
 
     def set_cached_inspect(self, serial: str, result: WebInspectResult) -> None:
-        self._inspect_cache[validate_serial(serial)] = result
+        clean = validate_serial(serial)
+        self._inspect_cache[clean] = result
+        self._stale_inspect_screenshots.discard(clean)
 
     def get_cached_inspect(self, serial: str) -> WebInspectResult | None:
         return self._inspect_cache.get(validate_serial(serial))
 
     def evict_cached_inspect(self, serial: str) -> None:
-        self._inspect_cache.pop(validate_serial(serial), None)
+        clean = validate_serial(serial)
+        self._inspect_cache.pop(clean, None)
+        self._stale_inspect_screenshots.discard(clean)
+
+    def is_inspect_screenshot_stale(self, serial: str) -> bool:
+        return validate_serial(serial) in self._stale_inspect_screenshots
+
+    async def refresh_stale_inspect_screenshot(self, serial: str) -> WebInspectResult | None:
+        clean = validate_serial(serial)
+        cached = self._inspect_cache.get(clean)
+        if cached is None:
+            self._stale_inspect_screenshots.discard(clean)
+            return None
+        if clean not in self._stale_inspect_screenshots:
+            return cached
+        async with self.session(clean, "refresh_inspect_screenshot") as sess:
+            cached = self._inspect_cache.get(clean)
+            if cached is None:
+                self._stale_inspect_screenshots.discard(clean)
+                return None
+            if clean not in self._stale_inspect_screenshots:
+                return cached
+            png = await sess.take_screenshot()
+            cached.black_screen_detected = sess.last_black_screen_detected
+            cached.screenshot_b64 = await asyncio.to_thread(_b64_encode_ascii, png)
+            self._stale_inspect_screenshots.discard(clean)
+            return cached
 
     def set_visual_qa_state(
         self,
@@ -445,8 +485,7 @@ class Fleet:
             self._soft_keyboard_states[clean] = bool(res.get("soft_keyboard_visible", False))
             cached = self.get_cached_inspect(clean)
             if cached:
-                png = await sess.take_screenshot()
-                cached.screenshot_b64 = await asyncio.to_thread(_b64_encode_ascii, png)
+                self._stale_inspect_screenshots.add(clean)
         await self.broadcast("soft_keyboard_changed", res)
         return res
 
@@ -471,9 +510,8 @@ class Fleet:
             self._scroll_positions[clean] = int(res["scroll_percent"])
             cached = self.get_cached_inspect(clean)
             if cached:
-                png = await sess.take_screenshot()
                 cached.scroll_percent = res["scroll_percent"]
-                cached.screenshot_b64 = await asyncio.to_thread(_b64_encode_ascii, png)
+                self._stale_inspect_screenshots.add(clean)
             return res
 
     async def batch_actions(
