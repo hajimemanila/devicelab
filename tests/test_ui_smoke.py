@@ -2167,6 +2167,135 @@ def test_wcag_1280px_zero_horizontal_overflow_across_modes_and_views(
             browser.close()
 
 
+def test_wcag_320px_reflow_grid_toolbar_and_audit_modal(
+    live_server_url: str,
+) -> None:
+    """Verify WCAG 2.2 SC 1.4.10 reflow at 320x640 and desktop preservation at 1280x800."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 320, "height": 640})
+            page.goto(live_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            page.click("#btnLiveMonitor")
+
+            grid_metrics = page.evaluate(
+                """() => {
+                    const switcher = document.getElementById('gridLayoutSwitcher');
+                    const swRect = switcher.getBoundingClientRect();
+                    return {
+                        innerWidth: window.innerWidth,
+                        scrollWidth: document.documentElement.scrollWidth,
+                        switcherRight: swRect.right,
+                        switcherLeft: swRect.left,
+                        buttonCount: switcher.querySelectorAll('.seg-btn').length,
+                    };
+                }"""
+            )
+            assert grid_metrics["scrollWidth"] == grid_metrics["innerWidth"] == 320, grid_metrics
+            assert grid_metrics["switcherLeft"] >= 0, grid_metrics
+            assert grid_metrics["switcherRight"] <= 320.5, grid_metrics
+            assert grid_metrics["buttonCount"] == 3, grid_metrics
+
+            page.click("#btnAuditBundle")
+            page.wait_for_selector("#auditModal[open]", timeout=10_000)
+            page.wait_for_selector("#auditDeviceStrip .audit-device-chip", timeout=10_000)
+
+            modal_metrics = page.evaluate(
+                """() => {
+                    const modal = document.getElementById('auditModal');
+                    const title = document.getElementById('auditModalTitle');
+                    const header = modal.querySelector('.audit-modal__header');
+                    const controls = modal.querySelector('.audit-modal__controls');
+                    const footer = modal.querySelector('.audit-modal__footer');
+                    const strip = document.getElementById('auditDeviceStrip');
+                    const chips = Array.from(strip.querySelectorAll('.audit-device-chip'));
+                    const mRect = modal.getBoundingClientRect();
+                    const tRect = title.getBoundingClientRect();
+                    const sRect = strip.getBoundingClientRect();
+                    return {
+                        modalScrollLeft: modal.scrollLeft,
+                        modalOverflow: modal.scrollWidth - modal.clientWidth,
+                        headerOverflow: header.scrollWidth - header.clientWidth,
+                        controlsOverflow: controls.scrollWidth - controls.clientWidth,
+                        footerOverflow: footer.scrollWidth - footer.clientWidth,
+                        stripOverflow: strip.scrollWidth - strip.clientWidth,
+                        titleVisible: (
+                            tRect.width > 0
+                            && tRect.height > 0
+                            && tRect.left >= mRect.left - 1
+                            && tRect.right <= mRect.right + 1
+                        ),
+                        chipCount: chips.length,
+                        chipTops: chips.map((c) => Math.round(c.getBoundingClientRect().top)),
+                        chipsWithinStrip: chips.every((c) => {
+                            const r = c.getBoundingClientRect();
+                            return r.left >= sRect.left - 1 && r.right <= sRect.right + 1;
+                        }),
+                    };
+                }"""
+            )
+            assert modal_metrics["modalScrollLeft"] == 0, modal_metrics
+            assert modal_metrics["titleVisible"], modal_metrics
+            assert modal_metrics["modalOverflow"] <= 0, modal_metrics
+            assert modal_metrics["headerOverflow"] <= 0, modal_metrics
+            assert modal_metrics["controlsOverflow"] <= 0, modal_metrics
+            assert modal_metrics["footerOverflow"] <= 0, modal_metrics
+            assert modal_metrics["stripOverflow"] <= 0, modal_metrics
+            assert modal_metrics["chipCount"] == 4, modal_metrics
+            assert modal_metrics["chipsWithinStrip"], modal_metrics
+            tops = modal_metrics["chipTops"]
+            assert all(tops[i] < tops[i + 1] for i in range(len(tops) - 1)), modal_metrics
+
+            page.set_viewport_size({"width": 1280, "height": 800})
+            desktop_metrics = page.evaluate(
+                """() => {
+                    const modal = document.getElementById('auditModal');
+                    const header = modal.querySelector('.audit-modal__header');
+                    const title = document.getElementById('auditModalTitle');
+                    const headerRight = modal.querySelector('.audit-modal__header-right');
+                    const strip = document.getElementById('auditDeviceStrip');
+                    const chips = Array.from(strip.querySelectorAll('.audit-device-chip'));
+                    const toolbar = document.getElementById('gridToolbar');
+                    const meta = document.getElementById('gridLayoutMeta');
+                    const tbRight = toolbar.querySelector('.grid-toolbar__right');
+                    const tRect = title.getBoundingClientRect();
+                    const hrRect = headerRight.getBoundingClientRect();
+                    const chipTops = chips.map((c) => Math.round(c.getBoundingClientRect().top));
+                    return {
+                        docOverflow: (
+                            document.documentElement.scrollWidth - window.innerWidth
+                        ),
+                        modalOverflow: modal.scrollWidth - modal.clientWidth,
+                        headerOverflow: header.scrollWidth - header.clientWidth,
+                        stripOverflow: strip.scrollWidth - strip.clientWidth,
+                        headerSingleRow: Math.abs(tRect.top - hrRect.top) < 20,
+                        toolbarSingleRow: (
+                            Math.abs(
+                                meta.getBoundingClientRect().top
+                                - tbRight.getBoundingClientRect().top
+                            ) < 20
+                        ),
+                        chipCount: chips.length,
+                        uniqueChipRows: new Set(chipTops).size,
+                    };
+                }"""
+            )
+            assert desktop_metrics["docOverflow"] <= 0, desktop_metrics
+            assert desktop_metrics["modalOverflow"] <= 0, desktop_metrics
+            assert desktop_metrics["headerOverflow"] <= 0, desktop_metrics
+            assert desktop_metrics["stripOverflow"] <= 0, desktop_metrics
+            assert desktop_metrics["headerSingleRow"], desktop_metrics
+            assert desktop_metrics["toolbarSingleRow"], desktop_metrics
+            assert desktop_metrics["chipCount"] == 4, desktop_metrics
+            assert desktop_metrics["uniqueChipRows"] == 1, desktop_metrics
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+
 
 
 
