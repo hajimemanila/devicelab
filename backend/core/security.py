@@ -12,6 +12,10 @@ _SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 _SAFE_TOKEN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _KEYCODE_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
 
+MAX_SERIALS_PER_REQUEST = 64
+MAX_BATCH_STEPS = 50
+MAX_BATCH_WAIT_SEC = 30.0
+
 
 def validate_keycode(keycode: str | int) -> str:
     """Validate an Android keycode name or numeric code."""
@@ -26,6 +30,17 @@ def validate_serial(serial: str) -> str:
     if not isinstance(serial, str) or not _SERIAL_RE.fullmatch(serial) or ".." in serial:
         raise ValueError(f"Invalid device serial: {serial!r}")
     return serial
+
+
+def validate_serials(
+    serials: list[str], *, max_length: int = MAX_SERIALS_PER_REQUEST
+) -> list[str]:
+    """Bound raw serial list length, validate each serial, and deduplicate preserving order."""
+    if len(serials) > max_length:
+        raise ValueError(
+            f"Too many serials: {len(serials)} exceeds maximum of {max_length}"
+        )
+    return list(dict.fromkeys(validate_serial(s) for s in serials))
 
 
 def validate_safe_filename(name: str) -> str:

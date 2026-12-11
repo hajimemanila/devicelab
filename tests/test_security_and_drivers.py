@@ -28,7 +28,13 @@ from backend.core.drivers.android_adb import (
 )
 from backend.core.drivers.base import compress_ui_xml, is_black_screen
 from backend.core.models import DeviceFormFactor
-from backend.core.security import validate_keycode, validate_serial, validate_url
+from backend.core.security import (
+    MAX_SERIALS_PER_REQUEST,
+    validate_keycode,
+    validate_serial,
+    validate_serials,
+    validate_url,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -941,6 +947,67 @@ async def test_android_driver_perform_action_commands(monkeypatch: pytest.Monkey
     assert (
         "mock-android-01", "shell", "input", "swipe", "864", "1200", "216", "1200", "220"
     ) in adb_calls
+
+
+def test_api_serials_deduplication_and_bounds(tmp_path: Path) -> None:
+    assert validate_serials(["mock-ios-01", "mock-android-01", "mock-ios-01"]) == [
+        "mock-ios-01",
+        "mock-android-01",
+    ]
+    with pytest.raises(ValueError, match="Too many serials"):
+        validate_serials(["mock-android-01"] * (MAX_SERIALS_PER_REQUEST + 1))
+
+    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer test-secret-token"}
+    url = "http://localhost:3000/checkout"
+
+    # Oversized serials lists fail fast with HTTP 422 before acquiring any device lock
+    oversized = ["mock-android-01"] * (MAX_SERIALS_PER_REQUEST + 1)
+    for path, payload in (
+        ("/api/qa/sync", {"url": url, "serials": oversized}),
+        ("/api/qa/visual", {"url": url, "serials": oversized}),
+        (
+            "/api/audit-bundle",
+            {"url": url, "scope": "issues", "sheet_mode": "single", "serials": oversized},
+        ),
+    ):
+        resp = client.post(path, json=payload, headers=headers)
+        assert resp.status_code == 422, f"Expected 422 for {path}, got {resp.status_code}"
+    assert app.state.runtime.fleet._locks == {}
+
+    # Invalid serials return HTTP 400 on QA and audit-bundle routes
+    for path, payload in (
+        ("/api/qa/sync", {"url": url, "serials": ["bad;serial"]}),
+        ("/api/qa/visual", {"url": url, "serials": ["bad;serial"]}),
+        (
+            "/api/audit-bundle",
+            {"url": url, "scope": "issues", "sheet_mode": "single", "serials": ["bad;serial"]},
+        ),
+    ):
+        resp = client.post(path, json=payload, headers=headers)
+        assert resp.status_code == 400, f"Expected 400 for {path}, got {resp.status_code}"
+    assert app.state.runtime.fleet._locks == {}
+
+    # Duplicate serials in POST /api/qa/sync execute once per unique device
+    sync_dup = client.post(
+        "/api/qa/sync",
+        json={"url": url, "serials": ["mock-android-01"] * 5},
+        headers=headers,
+    )
+    assert sync_dup.status_code == 200
+    body = sync_dup.json()
+    assert len(body) == 1
+    assert body[0]["serial"] == "mock-android-01"
+
+    # Duplicate serials in POST /api/qa/visual return unique entries
+    visual_dup = client.post(
+        "/api/qa/visual",
+        json={"url": url, "serials": ["mock-ios-01", "mock-android-02", "mock-ios-01"]},
+        headers=headers,
+    )
+    assert visual_dup.status_code == 200
+    assert list(visual_dup.json().keys()) == ["mock-ios-01", "mock-android-02"]
 
 
 def test_static_repo_hygiene() -> None:
