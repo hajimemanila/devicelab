@@ -147,6 +147,93 @@ async def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert json.loads(json.dumps(vbus_res))["status"] == "ok"
 
 
+async def test_mcp_web_sync_and_inspect_omits_screenshot_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    orchestrator = FleetOrchestrator(fleet)
+    bundle_gen = AuditBundleGenerator(output_root=tmp_path)
+    mcp = create_mcp_server(fleet, orchestrator, bundle_gen)
+    url = "http://localhost:3000/checkout"
+
+    tools = {t.name: t for t in await mcp.list_tools()}
+    ws_tool = tools["web_sync_and_inspect"]
+    assert "include_screenshot" in (ws_tool.description or "")
+    include_prop = ws_tool.inputSchema["properties"]["include_screenshot"]
+    assert include_prop["type"] == "boolean"
+    assert include_prop["default"] is False
+
+    # 1. Default web_sync_and_inspect omits screenshot_b64 and stays below 10 KiB across 4 devices
+    _, default_res = await mcp.call_tool(
+        "web_sync_and_inspect",
+        {"serials": None, "url": url},
+    )
+    default_items = default_res["result"]
+    assert len(default_items) == 4
+    assert all("screenshot_b64" not in item for item in default_items)
+    default_bytes = len(json.dumps(default_items, separators=(",", ":")).encode("utf-8"))
+    assert default_bytes < 10 * 1024
+
+    # 2. Fleet._inspect_cache still holds full screenshots for downstream tools
+    for item in default_items:
+        cached = fleet.get_cached_inspect(item["serial"])
+        assert cached is not None
+        assert cached.screenshot_b64
+
+    # export_audit_bundle consumes cached screenshots without extra web_sync_and_inspect captures
+    async def _fail_if_called(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("export_audit_bundle should reuse cached inspections")
+
+    monkeypatch.setattr(fleet, "web_sync_and_inspect", _fail_if_called)
+    _, bundle = await mcp.call_tool(
+        "export_audit_bundle",
+        {"scope": "all", "sheet_mode": "single", "url": url},
+    )
+    assert bundle["audit_json"]["schema"] == "devicelab.audit_bundle.v1"
+    assert len(bundle["audit_json"]["devices"]) == 4
+    assert bundle["contact_sheet_files"]
+    sheet_path = Path(bundle["bundle_dir"]) / bundle["contact_sheet_files"][0]
+    assert sheet_path.exists() and sheet_path.stat().st_size > 0
+    monkeypatch.undo()
+
+    # 3. clear_cache=True with default include_screenshot=False still omits screenshot_b64
+    #    while refreshing Fleet._inspect_cache with screenshots
+    _, refreshed_res = await mcp.call_tool(
+        "web_sync_and_inspect",
+        {"serials": None, "url": url, "clear_cache": True},
+    )
+    refreshed_items = refreshed_res["result"]
+    assert len(refreshed_items) == 4
+    assert all("screenshot_b64" not in item for item in refreshed_items)
+    for item in refreshed_items:
+        cached = fleet.get_cached_inspect(item["serial"])
+        assert cached is not None
+        assert cached.screenshot_b64
+
+    # 4. Opt-in include_screenshot=True returns non-empty screenshot_b64
+    _, opt_in_res = await mcp.call_tool(
+        "web_sync_and_inspect",
+        {"serials": None, "url": url, "include_screenshot": True},
+    )
+    opt_in_items = opt_in_res["result"]
+    assert len(opt_in_items) == 4
+    assert all(item.get("screenshot_b64") for item in opt_in_items)
+    opt_in_bytes = len(json.dumps(opt_in_items, separators=(",", ":")).encode("utf-8"))
+    assert opt_in_bytes > default_bytes
+
+    # 5. Empty device list serializes cleanly when screenshot_b64 is excluded
+    async def _no_devices() -> list[Any]:
+        return []
+
+    monkeypatch.setattr(fleet, "list_devices", _no_devices)
+    _, empty_res = await mcp.call_tool(
+        "web_sync_and_inspect",
+        {"serials": None, "url": url},
+    )
+    assert empty_res["result"] == []
+
+
 async def test_mcp_export_audit_bundle_does_not_block_event_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -142,7 +142,8 @@ def create_mcp_server(
             name="web_sync_and_inspect",
             description=(
                 "Open a URL in parallel across devices and collect console, "
-                "network, LCP, and screenshots."
+                "network, and LCP metrics; base64 screenshots are omitted by "
+                "default unless include_screenshot=True."
             ),
             meta={"tags": ["qa"]},
         )
@@ -150,9 +151,11 @@ def create_mcp_server(
             serials: list[str] | None,
             url: str,
             clear_cache: bool = False,
+            include_screenshot: bool = False,
         ) -> list[dict[str, Any]]:
             results = await fleet.web_sync_and_inspect(serials, url, clear_cache=clear_cache)
-            return [r.model_dump() for r in results]
+            exclude = None if include_screenshot else {"screenshot_b64"}
+            return [r.model_dump(exclude=exclude) for r in results]
 
     if _enabled("run_visual_qa"):
 
