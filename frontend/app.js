@@ -2723,12 +2723,17 @@ function classifyAuditEntry(entry) {
   const qaList = Array.isArray(entry?.qaIssues) ? entry.qaIssues : [];
   const consoleList = Array.isArray(entry?.consoleErrors) ? entry.consoleErrors : [];
   const netList = Array.isArray(entry?.failedRequests) ? entry.failedRequests : [];
+  const blackScreen = entry?.blackScreenDetected === true;
+  const rawScroll = Number(entry?.scrollPercent);
+  const scrollPercent =
+    Number.isFinite(rawScroll) && rawScroll > 0 ? Math.min(100, Math.round(rawScroll)) : 0;
+  const softKeyboardVisible = entry?.softKeyboardVisible === true;
   const totalErr = consoleList.length + netList.length;
   const rawStatus = typeof entry?.status === 'string' ? entry.status.toUpperCase() : '';
   const status =
     rawStatus === 'ERR' || rawStatus === 'QA' || rawStatus === 'PASS'
       ? rawStatus
-      : totalErr > 0
+      : blackScreen || totalErr > 0
         ? 'ERR'
         : qaList.length > 0
           ? 'QA'
@@ -2741,6 +2746,9 @@ function classifyAuditEntry(entry) {
     consoleErr: consoleList.length,
     netErr: netList.length,
     totalErr,
+    blackScreen,
+    scrollPercent,
+    softKeyboardVisible,
   };
 }
 
@@ -2801,6 +2809,24 @@ function renderAuditOverview(bundle) {
         caps.length > 0 && !caps.includes('live_touch')
           ? `<span class="audit-cap-tag mono">${escapeHtml(caps.join(','))}</span>`
           : '';
+      const statusTags = [];
+      if (info.blackScreen) {
+        statusTags.push(
+          '<span class="audit-hitl-tag mono" title="FLAG_SECURE black screen detected">HITL</span>'
+        );
+      }
+      if (info.scrollPercent > 0) {
+        statusTags.push(`<span class="audit-vp-tag mono">Scroll ${info.scrollPercent}%</span>`);
+      }
+      if (info.softKeyboardVisible) {
+        statusTags.push('<span class="audit-vp-tag mono" title="Soft keyboard open">KBD</span>');
+      }
+      if (limitedCap) {
+        statusTags.push(limitedCap);
+      }
+      const tagsRow = statusTags.length
+        ? `<div class="audit-device-chip__tags mono">${statusTags.join('')}</div>`
+        : '';
       const lcpText =
         typeof entry?.lcpSec === 'number' && Number.isFinite(entry.lcpSec)
           ? `${entry.lcpSec.toFixed(1)}s`
@@ -2823,8 +2849,8 @@ function renderAuditOverview(bundle) {
               <span>QA ${info.qaCount}</span>
               <span>ERR ${info.totalErr}</span>
               <span>LCP ${escapeHtml(lcpText)}</span>
-              ${limitedCap}
             </div>
+            ${tagsRow}
           </div>
         </div>`;
     })

@@ -2807,3 +2807,100 @@ def test_wcag_nontext_contrast_interactive_control_borders(
             if page is not None:
                 page.close()
             browser.close()
+
+
+def test_audit_bundle_modal_hitl_and_viewport_tags(fresh_server_url: str) -> None:
+    """Verify Audit Bundle modal shows HITL, Scroll, and KBD tags on /secure-pay."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.goto(fresh_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            page.click("#btnLiveMonitor")
+
+            # Set scroll=45% and soft keyboard open on mock-android-01 via API using session token
+            token_resp = page.evaluate(
+                """
+                async () => {
+                  const meta = document.querySelector('meta[name="devicelab-token"]');
+                  const token = meta?.getAttribute('content') || '';
+                  const headers = {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                  };
+                  const r1 = await fetch('/api/devices/mock-android-01/scroll', {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({ percent: 45 }),
+                  });
+                  const r2 = await fetch('/api/devices/mock-android-01/soft-keyboard', {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({ visible: true }),
+                  });
+                  return r1.ok && r2.ok;
+                }
+                """
+            )
+            assert token_resp is True
+
+            # Navigate fleet to /secure-pay (FLAG_SECURE black screen -> HITL_REQUIRED)
+            page.fill("#targetUrlInput", "http://localhost:3000/secure-pay")
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
+                timeout=10_000,
+            ):
+                page.click("#btnReloadAll")
+
+            # Open Audit Bundle modal
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+                timeout=10_000,
+            ):
+                page.click("#btnAuditBundle")
+            page.wait_for_selector("#auditModal[open]", timeout=5_000)
+            page.wait_for_function(
+                "() => document.querySelectorAll('#auditDeviceStrip .audit-device-chip')"
+                ".length === 4",
+                timeout=5_000,
+            )
+
+            badges_text = page.locator("#auditSummaryBadges").inner_text()
+            assert "ERR 4" in badges_text
+
+            pixel_chip = page.locator(
+                '#auditDeviceStrip .audit-device-chip[data-audit-serial="mock-android-01"]'
+            )
+            assert "ERR" in pixel_chip.inner_text()
+            assert pixel_chip.locator(".audit-hitl-tag").inner_text() == "HITL"
+            vp_tags = pixel_chip.locator(".audit-vp-tag").all_inner_texts()
+            assert "Scroll 45%" in vp_tags
+            assert "KBD" in vp_tags
+
+            ios_chip = page.locator(
+                '#auditDeviceStrip .audit-device-chip[data-audit-serial="mock-ios-01"]'
+            )
+            assert ios_chip.locator(".audit-hitl-tag").inner_text() == "HITL"
+            assert ios_chip.locator(".audit-cap-tag").inner_text() == "visual_qa"
+            assert ios_chip.locator(".audit-vp-tag").count() == 0
+
+            # Switch to fix-plan.md tab and verify HITL & viewport evidence
+            page.click('[data-preview="md"]')
+            md_text = page.locator("#auditModalBody pre").text_content() or ""
+            assert "[HITL / FLAG_SECURE]" in md_text
+            assert "scroll=45%" in md_text
+            assert "keyboard=open" in md_text
+            assert "Verify all viewports remain PASS." not in md_text
+
+            # Switch to audit-bundle.json tab and verify serialized fields
+            page.click('[data-preview="json"]')
+            json_text = page.locator("#auditModalBody pre").text_content() or ""
+            assert '"blackScreenDetected": true' in json_text
+            assert '"scrollPercent": 45' in json_text
+            assert '"softKeyboardVisible": true' in json_text
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()

@@ -134,6 +134,12 @@ class DeviceSession:
         res = await self.fleet.driver.web_open_and_inspect(
             self.serial, url, clear_cache=clear_cache
         )
+        if res.scroll_percent == 0:
+            tracked_scroll = self.fleet.get_scroll_percent(self.serial, current_url=res.url)
+            if tracked_scroll:
+                res.scroll_percent = tracked_scroll
+        if not res.soft_keyboard_visible and self.fleet.get_soft_keyboard_visible(self.serial):
+            res.soft_keyboard_visible = True
         if res.black_screen_detected:
             self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
         else:
@@ -482,9 +488,11 @@ class Fleet:
             raise NotImplementedError("Driver does not support soft-keyboard toggling")
         async with self.session(clean, "set_soft_keyboard") as sess:
             res = await sess.set_soft_keyboard(visible=visible)
-            self._soft_keyboard_states[clean] = bool(res.get("soft_keyboard_visible", False))
+            visible_state = bool(res.get("soft_keyboard_visible", False))
+            self._soft_keyboard_states[clean] = visible_state
             cached = self.get_cached_inspect(clean)
             if cached:
+                cached.soft_keyboard_visible = visible_state
                 self._stale_inspect_screenshots.add(clean)
         await self.broadcast("soft_keyboard_changed", res)
         return res
