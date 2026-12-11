@@ -550,46 +550,50 @@ async function reverifyDevice(dev) {
   try {
     refreshScheduler.localQaSyncInFlight += 1;
     let syncResults;
+    let visualMap;
     try {
       syncResults = await apiPost('/api/qa/sync', {
         url,
         serials: [dev.serial],
         clear_cache: true,
       });
+      visualMap = await apiPost('/api/qa/visual', {
+        url,
+        serials: [dev.serial],
+      });
+      const latestIssues = visualMap?.[dev.serial] || [];
+      const syncItem = Array.isArray(syncResults) ? syncResults[0] : null;
+      recordUrlHistory(url);
+      if (syncItem) {
+        syncItem.qa_issues = latestIssues;
+        state.inspectSeq[dev.serial] = (state.inspectSeq[dev.serial] || 0) + 1;
+        state.inspections[dev.serial] = syncItem;
+        state.inspectHydratedUrl[dev.serial] = syncItem.url || url;
+        refreshScheduler.lastLocalInspectHydrateAt[dev.serial] = Date.now();
+        if (dev.serial === state.selectedSerial) {
+          refreshScheduler.forceInspectSelected = false;
+        }
+        applyInspectionToDevice(dev.serial, syncItem);
+      }
+      if (
+        state.highlightedIssueId &&
+        !latestIssues.some((issue) => issue.id === state.highlightedIssueId)
+      ) {
+        state.highlightedIssueId = null;
+      }
+      const now = Date.now();
+      refreshScheduler.lastLocalQaSyncAt = now;
+      refreshScheduler.lastLocalQaVisualAt = now;
+      clearPreviewEtags([dev.serial]);
+      await scheduleRefresh({ shotSerials: [dev.serial], immediate: true });
+      const issueSummary =
+        latestIssues.length === 0
+          ? 'Visual QA 崩れなし'
+          : `${latestIssues.length}件のVisual QA項目を検知`;
+      showToast(`${dev.name} の再検証完了 (${issueSummary})`, latestIssues.length === 0 ? 'pass' : 'warn');
     } finally {
       refreshScheduler.localQaSyncInFlight = Math.max(0, refreshScheduler.localQaSyncInFlight - 1);
     }
-    const visualMap = await apiPost('/api/qa/visual', {
-      url,
-      serials: [dev.serial],
-    });
-    const latestIssues = visualMap?.[dev.serial] || [];
-    const syncItem = Array.isArray(syncResults) ? syncResults[0] : null;
-    recordUrlHistory(url);
-    if (syncItem) {
-      syncItem.qa_issues = latestIssues;
-      state.inspectSeq[dev.serial] = (state.inspectSeq[dev.serial] || 0) + 1;
-      state.inspections[dev.serial] = syncItem;
-      state.inspectHydratedUrl[dev.serial] = syncItem.url || url;
-      refreshScheduler.lastLocalInspectHydrateAt[dev.serial] = Date.now();
-      if (dev.serial === state.selectedSerial) {
-        refreshScheduler.forceInspectSelected = false;
-      }
-      applyInspectionToDevice(dev.serial, syncItem);
-    }
-    if (
-      state.highlightedIssueId &&
-      !latestIssues.some((issue) => issue.id === state.highlightedIssueId)
-    ) {
-      state.highlightedIssueId = null;
-    }
-    await scheduleRefresh();
-    await loadPreviewFrame(dev.serial, { fresh: true });
-    const issueSummary =
-      latestIssues.length === 0
-        ? 'Visual QA 崩れなし'
-        : `${latestIssues.length}件のVisual QA項目を検知`;
-    showToast(`${dev.name} の再検証完了 (${issueSummary})`, latestIssues.length === 0 ? 'pass' : 'warn');
   } catch (err) {
     showToast(`${dev.name} の再検証失敗: ${err.message}`, 'fail');
   } finally {
@@ -3055,12 +3059,15 @@ const refreshScheduler = {
   timer: null,
   inFlight: false,
   pending: false,
+  pendingImmediate: false,
   refreshAllShots: false,
   shotSerials: new Set(),
   forceInspectSelected: false,
   queuedWaiters: [],
   localQaSyncInFlight: 0,
   lastLocalInspectHydrateAt: {},
+  lastLocalQaSyncAt: 0,
+  lastLocalQaVisualAt: 0,
 };
 
 let refreshAllInFlightPromise = null;
@@ -3079,6 +3086,14 @@ async function runRefreshAllOnce({
   shotSerials = null,
   forceInspectSelected = false,
 } = {}) {
+  const eagerShotSerials = refreshShots
+    ? getVisiblePreviewSerials()
+    : Array.isArray(shotSerials) && shotSerials.length > 0
+      ? [...new Set(shotSerials.filter(Boolean))]
+      : [];
+  const startedShotSerials = new Set(eagerShotSerials);
+  const shotPromises = eagerShotSerials.map((serial) => loadPreviewFrame(serial));
+
   const [devices, jobs] = await Promise.all([
     apiGet('/api/devices'),
     apiGet('/api/jobs'),
@@ -3100,11 +3115,15 @@ async function runRefreshAllOnce({
     ensureInspection(state.selectedSerial, { force: forceInspectSelected });
   }
   if (refreshShots) {
-    const visibleSerials = getVisiblePreviewSerials();
-    await Promise.all(visibleSerials.map((serial) => loadPreviewFrame(serial)));
-  } else if (Array.isArray(shotSerials) && shotSerials.length > 0) {
-    const uniqueSerials = [...new Set(shotSerials.filter(Boolean))];
-    await Promise.all(uniqueSerials.map((serial) => loadPreviewFrame(serial)));
+    const remainingSerials = getVisiblePreviewSerials().filter(
+      (serial) => !startedShotSerials.has(serial)
+    );
+    for (const serial of remainingSerials) {
+      shotPromises.push(loadPreviewFrame(serial));
+    }
+  }
+  if (shotPromises.length > 0) {
+    await Promise.all(shotPromises);
   }
 }
 
@@ -3150,6 +3169,7 @@ async function flushScheduledRefresh() {
   const waiters = refreshScheduler.queuedWaiters;
 
   refreshScheduler.pending = false;
+  refreshScheduler.pendingImmediate = false;
   refreshScheduler.refreshAllShots = false;
   refreshScheduler.shotSerials.clear();
   refreshScheduler.forceInspectSelected = false;
@@ -3168,10 +3188,15 @@ async function flushScheduledRefresh() {
   } finally {
     refreshScheduler.inFlight = false;
     if (refreshScheduler.pending && refreshScheduler.timer === null) {
-      refreshScheduler.timer = setTimeout(() => {
-        refreshScheduler.timer = null;
+      if (refreshScheduler.pendingImmediate) {
+        refreshScheduler.pendingImmediate = false;
         flushScheduledRefresh();
-      }, REFRESH_DEBOUNCE_MS);
+      } else {
+        refreshScheduler.timer = setTimeout(() => {
+          refreshScheduler.timer = null;
+          flushScheduledRefresh();
+        }, REFRESH_DEBOUNCE_MS);
+      }
     }
   }
 }
@@ -3180,6 +3205,7 @@ function scheduleRefresh({
   refreshShots = false,
   shotSerials = null,
   forceInspectSelected = false,
+  immediate = false,
 } = {}) {
   if (refreshShots) {
     refreshScheduler.refreshAllShots = true;
@@ -3195,6 +3221,9 @@ function scheduleRefresh({
     refreshScheduler.forceInspectSelected = true;
   }
   refreshScheduler.pending = true;
+  if (immediate) {
+    refreshScheduler.pendingImmediate = true;
+  }
 
   const promise = new Promise((resolve, reject) => {
     refreshScheduler.queuedWaiters.push({ resolve, reject });
@@ -3203,11 +3232,16 @@ function scheduleRefresh({
   if (!refreshScheduler.inFlight) {
     if (refreshScheduler.timer !== null) {
       clearTimeout(refreshScheduler.timer);
-    }
-    refreshScheduler.timer = setTimeout(() => {
       refreshScheduler.timer = null;
+    }
+    if (immediate) {
       flushScheduledRefresh();
-    }, REFRESH_DEBOUNCE_MS);
+    } else {
+      refreshScheduler.timer = setTimeout(() => {
+        refreshScheduler.timer = null;
+        flushScheduledRefresh();
+      }, REFRESH_DEBOUNCE_MS);
+    }
   }
 
   return promise;
@@ -3222,27 +3256,27 @@ async function syncAllDevices(url) {
   const clearCache = Boolean(els.qaClearCache?.checked);
   try {
     refreshScheduler.localQaSyncInFlight += 1;
-    let results;
     try {
-      results = await apiPost('/api/qa/sync', { url: targetUrl, clear_cache: clearCache });
+      const results = await apiPost('/api/qa/sync', { url: targetUrl, clear_cache: clearCache });
+      const now = Date.now();
+      for (const res of results) {
+        state.inspectSeq[res.serial] = (state.inspectSeq[res.serial] || 0) + 1;
+        state.inspections[res.serial] = res;
+        if (typeof res.scroll_percent === 'number') {
+          state.scrollPercents[res.serial] = res.scroll_percent;
+        }
+        state.inspectHydratedUrl[res.serial] = res.url || targetUrl;
+        refreshScheduler.lastLocalInspectHydrateAt[res.serial] = now;
+      }
+      refreshScheduler.forceInspectSelected = false;
+      refreshScheduler.lastLocalQaSyncAt = now;
+      recordUrlHistory(targetUrl);
+      clearPreviewEtags(results.map((res) => res.serial));
+      await scheduleRefresh({ refreshShots: true, immediate: true });
+      showToast(`${results.length}台で ${targetUrl} を同期検証しました`, 'pass');
     } finally {
       refreshScheduler.localQaSyncInFlight = Math.max(0, refreshScheduler.localQaSyncInFlight - 1);
     }
-    const now = Date.now();
-    for (const res of results) {
-      state.inspectSeq[res.serial] = (state.inspectSeq[res.serial] || 0) + 1;
-      state.inspections[res.serial] = res;
-      if (typeof res.scroll_percent === 'number') {
-        state.scrollPercents[res.serial] = res.scroll_percent;
-      }
-      state.inspectHydratedUrl[res.serial] = res.url || targetUrl;
-      refreshScheduler.lastLocalInspectHydrateAt[res.serial] = now;
-    }
-    refreshScheduler.forceInspectSelected = false;
-    recordUrlHistory(targetUrl);
-    clearPreviewEtags(results.map((res) => res.serial));
-    await scheduleRefresh({ refreshShots: true });
-    showToast(`${results.length}台で ${targetUrl} を同期検証しました`, 'pass');
   } catch (err) {
     showToast(`同期失敗: ${err.message}`, 'fail');
   }
@@ -3277,6 +3311,12 @@ function setupWebSocket() {
         return;
       }
       if (msg.type === 'qa_sync_completed') {
+        if (
+          refreshScheduler.localQaSyncInFlight > 0 ||
+          Date.now() - refreshScheduler.lastLocalQaSyncAt < 500
+        ) {
+          return;
+        }
         const syncedSerials = msg.payload?.serials;
         const selectedAffected =
           Boolean(state.selectedSerial) &&
@@ -3298,6 +3338,12 @@ function setupWebSocket() {
         return;
       }
       if (msg.type === 'visual_qa_completed') {
+        if (
+          refreshScheduler.localQaSyncInFlight > 0 ||
+          Date.now() - refreshScheduler.lastLocalQaVisualAt < 500
+        ) {
+          return;
+        }
         const issuesBySerial = msg.payload?.issues_by_serial;
         const serials =
           issuesBySerial && typeof issuesBySerial === 'object' ? Object.keys(issuesBySerial) : [];
@@ -3530,37 +3576,43 @@ function bindEvents() {
 
   document.getElementById('btnVisualQa').addEventListener('click', async () => {
     try {
-      const url = els.targetUrlInput.value.trim();
-      const visualMap = await apiPost('/api/qa/visual', { url });
-      recordUrlHistory(url);
-      if (visualMap && typeof visualMap === 'object') {
-        for (const dev of state.devices) {
-          if (Object.prototype.hasOwnProperty.call(visualMap, dev.serial)) {
-            dev.qa_issues = Array.isArray(visualMap[dev.serial]) ? visualMap[dev.serial] : [];
-            dev.current_url = url || dev.current_url;
-            if (state.inspections[dev.serial]) {
-              if (state.inspectHydratedUrl[dev.serial] === url) {
-                state.inspections[dev.serial].qa_issues = dev.qa_issues;
-              } else {
-                delete state.inspections[dev.serial];
-                delete state.inspectHydratedUrl[dev.serial];
+      refreshScheduler.localQaSyncInFlight += 1;
+      try {
+        const url = els.targetUrlInput.value.trim();
+        const visualMap = await apiPost('/api/qa/visual', { url });
+        recordUrlHistory(url);
+        if (visualMap && typeof visualMap === 'object') {
+          for (const dev of state.devices) {
+            if (Object.prototype.hasOwnProperty.call(visualMap, dev.serial)) {
+              dev.qa_issues = Array.isArray(visualMap[dev.serial]) ? visualMap[dev.serial] : [];
+              dev.current_url = url || dev.current_url;
+              if (state.inspections[dev.serial]) {
+                if (state.inspectHydratedUrl[dev.serial] === url) {
+                  state.inspections[dev.serial].qa_issues = dev.qa_issues;
+                } else {
+                  delete state.inspections[dev.serial];
+                  delete state.inspectHydratedUrl[dev.serial];
+                }
               }
             }
           }
+          const selectedDev = getSelectedDevice();
+          if (
+            state.highlightedIssueId &&
+            selectedDev &&
+            !(selectedDev.qa_issues || []).some((issue) => issue.id === state.highlightedIssueId)
+          ) {
+            state.highlightedIssueId = null;
+          }
+          renderAll();
         }
-        const selectedDev = getSelectedDevice();
-        if (
-          state.highlightedIssueId &&
-          selectedDev &&
-          !(selectedDev.qa_issues || []).some((issue) => issue.id === state.highlightedIssueId)
-        ) {
-          state.highlightedIssueId = null;
-        }
-        renderAll();
+        refreshScheduler.lastLocalQaVisualAt = Date.now();
+        clearPreviewEtags();
+        await scheduleRefresh({ refreshShots: true, immediate: true });
+        showToast('Visual QA スキャン完了', 'warn');
+      } finally {
+        refreshScheduler.localQaSyncInFlight = Math.max(0, refreshScheduler.localQaSyncInFlight - 1);
       }
-      clearPreviewEtags();
-      await scheduleRefresh({ refreshShots: true });
-      showToast('Visual QA スキャン完了', 'warn');
     } catch (err) {
       showToast(`Visual QA failed: ${err.message}`, 'fail');
     }
@@ -3594,29 +3646,35 @@ function bindEvents() {
     const serials = [...new Set(state.compareSerials.filter(Boolean))];
     if (!serials.length) return;
     try {
-      const url = els.targetUrlInput.value.trim();
-      const visualMap = await apiPost('/api/qa/visual', { url, serials });
-      recordUrlHistory(url);
-      if (visualMap && typeof visualMap === 'object') {
-        for (const dev of state.devices) {
-          if (Object.prototype.hasOwnProperty.call(visualMap, dev.serial)) {
-            dev.qa_issues = Array.isArray(visualMap[dev.serial]) ? visualMap[dev.serial] : [];
-            dev.current_url = url || dev.current_url;
-            if (state.inspections[dev.serial]) {
-              if (state.inspectHydratedUrl[dev.serial] === url) {
-                state.inspections[dev.serial].qa_issues = dev.qa_issues;
-              } else {
-                delete state.inspections[dev.serial];
-                delete state.inspectHydratedUrl[dev.serial];
+      refreshScheduler.localQaSyncInFlight += 1;
+      try {
+        const url = els.targetUrlInput.value.trim();
+        const visualMap = await apiPost('/api/qa/visual', { url, serials });
+        recordUrlHistory(url);
+        if (visualMap && typeof visualMap === 'object') {
+          for (const dev of state.devices) {
+            if (Object.prototype.hasOwnProperty.call(visualMap, dev.serial)) {
+              dev.qa_issues = Array.isArray(visualMap[dev.serial]) ? visualMap[dev.serial] : [];
+              dev.current_url = url || dev.current_url;
+              if (state.inspections[dev.serial]) {
+                if (state.inspectHydratedUrl[dev.serial] === url) {
+                  state.inspections[dev.serial].qa_issues = dev.qa_issues;
+                } else {
+                  delete state.inspections[dev.serial];
+                  delete state.inspectHydratedUrl[dev.serial];
+                }
               }
             }
           }
+          renderAll();
         }
-        renderAll();
+        refreshScheduler.lastLocalQaVisualAt = Date.now();
+        clearPreviewEtags(serials);
+        await scheduleRefresh({ shotSerials: serials, immediate: true });
+        showToast(`比較中の${serials.length}台で Visual QA スキャン完了`, 'warn');
+      } finally {
+        refreshScheduler.localQaSyncInFlight = Math.max(0, refreshScheduler.localQaSyncInFlight - 1);
       }
-      clearPreviewEtags(serials);
-      await scheduleRefresh({ shotSerials: serials });
-      showToast(`比較中の${serials.length}台で Visual QA スキャン完了`, 'warn');
     } catch (err) {
       showToast(`Compare Visual QA failed: ${err.message}`, 'fail');
     }
