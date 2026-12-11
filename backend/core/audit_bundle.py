@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import threading
 import uuid
@@ -33,6 +34,9 @@ _WARN = (167, 139, 250)
 _FAIL = (244, 63, 94)
 
 _DETERMINISTIC_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
+_MD_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_MD_BACKTICK_RUN_RE = re.compile(r"`+")
+_MD_TABLE_PIPE_RE = re.compile(r"(\\*)\|")
 
 DEFAULT_MAX_AUDIT_BUNDLES = 50
 DEFAULT_MAX_AUDIT_BYTES = 256 * 1024 * 1024  # 256 MiB
@@ -73,9 +77,9 @@ def _format_tile_meta_lines(
     max_width: int,
 ) -> list[str]:
     """Return 1 or 2 untruncated metadata lines that fit within max_width."""
-    os_label = device.os or "Unknown OS"
-    browser_label = device.browser or "Unknown Browser"
-    viewport_label = device.viewport or f"{device.width}x{device.height}"
+    os_label = _sanitize_md_text(device.os, fallback="Unknown OS")
+    browser_label = _sanitize_md_text(device.browser, fallback="Unknown Browser")
+    viewport_label = _sanitize_md_text(device.viewport, fallback=f"{device.width}x{device.height}")
     full_meta = f"{os_label} · {browser_label} · {viewport_label}"
     if draw.textlength(full_meta, font=font) <= max_width:
         return [full_meta]
@@ -106,6 +110,53 @@ def _format_latency(value: int | float | None) -> str:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return f"{int(round(value))}ms"
     return "N/A"
+
+
+def _sanitize_md_text(value: Any, *, fallback: str = "") -> str:
+    """Normalize untrusted text into a single line with no control characters."""
+    raw = "" if value is None else str(value)
+    cleaned = _MD_CONTROL_RE.sub(" ", raw).strip()
+    if not cleaned:
+        return fallback
+    return cleaned
+
+
+def _escape_md_table_pipes(text: str) -> str:
+    """Escape pipe delimiters for GitHub Flavored Markdown table cells."""
+    return _MD_TABLE_PIPE_RE.sub(lambda m: f"{m.group(1) * 2}\\|", text)
+
+
+def _md_table_cell(value: Any, *, fallback: str = "—") -> str:
+    """Sanitize a value for safe interpolation into a Markdown table cell."""
+    return _escape_md_table_pipes(_sanitize_md_text(value, fallback=fallback))
+
+
+def _md_inline_code(
+    value: Any,
+    *,
+    fallback: str = "(empty)",
+    escape_pipes: bool = False,
+) -> str:
+    """Wrap sanitized single-line text in a CommonMark-safe inline code span."""
+    text = _sanitize_md_text(value, fallback=fallback)
+    if escape_pipes:
+        text = _escape_md_table_pipes(text)
+    max_run = max((len(m.group(0)) for m in _MD_BACKTICK_RUN_RE.finditer(text)), default=0)
+    fence = "`" * (max_run + 1)
+    if text.startswith("`") or text.endswith("`"):
+        return f"{fence} {text} {fence}"
+    return f"{fence}{text}{fence}"
+
+
+def _md_code_fence(lines: list[str], *, min_length: int = 3) -> str:
+    """Return a backtick fence delimiter longer than any backtick run in lines."""
+    max_run = 0
+    for line in lines:
+        for match in _MD_BACKTICK_RUN_RE.finditer(line):
+            run_len = len(match.group(0))
+            if run_len > max_run:
+                max_run = run_len
+    return "`" * max(min_length, max_run + 1)
 
 
 def _draw_device_tile(
@@ -436,17 +487,20 @@ class AuditBundleGenerator:
         json_path = bundle_dir / "audit-bundle.json"
         json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
+        safe_route_code = _md_inline_code(route, fallback="/")
+        safe_target_url_code = _md_inline_code(target_url, fallback="(empty)")
+        safe_target_url_text = _sanitize_md_text(target_url, fallback="(empty)")
         md_lines: list[str] = [
-            f"# DeviceLab Audit Report (`{route}`)",
+            f"# DeviceLab Audit Report ({safe_route_code})",
             "",
-            f"- Target URL: `{target_url}`",
+            f"- Target URL: {safe_target_url_code}",
             f"- Scope: `{scope}` / Sheet Mode: `{sheet_mode}`",
             (
                 f"- Summary: `{len(device_entries)}` device(s) · "
                 f"`PASS {summary_counts['pass']}` / `QA {summary_counts['qa']}` / "
                 f"`ERR {summary_counts['err']}`"
             ),
-            f"- Contact Sheets: {', '.join(f'`{f}`' for f in sheet_files) or 'none'}",
+            f"- Contact Sheets: {', '.join(_md_inline_code(f) for f in sheet_files) or 'none'}",
             "",
             "| Device | OS / Browser | Viewport | LCP | QA Issues | Console Err | Net Err |",
             "| :--- | :--- | :--- | ---: | ---: | ---: | ---: |",
@@ -454,45 +508,63 @@ class AuditBundleGenerator:
         issue_details: list[str] = []
         for entry in payload["devices"]:
             lcp_display = _format_lcp(entry.get("lcpSec"))
-            os_browser = " / ".join(p for p in (entry.get("os"), entry.get("browser")) if p) or "—"
+            os_part = _sanitize_md_text(entry.get("os"))
+            browser_part = _sanitize_md_text(entry.get("browser"))
+            os_browser = " / ".join(p for p in (os_part, browser_part) if p) or "—"
+            device_table_cell = _md_table_cell(entry.get("device"), fallback="—")
+            os_browser_cell = _md_table_cell(os_browser, fallback="—")
+            viewport_cell = _md_inline_code(entry.get("viewport"), fallback="—", escape_pipes=True)
             md_lines.append(
-                f"| {entry['device']} | {os_browser} | "
-                f"`{entry['viewport']}` | {lcp_display} | "
+                f"| {device_table_cell} | {os_browser_cell} | "
+                f"{viewport_cell} | {lcp_display} | "
                 f"{len(entry['qaIssues'])} | {len(entry['consoleErrors'])} | "
                 f"{len(entry['failedRequests'])} |"
             )
+            device_label = _sanitize_md_text(entry.get("device"), fallback="(unknown)")
             for issue in entry["qaIssues"]:
                 conf = issue.get("confidence")
                 conf_str = f"{float(conf):.2f}" if isinstance(conf, (int, float)) else "N/A"
+                issue_label = _sanitize_md_text(issue.get("label"), fallback="QA")
+                issue_selector = _md_inline_code(issue.get("selector"))
+                issue_title = _sanitize_md_text(issue.get("title"), fallback="(empty)")
+                issue_suggestion = _md_inline_code(issue.get("suggestion"))
                 issue_details.append(
-                    f"- **[{issue['label']}] {entry['device']}** (`{issue['selector']}`, "
-                    f"conf={conf_str}): {issue['title']} -> "
-                    f"Fix: `{issue['suggestion']}`"
+                    f"- **[{issue_label}] {device_label}** ({issue_selector}, "
+                    f"conf={conf_str}): {issue_title} -> "
+                    f"Fix: {issue_suggestion}"
                 )
             for err in entry["consoleErrors"]:
+                err_message = _md_inline_code(err.get("message"))
                 issue_details.append(
-                    f"- **[CONSOLE] {entry['device']}**: `{err['message']}`"
+                    f"- **[CONSOLE] {device_label}**: {err_message}"
                 )
             for req in entry["failedRequests"]:
+                req_method = _sanitize_md_text(req.get("method"), fallback="UNKNOWN")
+                req_url = _sanitize_md_text(req.get("url"), fallback="(empty)")
+                req_code = _md_inline_code(f"{req_method} {req_url}")
                 issue_details.append(
-                    f"- **[HTTP {req['status']}] {entry['device']}**: "
-                    f"`{req['method']} {req['url']}`"
+                    f"- **[HTTP {req['status']}] {device_label}**: "
+                    f"{req_code}"
                 )
 
         md_lines.extend(["", "## Detected Issues & Minimal Fix Plan", ""])
         md_lines.extend(issue_details or ["- No layout, console, or network errors detected."])
+        prompt_body_lines = [
+            (
+                f"Fix the mobile Web QA issues detected on {safe_target_url_text} "
+                "while keeping desktop intact:"
+            ),
+            *(issue_details or ["Verify all viewports remain PASS."]),
+        ]
+        prompt_fence = _md_code_fence(prompt_body_lines)
         md_lines.extend(
             [
                 "",
                 "## Prompt for Coding Agent",
                 "",
-                "```text",
-                (
-                    f"Fix the mobile Web QA issues detected on {target_url} "
-                    "while keeping desktop intact:"
-                ),
-                *(issue_details or ["Verify all viewports remain PASS."]),
-                "```",
+                f"{prompt_fence}text",
+                *prompt_body_lines,
+                prompt_fence,
             ]
         )
 

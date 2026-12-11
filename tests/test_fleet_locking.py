@@ -10,6 +10,11 @@ import pytest
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
 from backend.core.models import DeviceStatus
+from backend.core.security import (
+    MAX_BATCH_STEPS,
+    MAX_BATCH_WAIT_SEC,
+    MAX_SERIALS_PER_REQUEST,
+)
 
 
 async def test_same_serial_serialized() -> None:
@@ -238,3 +243,92 @@ async def test_visual_qa_fresh_true_still_triggers_hitl_on_black_screen() -> Non
     assert driver.visual_qa_calls == 0
     dev = await fleet.get_device("mock-ios-01")
     assert dev.status == DeviceStatus.HITL_REQUIRED
+
+
+async def test_resolve_serials_deduplicates_preserves_order_and_enforces_bound() -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+
+    # Order-preserving deduplication
+    resolved = await fleet.resolve_serials(
+        ["mock-ios-01", "mock-android-01", "mock-ios-01", "mock-android-02", "mock-android-01"]
+    )
+    assert resolved == ["mock-ios-01", "mock-android-01", "mock-android-02"]
+
+    # None resolves all connected devices
+    all_serials = await fleet.resolve_serials(None)
+    assert len(all_serials) == 4
+
+    # Raw length at exact cap succeeds (even with duplicates)
+    at_limit = await fleet.resolve_serials(["mock-android-01"] * MAX_SERIALS_PER_REQUEST)
+    assert at_limit == ["mock-android-01"]
+
+    # Raw length exceeding cap fails before deduplication or lock acquisition
+    with pytest.raises(ValueError, match="Too many serials"):
+        await fleet.resolve_serials(["mock-android-01"] * (MAX_SERIALS_PER_REQUEST + 1))
+    assert fleet._locks == {}
+
+    # web_sync_and_inspect with duplicates executes once per unique device
+    results = await fleet.web_sync_and_inspect(
+        ["mock-android-01"] * 5, "http://localhost:3000/checkout"
+    )
+    assert [r.serial for r in results] == ["mock-android-01"]
+
+
+async def test_batch_actions_enforces_step_and_wait_limits_before_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+
+    session_entered = False
+    original_session = fleet.session
+
+    def _guarded_session(serial: str, operation: str = "op"):
+        nonlocal session_entered
+        session_entered = True
+        return original_session(serial, operation)
+
+    monkeypatch.setattr(fleet, "session", _guarded_session)
+
+    # Exceeding MAX_BATCH_STEPS fails before acquiring session lock
+    with pytest.raises(ValueError, match="Too many batch steps"):
+        await fleet.batch_actions(
+            "mock-android-01",
+            [{"action": "wait", "seconds": 0.0}] * (MAX_BATCH_STEPS + 1),
+            return_ui_tree=False,
+        )
+    assert session_entered is False
+    assert fleet._locks == {}
+
+    # Exceeding MAX_BATCH_WAIT_SEC cumulatively fails before acquiring session lock
+    with pytest.raises(ValueError, match="Total wait duration"):
+        await fleet.batch_actions(
+            "mock-android-01",
+            [{"action": "wait", "seconds": 10.0}] * 4,
+            return_ui_tree=False,
+        )
+    assert session_entered is False
+    assert fleet._locks == {}
+
+    # Negative and non-finite wait durations fail before acquiring session lock
+    for bad_sec in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="Invalid wait duration"):
+            await fleet.batch_actions(
+                "mock-android-01",
+                [{"action": "wait", "seconds": bad_sec}],
+                return_ui_tree=False,
+            )
+    assert session_entered is False
+    assert fleet._locks == {}
+
+    # Valid batch at exact MAX_BATCH_STEPS cap with 0s wait succeeds
+    out = await fleet.batch_actions(
+        "mock-android-01",
+        [{"action": "wait", "seconds": 0.0}] * MAX_BATCH_STEPS,
+        return_ui_tree=False,
+    )
+    assert session_entered is True
+    assert out["status"] == "ok"
+    assert out["executed"] == MAX_BATCH_STEPS
+    assert MAX_BATCH_WAIT_SEC == 30.0

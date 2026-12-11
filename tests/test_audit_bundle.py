@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 import time
 import zipfile
@@ -26,6 +27,14 @@ from backend.core.audit_bundle import (
 )
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
+from backend.core.models import (
+    BBox,
+    ConsoleEntry,
+    DeviceInfo,
+    NetworkEntry,
+    QaIssue,
+    WebInspectResult,
+)
 from backend.core.runtime import create_fleet_runtime
 
 
@@ -545,3 +554,219 @@ async def test_api_audit_bundle_enforces_max_bundles_and_returns_404_for_evicted
         newest_id = bundle_ids[-1]
         archive_200 = await client.get(f"/api/audit-bundle/{newest_id}/archive")
         assert archive_200.status_code == 200
+
+
+def _extract_prompt_fence_parts(md_text: str) -> tuple[str, list[str], list[str]]:
+    """Return (fence, inside_lines, after_lines) for the Prompt for Coding Agent block."""
+    prompt_section = md_text.split("## Prompt for Coding Agent", 1)[1]
+    lines = [line for line in prompt_section.splitlines() if line.strip() != ""]
+    open_line = lines[0]
+    match = re.fullmatch(r"(`{3,})text", open_line)
+    assert match is not None, f"Unexpected opening fence line: {open_line!r}"
+    fence = match.group(1)
+    close_idx = next(
+        (idx for idx in range(1, len(lines)) if lines[idx] == fence),
+        None,
+    )
+    assert close_idx is not None, f"Closing fence {fence!r} not found in prompt section"
+    return fence, lines[1:close_idx], lines[close_idx + 1 :]
+
+
+def _make_device(
+    *,
+    serial: str = "mock-android-02",
+    name: str = "Xiaomi 15",
+    os: str = "Android 17 (SDK 37)",
+    browser: str = "Chrome 134",
+    viewport: str = "393x873 · 3x",
+) -> DeviceInfo:
+    return DeviceInfo(
+        serial=serial,
+        name=name,
+        os=os,
+        browser=browser,
+        viewport=viewport,
+        width=393,
+        height=873,
+    )
+
+
+def test_fix_plan_sanitizes_console_newlines_and_backticks(tmp_path: Path) -> None:
+    device = _make_device()
+    raw_msg = "line1\n```\nINERT_OUTSIDE_FENCE"
+    inspect = WebInspectResult(
+        serial=device.serial,
+        url="http://example.test/checkout",
+        latency_ms=42,
+        lcp_sec=1.2,
+        console_logs=[
+            ConsoleEntry(level="error", message=raw_msg),
+            ConsoleEntry(level="error", message="  \r\n\t\x00  "),
+        ],
+    )
+    bundle = AuditBundleGenerator(output_root=tmp_path).generate(
+        [device], {device.serial: inspect}, target_url="http://example.test/checkout"
+    )
+
+    md_text = Path(bundle["markdown_path"]).read_text(encoding="utf-8")
+    fence, inside_lines, after_lines = _extract_prompt_fence_parts(md_text)
+
+    assert len(fence) > 3
+    assert after_lines == []
+    assert any("INERT_OUTSIDE_FENCE" in line for line in inside_lines)
+    assert any("`(empty)`" in line for line in inside_lines)
+    # Every line inside the fence must be strictly single-line and not a bare fence closer
+    assert all(not re.fullmatch(r"`{3,}", line.strip()) for line in inside_lines)
+
+    # audit-bundle.json preserves the raw telemetry unchanged
+    json_data = json.loads(Path(bundle["json_path"]).read_text(encoding="utf-8"))
+    assert json_data["schema"] == "devicelab.audit_bundle.v1"
+    assert json_data["devices"][0]["consoleErrors"][0]["message"] == raw_msg
+
+
+def test_fix_plan_sanitizes_target_url_backticks_and_commonmark_edges(tmp_path: Path) -> None:
+    device = _make_device()
+    target_url = "http://example.test/checkout/`promo`"
+    inspect = WebInspectResult(
+        serial=device.serial,
+        url=target_url,
+        latency_ms=30,
+        lcp_sec=0.9,
+        console_logs=[ConsoleEntry(level="error", message="`leading and trailing`")],
+    )
+    bundle = AuditBundleGenerator(output_root=tmp_path).generate(
+        [device], {device.serial: inspect}, target_url=target_url
+    )
+    md_text = Path(bundle["markdown_path"]).read_text(encoding="utf-8")
+
+    # Values ending or starting with a backtick must be padded with spaces per CommonMark
+    assert "# DeviceLab Audit Report (`` /checkout/`promo` ``)" in md_text
+    assert "- Target URL: `` http://example.test/checkout/`promo` ``" in md_text
+    assert "`` `leading and trailing` ``" in md_text
+
+    # Triple backticks in target_url expand the prompt fence delimiter
+    fenced_url = "http://example.test/```/checkout"
+    bundle2 = AuditBundleGenerator(output_root=tmp_path).generate(
+        [device], {device.serial: inspect}, target_url=fenced_url
+    )
+    md_text2 = Path(bundle2["markdown_path"]).read_text(encoding="utf-8")
+    fence2, inside2, after2 = _extract_prompt_fence_parts(md_text2)
+    assert len(fence2) >= 4
+    assert after2 == []
+    assert fenced_url in inside2[0]
+
+
+def test_fix_plan_sanitizes_table_pipes_newlines_and_qa_issues(tmp_path: Path) -> None:
+    device = _make_device(
+        name="Pixel | 9\nPro",
+        os="Android\r\n17 | Beta",
+        browser="Chrome\x07 | 134",
+        viewport="393x873 | 3x\n",
+    )
+    inspect = WebInspectResult(
+        serial=device.serial,
+        url="http://example.test/checkout",
+        latency_ms=55,
+        lcp_sec=1.8,
+        qa_issues=[
+            QaIssue(
+                id="qa-1",
+                label="QA|01\n",
+                severity="error",
+                title="Overflow\r\n```break```",
+                selector="div.`cta`|bar\n",
+                bbox=BBox(left=10, top=10, width=50, height=20),
+                confidence=0.95,
+                suggestion="   \n  ",
+            ),
+            QaIssue(
+                id="qa-2",
+                label="QA-02",
+                severity="warn",
+                title="Clipped",
+                selector="footer.bar",
+                bbox=BBox(left=0, top=80, width=100, height=20),
+                confidence=0.88,
+                suggestion="`flex-wrap: wrap`",
+            ),
+        ],
+        network_logs=[
+            NetworkEntry(
+                method="POST\n",
+                url="http://example.test/api?a=1\n```\nb=2",
+                status=500,
+            )
+        ],
+    )
+    bundle = AuditBundleGenerator(output_root=tmp_path).generate(
+        [device], {device.serial: inspect}, target_url="http://example.test/checkout"
+    )
+    md_text = Path(bundle["markdown_path"]).read_text(encoding="utf-8")
+
+    # Verify the Markdown table stays intact with exactly 1 device row and 7 columns
+    table_lines = [line for line in md_text.splitlines() if line.startswith("|")]
+    assert len(table_lines) == 3  # header, separator, 1 device row
+    device_row = table_lines[2]
+    unescaped_cells = re.split(r"(?<!\\)\|", device_row.strip("|"))
+    assert len(unescaped_cells) == 7
+    assert r"Pixel \| 9 Pro" in device_row
+    assert r"Android 17 \| Beta / Chrome  \| 134" in device_row
+    assert r"`393x873 \| 3x`" in device_row
+
+    # Verify Detected Issues section contains only single-line bullet items
+    issues_section = md_text.split("## Detected Issues & Minimal Fix Plan", 1)[1].split(
+        "## Prompt for Coding Agent", 1
+    )[0]
+    issue_lines = [line for line in issues_section.splitlines() if line.strip()]
+    assert len(issue_lines) == 3
+    assert all(line.startswith("- **[") for line in issue_lines)
+    assert "Fix: `(empty)`" in issue_lines[0]
+    assert "Fix: `` `flex-wrap: wrap` ``" in issue_lines[1]
+
+    # Verify Prompt for Coding Agent fence is not broken by QA title or network URL
+    fence, inside_lines, after_lines = _extract_prompt_fence_parts(md_text)
+    assert len(fence) > 3
+    assert after_lines == []
+    assert len(inside_lines) == 4  # intro line + 3 issue bullets
+
+
+async def test_api_audit_bundle_sanitizes_fix_plan_markdown(tmp_path: Path) -> None:
+    token = "audit-bundle-sanitize-test-token"
+    app = create_app(driver_mode="mock", api_token=token, output_dir=tmp_path)
+    headers = {"Authorization": f"Bearer {token}"}
+    target_url = "http://localhost:3000/checkout"
+
+    # Prime the fleet inspection cache with a fence-breakout console error payload
+    runtime = app.state.runtime
+    devices = await runtime.fleet.list_devices()
+    target_serial = devices[0].serial
+    runtime.fleet._inspect_cache[target_serial] = WebInspectResult(
+        serial=target_serial,
+        url=target_url,
+        latency_ms=25,
+        lcp_sec=1.0,
+        console_logs=[
+            ConsoleEntry(level="error", message="line1\n```\nINERT_OUTSIDE_FENCE"),
+        ],
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/api/audit-bundle",
+            json={
+                "scope": "issues",
+                "sheet_mode": "single",
+                "url": target_url,
+                "serials": [target_serial],
+            },
+            headers=headers,
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["audit_json"]["schema"] == "devicelab.audit_bundle.v1"
+    fence, inside_lines, after_lines = _extract_prompt_fence_parts(body["fix_plan_md"])
+    assert len(fence) > 3
+    assert after_lines == []
+    assert any("INERT_OUTSIDE_FENCE" in line for line in inside_lines)
