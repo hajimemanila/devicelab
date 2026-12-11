@@ -527,3 +527,129 @@ def test_audit_bundle_history_reload_syncs_controls_and_mcp_payload(tmp_path: Pa
         server.should_exit = True
         thread.join(timeout=5.0)
 
+
+def test_right_side_inspector_accordions_quick_jump_and_collapse(live_server_url: str) -> None:
+    """Verify 2-column desktop layout, multi-open accordions, badges, quick-jump, and collapse."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            page.goto(live_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+
+            def expanded(key: str) -> str | None:
+                return page.get_attribute(f'[data-accordion-toggle="{key}"]', "aria-expanded")
+
+            # 1. Verify 2-column desktop layout: inspector is docked on the right of the grid
+            layout = page.evaluate(
+                """() => {
+                    const topBar = document.querySelector('.top-bar').getBoundingClientRect();
+                    const grid = document.getElementById('gridView').getBoundingClientRect();
+                    const drawer = document.getElementById('inspectorDrawer');
+                    const inspector = drawer.getBoundingClientRect();
+                    const gridCols = getComputedStyle(document.getElementById('gridView'))
+                        .gridTemplateColumns.split(' ')
+                        .filter(Boolean).length;
+                    return {
+                        viewportWidth: window.innerWidth,
+                        viewportHeight: window.innerHeight,
+                        docScrollWidth: document.documentElement.scrollWidth,
+                        topBarBottom: topBar.bottom,
+                        gridRight: grid.right,
+                        gridCols,
+                        inspectorLeft: inspector.left,
+                        inspectorRight: inspector.right,
+                        inspectorTop: inspector.top,
+                        inspectorBottom: inspector.bottom,
+                        inspectorWidth: inspector.width,
+                    };
+                }"""
+            )
+            assert layout["docScrollWidth"] <= layout["viewportWidth"], layout
+            assert layout["gridCols"] == 2, layout
+            assert layout["inspectorLeft"] >= layout["gridRight"] - 1, layout
+            assert 350 <= layout["inspectorWidth"] <= 430, layout
+            assert abs(layout["inspectorTop"] - layout["topBarBottom"]) <= 4, layout
+            assert abs(layout["inspectorBottom"] - layout["viewportHeight"]) <= 4, layout
+
+            # 2. Default accordion state: Visual QA & Fleet Job open; others collapsed with badges
+            assert expanded("visual-qa") == "true"
+            assert expanded("fleet-job") == "true"
+            assert expanded("console-net") == "false"
+            assert expanded("live-touch") == "false"
+            assert expanded("hardware") == "false"
+
+            # Badges visible even when collapsed
+            assert "PASS" in page.locator('[data-accordion-toggle="visual-qa"]').inner_text()
+            assert "err" in page.locator('[data-accordion-toggle="console-net"]').inner_text()
+            assert "%" in page.locator('[data-accordion-toggle="hardware"]').inner_text()
+
+            # 3. Expand Hardware via header -> Visual QA & Fleet Job stay open (multi-open)
+            page.click('[data-accordion-toggle="hardware"]')
+            assert expanded("hardware") == "true"
+            assert expanded("visual-qa") == "true"
+            assert expanded("fleet-job") == "true"
+            assert page.locator("#btnToggleCharge80").is_visible()
+
+            # Collapse Fleet Job independently -> Visual QA and Hardware remain open
+            page.click('[data-accordion-toggle="fleet-job"]')
+            assert expanded("fleet-job") == "false"
+            assert expanded("visual-qa") == "true"
+            assert expanded("hardware") == "true"
+
+            # 4. Quick-jump tab bar: clicking Console & Net expands it without closing others
+            page.click('[data-tab="console-net"]')
+            assert page.get_attribute('[data-tab="console-net"]', "aria-pressed") == "true"
+            assert expanded("console-net") == "true"
+            assert expanded("visual-qa") == "true"
+            assert expanded("hardware") == "true"
+            assert page.locator("#accordion-panel-console-net").is_visible()
+
+            # 5. Panel collapse/expand via #btnToggleDrawer
+            page.click("#btnToggleDrawer")
+            assert page.get_attribute("#btnToggleDrawer", "aria-expanded") == "false"
+            assert "is-collapsed" in (page.get_attribute("#inspectorDrawer", "class") or "")
+            assert not page.locator("#inspectorBody").is_visible()
+            page.wait_for_function(
+                "() => document.getElementById('inspectorDrawer')"
+                ".getBoundingClientRect().width <= 60",
+                timeout=2_000,
+            )
+
+            # Expand back
+            page.click("#btnToggleDrawer")
+            assert page.get_attribute("#btnToggleDrawer", "aria-expanded") == "true"
+            assert "is-collapsed" not in (page.get_attribute("#inspectorDrawer", "class") or "")
+            assert page.locator("#inspectorBody").is_visible()
+
+            # 6. Narrow viewport stacks inspector cleanly below workspace with zero overflow
+            page.set_viewport_size({"width": 700, "height": 800})
+            page.wait_for_function(
+                "() => document.getElementById('inspectorDrawer')"
+                ".getBoundingClientRect().width >= 650",
+                timeout=2_000,
+            )
+            stacked = page.evaluate(
+                """() => {
+                    const grid = document.getElementById('gridView').getBoundingClientRect();
+                    const drawer = document.getElementById('inspectorDrawer');
+                    const inspector = drawer.getBoundingClientRect();
+                    return {
+                        viewportWidth: window.innerWidth,
+                        docScrollWidth: document.documentElement.scrollWidth,
+                        gridBottom: grid.bottom,
+                        inspectorTop: inspector.top,
+                        inspectorWidth: inspector.width,
+                    };
+                }"""
+            )
+            assert stacked["docScrollWidth"] <= stacked["viewportWidth"], stacked
+            assert stacked["inspectorTop"] >= stacked["gridBottom"] - 1, stacked
+            assert stacked["inspectorWidth"] >= 650, stacked
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+

@@ -5,6 +5,13 @@ const state = {
   mode: 'qa', // 'qa' | 'fleet'
   view: 'grid', // 'grid' | 'compare'
   activeTab: 'visual-qa',
+  openAccordions: {
+    'visual-qa': true,
+    'fleet-job': true,
+    'console-net': false,
+    'live-touch': false,
+    hardware: false,
+  },
   drawerCollapsed: false,
   selectedSerial: null,
   compareSerials: [],
@@ -36,6 +43,7 @@ const state = {
 };
 
 const els = {
+  workspaceShell: document.getElementById('workspaceShell'),
   gridView: document.getElementById('gridView'),
   compareView: document.getElementById('compareView'),
   compareSlots: document.getElementById('compareSlots'),
@@ -233,7 +241,11 @@ async function ensureInspection(serial, { force = false } = {}) {
       }
       return res;
     } catch {
-      if (state.inspectSeq[serial] === seq && state.selectedSerial === serial && state.activeTab === 'console-net') {
+      if (
+        state.inspectSeq[serial] === seq &&
+        state.selectedSerial === serial &&
+        (state.activeTab === 'console-net' || state.openAccordions['console-net'])
+      ) {
         renderInspector();
       }
       return null;
@@ -245,7 +257,11 @@ async function ensureInspection(serial, { force = false } = {}) {
   })();
 
   state.inspectInFlight[serial] = { url, seq, promise };
-  if (state.selectedSerial === serial && state.activeTab === 'console-net' && !state.inspections[serial]) {
+  if (
+    state.selectedSerial === serial &&
+    (state.activeTab === 'console-net' || state.openAccordions['console-net']) &&
+    !state.inspections[serial]
+  ) {
     renderInspector();
   }
   return promise;
@@ -616,6 +632,69 @@ function renderCompare() {
   }
 }
 
+function setActiveInspectorTab(tabKey) {
+  if (!tabKey) return;
+  state.activeTab = tabKey;
+  for (const b of document.querySelectorAll('[data-tab]')) {
+    const active = b.getAttribute('data-tab') === tabKey;
+    b.classList.toggle('is-active', active);
+    b.setAttribute('aria-pressed', String(active));
+  }
+}
+
+function setDrawerCollapsed(collapsed) {
+  state.drawerCollapsed = Boolean(collapsed);
+  els.inspectorDrawer?.classList.toggle('is-collapsed', state.drawerCollapsed);
+  els.workspaceShell?.classList.toggle('is-inspector-collapsed', state.drawerCollapsed);
+  if (els.btnToggleDrawer) {
+    els.btnToggleDrawer.textContent = state.drawerCollapsed ? '展開する' : '折りたたむ';
+    els.btnToggleDrawer.setAttribute('aria-expanded', String(!state.drawerCollapsed));
+  }
+}
+
+function focusAccordionSection(tabKey) {
+  const section = els.inspectorBody?.querySelector(
+    `[data-accordion-section="${CSS.escape(tabKey)}"]`
+  );
+  if (!section) return;
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+  section.scrollIntoView({
+    behavior: reducedMotion ? 'auto' : 'smooth',
+    block: 'nearest',
+  });
+  for (const s of els.inspectorBody.querySelectorAll('.accordion-section.is-focused')) {
+    s.classList.remove('is-focused');
+  }
+  section.classList.add('is-focused');
+  setTimeout(() => {
+    section.classList.remove('is-focused');
+  }, 1200);
+}
+
+function renderAccordionSection({ key, title, badgeHtml, contentHtml }) {
+  const isOpen = Boolean(state.openAccordions[key]);
+  return `
+    <section class="accordion-section${isOpen ? ' is-open' : ''}" data-accordion-section="${escapeHtml(key)}">
+      <button
+        type="button"
+        class="accordion-header"
+        data-accordion-toggle="${escapeHtml(key)}"
+        aria-expanded="${isOpen}"
+        aria-controls="accordion-panel-${escapeHtml(key)}"
+      >
+        <span class="accordion-header__left">
+          <span class="accordion-chevron" aria-hidden="true">${isOpen ? '▼' : '▶'}</span>
+          <span class="accordion-title">${escapeHtml(title)}</span>
+        </span>
+        <span class="accordion-header__badges">${badgeHtml}</span>
+      </button>
+      <div id="accordion-panel-${escapeHtml(key)}" class="accordion-content"${isOpen ? '' : ' hidden'}>
+        ${contentHtml}
+      </div>
+    </section>
+  `;
+}
+
 function renderInspector() {
   const dev = getSelectedDevice();
   if (!dev) {
@@ -625,274 +704,367 @@ function renderInspector() {
     return;
   }
 
+  const prevScrollTop = els.inspectorBody.scrollTop;
+
   els.inspectorDeviceTitle.textContent = dev.name;
   els.inspectorDeviceMeta.textContent = `${dev.serial} · ${dev.os} · ${dev.browser} · ${dev.viewport}`;
 
   const inspect = state.inspections[dev.serial];
   const job = state.jobs.find((j) => j.serial === dev.serial);
 
-  if (state.activeTab === 'visual-qa') {
-    const issues = dev.qa_issues || [];
-    const isReverifying = Boolean(state.reverifyInFlight[dev.serial]);
-    const issueCountText = issues.length
-      ? `${issues.length} issue${issues.length === 1 ? '' : 's'} detected · Click row to highlight overlay`
-      : '0 issues detected';
+  // 1. Visual QA accordion
+  const issues = dev.qa_issues || [];
+  const isReverifying = Boolean(state.reverifyInFlight[dev.serial]);
+  const hasQaError = issues.some((i) => i.severity === 'error');
+  const visualQaBadge =
+    issues.length === 0
+      ? '<span class="status-dot mono status-pass">PASS</span>'
+      : `<span class="status-dot mono ${hasQaError ? 'status-fail' : 'status-warn'}">${issues.length} ${issues.length === 1 ? 'issue' : 'issues'}</span>`;
 
-    const listHtml = issues.length
-      ? `<div class="issue-list" role="list">
-          ${issues
-            .map((i) => {
-              const isSelected = state.highlightedIssueId === i.id;
-              return `
-          <div class="issue-item${isSelected ? ' is-selected' : ''}" data-issue-id="${escapeHtml(i.id)}" role="button" tabindex="0" aria-pressed="${isSelected}">
-            <div class="issue-item__body">
-              <div class="issue-item__title">
-                <strong class="mono">${escapeHtml(i.label)}</strong>
-                <span>${escapeHtml(i.title)}</span>
-              </div>
-              <div class="device-sub mono issue-item__sub">selector: ${escapeHtml(i.selector)} · fix: ${escapeHtml(i.suggestion)}</div>
+  const issueCountText = issues.length
+    ? `${issues.length} issue${issues.length === 1 ? '' : 's'} detected · Click row to highlight`
+    : '0 issues detected';
+
+  const issueListHtml = issues.length
+    ? `<div class="issue-list" role="list">
+        ${issues
+          .map((i) => {
+            const isSelected = state.highlightedIssueId === i.id;
+            return `
+        <div class="issue-item${isSelected ? ' is-selected' : ''}" data-issue-id="${escapeHtml(i.id)}" role="button" tabindex="0" aria-pressed="${isSelected}">
+          <div class="issue-item__body">
+            <div class="issue-item__title">
+              <strong class="mono">${escapeHtml(i.label)}</strong>
+              <span>${escapeHtml(i.title)}</span>
             </div>
-            <div class="issue-item__meta">
-              ${isSelected ? '<span class="issue-focus-pill mono">Focused</span>' : ''}
-              <span class="status-dot mono ${i.severity === 'error' ? 'status-fail' : 'status-warn'}">conf ${i.confidence.toFixed(2)}</span>
-            </div>
-          </div>`;
-            })
-            .join('')}
-        </div>`
-      : '<div class="device-sub">Visual QA: 崩れ・safe-area干渉は検知されていません。</div>';
-
-    els.inspectorBody.innerHTML = `
-      <div class="inspector-toolbar">
-        <span class="device-sub mono">${escapeHtml(issueCountText)}</span>
-        <div class="inspector-toolbar__actions">
-          <button type="button" class="btn btn-secondary btn-sm" id="btnReverifyDevice" ${isReverifying ? 'disabled' : ''}>${isReverifying ? '再検証中...' : '修正を再検証'}</button>
-          <button type="button" class="btn btn-accent btn-sm" id="btnVisualQaAudit" title="この端末の監査バンドル出力">この端末を監査バンドル化</button>
-        </div>
-      </div>
-      ${listHtml}
-    `;
-
-    document.getElementById('btnReverifyDevice')?.addEventListener('click', () => {
-      reverifyDevice(dev);
-    });
-
-    document.getElementById('btnVisualQaAudit')?.addEventListener('click', () => {
-      generateAndShowAuditModal([dev.serial]);
-    });
-
-    for (const row of els.inspectorBody.querySelectorAll('.issue-item[data-issue-id]')) {
-      const toggleHighlight = (restoreFocus = false) => {
-        const issueId = row.getAttribute('data-issue-id');
-        state.highlightedIssueId = state.highlightedIssueId === issueId ? null : issueId;
-        renderAll();
-        if (restoreFocus && issueId) {
-          const updated = els.inspectorBody.querySelector(
-            `.issue-item[data-issue-id="${CSS.escape(issueId)}"]`
-          );
-          updated?.focus();
-        }
-      };
-      row.addEventListener('click', () => toggleHighlight(false));
-      row.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          toggleHighlight(true);
-        }
-      });
-    }
-    return;
-  }
-
-  if (state.activeTab === 'fleet-job') {
-    const logs = job?.logs || ['No active Fleet Dispatch job on this device.'];
-    els.inspectorBody.innerHTML = `
-      <div class="kv-row" style="margin-bottom:8px;">
-        <span class="status-dot mono status-info">Lock: ${dev.lock_state?.locked ? escapeHtml(dev.lock_state.holder_op) : 'idle'}</span>
-        <span class="device-sub mono">Layer: ${escapeHtml(job?.layer || 'deterministic')}</span>
-        <span class="device-sub mono">Status: ${escapeHtml(job?.status || 'idle')}</span>
-        ${job && job.status === 'running' ? `<button type="button" class="btn btn-danger" id="btnCancelJob">ジョブ停止</button>` : ''}
-      </div>
-      ${logs.map((l) => `<div class="log-row mono">${escapeHtml(l)}</div>`).join('')}
-    `;
-    document.getElementById('btnCancelJob')?.addEventListener('click', async () => {
-      await apiPost(`/api/fleet/jobs/${encodeURIComponent(dev.serial)}/cancel`);
-      showToast(`${dev.name} のジョブを停止しました`, 'warn');
-      await scheduleRefresh();
-    });
-    return;
-  }
-
-  if (state.activeTab === 'console-net') {
-    const cLogs = inspect?.console_logs || [];
-    const nLogs = inspect?.network_logs || [];
-    const isLoading = Boolean(state.inspectInFlight[dev.serial]) && !inspect;
-    const cErrCount = cLogs.filter((c) => c.level === 'error').length;
-    const nErrCount = nLogs.filter((n) => n.status >= 400).length;
-    const errorsOnly = state.consoleFilter === 'errors';
-    const filteredConsole = errorsOnly ? cLogs.filter((c) => c.level === 'error') : cLogs;
-    const filteredNetwork = errorsOnly ? nLogs.filter((n) => n.status >= 400) : nLogs;
-
-    const consoleSeverityCls = (level) => {
-      if (level === 'error') return ' is-error';
-      if (level === 'warn') return ' is-warn';
-      return '';
-    };
-
-    const networkSeverityCls = (status) => {
-      if (status >= 400) return ' is-error';
-      if (status >= 300) return ' is-warn';
-      if (status >= 200) return ' is-ok';
-      return '';
-    };
-
-    const consoleRowsHtml = isLoading
-      ? '<div class="device-sub mono">Loading console logs...</div>'
-      : filteredConsole.length
-        ? filteredConsole
-            .map(
-              (c) => `
-            <div class="log-row mono${consoleSeverityCls(c.level)}" data-log-level="${escapeHtml(c.level)}">
-              <span class="log-row__main">[${escapeHtml(c.level)}] ${escapeHtml(c.message)}</span>
-              <span class="log-row__meta">${escapeHtml(c.source)}</span>
-            </div>`
-            )
-            .join('')
-        : `<div class="device-sub mono">${errorsOnly ? 'No console errors.' : 'No console logs.'}</div>`;
-
-    const networkRowsHtml = isLoading
-      ? '<div class="device-sub mono">Loading network requests...</div>'
-      : filteredNetwork.length
-        ? filteredNetwork
-            .map(
-              (n) => `
-            <div class="log-row mono${networkSeverityCls(n.status)}" data-http-status="${n.status}">
-              <span class="log-row__main">${escapeHtml(n.method)} ${escapeHtml(n.url)}</span>
-              <span class="log-row__meta log-row__status">HTTP ${n.status} (${n.duration_ms}ms)</span>
-            </div>`
-            )
-            .join('')
-        : `<div class="device-sub mono">${errorsOnly ? 'No failed network requests (4xx/5xx).' : 'No network requests.'}</div>`;
-
-    els.inspectorBody.innerHTML = `
-      <div class="inspector-toolbar">
-        <div class="kv-row">
-          <span class="device-sub mono">Console: ${filteredConsole.length}/${cLogs.length} (${cErrCount} err)</span>
-          <span class="device-sub mono">Network: ${filteredNetwork.length}/${nLogs.length} (${nErrCount} err)</span>
-        </div>
-        <div class="seg-group" role="group" aria-label="Console and network filter">
-          <button type="button" class="seg-btn${!errorsOnly ? ' is-active' : ''}" data-console-filter="all" aria-pressed="${!errorsOnly}">All</button>
-          <button type="button" class="seg-btn${errorsOnly ? ' is-active' : ''}" data-console-filter="errors" aria-pressed="${errorsOnly}">Errors only</button>
-        </div>
-      </div>
-      <div class="console-net-grid">
-        <div class="console-net-col" data-col="console">
-          <div class="console-net-col__head mono">
-            <span>Console Logs</span>
-            <span class="device-sub">${filteredConsole.length}</span>
+            <div class="device-sub mono issue-item__sub">selector: ${escapeHtml(i.selector)} · fix: ${escapeHtml(i.suggestion)}</div>
           </div>
-          ${consoleRowsHtml}
-        </div>
-        <div class="console-net-col" data-col="network">
-          <div class="console-net-col__head mono">
-            <span>Network Requests</span>
-            <span class="device-sub">${filteredNetwork.length}</span>
+          <div class="issue-item__meta">
+            ${isSelected ? '<span class="issue-focus-pill mono">Focused</span>' : ''}
+            <span class="status-dot mono ${i.severity === 'error' ? 'status-fail' : 'status-warn'}">conf ${i.confidence.toFixed(2)}</span>
           </div>
-          ${networkRowsHtml}
-        </div>
+        </div>`;
+          })
+          .join('')}
+      </div>`
+    : '<div class="device-sub">Visual QA: 崩れ・safe-area干渉は検知されていません。</div>';
+
+  const visualQaContent = `
+    <div class="inspector-toolbar">
+      <span class="device-sub mono">${escapeHtml(issueCountText)}</span>
+      <div class="inspector-toolbar__actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="btnReverifyDevice" ${isReverifying ? 'disabled' : ''}>${isReverifying ? '再検証中...' : '修正を再検証'}</button>
+        <button type="button" class="btn btn-accent btn-sm" id="btnVisualQaAudit" title="この端末の監査バンドル出力">この端末を監査バンドル化</button>
       </div>
-    `;
-
-    for (const btn of els.inspectorBody.querySelectorAll('[data-console-filter]')) {
-      btn.addEventListener('click', () => {
-        state.consoleFilter = btn.getAttribute('data-console-filter') || 'all';
-        renderInspector();
-      });
-    }
-    return;
-  }
-
-  if (state.activeTab === 'live-touch') {
-    const shotUrl = getPreviewSrc(dev.serial);
-    els.inspectorBody.innerHTML = `
-      <div class="touch-stage">
-        <img id="touchStageImg" class="touch-canvas-img" data-preview-serial="${escapeHtml(dev.serial)}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev.name)} touch screen" />
-        <div>
-          <div class="kv-row" style="margin-bottom:8px;">
-            <div class="seg-group" role="group" aria-label="Stream transport">
-              <button type="button" class="seg-btn ${state.streamTransport === 'webcodecs' ? 'is-active' : ''}" data-stream="webcodecs">WebCodecs (WS)</button>
-              <button type="button" class="seg-btn ${state.streamTransport === 'webrtc' ? 'is-active' : ''}" data-stream="webrtc">WebRTC (外部HITL)</button>
-            </div>
-            <button type="button" class="btn btn-info" id="btnOpenFullscreenTouch">全画面で操作</button>
-            <button type="button" class="btn btn-secondary" id="btnRefreshTouchShot">プレビュー更新</button>
-            <button type="button" class="btn btn-secondary" id="btnTestSoftKbd">ソフトキーボード表示テスト</button>
-          </div>
-          <div class="device-sub mono" id="touchHint">左の端末画面をクリックすると実機座標へタップを送信します。</div>
-        </div>
-      </div>`;
-
-    if (!shotUrl) {
-      loadPreviewFrame(dev.serial);
-    }
-
-    document.getElementById('touchStageImg')?.addEventListener('click', async (e) => {
-      const rect = e.target.getBoundingClientRect();
-      const xPct = ((e.clientX - rect.left) / rect.width) * 100;
-      const yPct = ((e.clientY - rect.top) / rect.height) * 100;
-      const res = await apiPost(`/api/devices/${encodeURIComponent(dev.serial)}/touch`, {
-        x_pct: Number(xPct.toFixed(1)),
-        y_pct: Number(yPct.toFixed(1)),
-      });
-      showToast(`Tap sent to ${dev.name}: (${res.x}, ${res.y})`, 'info');
-      await loadPreviewFrame(dev.serial, { fresh: true });
-    });
-
-    document.getElementById('btnOpenFullscreenTouch')?.addEventListener('click', () => {
-      openLiveTouchModal(dev);
-    });
-
-    document.getElementById('btnRefreshTouchShot')?.addEventListener('click', () => {
-      loadPreviewFrame(dev.serial, { fresh: true });
-    });
-
-    for (const b of els.inspectorBody.querySelectorAll('[data-stream]')) {
-      b.addEventListener('click', () => {
-        state.streamTransport = b.getAttribute('data-stream');
-        renderInspector();
-      });
-    }
-
-    document.getElementById('btnTestSoftKbd')?.addEventListener('click', async () => {
-      try {
-        const res = await apiPost(`/api/devices/${encodeURIComponent(dev.serial)}/soft-keyboard`, {});
-        const visible = Boolean(res.soft_keyboard_visible);
-        showToast(
-          `${dev.name}: ソフトキーボード ${visible ? '表示 (100dvh 検証)' : '非表示'}`,
-          'info'
-        );
-        await loadPreviewFrame(dev.serial, { fresh: true });
-      } catch (err) {
-        showToast(`ソフトキーボード切替に失敗: ${err.message}`, 'warn');
-      }
-    });
-    return;
-  }
-
-  // Hardware tab
-  els.inspectorBody.innerHTML = `
-    <div class="kv-row" style="margin-bottom:8px;">
-      <span class="metric-cell mono">USB Port: ${escapeHtml(dev.usb_port)}</span>
-      <span class="metric-cell mono">adb reverse: ${escapeHtml(dev.adb_reverse)}</span>
-      <span class="metric-cell mono">Shizuku: ${escapeHtml(dev.shizuku_status)}</span>
-      <span class="metric-cell mono">Battery: ${dev.battery_pct}% (80% Cutoff: ${dev.charging_cutoff_80 ? 'ON' : 'OFF'})</span>
-      <span class="metric-cell mono">Thermal headroom: ${dev.thermal_headroom.toFixed(2)}</span>
     </div>
-    <div class="kv-row">
-      <button type="button" class="btn btn-secondary" id="btnToggleCharge80">80%充電カットオフ切替</button>
-      <button type="button" class="btn btn-danger" id="btnVbusCycle">VBUS 3秒リセット</button>
+    ${issueListHtml}
+  `;
+
+  // 2. Fleet Job accordion
+  const jobStatus = job?.status || 'idle';
+  const jobBadgeCls =
+    jobStatus === 'running' || jobStatus === 'queued'
+      ? 'status-dot mono status-info'
+      : jobStatus === 'completed'
+        ? 'status-dot mono status-pass'
+        : jobStatus === 'failed' || jobStatus === 'hitl_required'
+          ? 'status-dot mono status-fail'
+          : 'accordion-badge mono';
+  const fleetJobBadge = `<span class="${jobBadgeCls}">${escapeHtml(jobStatus)}</span>`;
+  const jobLogs = job?.logs || ['No active Fleet Dispatch job on this device.'];
+  const fleetJobContent = `
+    <div class="inspector-toolbar">
+      <span class="device-sub mono">Status: ${escapeHtml(jobStatus)} · Layer: ${escapeHtml(job?.layer || 'deterministic')}</span>
+      ${job && job.status === 'running' ? '<div class="inspector-toolbar__actions"><button type="button" class="btn btn-danger btn-sm" id="btnCancelJob">ジョブ停止</button></div>' : ''}
+    </div>
+    <div class="fleet-summary-table">
+      <div class="fleet-summary-row">
+        <span class="fleet-summary-row__key">Job ID</span>
+        <span class="fleet-summary-row__val mono">${escapeHtml(job?.id || '—')}</span>
+      </div>
+      <div class="fleet-summary-row">
+        <span class="fleet-summary-row__key">Status</span>
+        <span class="fleet-summary-row__val mono">${escapeHtml(jobStatus)}</span>
+      </div>
+      <div class="fleet-summary-row">
+        <span class="fleet-summary-row__key">Layer</span>
+        <span class="fleet-summary-row__val mono">${escapeHtml(job?.layer || 'deterministic')}</span>
+      </div>
+      <div class="fleet-summary-row">
+        <span class="fleet-summary-row__key">Session Lock</span>
+        <span class="fleet-summary-row__val mono">${dev.lock_state?.locked ? escapeHtml(dev.lock_state.holder_op) : 'idle'}</span>
+      </div>
+    </div>
+    ${jobLogs.map((l) => `<div class="log-row mono">${escapeHtml(l)}</div>`).join('')}
+  `;
+
+  // 3. Console & Net accordion
+  const cLogs = inspect?.console_logs || [];
+  const nLogs = inspect?.network_logs || [];
+  const isLoading = Boolean(state.inspectInFlight[dev.serial]) && !inspect;
+  const cErrCount = inspect ? cLogs.filter((c) => c.level === 'error').length : dev.console_errors || 0;
+  const nErrCount = nLogs.filter((n) => n.status >= 400).length;
+  const totalErrCount = cErrCount + nErrCount;
+  const consoleNetBadge =
+    totalErrCount > 0
+      ? `<span class="status-dot mono status-fail">${totalErrCount} err</span>`
+      : `<span class="accordion-badge mono">0 err</span>`;
+
+  const errorsOnly = state.consoleFilter === 'errors';
+  const filteredConsole = errorsOnly ? cLogs.filter((c) => c.level === 'error') : cLogs;
+  const filteredNetwork = errorsOnly ? nLogs.filter((n) => n.status >= 400) : nLogs;
+
+  const consoleSeverityCls = (level) => {
+    if (level === 'error') return ' is-error';
+    if (level === 'warn') return ' is-warn';
+    return '';
+  };
+
+  const networkSeverityCls = (status) => {
+    if (status >= 400) return ' is-error';
+    if (status >= 300) return ' is-warn';
+    if (status >= 200) return ' is-ok';
+    return '';
+  };
+
+  const consoleRowsHtml = isLoading
+    ? '<div class="device-sub mono">Loading console logs...</div>'
+    : filteredConsole.length
+      ? filteredConsole
+          .map(
+            (c) => `
+          <div class="log-row mono${consoleSeverityCls(c.level)}" data-log-level="${escapeHtml(c.level)}">
+            <span class="log-row__main">[${escapeHtml(c.level)}] ${escapeHtml(c.message)}</span>
+            <span class="log-row__meta">${escapeHtml(c.source)}</span>
+          </div>`
+          )
+          .join('')
+      : `<div class="device-sub mono">${errorsOnly ? 'No console errors.' : 'No console logs.'}</div>`;
+
+  const networkRowsHtml = isLoading
+    ? '<div class="device-sub mono">Loading network requests...</div>'
+    : filteredNetwork.length
+      ? filteredNetwork
+          .map(
+            (n) => `
+          <div class="log-row mono${networkSeverityCls(n.status)}" data-http-status="${n.status}">
+            <span class="log-row__main">${escapeHtml(n.method)} ${escapeHtml(n.url)}</span>
+            <span class="log-row__meta log-row__status">HTTP ${n.status} (${n.duration_ms}ms)</span>
+          </div>`
+          )
+          .join('')
+      : `<div class="device-sub mono">${errorsOnly ? 'No failed network requests (4xx/5xx).' : 'No network requests.'}</div>`;
+
+  const consoleNetContent = `
+    <div class="inspector-toolbar">
+      <div class="kv-row">
+        <span class="device-sub mono">Console: ${filteredConsole.length}/${cLogs.length} (${cErrCount} err)</span>
+        <span class="device-sub mono">Network: ${filteredNetwork.length}/${nLogs.length} (${nErrCount} err)</span>
+      </div>
+      <div class="seg-group" role="group" aria-label="Console and network filter">
+        <button type="button" class="seg-btn${!errorsOnly ? ' is-active' : ''}" data-console-filter="all" aria-pressed="${!errorsOnly}">All</button>
+        <button type="button" class="seg-btn${errorsOnly ? ' is-active' : ''}" data-console-filter="errors" aria-pressed="${errorsOnly}">Errors only</button>
+      </div>
+    </div>
+    <div class="console-net-grid">
+      <div class="console-net-col" data-col="console">
+        <div class="console-net-col__head mono">
+          <span>Console Logs</span>
+          <span class="device-sub">${filteredConsole.length}</span>
+        </div>
+        ${consoleRowsHtml}
+      </div>
+      <div class="console-net-col" data-col="network">
+        <div class="console-net-col__head mono">
+          <span>Network Requests</span>
+          <span class="device-sub">${filteredNetwork.length}</span>
+        </div>
+        ${networkRowsHtml}
+      </div>
     </div>
   `;
 
+  // 4. Live Touch accordion
+  const shotUrl = getPreviewSrc(dev.serial);
+  const liveTouchBadge = `<span class="accordion-badge mono">${state.streamTransport === 'webrtc' ? 'WebRTC' : 'WS'}</span>`;
+  const liveTouchContent = `
+    <div class="touch-stage">
+      <img id="touchStageImg" class="touch-canvas-img" data-preview-serial="${escapeHtml(dev.serial)}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev.name)} touch screen" />
+      <div class="touch-stage__controls">
+        <div class="seg-group" role="group" aria-label="Stream transport">
+          <button type="button" class="seg-btn ${state.streamTransport === 'webcodecs' ? 'is-active' : ''}" data-stream="webcodecs">WebCodecs (WS)</button>
+          <button type="button" class="seg-btn ${state.streamTransport === 'webrtc' ? 'is-active' : ''}" data-stream="webrtc">WebRTC (外部HITL)</button>
+        </div>
+        <div class="kv-row">
+          <button type="button" class="btn btn-info btn-sm" id="btnOpenFullscreenTouch">全画面で操作</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshTouchShot">プレビュー更新</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnTestSoftKbd">ソフトキーボード表示テスト</button>
+        </div>
+        <div class="device-sub mono" id="touchHint">左の端末画面をクリックすると実機座標へタップを送信します。</div>
+      </div>
+    </div>
+  `;
+
+  // 5. Hardware accordion
+  const hardwareBadge = `<span class="accordion-badge mono">${dev.battery_pct}%</span>`;
+  const hardwareContent = `
+    <div class="hardware-kv-grid">
+      <div class="metric-cell"><span class="metric-label">USB Port</span><span class="metric-value mono">${escapeHtml(dev.usb_port)}</span></div>
+      <div class="metric-cell"><span class="metric-label">adb reverse</span><span class="metric-value mono">${escapeHtml(dev.adb_reverse)}</span></div>
+      <div class="metric-cell"><span class="metric-label">Shizuku</span><span class="metric-value mono">${escapeHtml(dev.shizuku_status)}</span></div>
+      <div class="metric-cell"><span class="metric-label">Thermal headroom</span><span class="metric-value mono">${dev.thermal_headroom.toFixed(2)}</span></div>
+      <div class="metric-cell metric-cell--full"><span class="metric-label">Battery</span><span class="metric-value mono">${dev.battery_pct}% (80% Cutoff: ${dev.charging_cutoff_80 ? 'ON' : 'OFF'})</span></div>
+    </div>
+    <div class="kv-row">
+      <button type="button" class="btn btn-secondary btn-sm" id="btnToggleCharge80">80%充電カットオフ切替</button>
+      <button type="button" class="btn btn-danger btn-sm" id="btnVbusCycle">VBUS 3秒リセット</button>
+    </div>
+  `;
+
+  els.inspectorBody.innerHTML = [
+    renderAccordionSection({
+      key: 'visual-qa',
+      title: 'Visual QA',
+      badgeHtml: visualQaBadge,
+      contentHtml: visualQaContent,
+    }),
+    renderAccordionSection({
+      key: 'fleet-job',
+      title: 'Fleet Job',
+      badgeHtml: fleetJobBadge,
+      contentHtml: fleetJobContent,
+    }),
+    renderAccordionSection({
+      key: 'console-net',
+      title: 'Console & Net',
+      badgeHtml: consoleNetBadge,
+      contentHtml: consoleNetContent,
+    }),
+    renderAccordionSection({
+      key: 'live-touch',
+      title: 'Live Touch',
+      badgeHtml: liveTouchBadge,
+      contentHtml: liveTouchContent,
+    }),
+    renderAccordionSection({
+      key: 'hardware',
+      title: 'Hardware',
+      badgeHtml: hardwareBadge,
+      contentHtml: hardwareContent,
+    }),
+  ].join('');
+
+  els.inspectorBody.scrollTop = prevScrollTop;
+
+  // Accordion disclosure toggles (multi-open supported)
+  for (const toggleBtn of els.inspectorBody.querySelectorAll('[data-accordion-toggle]')) {
+    toggleBtn.addEventListener('click', () => {
+      const key = toggleBtn.getAttribute('data-accordion-toggle');
+      if (!key) return;
+      const nextOpen = !state.openAccordions[key];
+      state.openAccordions[key] = nextOpen;
+      if (nextOpen) {
+        setActiveInspectorTab(key);
+      }
+      renderInspector();
+      if (nextOpen && key === 'console-net' && state.selectedSerial) {
+        ensureInspection(state.selectedSerial);
+      }
+    });
+  }
+
+  // Visual QA bindings
+  document.getElementById('btnReverifyDevice')?.addEventListener('click', () => {
+    reverifyDevice(dev);
+  });
+
+  document.getElementById('btnVisualQaAudit')?.addEventListener('click', () => {
+    generateAndShowAuditModal([dev.serial]);
+  });
+
+  for (const row of els.inspectorBody.querySelectorAll('.issue-item[data-issue-id]')) {
+    const toggleHighlight = (restoreFocus = false) => {
+      const issueId = row.getAttribute('data-issue-id');
+      state.highlightedIssueId = state.highlightedIssueId === issueId ? null : issueId;
+      renderAll();
+      if (restoreFocus && issueId) {
+        const updated = els.inspectorBody.querySelector(
+          `.issue-item[data-issue-id="${CSS.escape(issueId)}"]`
+        );
+        updated?.focus();
+      }
+    };
+    row.addEventListener('click', () => toggleHighlight(false));
+    row.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleHighlight(true);
+      }
+    });
+  }
+
+  // Fleet Job bindings
+  document.getElementById('btnCancelJob')?.addEventListener('click', async () => {
+    await apiPost(`/api/fleet/jobs/${encodeURIComponent(dev.serial)}/cancel`);
+    showToast(`${dev.name} のジョブを停止しました`, 'warn');
+    await scheduleRefresh();
+  });
+
+  // Console & Net bindings
+  for (const btn of els.inspectorBody.querySelectorAll('[data-console-filter]')) {
+    btn.addEventListener('click', () => {
+      state.consoleFilter = btn.getAttribute('data-console-filter') || 'all';
+      renderInspector();
+    });
+  }
+
+  // Live Touch bindings
+  if (state.openAccordions['live-touch'] && !shotUrl) {
+    loadPreviewFrame(dev.serial);
+  }
+
+  document.getElementById('touchStageImg')?.addEventListener('click', async (e) => {
+    const rect = e.target.getBoundingClientRect();
+    const xPct = ((e.clientX - rect.left) / rect.width) * 100;
+    const yPct = ((e.clientY - rect.top) / rect.height) * 100;
+    const res = await apiPost(`/api/devices/${encodeURIComponent(dev.serial)}/touch`, {
+      x_pct: Number(xPct.toFixed(1)),
+      y_pct: Number(yPct.toFixed(1)),
+    });
+    showToast(`Tap sent to ${dev.name}: (${res.x}, ${res.y})`, 'info');
+    await loadPreviewFrame(dev.serial, { fresh: true });
+  });
+
+  document.getElementById('btnOpenFullscreenTouch')?.addEventListener('click', () => {
+    openLiveTouchModal(dev);
+  });
+
+  document.getElementById('btnRefreshTouchShot')?.addEventListener('click', () => {
+    loadPreviewFrame(dev.serial, { fresh: true });
+  });
+
+  for (const b of els.inspectorBody.querySelectorAll('[data-stream]')) {
+    b.addEventListener('click', () => {
+      state.streamTransport = b.getAttribute('data-stream');
+      renderInspector();
+    });
+  }
+
+  document.getElementById('btnTestSoftKbd')?.addEventListener('click', async () => {
+    try {
+      const res = await apiPost(`/api/devices/${encodeURIComponent(dev.serial)}/soft-keyboard`, {});
+      const visible = Boolean(res.soft_keyboard_visible);
+      showToast(
+        `${dev.name}: ソフトキーボード ${visible ? '表示 (100dvh 検証)' : '非表示'}`,
+        'info'
+      );
+      await loadPreviewFrame(dev.serial, { fresh: true });
+    } catch (err) {
+      showToast(`ソフトキーボード切替に失敗: ${err.message}`, 'warn');
+    }
+  });
+
+  // Hardware bindings
   document.getElementById('btnToggleCharge80')?.addEventListener('click', async () => {
     try {
       const res = await apiPost(`/api/hardware/${encodeURIComponent(dev.serial)}/charge-limit`, {
@@ -1492,30 +1664,23 @@ function bindEvents() {
 
   for (const btn of document.querySelectorAll('[data-tab]')) {
     btn.addEventListener('click', () => {
-      state.activeTab = btn.getAttribute('data-tab');
-      for (const b of document.querySelectorAll('[data-tab]')) {
-        const active = b === btn;
-        b.classList.toggle('is-active', active);
-        b.setAttribute('aria-pressed', String(active));
-      }
+      const tabKey = btn.getAttribute('data-tab');
+      if (!tabKey) return;
+      setActiveInspectorTab(tabKey);
       if (state.drawerCollapsed) {
-        state.drawerCollapsed = false;
-        els.inspectorDrawer.classList.remove('is-collapsed');
-        els.btnToggleDrawer.textContent = '折りたたむ';
-        els.btnToggleDrawer.setAttribute('aria-expanded', 'true');
+        setDrawerCollapsed(false);
       }
+      state.openAccordions[tabKey] = true;
       renderInspector();
-      if (state.activeTab === 'console-net' && state.selectedSerial) {
+      focusAccordionSection(tabKey);
+      if (tabKey === 'console-net' && state.selectedSerial) {
         ensureInspection(state.selectedSerial);
       }
     });
   }
 
   els.btnToggleDrawer.addEventListener('click', () => {
-    state.drawerCollapsed = !state.drawerCollapsed;
-    els.inspectorDrawer.classList.toggle('is-collapsed', state.drawerCollapsed);
-    els.btnToggleDrawer.textContent = state.drawerCollapsed ? '展開する' : '折りたたむ';
-    els.btnToggleDrawer.setAttribute('aria-expanded', String(!state.drawerCollapsed));
+    setDrawerCollapsed(!state.drawerCollapsed);
   });
 
   els.routePreset.addEventListener('change', () => {
