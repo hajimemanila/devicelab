@@ -101,6 +101,7 @@ const state = {
   drawerCollapsed: false,
   selectedSerial: null,
   compareSerials: [],
+  compareSyncScroll: true,
   scrollPercents: {},
   devices: [],
   inspections: {},
@@ -141,7 +142,11 @@ const els = {
   gridLayoutSwitcher: document.getElementById('gridLayoutSwitcher'),
   gridView: document.getElementById('gridView'),
   compareView: document.getElementById('compareView'),
+  compareDiffStrip: document.getElementById('compareDiffStrip'),
   compareSlots: document.getElementById('compareSlots'),
+  btnCompareSyncScroll: document.getElementById('btnCompareSyncScroll'),
+  btnCompareSwap: document.getElementById('btnCompareSwap'),
+  btnCompareVisualQa: document.getElementById('btnCompareVisualQa'),
   qaBar: document.getElementById('qaBar'),
   qaClearCache: document.getElementById('qaClearCache'),
   fleetBar: document.getElementById('fleetBar'),
@@ -175,12 +180,16 @@ const els = {
   liveTouchHttpsNotice: document.getElementById('liveTouchHttpsNotice'),
   liveTouchHttpsUrl: document.getElementById('liveTouchHttpsUrl'),
   auditModal: document.getElementById('auditModal'),
+  auditModalOverview: document.getElementById('auditModalOverview'),
+  auditSummaryBar: document.getElementById('auditSummaryBar'),
+  auditDeviceStrip: document.getElementById('auditDeviceStrip'),
   auditModalBody: document.getElementById('auditModalBody'),
   auditHistorySelect: document.getElementById('auditHistorySelect'),
   auditFilterChip: document.getElementById('auditFilterChip'),
   auditFilterChipLabel: document.getElementById('auditFilterChipLabel'),
   btnDownloadZip: document.getElementById('btnDownloadZip'),
   btnDownloadPng: document.getElementById('btnDownloadPng'),
+  btnAuditReloadLatest: document.getElementById('btnAuditReloadLatest'),
   toastStack: document.getElementById('toastStack'),
   syncScrollSlider: document.getElementById('syncScrollSlider'),
   syncScrollValue: document.getElementById('syncScrollValue'),
@@ -1211,6 +1220,123 @@ function renderGrid() {
   requestAnimationFrame(() => syncPreviewOverlayBounds(els.gridView));
 }
 
+function formatDpr(dpr) {
+  if (typeof dpr !== 'number' || !Number.isFinite(dpr) || dpr <= 0) return '';
+  return Number.isInteger(dpr) ? `${dpr}x` : `${Number(dpr.toFixed(2))}x`;
+}
+
+function formatViewportDpr(dev) {
+  if (!dev) return '—';
+  const w = Number(dev.width);
+  const h = Number(dev.height);
+  if (w > 0 && h > 0) {
+    const dprLabel = formatDpr(dev.dpr);
+    return dprLabel ? `${w}×${h} @${dprLabel}` : `${w}×${h}`;
+  }
+  return dev.viewport || '—';
+}
+
+function getDeviceErrorTotals(dev) {
+  if (!dev) return { consoleErr: 0, netErr: 0, totalErr: 0 };
+  const inspect = state.inspections[dev.serial];
+  const consoleErr = inspect
+    ? (inspect.console_logs || []).filter((c) => c.level === 'error').length
+    : Number(dev.console_errors || 0);
+  const netErr = inspect
+    ? (inspect.network_logs || []).filter((n) => Number(n.status) >= 400).length
+    : 0;
+  return { consoleErr, netErr, totalErr: consoleErr + netErr };
+}
+
+function formatSignedDelta(diff, unit = '', decimals = 0) {
+  if (typeof diff !== 'number' || !Number.isFinite(diff)) return '—';
+  const rounded = decimals > 0 ? Number(diff.toFixed(decimals)) : Math.round(diff);
+  if (rounded === 0) {
+    return decimals > 0 ? `±${(0).toFixed(decimals)}${unit}` : `±0${unit}`;
+  }
+  const sign = rounded > 0 ? '+' : '';
+  return `${sign}${decimals > 0 ? rounded.toFixed(decimals) : rounded}${unit}`;
+}
+
+function shortDeviceName(dev) {
+  if (!dev) return '—';
+  return String(dev.name || dev.serial || '—').replace(/\s*\(Mock\)\s*$/, '');
+}
+
+function renderCompareSyncScrollButton() {
+  if (!els.btnCompareSyncScroll) return;
+  const on = Boolean(state.compareSyncScroll);
+  els.btnCompareSyncScroll.classList.toggle('is-on', on);
+  els.btnCompareSyncScroll.setAttribute('aria-pressed', String(on));
+  els.btnCompareSyncScroll.textContent = on ? '同期スクロール: ON' : '同期スクロール: OFF';
+}
+
+function renderCompareDiffStrip(leftDev, rightDev) {
+  if (!els.compareDiffStrip) return;
+  if (!leftDev || !rightDev) {
+    els.compareDiffStrip.innerHTML =
+      '<span class="device-sub mono">比較対象の端末を2台以上選択してください。</span>';
+    return;
+  }
+
+  const leftName = shortDeviceName(leftDev);
+  const rightName = shortDeviceName(rightDev);
+  const leftVp = formatViewportDpr(leftDev);
+  const rightVp = formatViewportDpr(rightDev);
+
+  const leftQa = Array.isArray(leftDev.qa_issues) ? leftDev.qa_issues.length : 0;
+  const rightQa = Array.isArray(rightDev.qa_issues) ? rightDev.qa_issues.length : 0;
+  const qaDiff = rightQa - leftQa;
+  const qaCls = qaDiff === 0 ? 'is-neutral' : qaDiff > 0 ? 'is-warn' : 'is-pass';
+
+  const leftErr = getDeviceErrorTotals(leftDev);
+  const rightErr = getDeviceErrorTotals(rightDev);
+  const errDiff = rightErr.totalErr - leftErr.totalErr;
+  const errCls = errDiff === 0 ? 'is-neutral' : errDiff > 0 ? 'is-fail' : 'is-pass';
+
+  const hasLeftLcp = typeof leftDev.lcp_sec === 'number' && Number.isFinite(leftDev.lcp_sec);
+  const hasRightLcp = typeof rightDev.lcp_sec === 'number' && Number.isFinite(rightDev.lcp_sec);
+  const leftLcpText = hasLeftLcp ? `${leftDev.lcp_sec.toFixed(1)}s` : '—';
+  const rightLcpText = hasRightLcp ? `${rightDev.lcp_sec.toFixed(1)}s` : '—';
+  const lcpDiff = hasLeftLcp && hasRightLcp ? rightDev.lcp_sec - leftDev.lcp_sec : null;
+  const lcpDeltaText = lcpDiff === null ? '—' : formatSignedDelta(lcpDiff, 's', 1);
+  const lcpCls =
+    lcpDiff === null || Math.abs(lcpDiff) < 0.05
+      ? 'is-neutral'
+      : lcpDiff > 0
+        ? 'is-warn'
+        : 'is-pass';
+
+  els.compareDiffStrip.innerHTML = `
+    <div class="compare-diff-pair" data-left-serial="${escapeHtml(leftDev.serial)}" data-right-serial="${escapeHtml(rightDev.serial)}">
+      <span class="compare-diff-pair__name" title="${escapeHtml(leftDev.name)}">${escapeHtml(leftName)}</span>
+      <span class="compare-diff-pair__vs mono">vs</span>
+      <span class="compare-diff-pair__name" title="${escapeHtml(rightDev.name)}">${escapeHtml(rightName)}</span>
+    </div>
+    <div class="compare-diff-metrics mono">
+      <span class="compare-diff-pill" data-diff-metric="viewport">
+        <span class="compare-diff-pill__k">Viewport</span>
+        <span>${escapeHtml(leftVp)} vs ${escapeHtml(rightVp)}</span>
+      </span>
+      <span class="compare-diff-pill" data-diff-metric="qa">
+        <span class="compare-diff-pill__k">QA</span>
+        <span>${leftQa} vs ${rightQa}</span>
+        <span class="compare-diff-pill__delta ${qaCls}">(${escapeHtml(formatSignedDelta(qaDiff))})</span>
+      </span>
+      <span class="compare-diff-pill" data-diff-metric="errors" title="Console + Network errors (Left: ${leftErr.consoleErr}c/${leftErr.netErr}n, Right: ${rightErr.consoleErr}c/${rightErr.netErr}n)">
+        <span class="compare-diff-pill__k">ERR</span>
+        <span>${leftErr.totalErr} vs ${rightErr.totalErr}</span>
+        <span class="compare-diff-pill__delta ${errCls}">(${escapeHtml(formatSignedDelta(errDiff))})</span>
+      </span>
+      <span class="compare-diff-pill" data-diff-metric="lcp">
+        <span class="compare-diff-pill__k">LCP</span>
+        <span>${escapeHtml(leftLcpText)} vs ${escapeHtml(rightLcpText)}</span>
+        <span class="compare-diff-pill__delta ${lcpCls}">(${escapeHtml(lcpDeltaText)})</span>
+      </span>
+    </div>
+  `;
+}
+
 function renderCompare() {
   if (!state.compareSerials.length && state.devices.length) {
     state.compareSerials = state.devices.slice(0, 3).map((d) => d.serial);
@@ -1219,6 +1345,11 @@ function renderCompare() {
     (slotIdx) => state.compareSerials[slotIdx] || state.devices[slotIdx]?.serial || ''
   );
   state.compareSerials = [...slotSerials];
+
+  renderCompareSyncScrollButton();
+  const leftDev = state.devices.find((d) => d.serial === slotSerials[0]) || null;
+  const rightDev = state.devices.find((d) => d.serial === slotSerials[1]) || null;
+  renderCompareDiffStrip(leftDev, rightDev);
 
   const optionsHtml = (selectedSerial) =>
     state.devices
@@ -1235,21 +1366,29 @@ function renderCompare() {
       const shotUrl = serial ? getPreviewSrc(serial) : '';
       const selected = serial && serial === state.selectedSerial ? ' is-selected' : '';
       const st = dev ? statusMeta(dev) : null;
-      const consoleErrors = dev?.console_errors || 0;
+      const errTotals = getDeviceErrorTotals(dev);
       const qaIssues = dev?.qa_issues || [];
       const hasQaError = qaIssues.some((issue) => issue.severity === 'error');
-      const consoleCls = consoleErrors > 0 ? ' is-fail' : '';
+      const consoleCls = errTotals.totalErr > 0 ? ' is-fail' : '';
       const layoutCls = hasQaError ? ' is-fail' : qaIssues.length > 0 ? ' is-warn' : '';
+      const lcpLabel =
+        typeof dev?.lcp_sec === 'number' && Number.isFinite(dev.lcp_sec)
+          ? `${dev.lcp_sec.toFixed(1)}s`
+          : '—';
+      const latencyLabel =
+        typeof dev?.latency_ms === 'number' && Number.isFinite(dev.latency_ms)
+          ? `${dev.latency_ms}ms`
+          : '—';
       const metricsHtml = dev
         ? `
           <div class="metrics-grid">
             <div class="metric-cell">
-              <span class="metric-label">${escapeHtml(dev.protocol)}</span>
-              <span class="metric-value mono">${dev.latency_ms}ms</span>
+              <span class="metric-label">${escapeHtml(dev.protocol || 'Web')}</span>
+              <span class="metric-value mono">${escapeHtml(latencyLabel)}</span>
             </div>
             <div class="metric-cell">
               <span class="metric-label">Console</span>
-              <span class="metric-value mono${consoleCls}">${consoleErrors} err</span>
+              <span class="metric-value mono${consoleCls}">${errTotals.totalErr} err</span>
             </div>
             <div class="metric-cell">
               <span class="metric-label">Layout</span>
@@ -1257,7 +1396,7 @@ function renderCompare() {
             </div>
             <div class="metric-cell">
               <span class="metric-label">LCP</span>
-              <span class="metric-value mono">${dev.lcp_sec.toFixed(1)}s · ${state.scrollPercents[serial] ?? dev.scroll_percent ?? 0}%</span>
+              <span class="metric-value mono">${escapeHtml(lcpLabel)} · ${state.scrollPercents[serial] ?? dev.scroll_percent ?? 0}%</span>
             </div>
           </div>`
         : '';
@@ -1301,9 +1440,13 @@ function renderCompare() {
     const choose = () => {
       const serial = slot.getAttribute('data-serial');
       if (!serial) return;
-      state.selectedSerial = serial;
+      if (state.selectedSerial !== serial) {
+        state.selectedSerial = serial;
+        state.highlightedIssueId = null;
+      }
       renderCompare();
       renderInspector();
+      ensureInspection(state.selectedSerial);
     };
     slot.addEventListener('click', (e) => {
       if (e.target.closest('select')) return;
@@ -1828,6 +1971,9 @@ async function refreshAuditHistory(selectedBundleId = null) {
   try {
     const items = await apiGet('/api/audit-bundles');
     state.auditHistory = Array.isArray(items) ? items : [];
+    if (els.btnAuditReloadLatest) {
+      els.btnAuditReloadLatest.disabled = state.auditHistory.length === 0;
+    }
     if (!state.auditHistory.length) {
       els.auditHistorySelect.innerHTML = '<option value="">履歴なし</option>';
       return;
@@ -1927,17 +2073,151 @@ async function copyTextToClipboard(text) {
   }
 }
 
+function formatAuditTimestamp(rawIso) {
+  if (!rawIso) return '—';
+  const dt = new Date(rawIso);
+  if (Number.isNaN(dt.getTime())) return String(rawIso);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+}
+
+function classifyAuditEntry(entry) {
+  const qaList = Array.isArray(entry?.qaIssues) ? entry.qaIssues : [];
+  const consoleList = Array.isArray(entry?.consoleErrors) ? entry.consoleErrors : [];
+  const netList = Array.isArray(entry?.failedRequests) ? entry.failedRequests : [];
+  const totalErr = consoleList.length + netList.length;
+  const rawStatus = typeof entry?.status === 'string' ? entry.status.toUpperCase() : '';
+  const status =
+    rawStatus === 'ERR' || rawStatus === 'QA' || rawStatus === 'PASS'
+      ? rawStatus
+      : totalErr > 0
+        ? 'ERR'
+        : qaList.length > 0
+          ? 'QA'
+          : 'PASS';
+  const cls = status === 'ERR' ? 'status-fail' : status === 'QA' ? 'status-warn' : 'status-pass';
+  return {
+    status,
+    cls,
+    qaCount: qaList.length,
+    consoleErr: consoleList.length,
+    netErr: netList.length,
+    totalErr,
+  };
+}
+
+function renderAuditOverview(bundle) {
+  if (!els.auditSummaryBar || !els.auditDeviceStrip) return;
+  const auditJson = bundle?.audit_json || {};
+  const devices = Array.isArray(auditJson.devices) ? auditJson.devices : [];
+  const targetUrl = auditJson.targetUrl || els.targetUrlInput?.value.trim() || '—';
+  const timestamp = formatAuditTimestamp(auditJson.generatedAt);
+
+  let passCount = 0;
+  let qaCount = 0;
+  let errCount = 0;
+  const classified = devices.map((entry) => {
+    const info = classifyAuditEntry(entry);
+    if (info.status === 'ERR') errCount += 1;
+    else if (info.status === 'QA') qaCount += 1;
+    else passCount += 1;
+    return { entry, info };
+  });
+
+  els.auditSummaryBar.innerHTML = `
+    <div class="audit-summary-bar__meta mono">
+      <span class="audit-summary-bar__url" title="${escapeHtml(targetUrl)}">${escapeHtml(targetUrl)}</span>
+      <span class="audit-summary-bar__time" data-audit-timestamp>${escapeHtml(timestamp)}</span>
+      <span class="audit-summary-bar__count" data-audit-device-count>${devices.length}台</span>
+    </div>
+    <div class="audit-summary-bar__badges">
+      <div class="summary-strip mono" id="auditSummaryBadges">
+        <span class="sum-pass">PASS ${passCount}</span>
+        <span class="sum-warn">QA ${qaCount}</span>
+        <span class="sum-fail">ERR ${errCount}</span>
+      </div>
+    </div>
+  `;
+
+  if (!classified.length) {
+    els.auditDeviceStrip.innerHTML =
+      '<div class="device-sub mono">含まれる端末データがありません。</div>';
+    return;
+  }
+
+  els.auditDeviceStrip.innerHTML = classified
+    .map(({ entry, info }) => {
+      const serial = String(entry?.serial || '');
+      const liveDev = state.devices.find((d) => d.serial === serial) || null;
+      const thumbUrl = serial ? getPreviewSrc(serial) : '';
+      const isTablet =
+        entry?.formFactor === 'tablet' ||
+        liveDev?.form_factor === 'tablet' ||
+        /ipad|tablet/i.test(String(entry?.device || entry?.os || ''));
+      const caps = Array.isArray(entry?.capabilities)
+        ? entry.capabilities
+        : Array.isArray(liveDev?.capabilities)
+          ? liveDev.capabilities
+          : [];
+      const limitedCap =
+        caps.length > 0 && !caps.includes('live_touch')
+          ? `<span class="audit-cap-tag mono">${escapeHtml(caps.join(','))}</span>`
+          : '';
+      const lcpText =
+        typeof entry?.lcpSec === 'number' && Number.isFinite(entry.lcpSec)
+          ? `${entry.lcpSec.toFixed(1)}s`
+          : '—';
+      const osMeta = [entry?.os, entry?.viewport].filter(Boolean).join(' · ') || '—';
+      const fallbackTag = /ios|ipad/i.test(String(entry?.os || '')) ? 'iOS' : 'DEV';
+
+      return `
+        <div class="audit-device-chip" data-audit-serial="${escapeHtml(serial)}">
+          <div class="audit-device-chip__thumb${isTablet ? ' is-landscape' : ''}">
+            ${thumbUrl ? `<img src="${thumbUrl}" alt="${escapeHtml(entry?.device || serial)}" />` : `<span class="mono">${escapeHtml(fallbackTag)}</span>`}
+          </div>
+          <div class="audit-device-chip__info">
+            <div class="audit-device-chip__head">
+              <span class="audit-device-chip__name" title="${escapeHtml(entry?.device || serial)}">${escapeHtml(entry?.device || serial || 'Unknown')}</span>
+              <span class="status-dot mono ${info.cls}">${info.status}</span>
+            </div>
+            <div class="audit-device-chip__sub mono">${escapeHtml(osMeta)}</div>
+            <div class="audit-device-chip__metrics mono">
+              <span>QA ${info.qaCount}</span>
+              <span>ERR ${info.totalErr}</span>
+              <span>LCP ${escapeHtml(lcpText)}</span>
+              ${limitedCap}
+            </div>
+          </div>
+        </div>`;
+    })
+    .join('');
+}
+
 function renderAuditModalBody() {
   const b = state.lastBundle;
   if (!b) return;
 
   renderAuditFilterChip();
+  renderAuditOverview(b);
 
-  const files = b.contact_sheet_files || [];
+  const historyRecord =
+    state.auditHistory.find((item) => item.bundle_id === b.bundle_id) || null;
+  const files = Array.isArray(b.contact_sheet_files) ? b.contact_sheet_files : [];
   if (els.btnDownloadZip) {
-    const archiveName = b.archive_filename || `audit-bundle-${b.bundle_id}.zip`;
-    els.btnDownloadZip.href = `/api/audit-bundle/${encodeURIComponent(b.bundle_id)}/archive`;
-    els.btnDownloadZip.download = archiveName;
+    if (historyRecord && historyRecord.hasArchive === false) {
+      els.btnDownloadZip.removeAttribute('href');
+      els.btnDownloadZip.removeAttribute('download');
+      els.btnDownloadZip.classList.add('is-disabled');
+      els.btnDownloadZip.setAttribute('aria-disabled', 'true');
+      els.btnDownloadZip.setAttribute('tabindex', '-1');
+    } else {
+      const archiveName = b.archive_filename || `audit-bundle-${b.bundle_id}.zip`;
+      els.btnDownloadZip.href = `/api/audit-bundle/${encodeURIComponent(b.bundle_id)}/archive`;
+      els.btnDownloadZip.download = archiveName;
+      els.btnDownloadZip.classList.remove('is-disabled');
+      els.btnDownloadZip.removeAttribute('aria-disabled');
+      els.btnDownloadZip.removeAttribute('tabindex');
+    }
   }
   if (els.btnDownloadPng) {
     if (files[0]) {
@@ -1977,9 +2257,9 @@ function renderAuditModalBody() {
       els.auditModalBody.innerHTML = `<img class="audit-sheet-img" src="${src}" alt="Audit contact sheet ${escapeHtml(files[0])}" />`;
     }
   } else if (state.auditPreviewTab === 'md') {
-    els.auditModalBody.innerHTML = `<pre class="mono">${escapeHtml(b.fix_plan_md)}</pre>`;
+    els.auditModalBody.innerHTML = `<pre class="mono">${escapeHtml(b.fix_plan_md || '')}</pre>`;
   } else {
-    els.auditModalBody.innerHTML = `<pre class="mono">${escapeHtml(JSON.stringify(b.audit_json, null, 2))}</pre>`;
+    els.auditModalBody.innerHTML = `<pre class="mono">${escapeHtml(JSON.stringify(b.audit_json || {}, null, 2))}</pre>`;
   }
 }
 
@@ -2495,6 +2775,56 @@ function bindEvents() {
     generateAndShowAuditModal(null);
   });
 
+  els.btnCompareSwap?.addEventListener('click', () => {
+    if (state.compareSerials.length < 2) return;
+    const [left, right] = state.compareSerials;
+    state.compareSerials[0] = right || '';
+    state.compareSerials[1] = left || '';
+    renderCompare();
+  });
+
+  els.btnCompareSyncScroll?.addEventListener('click', () => {
+    state.compareSyncScroll = !state.compareSyncScroll;
+    renderCompareSyncScrollButton();
+    showToast(
+      state.compareSyncScroll
+        ? '同期スクロール ON（全比較端末を連動）'
+        : '同期スクロール OFF（選択中の端末のみスクロール）',
+      'info'
+    );
+  });
+
+  els.btnCompareVisualQa?.addEventListener('click', async () => {
+    const serials = [...new Set(state.compareSerials.filter(Boolean))];
+    if (!serials.length) return;
+    try {
+      const url = els.targetUrlInput.value.trim();
+      const visualMap = await apiPost('/api/qa/visual', { url, serials });
+      recordUrlHistory(url);
+      if (visualMap && typeof visualMap === 'object') {
+        for (const dev of state.devices) {
+          if (Object.prototype.hasOwnProperty.call(visualMap, dev.serial)) {
+            dev.qa_issues = Array.isArray(visualMap[dev.serial]) ? visualMap[dev.serial] : [];
+            dev.current_url = url || dev.current_url;
+            if (state.inspections[dev.serial]) {
+              if (state.inspectHydratedUrl[dev.serial] === url) {
+                state.inspections[dev.serial].qa_issues = dev.qa_issues;
+              } else {
+                delete state.inspections[dev.serial];
+                delete state.inspectHydratedUrl[dev.serial];
+              }
+            }
+          }
+        }
+        renderAll();
+      }
+      await scheduleRefresh({ shotSerials: serials });
+      showToast(`比較中の${serials.length}台で Visual QA スキャン完了`, 'warn');
+    } catch (err) {
+      showToast(`Compare Visual QA failed: ${err.message}`, 'fail');
+    }
+  });
+
   document.getElementById('btnCompareAudit').addEventListener('click', () => {
     const serials = [...new Set(state.compareSerials.filter(Boolean))];
     state.auditSerials = serials.length ? serials : null;
@@ -2541,7 +2871,12 @@ function bindEvents() {
     els.syncScrollSlider.value = String(pct);
     els.syncScrollValue.textContent = `${pct}%`;
     syncScrollPresetButtons(pct);
-    const targets = [...new Set(state.compareSerials.filter(Boolean))];
+    const compared = [...new Set(state.compareSerials.filter(Boolean))];
+    const targets = state.compareSyncScroll
+      ? compared
+      : compared.includes(state.selectedSerial)
+        ? [state.selectedSerial]
+        : compared.slice(0, 1);
     if (!targets.length) return;
     try {
       const results = await Promise.all(
@@ -2552,7 +2887,9 @@ function bindEvents() {
           state.scrollPercents[res.serial] = Number(res.scroll_percent ?? pct);
         }
       }
-      await scheduleRefresh({ refreshShots: true });
+      await scheduleRefresh(
+        state.compareSyncScroll ? { refreshShots: true } : { shotSerials: targets }
+      );
     } catch (err) {
       showToast(`同期スクロール失敗: ${err.message}`, 'fail');
     }
@@ -2582,6 +2919,19 @@ function bindEvents() {
     if (selectedId && selectedId !== state.lastBundle?.bundle_id) {
       loadAuditBundleFromHistory(selectedId);
     }
+  });
+
+  els.btnAuditReloadLatest?.addEventListener('click', async () => {
+    await refreshAuditHistory();
+    const latest = state.auditHistory[0];
+    if (!latest?.bundle_id) {
+      showToast('再表示できる履歴がありません', 'warn');
+      return;
+    }
+    if (els.auditHistorySelect) {
+      els.auditHistorySelect.value = latest.bundle_id;
+    }
+    await loadAuditBundleFromHistory(latest.bundle_id);
   });
 
   els.auditFilterChip?.addEventListener('click', () => {

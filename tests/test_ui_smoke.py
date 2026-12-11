@@ -1618,6 +1618,221 @@ def test_url_history_bookmarks_and_two_tier_mode_bars(fresh_server_url: str) -> 
             browser.close()
 
 
+def test_compare_view_diff_strip_swap_sync_toggle_and_inspector_selection(
+    fresh_server_url: str,
+) -> None:
+    """Verify Compare diff strip, Swap, Sync Scroll toggle, Compare Visual QA, and inspector."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.goto(fresh_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            page.click("#btnLiveMonitor")
+
+            # Switch to Compare View
+            page.click('[data-view="compare"]')
+            page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
+            page.wait_for_selector("#compareDiffStrip", timeout=5_000)
+
+            # Set Left = mock-ios-01 (portrait phone) and Right = mock-ipad-01 (landscape tablet)
+            page.locator('.compare-select[data-slot="0"]').select_option("mock-ios-01")
+            page.locator('.compare-select[data-slot="1"]').select_option("mock-ipad-01")
+
+            diff_text = page.locator("#compareDiffStrip").inner_text()
+            assert "393×852 @3x vs 1180×820 @2x" in diff_text
+            assert "QA" in diff_text
+            assert "ERR" in diff_text
+            assert "LCP" in diff_text
+
+            # Swap (左右入替) flips Left and Right panes and updates the diff strip
+            page.click("#btnCompareSwap")
+            assert page.locator('.compare-select[data-slot="0"]').input_value() == "mock-ipad-01"
+            assert page.locator('.compare-select[data-slot="1"]').input_value() == "mock-ios-01"
+            swapped_diff = page.locator("#compareDiffStrip").inner_text()
+            assert "1180×820 @2x vs 393×852 @3x" in swapped_diff
+
+            # Clicking either Compare pane updates the right-side Device Inspector selection
+            right_slot = page.locator('#compareSlots .compare-slot[data-slot="1"]')
+            right_slot.click()
+            assert "mock-ios-01" in page.locator("#inspectorDeviceMeta").inner_text()
+
+            left_slot = page.locator('#compareSlots .compare-slot[data-slot="0"]')
+            left_slot.click()
+            assert "mock-ipad-01" in page.locator("#inspectorDeviceMeta").inner_text()
+
+            # Sync Scroll toggle OFF scrolls only the selected device instead of all 3
+            assert page.get_attribute("#btnCompareSyncScroll", "aria-pressed") == "true"
+            page.click("#btnCompareSyncScroll")
+            assert page.get_attribute("#btnCompareSyncScroll", "aria-pressed") == "false"
+
+            scroll_urls: list[str] = []
+            page.on(
+                "request",
+                lambda req: scroll_urls.append(req.url)
+                if req.method == "POST" and "/scroll" in req.url
+                else None,
+            )
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and "/scroll" in r.url,
+                timeout=5_000,
+            ):
+                page.click('[data-scroll-preset="50"]')
+            page.wait_for_timeout(200)
+            assert len(scroll_urls) == 1
+            assert "mock-ipad-01" in scroll_urls[0]
+
+            # Toggle Sync Scroll back ON
+            page.click("#btnCompareSyncScroll")
+            assert page.get_attribute("#btnCompareSyncScroll", "aria-pressed") == "true"
+
+            # Compare Visual QA runs scoped to compared devices and aligns bboxes cleanly
+            page.fill("#targetUrlInput", "http://localhost:3000/checkout")
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+                timeout=5_000,
+            ) as vqa_resp:
+                page.click("#btnCompareVisualQa")
+            assert vqa_resp.value.status == 200
+            sent_serials = vqa_resp.value.request.post_data_json.get("serials")
+            assert set(sent_serials) == {
+                page.locator(f'.compare-select[data-slot="{i}"]').input_value() for i in range(3)
+            }
+
+            page.wait_for_selector(
+                '.compare-slot[data-serial="mock-ios-01"] .qa-bbox[data-issue-id="ios-safe-area"]',
+                timeout=5_000,
+            )
+            overlay_check = page.evaluate(
+                """() => {
+                    const frame = document.querySelector(
+                        '.compare-slot[data-serial="mock-ios-01"] .compare-shot-wrap'
+                    );
+                    const overlay = frame.querySelector('.preview-overlay-layer');
+                    const bbox = frame.querySelector('.qa-bbox');
+                    const fr = frame.getBoundingClientRect();
+                    const ov = overlay.getBoundingClientRect();
+                    const bb = bbox.getBoundingClientRect();
+                    return {
+                        overlayInsideFrame:
+                            ov.left >= fr.left - 2 && ov.right <= fr.right + 2
+                            && ov.top >= fr.top - 2 && ov.bottom <= fr.bottom + 2,
+                        bboxInsideOverlay:
+                            bb.left >= ov.left - 2 && bb.right <= ov.right + 2
+                            && bb.top >= ov.top - 2 && bb.bottom <= ov.bottom + 2,
+                    };
+                }"""
+            )
+            assert overlay_check["overlayInsideFrame"], overlay_check
+            assert overlay_check["bboxInsideOverlay"], overlay_check
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+
+def test_audit_bundle_modal_summary_breakdown_and_actions_mixed_os(
+    fresh_server_url: str,
+) -> None:
+    """Verify Audit Bundle modal overview, mixed-OS breakdown, and one-click actions."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.add_init_script(
+                """
+                window.__copiedAuditTexts = [];
+                Object.defineProperty(navigator, 'clipboard', {
+                  value: {
+                    writeText: async (text) => {
+                      window.__copiedAuditTexts.push(text);
+                    },
+                  },
+                  configurable: true,
+                });
+                """
+            )
+            page.goto(fresh_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            page.click("#btnLiveMonitor")
+
+            # Run Visual QA on /checkout so mixed Android + iOS devices have PASS/QA/ERR states
+            page.fill("#targetUrlInput", "http://localhost:3000/checkout")
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+                timeout=5_000,
+            ):
+                page.click("#btnVisualQa")
+
+            # Open Audit Bundle modal and switch scope to 'all' (2 Android + 2 Mock iOS)
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+                timeout=10_000,
+            ):
+                page.click("#btnAuditBundle")
+            page.wait_for_selector("#auditModal[open]", timeout=5_000)
+
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+                timeout=10_000,
+            ):
+                page.click('[data-scope="all"]')
+
+            page.wait_for_function(
+                "() => document.querySelectorAll('#auditDeviceStrip .audit-device-chip')"
+                ".length === 4",
+                timeout=5_000,
+            )
+
+            # Summary bar shows URL, timestamp, device count, and PASS / QA / ERR badges
+            summary_bar_text = page.locator("#auditSummaryBar").inner_text()
+            assert "http://localhost:3000/checkout" in summary_bar_text
+            assert "4台" in summary_bar_text
+            badges_text = page.locator("#auditSummaryBadges").inner_text()
+            assert "PASS 2" in badges_text
+            assert "QA 1" in badges_text
+            assert "ERR 1" in badges_text
+
+            # Per-device strip renders mixed Android + Mock iOS (capabilities: ["visual_qa"])
+            strip_text = page.locator("#auditDeviceStrip").inner_text()
+            assert "Pixel 8 Pro" in strip_text
+            assert "Xiaomi 15 HyperOS" in strip_text
+            assert "iPhone 15 Pro" in strip_text
+            assert "iPad Air 11" in strip_text
+            assert "visual_qa" in strip_text
+
+            # Switch to fix-plan.md tab: device breakdown remains visible alongside Markdown preview
+            page.click('[data-preview="md"]')
+            assert page.locator("#auditDeviceStrip").is_visible()
+            md_text = page.locator("#auditModalBody pre").text_content() or ""
+            assert "DeviceLab Audit Report" in md_text
+
+            # Verify one-click actions: ZIP ダウンロード, Markdown コピー, 最新履歴から再表示
+            zip_btn = page.locator("#btnDownloadZip")
+            assert "ZIP" in zip_btn.inner_text()
+            assert "/archive" in (zip_btn.get_attribute("href") or "")
+
+            page.click("#btnCopyMd")
+            page.wait_for_function("() => window.__copiedAuditTexts.length >= 1", timeout=5_000)
+            copied_md = page.evaluate("() => window.__copiedAuditTexts[0]")
+            assert "DeviceLab Audit Report" in copied_md
+
+            with page.expect_response(
+                lambda r: r.request.method == "GET" and "/api/audit-bundles" in r.url,
+                timeout=5_000,
+            ):
+                page.click("#btnAuditReloadLatest")
+            assert page.locator("#auditModal[open]").is_visible()
+            assert page.locator("#auditDeviceStrip .audit-device-chip").count() == 4
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+
+
 
 
 
