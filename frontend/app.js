@@ -75,6 +75,9 @@ const state = {
   liveMonitorTimer: null,
   liveMonitorSweepInFlight: false,
   scrcpyEmbedBaseUrl: '',
+  liveTouchSerial: null,
+  liveTouchNativeBar: false,
+  liveTouchOpenPopover: null, // 'text' | 'shortcuts' | 'hotkeys' | null
 };
 
 const els = {
@@ -103,7 +106,14 @@ const els = {
   liveTouchModal: document.getElementById('liveTouchModal'),
   liveTouchTitle: document.getElementById('liveTouchTitle'),
   liveTouchStatusPill: document.getElementById('liveTouchStatusPill'),
+  liveTouchStage: document.getElementById('liveTouchStage'),
   liveTouchIframe: document.getElementById('liveTouchIframe'),
+  liveTouchToolbar: document.getElementById('liveTouchToolbar'),
+  btnLiveTouchNativeBar: document.getElementById('btnLiveTouchNativeBar'),
+  liveTouchTextForm: document.getElementById('liveTouchTextForm'),
+  liveTouchTextInput: document.getElementById('liveTouchTextInput'),
+  liveTouchTextClear: document.getElementById('liveTouchTextClear'),
+  liveTouchToastStack: document.getElementById('liveTouchToastStack'),
   liveTouchExternalLink: document.getElementById('liveTouchExternalLink'),
   liveTouchHttpsNotice: document.getElementById('liveTouchHttpsNotice'),
   liveTouchHttpsUrl: document.getElementById('liveTouchHttpsUrl'),
@@ -123,7 +133,11 @@ function showToast(message, tone = 'info') {
   const node = document.createElement('div');
   node.className = `toast is-${tone}`;
   node.textContent = message;
-  els.toastStack.appendChild(node);
+  const host =
+    els.liveTouchModal?.open && els.liveTouchToastStack
+      ? els.liveTouchToastStack
+      : els.toastStack;
+  host.appendChild(node);
   setTimeout(() => node.remove(), 3400);
 }
 
@@ -513,17 +527,233 @@ function getEmbedBaseUrl() {
   return `https://${location.hostname}:8450`;
 }
 
-function computeLiveTouchModalWidth(dev) {
+function getLiveTouchDevice() {
+  if (!state.liveTouchSerial) return null;
+  return state.devices.find((d) => d.serial === state.liveTouchSerial) || null;
+}
+
+function buildLiveTouchEmbedUrl(dev, { nativeBar = false } = {}) {
+  const base = getEmbedBaseUrl();
+  const isHttpsEmbed = base.startsWith('https://');
+  const deviceKind =
+    dev?.device_kind === 'tablet' || dev?.form_factor === 'tablet' ? 'tablet' : 'phone';
+  const params = new URLSearchParams({
+    device: dev.serial,
+    audio: 'false',
+    deviceKind,
+  });
+  if (isHttpsEmbed) {
+    params.set('secure', 'true');
+  }
+  if (!nativeBar) {
+    params.set('toolbar', '0');
+  }
+  return `${base}/embed.html?${params.toString()}`;
+}
+
+function computeLiveTouchModalWidth(dev, { nativeBar = false } = {}) {
   const deviceKind =
     dev?.device_kind === 'tablet' || dev?.form_factor === 'tablet' ? 'tablet' : 'phone';
   const rawW = Number(dev?.viewport_width ?? dev?.width) || 0;
   const rawH = Number(dev?.viewport_height ?? dev?.height) || 0;
   const aspectRatio =
     rawW > 0 && rawH > 0 ? rawW / rawH : deviceKind === 'tablet' ? 4 / 3 : 9 / 19.5;
-  return `clamp(380px, calc((90vh - 56px) * ${aspectRatio.toFixed(4)} + 76px), 94vw)`;
+  // Base chrome: 24px (stage padding + gap) + 52px (.live-touch-toolbar) = 76px;
+  // plus ~60px when ws-scrcpy-web native bar (詳細バー) is enabled.
+  const extraWidth = nativeBar ? 136 : 76;
+  return `clamp(380px, calc((90vh - 56px) * ${aspectRatio.toFixed(4)} + ${extraWidth}px), 94vw)`;
+}
+
+function renderLiveTouchNativeBarToggle() {
+  if (!els.btnLiveTouchNativeBar) return;
+  const isOn = Boolean(state.liveTouchNativeBar);
+  els.btnLiveTouchNativeBar.classList.toggle('is-on', isOn);
+  els.btnLiveTouchNativeBar.setAttribute('aria-pressed', String(isOn));
+}
+
+function hasDeviceCapability(dev, cap) {
+  if (!cap) return true;
+  if (!dev || !Array.isArray(dev.capabilities)) return false;
+  return dev.capabilities.includes(cap);
+}
+
+function syncLiveTouchToolbarCapabilities(dev) {
+  if (!els.liveTouchModal) return;
+  const buttons = els.liveTouchModal.querySelectorAll('[data-lt-cap]');
+  for (const btn of buttons) {
+    const cap = btn.getAttribute('data-lt-cap');
+    const label = btn.getAttribute('data-lt-label') || btn.getAttribute('aria-label') || '';
+    const hotkey = btn.getAttribute('data-lt-hotkey') || '';
+    const supported = hasDeviceCapability(dev, cap);
+    btn.disabled = !supported;
+    if (supported) {
+      btn.removeAttribute('aria-disabled');
+      btn.title = hotkey ? `${label} (${hotkey})` : label;
+    } else {
+      btn.setAttribute('aria-disabled', 'true');
+      btn.title = label ? `${label} — この端末では非対応` : 'この端末では非対応';
+    }
+  }
+  if (state.liveTouchOpenPopover === 'text' && !hasDeviceCapability(dev, 'input_text')) {
+    closeLiveTouchPopovers();
+  }
+}
+
+function closeLiveTouchPopovers() {
+  state.liveTouchOpenPopover = null;
+  if (!els.liveTouchModal) return;
+  for (const panel of els.liveTouchModal.querySelectorAll('[data-lt-popover-panel]')) {
+    panel.hidden = true;
+  }
+  for (const btn of els.liveTouchModal.querySelectorAll('[data-lt-popover]')) {
+    btn.classList.remove('is-active');
+    btn.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function toggleLiveTouchPopover(name) {
+  if (!name || !els.liveTouchModal) return;
+  if (state.liveTouchOpenPopover === name) {
+    closeLiveTouchPopovers();
+    return;
+  }
+  const dev = getLiveTouchDevice();
+  if (name === 'text' && !hasDeviceCapability(dev, 'input_text')) {
+    return;
+  }
+  closeLiveTouchPopovers();
+  const panel = els.liveTouchModal.querySelector(`[data-lt-popover-panel="${name}"]`);
+  const trigger = els.liveTouchModal.querySelector(`[data-lt-popover="${name}"]`);
+  if (!panel) return;
+  panel.hidden = false;
+  state.liveTouchOpenPopover = name;
+  if (trigger) {
+    trigger.classList.add('is-active');
+    trigger.setAttribute('aria-expanded', 'true');
+  }
+  if (name === 'text' && els.liveTouchTextInput) {
+    requestAnimationFrame(() => els.liveTouchTextInput.focus());
+  }
+}
+
+function applyLiveTouchEmbed(dev) {
+  if (!dev) return;
+  const embedUrl = buildLiveTouchEmbedUrl(dev, { nativeBar: state.liveTouchNativeBar });
+  if (els.liveTouchModal) {
+    els.liveTouchModal.style.setProperty(
+      '--live-touch-modal-width',
+      computeLiveTouchModalWidth(dev, { nativeBar: state.liveTouchNativeBar })
+    );
+  }
+  if (els.liveTouchStatusPill) {
+    els.liveTouchStatusPill.textContent = `ws-scrcpy-web · ${new URL(embedUrl).host}`;
+  }
+  if (els.liveTouchExternalLink) {
+    els.liveTouchExternalLink.href = embedUrl;
+  }
+  if (els.liveTouchIframe) {
+    els.liveTouchIframe.src = embedUrl;
+  }
+  renderLiveTouchNativeBarToggle();
+}
+
+function toggleLiveTouchNativeBar() {
+  const dev = getLiveTouchDevice();
+  if (!dev) return;
+  state.liveTouchNativeBar = !state.liveTouchNativeBar;
+  applyLiveTouchEmbed(dev);
+}
+
+async function runLiveTouchVisualQa(dev) {
+  if (!dev) return;
+  if (!hasDeviceCapability(dev, 'visual_qa')) {
+    showToast('この端末では Visual QA は非対応です', 'warn');
+    return;
+  }
+  const url = getActiveTargetUrl(dev.serial);
+  showToast(`${dev.name} の Visual QA を実行中...`, 'info');
+  try {
+    const visualMap = await apiPost('/api/qa/visual', {
+      url,
+      serials: [dev.serial],
+    });
+    const issues = Array.isArray(visualMap?.[dev.serial]) ? visualMap[dev.serial] : [];
+    dev.qa_issues = issues;
+    dev.current_url = url || dev.current_url;
+    if (state.inspections[dev.serial]) {
+      if (state.inspectHydratedUrl[dev.serial] === url) {
+        state.inspections[dev.serial].qa_issues = issues;
+      } else {
+        delete state.inspections[dev.serial];
+        delete state.inspectHydratedUrl[dev.serial];
+      }
+    }
+    renderAll();
+    await scheduleRefresh({ shotSerials: [dev.serial] });
+    const summary = issues.length === 0 ? '崩れなし' : `${issues.length}件検知`;
+    showToast(`${dev.name}: Visual QA 完了 (${summary})`, issues.length === 0 ? 'pass' : 'warn');
+  } catch (err) {
+    showToast(`Visual QA 失敗: ${err.message}`, 'fail');
+  }
+}
+
+async function dispatchLiveTouchAction(action, extraParams = {}) {
+  const dev = getLiveTouchDevice();
+  if (!dev || !action) return;
+  if (action === 'visual_qa') {
+    await runLiveTouchVisualQa(dev);
+    return;
+  }
+  const params = { ...extraParams };
+  if (action === 'open_url' && !params.url) {
+    params.url = getActiveTargetUrl(dev.serial);
+  }
+  try {
+    await apiPost(`/api/devices/${encodeURIComponent(dev.serial)}/action`, {
+      action,
+      params,
+    });
+    if (action === 'open_url' || action === 'open_settings' || action === 'close_statusbar') {
+      closeLiveTouchPopovers();
+    }
+  } catch (err) {
+    showToast(`操作失敗 (${action}): ${err.message}`, 'fail');
+  }
+}
+
+async function sendLiveTouchText() {
+  const dev = getLiveTouchDevice();
+  if (!dev) return;
+  if (!hasDeviceCapability(dev, 'input_text')) {
+    showToast('この端末ではテキスト送信は非対応です', 'warn');
+    return;
+  }
+  const text = els.liveTouchTextInput?.value ?? '';
+  const clearFirst = Boolean(els.liveTouchTextClear?.checked);
+  if (!text && !clearFirst) {
+    showToast('送信するテキストを入力してください', 'warn');
+    return;
+  }
+  try {
+    await apiPost(`/api/devices/${encodeURIComponent(dev.serial)}/input-text`, {
+      text,
+      clear_first: clearFirst,
+    });
+    if (els.liveTouchTextInput) {
+      els.liveTouchTextInput.value = '';
+    }
+    showToast('テキストを送信しました', 'pass');
+    closeLiveTouchPopovers();
+  } catch (err) {
+    showToast(`テキスト送信失敗: ${err.message}`, 'fail');
+  }
 }
 
 function resetLiveTouchModalState() {
+  state.liveTouchSerial = null;
+  state.liveTouchNativeBar = false;
+  closeLiveTouchPopovers();
+  renderLiveTouchNativeBarToggle();
   if (els.liveTouchModal) {
     els.liveTouchModal.style.removeProperty('--live-touch-modal-width');
   }
@@ -541,33 +771,11 @@ function closeLiveTouchModal() {
 
 function openLiveTouchModal(dev) {
   stopLiveMonitor();
-  const base = getEmbedBaseUrl();
-  const isHttpsEmbed = base.startsWith('https://');
-  const deviceKind =
-    dev?.device_kind === 'tablet' || dev?.form_factor === 'tablet' ? 'tablet' : 'phone';
-  const params = new URLSearchParams({
-    device: dev.serial,
-    audio: 'false',
-    deviceKind,
-  });
-  if (isHttpsEmbed) {
-    params.set('secure', 'true');
-  }
-  const embedUrl = `${base}/embed.html?${params.toString()}`;
-  if (els.liveTouchModal) {
-    els.liveTouchModal.style.setProperty(
-      '--live-touch-modal-width',
-      computeLiveTouchModalWidth(dev)
-    );
-  }
+  state.liveTouchSerial = dev.serial;
+  state.liveTouchNativeBar = false;
+  closeLiveTouchPopovers();
   if (els.liveTouchTitle) {
     els.liveTouchTitle.textContent = `${dev.name} (${dev.viewport}) — Live Touch`;
-  }
-  if (els.liveTouchStatusPill) {
-    els.liveTouchStatusPill.textContent = `ws-scrcpy-web · ${new URL(embedUrl).host}`;
-  }
-  if (els.liveTouchExternalLink) {
-    els.liveTouchExternalLink.href = embedUrl;
   }
   const isSecureHost =
     location.protocol === 'https:' ||
@@ -577,9 +785,8 @@ function openLiveTouchModal(dev) {
     els.liveTouchHttpsNotice.hidden = isSecureHost;
     els.liveTouchHttpsUrl.href = `https://${location.hostname}:8449/`;
   }
-  if (els.liveTouchIframe) {
-    els.liveTouchIframe.src = embedUrl;
-  }
+  syncLiveTouchToolbarCapabilities(dev);
+  applyLiveTouchEmbed(dev);
   if (els.liveTouchModal && !els.liveTouchModal.open) {
     els.liveTouchModal.showModal();
   }
@@ -1632,6 +1839,12 @@ async function refreshAll({
     state.selectedSerial = devices[0].serial;
   }
   renderAll();
+  if (isLiveModalOpen()) {
+    const activeDev = getLiveTouchDevice();
+    if (activeDev) {
+      syncLiveTouchToolbarCapabilities(activeDev);
+    }
+  }
   if (state.selectedSerial) {
     ensureInspection(state.selectedSerial, { force: forceInspectSelected });
   }
@@ -2204,6 +2417,121 @@ function bindEvents() {
 
   document.getElementById('btnCloseLiveTouch')?.addEventListener('click', () => {
     closeLiveTouchModal();
+  });
+
+  els.btnLiveTouchNativeBar?.addEventListener('click', () => {
+    toggleLiveTouchNativeBar();
+  });
+
+  els.liveTouchStage?.addEventListener('click', (e) => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+
+    const closeBtn = target.closest('[data-lt-close-popover]');
+    if (closeBtn) {
+      closeLiveTouchPopovers();
+      return;
+    }
+
+    const popoverBtn = target.closest('[data-lt-popover]');
+    if (popoverBtn && !popoverBtn.disabled) {
+      toggleLiveTouchPopover(popoverBtn.getAttribute('data-lt-popover'));
+      return;
+    }
+
+    const actionBtn = target.closest('[data-lt-action]');
+    if (actionBtn && !actionBtn.disabled) {
+      const action = actionBtn.getAttribute('data-lt-action');
+      if (action) {
+        dispatchLiveTouchAction(action);
+      }
+      return;
+    }
+
+    if (
+      state.liveTouchOpenPopover &&
+      !target.closest('[data-lt-popover-panel]') &&
+      !target.closest('.live-touch-toolbar')
+    ) {
+      closeLiveTouchPopovers();
+    }
+  });
+
+  els.liveTouchTextInput?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && (event.isComposing || event.keyCode === 229)) {
+      event.preventDefault();
+    }
+  });
+
+  els.liveTouchTextForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    sendLiveTouchText();
+  });
+
+  els.liveTouchModal?.addEventListener('cancel', (e) => {
+    if (state.liveTouchOpenPopover) {
+      e.preventDefault();
+      closeLiveTouchPopovers();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (!els.liveTouchModal?.open) return;
+
+    if (e.key === 'Escape' && state.liveTouchOpenPopover) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeLiveTouchPopovers();
+      return;
+    }
+
+    const activeEl = document.activeElement;
+    if (
+      activeEl instanceof Element &&
+      (activeEl.matches('input, textarea, select') || activeEl.isContentEditable)
+    ) {
+      return;
+    }
+
+    if (!e.altKey || e.ctrlKey || e.metaKey) return;
+
+    const keyLower = typeof e.key === 'string' ? e.key.toLowerCase() : '';
+    const code = e.code || '';
+
+    const hotkeyActionMap = [
+      { match: code === 'ArrowLeft' || e.key === 'ArrowLeft', action: 'nav_back', cap: 'keyevent' },
+      { match: code === 'KeyH' || keyLower === 'h', action: 'nav_home', cap: 'keyevent' },
+      { match: code === 'KeyR' || keyLower === 'r', action: 'nav_recents', cap: 'keyevent' },
+      { match: code === 'KeyN' || keyLower === 'n', action: 'open_notifications', cap: 'statusbar' },
+      { match: code === 'KeyQ' || keyLower === 'q', action: 'open_quick_settings', cap: 'statusbar' },
+      { match: code === 'BracketLeft' || e.key === '[', action: 'swipe_prev', cap: 'swipe' },
+      { match: code === 'BracketRight' || e.key === ']', action: 'swipe_next', cap: 'swipe' },
+      { match: code === 'KeyP' || keyLower === 'p', action: 'wake_or_power', cap: 'wake' },
+      { match: code === 'KeyO' || keyLower === 'o', action: 'rotate_toggle', cap: 'rotation' },
+      { match: code === 'KeyV' || keyLower === 'v', action: 'visual_qa', cap: 'visual_qa' },
+    ];
+
+    if (code === 'KeyT' || keyLower === 't') {
+      e.preventDefault();
+      toggleLiveTouchNativeBar();
+      return;
+    }
+
+    if (code === 'KeyI' || keyLower === 'i') {
+      e.preventDefault();
+      toggleLiveTouchPopover('text');
+      return;
+    }
+
+    const matched = hotkeyActionMap.find((entry) => entry.match);
+    if (!matched) return;
+
+    e.preventDefault();
+    const dev = getLiveTouchDevice();
+    if (!hasDeviceCapability(dev, matched.cap)) {
+      return;
+    }
+    dispatchLiveTouchAction(matched.action);
   });
 
   els.liveTouchModal?.addEventListener('close', () => {

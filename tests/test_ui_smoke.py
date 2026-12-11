@@ -1183,6 +1183,191 @@ def test_live_touch_modal_responsive_aspect_fit_width(live_server_url: str) -> N
             browser.close()
 
 
+def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
+    live_server_url: str,
+) -> None:
+    """Verify Live Touch toolbar, popovers, OS capabilities, 詳細バー toggle, and hotkeys."""
+    from urllib.parse import parse_qs, urlparse
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            page.goto(live_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            page.click("#btnLiveMonitor")
+
+            # 1. Open Live Touch modal for Mock Android device (mock-android-01)
+            page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+            assert page.locator(".live-touch-toolbar").is_visible()
+
+            # Verify default 詳細バー is OFF -> toolbar=0 is present in iframe URL
+            assert page.get_attribute("#btnLiveTouchNativeBar", "aria-pressed") == "false"
+            iframe_src_off = page.get_attribute("#liveTouchIframe", "src") or ""
+            qs_off = parse_qs(urlparse(iframe_src_off).query)
+            assert qs_off.get("device") == ["mock-android-01"]
+            assert qs_off.get("audio") == ["false"]
+            assert qs_off.get("deviceKind") == ["phone"]
+            assert qs_off.get("toolbar") == ["0"]
+            width_off = page.evaluate(
+                "document.getElementById('liveTouchModal').getBoundingClientRect().width"
+            )
+
+            # Toggle 詳細バー ON -> toolbar=0 omitted and modal widens
+            page.click("#btnLiveTouchNativeBar")
+            assert page.get_attribute("#btnLiveTouchNativeBar", "aria-pressed") == "true"
+            iframe_src_on = page.get_attribute("#liveTouchIframe", "src") or ""
+            qs_on = parse_qs(urlparse(iframe_src_on).query)
+            assert qs_on.get("device") == ["mock-android-01"]
+            assert "toolbar" not in qs_on
+            width_on = page.evaluate(
+                "document.getElementById('liveTouchModal').getBoundingClientRect().width"
+            )
+            assert width_on > width_off + 40
+
+            # Toggle 詳細バー back OFF via Alt+T hotkey
+            page.keyboard.press("Alt+t")
+            assert page.get_attribute("#btnLiveTouchNativeBar", "aria-pressed") == "false"
+            qs_off_again = parse_qs(
+                urlparse(page.get_attribute("#liveTouchIframe", "src") or "").query
+            )
+            assert qs_off_again.get("toolbar") == ["0"]
+
+            # Android hardware/statusbar/input/Visual QA buttons are enabled
+            for selector in (
+                '[data-lt-action="nav_back"]',
+                '[data-lt-action="open_notifications"]',
+                '[data-lt-action="swipe_prev"]',
+                '[data-lt-action="wake_or_power"]',
+                '[data-lt-action="rotate_toggle"]',
+                '[data-lt-popover="text"]',
+                '[data-lt-action="visual_qa"]',
+            ):
+                assert not page.locator(selector).is_disabled(), selector
+
+            # Clicking 戻る dispatches POST /api/devices/mock-android-01/action {action: "nav_back"}
+            with page.expect_response(
+                lambda r: r.request.method == "POST"
+                and r.url.endswith("/api/devices/mock-android-01/action"),
+                timeout=5_000,
+            ) as back_resp:
+                page.click('[data-lt-action="nav_back"]')
+            assert back_resp.value.status == 200
+            assert back_resp.value.request.post_data_json["action"] == "nav_back"
+
+            # Clicking 通知ドロワー dispatches action: "open_notifications"
+            with page.expect_response(
+                lambda r: r.request.method == "POST"
+                and r.url.endswith("/api/devices/mock-android-01/action"),
+                timeout=5_000,
+            ) as notif_resp:
+                page.click('[data-lt-action="open_notifications"]')
+            assert notif_resp.value.status == 200
+            assert notif_resp.value.request.post_data_json["action"] == "open_notifications"
+
+            # Open ⚡ ショートカット popover and click items
+            page.click('[data-lt-popover="shortcuts"]')
+            assert page.locator("#liveTouchShortcutsPopover").is_visible()
+
+            with page.expect_response(
+                lambda r: r.request.method == "POST"
+                and r.url.endswith("/api/devices/mock-android-01/action"),
+                timeout=5_000,
+            ) as vol_resp:
+                page.click('#liveTouchShortcutsPopover [data-lt-action="volume_up"]')
+            assert vol_resp.value.status == 200
+            assert vol_resp.value.request.post_data_json["action"] == "volume_up"
+
+            with page.expect_response(
+                lambda r: r.request.method == "POST"
+                and r.url.endswith("/api/devices/mock-android-01/action"),
+                timeout=5_000,
+            ) as open_url_resp:
+                page.click('#liveTouchShortcutsPopover [data-lt-action="open_url"]')
+            assert open_url_resp.value.status == 200
+            open_url_payload = open_url_resp.value.request.post_data_json
+            assert open_url_payload["action"] == "open_url"
+            assert open_url_payload["params"]["url"] == "http://localhost:3000/checkout"
+            assert not page.locator("#liveTouchShortcutsPopover").is_visible()
+
+            # Text input popover submits POST /api/devices/mock-android-01/input-text
+            page.click('[data-lt-popover="text"]')
+            assert page.locator("#liveTouchTextPopover").is_visible()
+            page.fill("#liveTouchTextInput", "SAVE20")
+            page.check("#liveTouchTextClear")
+            with page.expect_response(
+                lambda r: r.request.method == "POST"
+                and r.url.endswith("/api/devices/mock-android-01/input-text"),
+                timeout=5_000,
+            ) as text_resp:
+                page.click("#btnLiveTouchSendText")
+            assert text_resp.value.status == 200
+            assert text_resp.value.request.post_data_json == {
+                "text": "SAVE20",
+                "clear_first": True,
+            }
+            assert not page.locator("#liveTouchTextPopover").is_visible()
+
+            # Visual QA button triggers POST /api/qa/visual for current device
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+                timeout=5_000,
+            ) as vqa_resp:
+                page.click('[data-lt-action="visual_qa"]')
+            assert vqa_resp.value.status == 200
+            assert vqa_resp.value.request.post_data_json["serials"] == ["mock-android-01"]
+
+            # Hotkey Alt+H dispatches nav_home
+            with page.expect_response(
+                lambda r: r.request.method == "POST"
+                and r.url.endswith("/api/devices/mock-android-01/action"),
+                timeout=5_000,
+            ) as home_resp:
+                page.keyboard.press("Alt+h")
+            assert home_resp.value.status == 200
+            assert home_resp.value.request.post_data_json["action"] == "nav_home"
+
+            # Escape closes an open popover FIRST before closing the modal
+            page.click('[data-lt-popover="hotkeys"]')
+            assert page.locator("#liveTouchHotkeysPopover").is_visible()
+            page.keyboard.press("Escape")
+            assert not page.locator("#liveTouchHotkeysPopover").is_visible()
+            assert page.locator("#liveTouchModal[open]").is_visible()
+
+            # Second Escape closes the modal
+            page.keyboard.press("Escape")
+            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+            # 2. Open Live Touch modal for Mock iOS device (iPhone 15 Pro (Mock))
+            page.click('.device-card[data-serial="mock-ios-01"] .btn-open-fullscreen')
+            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+            for selector in (
+                '[data-lt-action="nav_back"]',
+                '[data-lt-action="nav_home"]',
+                '[data-lt-action="open_notifications"]',
+                '[data-lt-action="swipe_prev"]',
+                '[data-lt-action="wake_or_power"]',
+                '[data-lt-action="rotate_toggle"]',
+                '[data-lt-popover="text"]',
+            ):
+                loc = page.locator(selector)
+                assert loc.is_disabled(), selector
+                assert "この端末では非対応" in (loc.get_attribute("title") or ""), selector
+
+            # Visual QA remains enabled on iOS mock device
+            assert not page.locator('[data-lt-action="visual_qa"]').is_disabled()
+
+            page.click("#btnCloseLiveTouch")
+            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+
 
 
 
