@@ -653,3 +653,62 @@ def test_right_side_inspector_accordions_quick_jump_and_collapse(live_server_url
             browser.close()
 
 
+def test_visual_qa_and_sync_persist_across_live_refreshes(live_server_url: str) -> None:
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = None
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.goto(live_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+
+            # Ensure Live: ON is active and set the fastest interval (1000ms)
+            if page.text_content("#btnLiveMonitor") != "Live: ON":
+                page.click("#btnLiveMonitor")
+            page.select_option("#liveIntervalSelect", "1000")
+
+            # Run Visual QA on /checkout (mock-ios-01 & mock-android-02 have QA issues)
+            page.fill("#targetUrlInput", "http://localhost:3000/checkout")
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and "/api/qa/visual" in r.url,
+                timeout=10_000,
+            ):
+                page.click("#btnVisualQa")
+
+            # Select mock-android-02 which has both QA issues and console errors
+            page.click('.device-card[data-serial="mock-android-02"]')
+            page.wait_for_selector("#accordion-panel-visual-qa .issue-item", timeout=5_000)
+
+            # Run 全端末リロード (Sync All) and open Console & Net accordion
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and "/api/qa/sync" in r.url,
+                timeout=10_000,
+            ):
+                page.click("#btnReloadAll")
+
+            page.click('[data-tab="console-net"]')
+            page.wait_for_selector("#accordion-panel-console-net .log-row", timeout=5_000)
+
+            # Wait across multiple Live: ON ticks (1000ms interval)
+            for _ in range(3):
+                with page.expect_response(
+                    lambda r: r.request.method == "GET" and "/screenshot" in r.url,
+                    timeout=5_000,
+                ):
+                    pass
+
+            # Verify Visual QA issues, Console & Net logs, and card badge did NOT disappear
+            assert page.locator("#accordion-panel-visual-qa .issue-item").count() >= 1
+            assert "0 issues detected" not in (
+                page.text_content("#accordion-panel-visual-qa") or ""
+            )
+            assert page.locator("#accordion-panel-console-net .log-row").count() >= 1
+            card_text = page.text_content('.device-card[data-serial="mock-android-02"]') or ""
+            assert "0 issues" not in card_text
+        finally:
+            if page is not None:
+                page.close()
+            browser.close()
+
+
+

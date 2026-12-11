@@ -856,11 +856,13 @@ async def test_android_driver_visual_qa_evaluates_cdp_and_reuses_recent_inspect(
     assert cdp_calls == 1
     assert len(issues) == 1
     assert issues[0].id == res.qa_issues[0].id
+    assert driver._current_urls["mock-android-01"] == "http://localhost:3000/checkout"
 
-    # Different URL opens a fresh CDP session
+    # Different URL opens a fresh CDP session and updates tracked current_url
     issues_other = await driver.run_visual_qa("mock-android-01", "http://localhost:3000/pricing")
     assert cdp_calls == 2
     assert len(issues_other) == 1
+    assert driver._current_urls["mock-android-01"] == "http://localhost:3000/pricing"
 
 
 def test_static_repo_hygiene() -> None:

@@ -1713,9 +1713,13 @@ function bindEvents() {
           if (Object.prototype.hasOwnProperty.call(visualMap, dev.serial)) {
             dev.qa_issues = Array.isArray(visualMap[dev.serial]) ? visualMap[dev.serial] : [];
             dev.current_url = url || dev.current_url;
-            if (state.inspections[dev.serial] && state.inspections[dev.serial].url !== url) {
-              delete state.inspections[dev.serial];
-              delete state.inspectHydratedUrl[dev.serial];
+            if (state.inspections[dev.serial]) {
+              if (state.inspectHydratedUrl[dev.serial] === url) {
+                state.inspections[dev.serial].qa_issues = dev.qa_issues;
+              } else {
+                delete state.inspections[dev.serial];
+                delete state.inspectHydratedUrl[dev.serial];
+              }
             }
           }
         }

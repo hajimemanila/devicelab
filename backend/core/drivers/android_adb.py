@@ -387,6 +387,7 @@ class AndroidAdbDriver:
         self._max_concurrent_adb = max(1, int(max_concurrent_adb))
         self._adb_semaphore = asyncio.Semaphore(self._max_concurrent_adb)
         self._recent_qa_cache: dict[str, tuple[str, float, list[QaIssue]]] = {}
+        self._current_urls: dict[str, str] = {}
 
     def _invalidate_qa_cache(self, serial: str) -> None:
         with suppress(ValueError):
@@ -464,6 +465,7 @@ class AndroidAdbDriver:
             battery_pct=_parse_battery_pct(battery_res.stdout),
             thermal_headroom=parse_thermal_headroom(thermal_res.stdout),
             shizuku_status=_parse_shizuku_status(shizuku_res),
+            current_url=self._current_urls.get(serial, "http://localhost:3000/checkout"),
         )
 
     async def list_devices(self) -> list[DeviceInfo]:
@@ -773,6 +775,7 @@ class AndroidAdbDriver:
 
         black = is_black_screen(png)
         qa_issues = [] if black else _build_qa_issues(raw_findings)
+        self._current_urls[clean_serial] = clean_url
         self._recent_qa_cache[clean_serial] = (clean_url, time.monotonic(), list(qa_issues))
         latency_ms = int((time.monotonic() - t0) * 1000)
         return WebInspectResult(
@@ -790,6 +793,7 @@ class AndroidAdbDriver:
     async def run_visual_qa(self, serial: str, url: str) -> list[QaIssue]:
         clean_serial = validate_serial(serial)
         clean_url = validate_url(url)
+        self._current_urls[clean_serial] = clean_url
         cached = self._recent_qa_cache.get(clean_serial)
         if cached is not None:
             cached_url, cached_ts, cached_issues = cached
