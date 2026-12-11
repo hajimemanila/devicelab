@@ -205,15 +205,22 @@
         <span class="port-pill mono" id="liveTouchStatusPill">ws-scrcpy-web</span>
       </div>
       <div class="live-touch-modal__nav">
-        <a id="liveTouchExternalLink" class="btn btn-secondary" href="#" target="_blank" rel="noopener noreferrer">別タブで開く</a>
-        <button type="button" class="btn btn-ghost" id="btnCloseLiveTouch" aria-label="閉じる">✕</button>
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm lt-native-bar-btn"
+          id="btnLiveTouchNativeBar"
+          aria-pressed="false"
+          title="ws-scrcpy-web の詳細バーを表示/非表示 (Alt+T)"
+        >詳細バー</button>
+        <a id="liveTouchExternalLink" class="btn btn-secondary btn-sm" href="#" target="_blank" rel="noopener noreferrer">別タブで開く</a>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseLiveTouch" aria-label="閉じる">✕</button>
       </div>
     </div>
     <div id="liveTouchHttpsNotice" class="live-touch-notice" hidden>
       <span>HTTPS（Tailscale Serve URL）で開くと WebCodecs ライブ操作が有効になります。</span>
       <a id="liveTouchHttpsUrl" class="btn btn-info" href="#" target="_blank" rel="noopener noreferrer">HTTPS で開く</a>
     </div>
-    <div class="live-touch-modal__stage">
+    <div class="live-touch-modal__stage" id="liveTouchStage">
       <iframe
         id="liveTouchIframe"
         class="live-touch-iframe"
@@ -221,7 +228,338 @@
         allow="clipboard-read; clipboard-write"
         title="ws-scrcpy-web Live Touch"
       ></iframe>
+
+      <aside class="live-touch-toolbar" id="liveTouchToolbar" aria-label="Live Touch 操作バー">
+        <button
+          type="button"
+          class="lt-tool-btn"
+          data-lt-action="nav_back"
+          data-lt-cap="keyevent"
+          data-lt-label="戻る"
+          data-lt-hotkey="Alt+←"
+          aria-label="戻る"
+          title="戻る (Alt+←)"
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12.5 4.5L7 10l5.5 5.5" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="lt-tool-btn"
+          data-lt-action="nav_home"
+          data-lt-cap="keyevent"
+          data-lt-label="ホーム"
+          data-lt-hotkey="Alt+H"
+          aria-label="ホーム"
+          title="ホーム (Alt+H)"
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="10" cy="10" r="5.5" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="lt-tool-btn"
+          data-lt-action="nav_recents"
+          data-lt-cap="keyevent"
+          data-lt-label="履歴"
+          data-lt-hotkey="Alt+R"
+          aria-label="履歴"
+          title="履歴 (Alt+R)"
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="4.5" y="4.5" width="11" height="11" rx="2" />
+          </svg>
+        </button>
+
+        <span class="lt-tool-divider" aria-hidden="true"></span>
+
+        <button
+          type="button"
+          class="lt-tool-btn"
+          data-lt-action="open_notifications"
+          data-lt-cap="statusbar"
+          data-lt-label="通知ドロワー"
+          data-lt-hotkey="Alt+N"
+          aria-label="通知ドロワー"
+          title="通知ドロワー (Alt+N)"
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6 8.5a4 4 0 0 1 8 0c0 3.2 1.2 4.5 1.8 5H4.2c.6-.5 1.8-1.8 1.8-5Z" />
+            <path d="M8.4 15.5a1.8 1.8 0 0 0 3.2 0" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="lt-tool-btn"
+          data-lt-action="open_quick_settings"
+          data-lt-cap="statusbar"
+          data-lt-label="クイック設定"
+          data-lt-hotkey="Alt+Q"
+          aria-label="クイック設定"
+          title="クイック設定 (Alt+Q)"
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 6h12M4 10h12M4 14h12" />
+            <circle cx="7.5" cy="6" r="1.5" fill="currentColor" />
+            <circle cx="12.5" cy="10" r="1.5" fill="currentColor" />
+            <circle cx="8.5" cy="14" r="1.5" fill="currentColor" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="lt-tool-btn"
+          data-lt-action="swipe_prev"
+          data-lt-cap="swipe"
+          data-lt-label="前へ (右スワイプ)"
+          data-lt-hotkey="Alt+["
+          aria-label="前へ (右スワイプ)"
+          title="前へ (右スワイプ) (Alt+[)"
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15 10H5" />
+            <path d="M9 6l-4 4 4 4" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="lt-tool-btn"
+          data-lt-action="swipe_next"
+          data-lt-cap="swipe"
+          data-lt-label="次へ (左スワイプ)"
+          data-lt-hotkey="Alt+]"
+          aria-label="次へ (左スワイプ)"
+          title="次へ (左スワイプ) (Alt+])"
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 10h10" />
+            <path d="M11 6l4 4-4 4" />
+          </svg>
+        </button>
+
+        <span class="lt-tool-divider" aria-hidden="true"></span>
+
+        <button
+          type="button"
+          class="lt-tool-btn"
+          data-lt-action="wake_or_power"
+          data-lt-cap="wake"
+          data-lt-label="電源 / ロック解除"
+          data-lt-hotkey="Alt+P"
+          aria-label="電源 / ロック解除"
+          title="電源 / ロック解除 (Alt+P)"
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10 3.5v6" />
+            <path d="M6.4 5.8a5.5 5.5 0 1 0 7.2 0" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="lt-tool-btn"
+          data-lt-action="rotate_toggle"
+          data-lt-cap="rotation"
+          data-lt-label="画面回転"
+          data-lt-hotkey="Alt+O"
+          aria-label="画面回転"
+          title="画面回転 (Alt+O)"
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15.5 10a5.5 5.5 0 1 1-1.6-3.9" />
+            <path d="M15.5 4v3h-3" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="lt-tool-btn"
+          data-lt-popover="text"
+          data-lt-cap="input_text"
+          data-lt-label="テキスト送信"
+          data-lt-hotkey="Alt+I"
+          aria-label="テキスト送信"
+          aria-expanded="false"
+          aria-controls="liveTouchTextPopover"
+          title="テキスト送信 (Alt+I)"
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="5" width="14" height="10" rx="2" />
+            <path d="M6 8.5h.01M9 8.5h.01M12 8.5h.01M14 8.5h.01M6.5 12h7" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="lt-tool-btn lt-tool-btn--accent"
+          data-lt-action="visual_qa"
+          data-lt-cap="visual_qa"
+          data-lt-label="Visual QA"
+          data-lt-hotkey="Alt+V"
+          aria-label="Visual QA"
+          title="Visual QA (Alt+V)"
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3.5 7V4.5H6M14 4.5h2.5V7M16.5 13v2.5H14M6 15.5H3.5V13" />
+            <circle cx="10" cy="10" r="2.3" />
+          </svg>
+        </button>
+
+        <span class="lt-tool-divider" aria-hidden="true"></span>
+
+        <button
+          type="button"
+          class="lt-tool-btn"
+          data-lt-popover="shortcuts"
+          data-lt-label="ショートカット"
+          aria-label="ショートカット"
+          aria-expanded="false"
+          aria-controls="liveTouchShortcutsPopover"
+          title="⚡ ショートカット"
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M11 2.8L5.5 11h4.2L9 17.2 14.5 9h-4.2L11 2.8Z" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="lt-tool-btn"
+          data-lt-popover="hotkeys"
+          data-lt-label="ショートカット一覧"
+          aria-label="ショートカット一覧"
+          aria-expanded="false"
+          aria-controls="liveTouchHotkeysPopover"
+          title="？ キーボードショートカット一覧"
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="10" cy="10" r="6.5" />
+            <path d="M8.3 8.1a1.9 1.9 0 0 1 3.5.9c0 1.2-1.8 1.4-1.8 2.5" />
+            <circle cx="10" cy="14" r="0.6" fill="currentColor" />
+          </svg>
+        </button>
+      </aside>
+
+      <div
+        id="liveTouchTextPopover"
+        class="lt-popover"
+        data-lt-popover-panel="text"
+        role="region"
+        aria-label="テキスト送信"
+        hidden
+      >
+        <div class="lt-popover__header">
+          <span class="lt-popover__title">テキスト送信</span>
+          <button type="button" class="btn btn-ghost btn-sm lt-popover__close" data-lt-close-popover aria-label="閉じる">✕</button>
+        </div>
+        <form id="liveTouchTextForm" class="lt-popover__body">
+          <label for="liveTouchTextInput" class="visually-hidden">送信するテキスト</label>
+          <input
+            id="liveTouchTextInput"
+            class="control-input lt-text-input"
+            type="text"
+            placeholder="入力するテキスト..."
+            autocomplete="off"
+          />
+          <label class="lt-checkbox-row">
+            <input type="checkbox" id="liveTouchTextClear" />
+            <span>既存テキストを消去 (clear_first)</span>
+          </label>
+          <button type="submit" class="btn btn-info btn-sm lt-send-btn" id="btnLiveTouchSendText">送信</button>
+        </form>
+      </div>
+
+      <div
+        id="liveTouchShortcutsPopover"
+        class="lt-popover"
+        data-lt-popover-panel="shortcuts"
+        role="region"
+        aria-label="ショートカット"
+        hidden
+      >
+        <div class="lt-popover__header">
+          <span class="lt-popover__title">⚡ ショートカット</span>
+          <button type="button" class="btn btn-ghost btn-sm lt-popover__close" data-lt-close-popover aria-label="閉じる">✕</button>
+        </div>
+        <div class="lt-popover__body lt-shortcuts-list">
+          <button
+            type="button"
+            class="lt-shortcut-item"
+            data-lt-action="open_url"
+            data-lt-cap="live_touch"
+            data-lt-label="対象 URL を Chrome で開く"
+          >対象 URL を Chrome で開く</button>
+          <button
+            type="button"
+            class="lt-shortcut-item"
+            data-lt-action="open_settings"
+            data-lt-cap="live_touch"
+            data-lt-label="Android 設定を開く"
+          >Android 設定を開く</button>
+          <button
+            type="button"
+            class="lt-shortcut-item"
+            data-lt-action="close_statusbar"
+            data-lt-cap="statusbar"
+            data-lt-label="ステータスバーを閉じる"
+          >ステータスバーを閉じる</button>
+          <div class="lt-shortcut-row">
+            <button
+              type="button"
+              class="lt-shortcut-item"
+              data-lt-action="volume_up"
+              data-lt-cap="keyevent"
+              data-lt-label="音量 ＋"
+            >音量 ＋</button>
+            <button
+              type="button"
+              class="lt-shortcut-item"
+              data-lt-action="volume_down"
+              data-lt-cap="keyevent"
+              data-lt-label="音量 －"
+            >音量 －</button>
+          </div>
+        </div>
+      </div>
+
+      <div
+        id="liveTouchHotkeysPopover"
+        class="lt-popover lt-popover--hotkeys"
+        data-lt-popover-panel="hotkeys"
+        role="region"
+        aria-label="キーボードショートカット一覧"
+        hidden
+      >
+        <div class="lt-popover__header">
+          <span class="lt-popover__title">？ キーボードショートカット</span>
+          <button type="button" class="btn btn-ghost btn-sm lt-popover__close" data-lt-close-popover aria-label="閉じる">✕</button>
+        </div>
+        <div class="lt-popover__body">
+          <dl class="lt-hotkey-list">
+            <div class="lt-hotkey-row"><dt>戻る</dt><dd><kbd class="lt-kbd mono">Alt+←</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>ホーム</dt><dd><kbd class="lt-kbd mono">Alt+H</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>履歴</dt><dd><kbd class="lt-kbd mono">Alt+R</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>通知ドロワー</dt><dd><kbd class="lt-kbd mono">Alt+N</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>クイック設定</dt><dd><kbd class="lt-kbd mono">Alt+Q</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>前へ (右スワイプ)</dt><dd><kbd class="lt-kbd mono">Alt+[</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>次へ (左スワイプ)</dt><dd><kbd class="lt-kbd mono">Alt+]</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>電源 / ロック解除</dt><dd><kbd class="lt-kbd mono">Alt+P</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>画面回転</dt><dd><kbd class="lt-kbd mono">Alt+O</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>テキスト送信</dt><dd><kbd class="lt-kbd mono">Alt+I</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>Visual QA</dt><dd><kbd class="lt-kbd mono">Alt+V</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>詳細バー切替</dt><dd><kbd class="lt-kbd mono">Alt+T</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>ポップオーバー / モーダルを閉じる</dt><dd><kbd class="lt-kbd mono">Esc</kbd></dd></div>
+          </dl>
+        </div>
+      </div>
     </div>
+    <div class="toast-stack live-touch-toast-stack" id="liveTouchToastStack" aria-live="polite"></div>
   </dialog>
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
