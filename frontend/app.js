@@ -118,6 +118,11 @@ const state = {
   auditPreviewTab: 'sheet',
   auditSerials: null,
   auditHistory: [],
+  auditBaselineId: '',
+  auditDiff: null,
+  auditDiffLoading: false,
+  auditDiffError: null,
+  auditDiffSeq: 0,
   lastBundle: null,
   previewObjectUrls: {},
   previewEtags: {},
@@ -232,6 +237,7 @@ const els = {
   auditSummaryBar: document.getElementById('auditSummaryBar'),
   auditDeviceStrip: document.getElementById('auditDeviceStrip'),
   auditModalBody: document.getElementById('auditModalBody'),
+  auditBaselineSelect: document.getElementById('auditBaselineSelect'),
   auditHistorySelect: document.getElementById('auditHistorySelect'),
   auditFilterChip: document.getElementById('auditFilterChip'),
   auditFilterChipLabel: document.getElementById('auditFilterChipLabel'),
@@ -2604,6 +2610,73 @@ function syncAuditSheetButtons(sheetMode) {
   }
 }
 
+function clearAuditDiffState() {
+  state.auditDiffSeq += 1;
+  state.auditBaselineId = '';
+  state.auditDiff = null;
+  state.auditDiffLoading = false;
+  state.auditDiffError = null;
+  if (els.auditBaselineSelect) {
+    els.auditBaselineSelect.value = '';
+  }
+}
+
+function populateAuditBaselineOptions(targetBundleId) {
+  if (!els.auditBaselineSelect) return;
+  const candidates = state.auditHistory.filter(
+    (item) => item.bundle_id && item.bundle_id !== targetBundleId
+  );
+  const currentStillValid =
+    Boolean(state.auditBaselineId) &&
+    candidates.some((item) => item.bundle_id === state.auditBaselineId);
+  if (!currentStillValid && state.auditBaselineId) {
+    state.auditDiffSeq += 1;
+    state.auditBaselineId = '';
+    state.auditDiff = null;
+    state.auditDiffLoading = false;
+    state.auditDiffError = null;
+  }
+  const optionsHtml = [
+    `<option value=""${!state.auditBaselineId ? ' selected' : ''}>比較なし</option>`,
+    ...candidates.map((item) => {
+      const label = `${item.bundle_id} · ${item.route || '/'} · ${item.deviceCount ?? 0}台`;
+      const selected = item.bundle_id === state.auditBaselineId ? ' selected' : '';
+      return `<option value="${escapeHtml(item.bundle_id)}"${selected}>${escapeHtml(label)}</option>`;
+    }),
+  ].join('');
+  els.auditBaselineSelect.innerHTML = optionsHtml;
+}
+
+async function loadAuditDiff(baselineId, targetId) {
+  if (!baselineId || !targetId || baselineId === targetId) {
+    clearAuditDiffState();
+    renderAuditModalBody();
+    return;
+  }
+  const seq = ++state.auditDiffSeq;
+  state.auditBaselineId = baselineId;
+  state.auditDiff = null;
+  state.auditDiffLoading = true;
+  state.auditDiffError = null;
+  renderAuditModalBody();
+  try {
+    const query = new URLSearchParams({ baseline: baselineId, target: targetId }).toString();
+    const diff = await apiGet(`/api/audit-bundles/diff?${query}`);
+    if (seq !== state.auditDiffSeq) return;
+    state.auditDiff = diff;
+    state.auditDiffLoading = false;
+    state.auditDiffError = null;
+    renderAuditModalBody();
+  } catch (err) {
+    if (seq !== state.auditDiffSeq) return;
+    state.auditDiff = null;
+    state.auditDiffLoading = false;
+    state.auditDiffError = err.message || '差分の取得に失敗しました';
+    renderAuditModalBody();
+    showToast(`差分比較に失敗しました: ${state.auditDiffError}`, 'fail');
+  }
+}
+
 async function refreshAuditHistory(selectedBundleId = null) {
   if (!els.auditHistorySelect) return;
   try {
@@ -2614,6 +2687,7 @@ async function refreshAuditHistory(selectedBundleId = null) {
     }
     if (!state.auditHistory.length) {
       els.auditHistorySelect.innerHTML = '<option value="">履歴なし</option>';
+      populateAuditBaselineOptions('');
       return;
     }
     const targetId = selectedBundleId || state.lastBundle?.bundle_id || state.auditHistory[0].bundle_id;
@@ -2624,6 +2698,7 @@ async function refreshAuditHistory(selectedBundleId = null) {
         return `<option value="${escapeHtml(item.bundle_id)}"${selected}>${escapeHtml(label)}</option>`;
       })
       .join('');
+    populateAuditBaselineOptions(targetId);
   } catch {
     // Keep existing options if history fetch fails transiently
   }
@@ -2681,7 +2756,14 @@ async function loadAuditBundleFromHistory(bundleId) {
     syncAuditScopeButtons(resolvedScope);
     syncAuditSheetButtons(resolvedSheetMode);
     state.auditSerials = resolvedSerials;
-    renderAuditModalBody();
+    populateAuditBaselineOptions(bundleId);
+    if (state.auditBaselineId && state.auditBaselineId !== bundleId) {
+      await loadAuditDiff(state.auditBaselineId, bundleId);
+    } else {
+      state.auditDiff = null;
+      state.auditDiffError = null;
+      renderAuditModalBody();
+    }
     showToast(`過去の監査バンドル (${bundleId}) を読み込みました`, 'info');
   } catch (err) {
     showToast(`履歴バンドル読み込み失敗: ${err.message}`, 'fail');
@@ -2762,6 +2844,24 @@ function renderAuditOverview(bundle) {
     return { entry, info };
   });
 
+  const activeDiff =
+    state.auditBaselineId &&
+    state.auditDiff &&
+    state.auditDiff.target?.bundle_id === bundle?.bundle_id &&
+    state.auditDiff.baseline?.bundle_id === state.auditBaselineId
+      ? state.auditDiff
+      : null;
+  const deltaSummaryHtml = activeDiff
+    ? `
+      <div class="audit-delta-summary mono" id="auditDeltaSummary" data-audit-delta-summary>
+        <span class="delta-resolved">解消 ${activeDiff.summary?.resolvedCount ?? 0}</span>
+        <span class="delta-sep" aria-hidden="true">·</span>
+        <span class="delta-regressed">回帰 ${activeDiff.summary?.regressedCount ?? 0}</span>
+        <span class="delta-sep" aria-hidden="true">·</span>
+        <span class="delta-persisting">継続 ${activeDiff.summary?.persistingCount ?? 0}</span>
+      </div>`
+    : '';
+
   els.auditSummaryBar.innerHTML = `
     <div class="audit-summary-bar__meta mono">
       <span class="audit-summary-bar__url" title="${escapeHtml(targetUrl)}">${escapeHtml(targetUrl)}</span>
@@ -2774,6 +2874,7 @@ function renderAuditOverview(bundle) {
         <span class="sum-warn">QA ${qaCount}</span>
         <span class="sum-fail">ERR ${errCount}</span>
       </div>
+      ${deltaSummaryHtml}
     </div>
   `;
 
@@ -2862,6 +2963,160 @@ function syncTablistState(tablist, activeTab = null) {
   }
 }
 
+function formatLcpDeltaDisplay(delta) {
+  if (typeof delta !== 'number' || !Number.isFinite(delta)) {
+    return { text: '—', cls: '' };
+  }
+  if (Math.abs(delta) < 0.005) {
+    return { text: '0.0s', cls: '' };
+  }
+  if (delta > 0) {
+    return { text: `+${delta.toFixed(1)}s`, cls: ' is-slower' };
+  }
+  return { text: `${delta.toFixed(1)}s`, cls: ' is-faster' };
+}
+
+function renderAuditDiffTab(bundle) {
+  if (!state.auditBaselineId) {
+    return '<div class="audit-diff-empty">ヘッダーの「比較基準」から過去のバンドルを選択すると、端末ごとの解消・回帰・継続と LCP 差分を表示します。</div>';
+  }
+  if (state.auditDiffLoading) {
+    return '<div class="audit-diff-empty mono">差分を計算しています...</div>';
+  }
+  if (state.auditDiffError) {
+    return `<div class="audit-diff-empty">差分を取得できませんでした: ${escapeHtml(state.auditDiffError)}</div>`;
+  }
+  const diff = state.auditDiff;
+  if (
+    !diff ||
+    diff.target?.bundle_id !== bundle?.bundle_id ||
+    diff.baseline?.bundle_id !== state.auditBaselineId
+  ) {
+    return '<div class="audit-diff-empty">比較基準を選択して差分を表示してください。</div>';
+  }
+
+  const statusRank = { PASS: 0, QA: 1, ERR: 2 };
+  const sharedDevices = Array.isArray(diff.devices) ? diff.devices : [];
+  const addedDevices = Array.isArray(diff.addedDevices) ? diff.addedDevices : [];
+  const removedDevices = Array.isArray(diff.removedDevices) ? diff.removedDevices : [];
+
+  const sharedRowsHtml = sharedDevices
+    .map((dev) => {
+      const baseStatus = dev.baselineStatus || 'PASS';
+      const targetStatus = dev.targetStatus || 'PASS';
+      const regressed = Array.isArray(dev.regressed) ? dev.regressed : [];
+      const resolved = Array.isArray(dev.resolved) ? dev.resolved : [];
+      const persisting = Array.isArray(dev.persisting) ? dev.persisting : [];
+      const worsened =
+        (statusRank[targetStatus] ?? 0) > (statusRank[baseStatus] ?? 0) || regressed.length > 0;
+      const improved =
+        !worsened &&
+        ((statusRank[targetStatus] ?? 0) < (statusRank[baseStatus] ?? 0) || resolved.length > 0);
+      const rowCls = worsened ? ' is-regressed' : improved ? ' is-improved' : '';
+      const pillCls = worsened ? ' is-regressed' : improved ? ' is-improved' : '';
+      const lcpInfo = formatLcpDeltaDisplay(dev.lcpDeltaSec);
+      const hasIssues = regressed.length > 0 || resolved.length > 0 || persisting.length > 0;
+
+      const issueLines = [
+        ...regressed.map(
+          (item) => `
+          <div class="audit-diff-issue">
+            <span class="audit-diff-badge is-regressed">回帰</span>
+            <span class="audit-diff-issue__text mono">${escapeHtml(item.summary || '')}</span>
+          </div>`
+        ),
+        ...resolved.map(
+          (item) => `
+          <div class="audit-diff-issue">
+            <span class="audit-diff-badge is-resolved">解消</span>
+            <span class="audit-diff-issue__text">${escapeHtml(item.summary || '')}</span>
+          </div>`
+        ),
+        ...persisting.map(
+          (item) => `
+          <div class="audit-diff-issue">
+            <span class="audit-diff-badge is-persisting">継続</span>
+            <span class="audit-diff-issue__text">${escapeHtml(item.summary || '')}</span>
+          </div>`
+        ),
+      ].join('');
+
+      return `
+        <div class="audit-diff-row${rowCls}" data-diff-serial="${escapeHtml(dev.serial || '')}">
+          <div class="audit-diff-row__main">
+            <div class="audit-diff-row__head">
+              <span class="audit-diff-row__device">${escapeHtml(dev.device || dev.serial || 'Unknown')}</span>
+              <span class="audit-diff-transition mono${pillCls}">${escapeHtml(baseStatus)} → ${escapeHtml(targetStatus)}</span>
+              ${!hasIssues ? '<span class="audit-diff-row__unchanged">変更なし</span>' : ''}
+            </div>
+            ${hasIssues ? `<div class="audit-diff-issues">${issueLines}</div>` : ''}
+          </div>
+          <div class="audit-diff-row__metrics">
+            <span class="audit-diff-metric-label">LCP</span>
+            <span class="audit-diff-lcp mono${lcpInfo.cls}">${escapeHtml(lcpInfo.text)}</span>
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  const addedRowsHtml = addedDevices
+    .map(
+      (dev) => `
+      <div class="audit-diff-row" data-diff-added="${escapeHtml(dev.serial || '')}">
+        <div class="audit-diff-row__main">
+          <div class="audit-diff-row__head">
+            <span class="audit-diff-row__device">${escapeHtml(dev.device || dev.serial || 'Unknown')}</span>
+            <span class="audit-diff-transition mono is-added">追加 (${escapeHtml(dev.status || 'PASS')})</span>
+            <span class="audit-diff-row__unchanged">比較基準に未接続</span>
+          </div>
+        </div>
+        <div class="audit-diff-row__metrics">
+          <span class="audit-diff-metric-label">LCP</span>
+          <span class="audit-diff-lcp mono">—</span>
+        </div>
+      </div>`
+    )
+    .join('');
+
+  const removedRowsHtml = removedDevices
+    .map(
+      (dev) => `
+      <div class="audit-diff-row" data-diff-removed="${escapeHtml(dev.serial || '')}">
+        <div class="audit-diff-row__main">
+          <div class="audit-diff-row__head">
+            <span class="audit-diff-row__device">${escapeHtml(dev.device || dev.serial || 'Unknown')}</span>
+            <span class="audit-diff-transition mono">除外 (${escapeHtml(dev.status || 'PASS')})</span>
+            <span class="audit-diff-row__unchanged">対象バンドルに未接続</span>
+          </div>
+        </div>
+        <div class="audit-diff-row__metrics">
+          <span class="audit-diff-metric-label">LCP</span>
+          <span class="audit-diff-lcp mono">—</span>
+        </div>
+      </div>`
+    )
+    .join('');
+
+  const rowsHtml =
+    sharedRowsHtml + addedRowsHtml + removedRowsHtml ||
+    '<div class="audit-diff-empty">比較対象の端末データがありません。</div>';
+
+  return `
+    <section class="audit-diff-panel" id="auditDiffPanel" aria-label="回帰差分比較">
+      <div class="audit-diff-panel__head">
+        <div class="audit-diff-panel__title">
+          <span class="audit-diff-panel__label">差分比較:</span>
+          <span class="audit-diff-panel__ids mono">${escapeHtml(diff.baseline?.bundle_id || '')} → ${escapeHtml(diff.target?.bundle_id || '')}</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnCopyDiffMd">差分Markdownコピー</button>
+      </div>
+      <div class="audit-diff-list">
+        ${rowsHtml}
+      </div>
+    </section>
+  `;
+}
+
 function renderAuditModalBody() {
   const activePreviewTab = document.querySelector(
     `[role="tablist"][aria-label="Audit preview tab"] [data-preview="${CSS.escape(state.auditPreviewTab)}"]`
@@ -2934,6 +3189,18 @@ function renderAuditModalBody() {
     }
   } else if (state.auditPreviewTab === 'md') {
     els.auditModalBody.innerHTML = `<pre class="mono">${escapeHtml(b.fix_plan_md || '')}</pre>`;
+  } else if (state.auditPreviewTab === 'diff') {
+    els.auditModalBody.innerHTML = renderAuditDiffTab(b);
+    document.getElementById('btnCopyDiffMd')?.addEventListener('click', async () => {
+      const md = state.auditDiff?.diff_md || '';
+      if (!md) return;
+      try {
+        await copyTextToClipboard(md);
+        showToast('差分 Markdown をクリップボードへコピーしました', 'pass');
+      } catch (err) {
+        showToast(`コピー失敗: ${err.message}`, 'fail');
+      }
+    });
   } else {
     els.auditModalBody.innerHTML = `<pre class="mono">${escapeHtml(JSON.stringify(b.audit_json || {}, null, 2))}</pre>`;
   }
@@ -2957,8 +3224,13 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
       serials: state.auditSerials,
     });
     state.lastBundle = bundle;
+    state.auditDiff = null;
+    state.auditDiffError = null;
     renderAuditModalBody();
     await refreshAuditHistory(bundle.bundle_id);
+    if (state.auditBaselineId && state.auditBaselineId !== bundle.bundle_id) {
+      await loadAuditDiff(state.auditBaselineId, bundle.bundle_id);
+    }
     if (!els.auditModal.open) {
       stopLiveMonitor();
       state.auditModalReturnFocus = pendingReturnFocus || captureFocusTarget();
@@ -3777,6 +4049,16 @@ function bindEvents() {
     if (state.liveMonitorEnabled && !document.hidden && !isBlockingModalOpen()) {
       scheduleLiveMonitor({ immediate: true });
     }
+  });
+
+  els.auditBaselineSelect?.addEventListener('change', (e) => {
+    const baselineId = e.target.value;
+    if (!baselineId) {
+      clearAuditDiffState();
+      renderAuditModalBody();
+      return;
+    }
+    loadAuditDiff(baselineId, state.lastBundle?.bundle_id);
   });
 
   els.auditHistorySelect?.addEventListener('change', (e) => {

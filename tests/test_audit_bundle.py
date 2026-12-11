@@ -770,3 +770,333 @@ async def test_api_audit_bundle_sanitizes_fix_plan_markdown(tmp_path: Path) -> N
     assert len(fence) > 3
     assert after_lines == []
     assert any("INERT_OUTSIDE_FENCE" in line for line in inside_lines)
+
+
+def _write_synthetic_bundle(
+    output_root: Path,
+    bundle_id: str,
+    *,
+    route: str = "/checkout",
+    target_url: str = "http://localhost:3000/checkout",
+    generated_at: str = "2026-12-11T10:00:00+00:00",
+    devices: list[dict[str, Any]],
+) -> Path:
+    bundle_dir = output_root / bundle_id
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema": "devicelab.audit_bundle.v1",
+        "generatedAt": generated_at,
+        "targetUrl": target_url,
+        "route": route,
+        "scope": "all",
+        "sheetMode": "single",
+        "serials": None,
+        "contactSheetFiles": [],
+        "devices": devices,
+    }
+    (bundle_dir / "audit-bundle.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (bundle_dir / "fix-plan.md").write_text(f"# Audit Report ({route})\n", encoding="utf-8")
+    return bundle_dir
+
+
+def test_audit_bundle_diff_classifies_issues_deltas_and_mismatched_devices(tmp_path: Path) -> None:
+    gen = AuditBundleGenerator(output_root=tmp_path)
+
+    _write_synthetic_bundle(
+        tmp_path,
+        "bundle-base",
+        generated_at="2026-12-11T10:00:00+00:00",
+        devices=[
+            {
+                "device": "iPhone 15 Pro",
+                "serial": "mock-ios-01",
+                "os": "iOS 18.4",
+                "browser": "Safari 18",
+                "viewport": "393x852 · 3x",
+                "status": "QA",
+                "latencyMs": 100,
+                "lcpSec": 1.3,
+                "qaIssues": [
+                    {
+                        "id": "ios-safe-area",
+                        "label": "QA-01",
+                        "severity": "warn",
+                        "selector": "footer.checkout-sticky-bar",
+                        "title": "Safe-area bottom overflow on sticky checkout bar",
+                        "suggestion": "Add env(safe-area-inset-bottom)",
+                    },
+                    {
+                        "id": "ios-persisting",
+                        "label": "QA-03",
+                        "severity": "warn",
+                        "selector": ".promo-banner",
+                        "title": "Minor promo clipping",
+                        "suggestion": "Wrap text",
+                    },
+                ],
+                "consoleErrors": [],
+                "failedRequests": [],
+            },
+            {
+                "device": "Xiaomi 15 HyperOS",
+                "serial": "mock-android-02",
+                "os": "Android 17 (SDK 37)",
+                "browser": "Chrome 134",
+                "viewport": "393x873 · 3x",
+                "status": "PASS",
+                "latencyMs": 90,
+                "lcpSec": 0.9,
+                "qaIssues": [],
+                "consoleErrors": [],
+                "failedRequests": [],
+            },
+            {
+                "device": "Pixel 8 Pro",
+                "serial": "mock-android-01",
+                "os": "Android 15",
+                "browser": "Chrome 134",
+                "viewport": "412x915 · 2.6x",
+                "status": "ERR",
+                "latencyMs": 80,
+                "lcpSec": 0.8,
+                "qaIssues": [],
+                "consoleErrors": [],
+                "failedRequests": [
+                    {
+                        "method": "POST",
+                        "url": "http://localhost:3000/api/coupon",
+                        "status": 422,
+                    }
+                ],
+            },
+            {
+                "device": "Removed Tablet",
+                "serial": "mock-removed-01",
+                "os": "iPadOS 18.4",
+                "browser": "Safari 18",
+                "viewport": "1180x820 · 2x",
+                "status": "PASS",
+                "latencyMs": 70,
+                "lcpSec": 0.7,
+                "qaIssues": [],
+                "consoleErrors": [],
+                "failedRequests": [],
+            },
+        ],
+    )
+
+    _write_synthetic_bundle(
+        tmp_path,
+        "bundle-target",
+        generated_at="2026-12-11T10:05:00+00:00",
+        devices=[
+            {
+                "device": "iPhone 15 Pro",
+                "serial": "mock-ios-01",
+                "os": "iOS 18.4",
+                "browser": "Safari 18",
+                "viewport": "393x852 · 3x",
+                "status": "QA",
+                "latencyMs": 85,
+                "lcpSec": 1.1,
+                "qaIssues": [
+                    {
+                        "id": "ios-persisting",
+                        "label": "QA-03",
+                        "severity": "warn",
+                        "selector": ".promo-banner",
+                        "title": "Minor promo clipping",
+                        "suggestion": "Wrap text",
+                    },
+                ],
+                "consoleErrors": [],
+                "failedRequests": [],
+            },
+            {
+                "device": "Xiaomi 15 HyperOS",
+                "serial": "mock-android-02",
+                "os": "Android 17 (SDK 37)",
+                "browser": "Chrome 134",
+                "viewport": "393x873 · 3x",
+                "status": "ERR",
+                "latencyMs": 140,
+                "lcpSec": 1.3,
+                "qaIssues": [],
+                "consoleErrors": [
+                    {
+                        "level": "error",
+                        "message": "Uncaught TypeError: Cannot read properties of undefined",
+                        "source": "checkout.js:142",
+                    }
+                ],
+                "failedRequests": [],
+            },
+            {
+                "device": "Pixel 8 Pro",
+                "serial": "mock-android-01",
+                "os": "Android 15",
+                "browser": "Chrome 134",
+                "viewport": "412x915 · 2.6x",
+                "status": "PASS",
+                "latencyMs": 80,
+                "lcpSec": 0.8,
+                "qaIssues": [],
+                "consoleErrors": [],
+                "failedRequests": [],
+            },
+            {
+                "device": "Added Phone",
+                "serial": "mock-added-01",
+                "os": "Android 15",
+                "browser": "Chrome 134",
+                "viewport": "390x844 · 3x",
+                "status": "PASS",
+                "latencyMs": 60,
+                "lcpSec": 0.9,
+                "qaIssues": [],
+                "consoleErrors": [],
+                "failedRequests": [],
+            },
+        ],
+    )
+
+    diff = gen.diff_bundles("bundle-base", "bundle-target")
+    assert diff["schema"] == "devicelab.audit_diff.v1"
+    assert diff["baseline"]["bundle_id"] == "bundle-base"
+    assert diff["target"]["bundle_id"] == "bundle-target"
+
+    summary = diff["summary"]
+    assert summary["sharedDeviceCount"] == 3
+    assert summary["addedDeviceCount"] == 1
+    assert summary["removedDeviceCount"] == 1
+    assert summary["resolvedCount"] == 2  # QA-01 on ios + HTTP 422 on pixel
+    assert summary["regressedCount"] == 1  # console error on xiaomi
+    assert summary["persistingCount"] == 1  # QA-03 on ios
+    assert summary["netIssueDelta"] == -1
+    assert summary["statusTransitions"] == {"improved": 1, "regressed": 1, "unchanged": 1}
+
+    by_serial = {d["serial"]: d for d in diff["devices"]}
+    ios = by_serial["mock-ios-01"]
+    assert ios["statusTransition"] == "QA -> QA"
+    assert ios["lcpDeltaSec"] == -0.2
+    assert ios["latencyDeltaMs"] == -15.0
+    assert len(ios["resolved"]) == 1 and ios["resolved"][0]["category"] == "qa"
+    assert len(ios["persisting"]) == 1 and ios["persisting"][0]["id"] == "ios-persisting"
+    assert ios["regressed"] == []
+
+    xiaomi = by_serial["mock-android-02"]
+    assert xiaomi["statusTransition"] == "PASS -> ERR"
+    assert xiaomi["lcpDeltaSec"] == 0.4
+    assert xiaomi["latencyDeltaMs"] == 50.0
+    assert len(xiaomi["regressed"]) == 1 and xiaomi["regressed"][0]["category"] == "console"
+
+    pixel = by_serial["mock-android-01"]
+    assert pixel["statusTransition"] == "ERR -> PASS"
+    assert pixel["lcpDeltaSec"] == 0.0
+    assert len(pixel["resolved"]) == 1 and pixel["resolved"][0]["category"] == "network"
+
+    assert [d["serial"] for d in diff["addedDevices"]] == ["mock-added-01"]
+    assert [d["serial"] for d in diff["removedDevices"]] == ["mock-removed-01"]
+
+    md = diff["diff_md"]
+    assert "DeviceLab Audit Diff (`bundle-base` -> `bundle-target`)" in md
+    assert "[REGRESSED] Xiaomi 15 HyperOS" in md
+    assert "[RESOLVED] iPhone 15 Pro" in md
+    assert "[ADDED DEVICE] Added Phone" in md
+    assert "[REMOVED DEVICE] Removed Tablet" in md
+
+
+def test_audit_bundle_diff_rejects_traversal_and_missing_ids(tmp_path: Path) -> None:
+    gen = AuditBundleGenerator(output_root=tmp_path)
+    _write_synthetic_bundle(tmp_path, "bundle-valid", devices=[])
+
+    with pytest.raises(ValueError):
+        gen.diff_bundles("../escape", "bundle-valid")
+    with pytest.raises(ValueError):
+        gen.diff_bundles("bundle-valid", "bad/id")
+    with pytest.raises(FileNotFoundError):
+        gen.diff_bundles("bundle-missing", "bundle-valid")
+    with pytest.raises(FileNotFoundError):
+        gen.diff_bundles("bundle-valid", "bundle-missing")
+
+
+async def test_api_audit_bundles_diff_endpoint_is_readonly_and_validates_ids(
+    tmp_path: Path,
+) -> None:
+    token = "audit-diff-api-token"
+    app = create_app(driver_mode="mock", api_token=token, output_dir=tmp_path)
+
+    _write_synthetic_bundle(
+        tmp_path,
+        "bundle-a",
+        generated_at="2026-12-11T10:00:00+00:00",
+        devices=[
+            {
+                "device": "iPhone 15 Pro",
+                "serial": "mock-ios-01",
+                "status": "QA",
+                "lcpSec": 1.4,
+                "latencyMs": 120,
+                "qaIssues": [{"id": "ios-safe-area", "label": "QA-01", "title": "Overflow"}],
+                "consoleErrors": [],
+                "failedRequests": [],
+            }
+        ],
+    )
+    _write_synthetic_bundle(
+        tmp_path,
+        "bundle-b",
+        generated_at="2026-12-11T10:05:00+00:00",
+        devices=[
+            {
+                "device": "iPhone 15 Pro",
+                "serial": "mock-ios-01",
+                "status": "PASS",
+                "lcpSec": 1.0,
+                "latencyMs": 95,
+                "qaIssues": [],
+                "consoleErrors": [],
+                "failedRequests": [],
+            }
+        ],
+    )
+    before_entries = sorted(p.name for p in tmp_path.iterdir())
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Read-only GET requires no Bearer auth
+        resp = await client.get(
+            "/api/audit-bundles/diff",
+            params={"baseline": "bundle-a", "target": "bundle-b"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["summary"]["resolvedCount"] == 1
+        assert body["summary"]["regressedCount"] == 0
+        assert body["devices"][0]["statusTransition"] == "QA -> PASS"
+        assert body["devices"][0]["lcpDeltaSec"] == -0.4
+
+        # Invalid IDs return 400; missing IDs return 404
+        bad_resp = await client.get(
+            "/api/audit-bundles/diff",
+            params={"baseline": "../etc", "target": "bundle-b"},
+        )
+        assert bad_resp.status_code == 400
+
+        missing_resp = await client.get(
+            "/api/audit-bundles/diff",
+            params={"baseline": "bundle-a", "target": "bundle-does-not-exist"},
+        )
+        assert missing_resp.status_code == 404
+
+        # POST /api/audit-bundle still requires Bearer token
+        unauth_post = await client.post(
+            "/api/audit-bundle",
+            json={"url": "http://localhost:3000/checkout"},
+        )
+        assert unauth_post.status_code == 401
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == before_entries
+

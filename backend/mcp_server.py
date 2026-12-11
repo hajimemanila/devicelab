@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import logging
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import uvicorn
 from mcp.server.fastmcp import FastMCP
@@ -19,6 +20,7 @@ from backend.core.orchestrator import FleetOrchestrator
 from backend.core.runtime import create_fleet_runtime
 from backend.core.security import (
     generate_api_token,
+    validate_safe_filename,
     validate_serials,
     validate_url,
     verify_bearer_token,
@@ -175,7 +177,11 @@ def create_mcp_server(
 
         @mcp.tool(
             name="export_audit_bundle",
-            description="Generate contact-sheet PNG, audit-bundle.json (v1), and fix-plan.md.",
+            description=(
+                "Generate contact-sheet PNG, audit-bundle.json (v1), and fix-plan.md. "
+                "Optionally pass baseline_bundle_id (a stored bundle ID or 'latest' for the "
+                "same route) to include a structured regression_diff and diff_md."
+            ),
             meta={"tags": ["qa"]},
         )
         async def export_audit_bundle(
@@ -183,11 +189,30 @@ def create_mcp_server(
             sheet_mode: Literal["single", "per_device"] = "single",
             url: str = "http://localhost:3000/checkout",
             serials: list[str] | None = None,
+            baseline_bundle_id: str | None = None,
         ) -> dict[str, Any]:
             clean_url = validate_url(url)
             clean_serials: list[str] | None = None
             if serials:
                 clean_serials = validate_serials(serials)
+
+            resolved_baseline_id: str | None = None
+            wants_diff = False
+            if baseline_bundle_id is not None:
+                stripped_baseline = baseline_bundle_id.strip()
+                if stripped_baseline:
+                    wants_diff = True
+                    if stripped_baseline == "latest":
+                        target_route = urlparse(clean_url).path or "/"
+                        resolved_baseline_id = await asyncio.to_thread(
+                            bundle_gen.find_latest_bundle_id,
+                            route=target_route,
+                        )
+                    else:
+                        safe_baseline = validate_safe_filename(stripped_baseline)
+                        await asyncio.to_thread(bundle_gen.load_bundle, safe_baseline)
+                        resolved_baseline_id = safe_baseline
+
             devices = await fleet.list_devices()
             if clean_serials is not None:
                 allowed = set(clean_serials)
@@ -217,7 +242,7 @@ def create_mcp_server(
             if missing:
                 for res in await fleet.web_sync_and_inspect(missing, clean_url):
                     inspections[res.serial] = res
-            return await asyncio.to_thread(
+            bundle = await asyncio.to_thread(
                 bundle_gen.generate,
                 devices,
                 inspections,
@@ -226,6 +251,19 @@ def create_mcp_server(
                 sheet_mode=sheet_mode,
                 serials=clean_serials,
             )
+            if wants_diff:
+                if resolved_baseline_id is not None:
+                    diff = await asyncio.to_thread(
+                        bundle_gen.diff_bundles,
+                        resolved_baseline_id,
+                        bundle["bundle_id"],
+                    )
+                    bundle["regression_diff"] = diff
+                    bundle["diff_md"] = diff["diff_md"]
+                else:
+                    bundle["regression_diff"] = None
+                    bundle["diff_md"] = ""
+            return bundle
 
     if _enabled("dispatch_fleet_jobs"):
 
