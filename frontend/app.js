@@ -472,6 +472,7 @@ function applyInspectionToDevice(serial, res) {
   }
   dev.qa_issues = Array.isArray(res.qa_issues) ? res.qa_issues : [];
   dev.console_errors = (res.console_logs || []).filter((c) => c.level === 'error').length;
+  dev.network_errors = (res.network_logs || []).filter((n) => Number(n.status) >= 400).length;
   dev.scroll_percent = res.scroll_percent ?? dev.scroll_percent ?? 0;
   dev.current_url = res.url || dev.current_url;
   if (res.black_screen_detected) {
@@ -1695,7 +1696,7 @@ function getDeviceErrorTotals(dev) {
     : Number(dev.console_errors || 0);
   const netErr = inspect
     ? (inspect.network_logs || []).filter((n) => Number(n.status) >= 400).length
-    : 0;
+    : Number(dev.network_errors || 0);
   return { consoleErr, netErr, totalErr: consoleErr + netErr };
 }
 
@@ -1722,67 +1723,83 @@ function renderCompareSyncScrollButton() {
   els.btnCompareSyncScroll.textContent = on ? '同期スクロール: ON' : '同期スクロール: OFF';
 }
 
-function renderCompareDiffStrip(leftDev, rightDev) {
+function formatViewportCompact(dev) {
+  if (!dev) return '—';
+  const w = Number(dev.width);
+  const h = Number(dev.height);
+  if (w > 0 && h > 0) {
+    return `${w}×${h}`;
+  }
+  return dev.viewport || '—';
+}
+
+function renderCompareDiffStrip(slotDevices) {
   if (!els.compareDiffStrip) return;
+  const devices = Array.isArray(slotDevices) ? slotDevices : [];
+  const baseDev = devices[0] || null;
+  const peers = devices
+    .slice(1)
+    .map((dev, idx) => ({ dev, slotIdx: idx + 1 }))
+    .filter(({ dev }) => Boolean(dev && baseDev && dev.serial !== baseDev.serial));
+
   let nextHtml;
-  if (!leftDev || !rightDev) {
+  if (!baseDev || peers.length === 0) {
     nextHtml =
       '<span class="device-sub mono">比較対象の端末を2台以上選択してください。</span>';
   } else {
-    const leftName = shortDeviceName(leftDev);
-    const rightName = shortDeviceName(rightDev);
-    const leftVp = formatViewportDpr(leftDev);
-    const rightVp = formatViewportDpr(rightDev);
+    const baseName = shortDeviceName(baseDev);
+    const baseVp = formatViewportCompact(baseDev);
+    const baseVpFull = formatViewportDpr(baseDev);
+    const baseQa = Array.isArray(baseDev.qa_issues) ? baseDev.qa_issues.length : 0;
+    const baseErr = getDeviceErrorTotals(baseDev);
+    const hasBaseLcp = typeof baseDev.lcp_sec === 'number' && Number.isFinite(baseDev.lcp_sec);
+    const baseLcpText = hasBaseLcp ? `${baseDev.lcp_sec.toFixed(1)}s` : '—';
 
-    const leftQa = Array.isArray(leftDev.qa_issues) ? leftDev.qa_issues.length : 0;
-    const rightQa = Array.isArray(rightDev.qa_issues) ? rightDev.qa_issues.length : 0;
-    const qaDiff = rightQa - leftQa;
-    const qaCls = qaDiff === 0 ? 'is-neutral' : qaDiff > 0 ? 'is-warn' : 'is-pass';
+    const targetsHtml = peers
+      .map(({ dev: peerDev, slotIdx }) => {
+        const peerName = shortDeviceName(peerDev);
+        const peerQa = Array.isArray(peerDev.qa_issues) ? peerDev.qa_issues.length : 0;
+        const qaDiff = peerQa - baseQa;
+        const qaCls = qaDiff === 0 ? 'is-neutral' : qaDiff > 0 ? 'is-warn' : 'is-pass';
 
-    const leftErr = getDeviceErrorTotals(leftDev);
-    const rightErr = getDeviceErrorTotals(rightDev);
-    const errDiff = rightErr.totalErr - leftErr.totalErr;
-    const errCls = errDiff === 0 ? 'is-neutral' : errDiff > 0 ? 'is-fail' : 'is-pass';
+        const peerErr = getDeviceErrorTotals(peerDev);
+        const errDiff = peerErr.totalErr - baseErr.totalErr;
+        const errCls = errDiff === 0 ? 'is-neutral' : errDiff > 0 ? 'is-fail' : 'is-pass';
+        const errBreakdown =
+          peerErr.totalErr > 0 ? ` (${peerErr.consoleErr}c/${peerErr.netErr}n)` : '';
 
-    const hasLeftLcp = typeof leftDev.lcp_sec === 'number' && Number.isFinite(leftDev.lcp_sec);
-    const hasRightLcp = typeof rightDev.lcp_sec === 'number' && Number.isFinite(rightDev.lcp_sec);
-    const leftLcpText = hasLeftLcp ? `${leftDev.lcp_sec.toFixed(1)}s` : '—';
-    const rightLcpText = hasRightLcp ? `${rightDev.lcp_sec.toFixed(1)}s` : '—';
-    const lcpDiff = hasLeftLcp && hasRightLcp ? rightDev.lcp_sec - leftDev.lcp_sec : null;
-    const lcpDeltaText = lcpDiff === null ? '—' : formatSignedDelta(lcpDiff, 's', 1);
-    const lcpCls =
-      lcpDiff === null || Math.abs(lcpDiff) < 0.05
-        ? 'is-neutral'
-        : lcpDiff > 0
-          ? 'is-warn'
-          : 'is-pass';
+        const hasPeerLcp =
+          typeof peerDev.lcp_sec === 'number' && Number.isFinite(peerDev.lcp_sec);
+        const lcpDiff = hasBaseLcp && hasPeerLcp ? peerDev.lcp_sec - baseDev.lcp_sec : null;
+        const lcpDeltaText = lcpDiff === null ? '—' : formatSignedDelta(lcpDiff, 's', 1);
+        const lcpCls =
+          lcpDiff === null || Math.abs(lcpDiff) < 0.05
+            ? 'is-neutral'
+            : lcpDiff > 0
+              ? 'is-warn'
+              : 'is-pass';
 
+        const errTitle = `Console + Network errors (${baseName}: ${baseErr.consoleErr}c/${baseErr.netErr}n, ${peerName}: ${peerErr.consoleErr}c/${peerErr.netErr}n)`;
+
+        return `
+      <div class="compare-diff-target mono" data-slot="${slotIdx}" data-serial="${escapeHtml(peerDev.serial)}">
+        <span class="compare-diff-target__name" title="${escapeHtml(peerDev.name)}">vs ${escapeHtml(peerName)}:</span>
+        <span class="compare-diff-pill__delta ${qaCls}" data-diff-metric="qa">QA ${escapeHtml(formatSignedDelta(qaDiff))}</span>
+        <span class="compare-diff-sep" aria-hidden="true">·</span>
+        <span class="compare-diff-pill__delta ${errCls}" data-diff-metric="errors" title="${escapeHtml(errTitle)}">ERR ${escapeHtml(formatSignedDelta(errDiff))}${escapeHtml(errBreakdown)}</span>
+        <span class="compare-diff-sep" aria-hidden="true">·</span>
+        <span class="compare-diff-pill__delta ${lcpCls}" data-diff-metric="lcp">LCP ${escapeHtml(lcpDeltaText)}</span>
+      </div>`;
+      })
+      .join('');
+
+    const baseTitle = `${baseDev.name} (${baseVpFull} · ${baseQa} QA · ${baseErr.totalErr} err [${baseErr.consoleErr}c/${baseErr.netErr}n] · LCP ${baseLcpText})`;
     nextHtml = `
-    <div class="compare-diff-pair" data-left-serial="${escapeHtml(leftDev.serial)}" data-right-serial="${escapeHtml(rightDev.serial)}">
-      <span class="compare-diff-pair__name" title="${escapeHtml(leftDev.name)}">${escapeHtml(leftName)}</span>
-      <span class="compare-diff-pair__vs mono">vs</span>
-      <span class="compare-diff-pair__name" title="${escapeHtml(rightDev.name)}">${escapeHtml(rightName)}</span>
+    <div class="compare-diff-baseline" data-baseline-serial="${escapeHtml(baseDev.serial)}" title="${escapeHtml(baseTitle)}">
+      <span class="compare-diff-baseline__badge">基準</span>
+      <span class="compare-diff-baseline__meta mono">${escapeHtml(baseName)} (${escapeHtml(baseVp)} · ${baseQa} QA · ${baseErr.totalErr} err · ${escapeHtml(baseLcpText)})</span>
     </div>
-    <div class="compare-diff-metrics mono">
-      <span class="compare-diff-pill" data-diff-metric="viewport">
-        <span class="compare-diff-pill__k">Viewport</span>
-        <span>${escapeHtml(leftVp)} vs ${escapeHtml(rightVp)}</span>
-      </span>
-      <span class="compare-diff-pill" data-diff-metric="qa">
-        <span class="compare-diff-pill__k">QA</span>
-        <span>${leftQa} vs ${rightQa}</span>
-        <span class="compare-diff-pill__delta ${qaCls}">(${escapeHtml(formatSignedDelta(qaDiff))})</span>
-      </span>
-      <span class="compare-diff-pill" data-diff-metric="errors" title="Console + Network errors (Left: ${leftErr.consoleErr}c/${leftErr.netErr}n, Right: ${rightErr.consoleErr}c/${rightErr.netErr}n)">
-        <span class="compare-diff-pill__k">ERR</span>
-        <span>${leftErr.totalErr} vs ${rightErr.totalErr}</span>
-        <span class="compare-diff-pill__delta ${errCls}">(${escapeHtml(formatSignedDelta(errDiff))})</span>
-      </span>
-      <span class="compare-diff-pill" data-diff-metric="lcp">
-        <span class="compare-diff-pill__k">LCP</span>
-        <span>${escapeHtml(leftLcpText)} vs ${escapeHtml(rightLcpText)}</span>
-        <span class="compare-diff-pill__delta ${lcpCls}">(${escapeHtml(lcpDeltaText)})</span>
-      </span>
+    <div class="compare-diff-targets">${targetsHtml}
     </div>
   `;
   }
@@ -1816,8 +1833,8 @@ function buildCompareSlotViewModel(slotIdx, serial) {
               <span class="metric-label">${escapeHtml(dev.protocol || 'Web')}</span>
               <span class="metric-value mono">${escapeHtml(latencyLabel)}</span>
             </div>
-            <div class="metric-cell">
-              <span class="metric-label">Console</span>
+            <div class="metric-cell" title="Console + Network errors (${errTotals.consoleErr}c/${errTotals.netErr}n)">
+              <span class="metric-label">Errors</span>
               <span class="metric-value mono${consoleCls}">${errTotals.totalErr} err</span>
             </div>
             <div class="metric-cell">
@@ -1866,9 +1883,10 @@ function renderCompare() {
   state.compareSerials = [...slotSerials];
 
   renderCompareSyncScrollButton();
-  const leftDev = state.devices.find((d) => d.serial === slotSerials[0]) || null;
-  const rightDev = state.devices.find((d) => d.serial === slotSerials[1]) || null;
-  renderCompareDiffStrip(leftDev, rightDev);
+  const slotDevices = slotSerials.map(
+    (serial) => state.devices.find((d) => d.serial === serial) || null
+  );
+  renderCompareDiffStrip(slotDevices);
 
   const optionsSig = state.devices
     .map((d) => `${d.serial}\0${d.name}\0${d.viewport}`)
@@ -2805,12 +2823,17 @@ function classifyAuditEntry(entry) {
   const qaList = Array.isArray(entry?.qaIssues) ? entry.qaIssues : [];
   const consoleList = Array.isArray(entry?.consoleErrors) ? entry.consoleErrors : [];
   const netList = Array.isArray(entry?.failedRequests) ? entry.failedRequests : [];
+  const blackScreen = entry?.blackScreenDetected === true;
+  const rawScroll = Number(entry?.scrollPercent);
+  const scrollPercent =
+    Number.isFinite(rawScroll) && rawScroll > 0 ? Math.min(100, Math.round(rawScroll)) : 0;
+  const softKeyboardVisible = entry?.softKeyboardVisible === true;
   const totalErr = consoleList.length + netList.length;
   const rawStatus = typeof entry?.status === 'string' ? entry.status.toUpperCase() : '';
   const status =
     rawStatus === 'ERR' || rawStatus === 'QA' || rawStatus === 'PASS'
       ? rawStatus
-      : totalErr > 0
+      : blackScreen || totalErr > 0
         ? 'ERR'
         : qaList.length > 0
           ? 'QA'
@@ -2823,6 +2846,9 @@ function classifyAuditEntry(entry) {
     consoleErr: consoleList.length,
     netErr: netList.length,
     totalErr,
+    blackScreen,
+    scrollPercent,
+    softKeyboardVisible,
   };
 }
 
@@ -2902,6 +2928,24 @@ function renderAuditOverview(bundle) {
         caps.length > 0 && !caps.includes('live_touch')
           ? `<span class="audit-cap-tag mono">${escapeHtml(caps.join(','))}</span>`
           : '';
+      const statusTags = [];
+      if (info.blackScreen) {
+        statusTags.push(
+          '<span class="audit-hitl-tag mono" title="FLAG_SECURE black screen detected">HITL</span>'
+        );
+      }
+      if (info.scrollPercent > 0) {
+        statusTags.push(`<span class="audit-vp-tag mono">Scroll ${info.scrollPercent}%</span>`);
+      }
+      if (info.softKeyboardVisible) {
+        statusTags.push('<span class="audit-vp-tag mono" title="Soft keyboard open">KBD</span>');
+      }
+      if (limitedCap) {
+        statusTags.push(limitedCap);
+      }
+      const tagsRow = statusTags.length
+        ? `<div class="audit-device-chip__tags mono">${statusTags.join('')}</div>`
+        : '';
       const lcpText =
         typeof entry?.lcpSec === 'number' && Number.isFinite(entry.lcpSec)
           ? `${entry.lcpSec.toFixed(1)}s`
@@ -2924,8 +2968,8 @@ function renderAuditOverview(bundle) {
               <span>QA ${info.qaCount}</span>
               <span>ERR ${info.totalErr}</span>
               <span>LCP ${escapeHtml(lcpText)}</span>
-              ${limitedCap}
             </div>
+            ${tagsRow}
           </div>
         </div>`;
     })
@@ -3896,10 +3940,16 @@ function bindEvents() {
   });
 
   els.btnCompareSwap?.addEventListener('click', () => {
-    if (state.compareSerials.length < 2) return;
-    const [left, right] = state.compareSerials;
-    state.compareSerials[0] = right || '';
-    state.compareSerials[1] = left || '';
+    const active = state.compareSerials.filter(Boolean);
+    if (active.length < 2) return;
+    if (state.compareSerials.length >= 3 && state.compareSerials[2]) {
+      const [slot0, slot1, slot2] = state.compareSerials;
+      state.compareSerials = [slot1, slot2, slot0];
+    } else {
+      const [left, right] = state.compareSerials;
+      state.compareSerials[0] = right || '';
+      state.compareSerials[1] = left || '';
+    }
     renderCompare();
   });
 

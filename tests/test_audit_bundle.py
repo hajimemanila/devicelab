@@ -1100,3 +1100,120 @@ async def test_api_audit_bundles_diff_endpoint_is_readonly_and_validates_ids(
 
     assert sorted(p.name for p in tmp_path.iterdir()) == before_entries
 
+
+async def test_audit_bundle_serializes_hitl_black_screen_and_viewport_state(
+    tmp_path: Path,
+) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    url = "http://localhost:3000/secure-pay"
+
+    await fleet.set_scroll("mock-android-01", 45)
+    await fleet.set_soft_keyboard("mock-android-01", True)
+
+    devices = await fleet.list_devices()
+    results = await fleet.web_sync_and_inspect(None, url)
+    inspections = {r.serial: r for r in results}
+
+    pixel = inspections["mock-android-01"]
+    assert pixel.black_screen_detected is True
+    assert pixel.scroll_percent == 45
+    assert pixel.soft_keyboard_visible is True
+
+    gen = AuditBundleGenerator(output_root=tmp_path)
+    bundle = gen.generate(devices, inspections, target_url=url, scope="issues", sheet_mode="single")
+
+    json_data = json.loads(Path(bundle["json_path"]).read_text(encoding="utf-8"))
+    assert json_data["schema"] == "devicelab.audit_bundle.v1"
+    assert json_data["summary"] == {"deviceCount": 4, "pass": 0, "qa": 0, "err": 4}
+
+    by_serial = {entry["serial"]: entry for entry in json_data["devices"]}
+    assert by_serial["mock-android-01"]["status"] == "ERR"
+    assert by_serial["mock-android-01"]["blackScreenDetected"] is True
+    assert by_serial["mock-android-01"]["scrollPercent"] == 45
+    assert by_serial["mock-android-01"]["softKeyboardVisible"] is True
+    assert by_serial["mock-android-02"]["blackScreenDetected"] is True
+    assert by_serial["mock-android-02"]["scrollPercent"] == 0
+    assert by_serial["mock-android-02"]["softKeyboardVisible"] is False
+
+    md_text = Path(bundle["markdown_path"]).read_text(encoding="utf-8")
+    assert "| Device | OS / Browser | Viewport | LCP | QA Issues | Console Err | Net Err |" in (
+        md_text
+    )
+    assert "- Viewport State: Pixel 8 Pro (Mock) (`scroll=45%, keyboard=open`)" in md_text
+    assert "**[HITL / FLAG_SECURE] Pixel 8 Pro (Mock)** (`scroll=45%, keyboard=open`)" in md_text
+    assert "No layout, console, or network errors detected." not in md_text
+    assert "Verify all viewports remain PASS." not in md_text
+
+    # Contact sheet PNG is generated and renders the rose HITL footer accent
+    png_path = Path(bundle["bundle_dir"]) / "contact-sheet-all.png"
+    assert png_path.is_file()
+    with Image.open(png_path) as img:
+        assert img.format == "PNG"
+        rgb = img.convert("RGB")
+        # Tile 1 footer sits near y = 48 + 18 + 430 - 24 = 472 (height band 466..490)
+        has_rose_footer_pixel = any(
+            r > 180 and g < 90 and b < 120
+            for y in range(466, min(rgb.height, 490))
+            for x in range(18, min(rgb.width, 398))
+            for (r, g, b) in [rgb.getpixel((x, y))]
+        )
+        assert has_rose_footer_pixel
+
+
+async def test_audit_bundle_hitl_sanitizes_device_name_and_fleet_syncs_viewport(
+    tmp_path: Path,
+) -> None:
+    device = _make_device(name="Pixel\n```breakout``` | 9")
+    inspect = WebInspectResult(
+        serial=device.serial,
+        url="http://localhost:3000/secure-pay",
+        latency_ms=40,
+        lcp_sec=1.0,
+        black_screen_detected=True,
+        scroll_percent=30,
+        soft_keyboard_visible=True,
+    )
+    bundle = AuditBundleGenerator(output_root=tmp_path).generate(
+        [device], {device.serial: inspect}, target_url=inspect.url
+    )
+    md_text = Path(bundle["markdown_path"]).read_text(encoding="utf-8")
+    fence, inside_lines, after_lines = _extract_prompt_fence_parts(md_text)
+    assert len(fence) >= 4
+    assert after_lines == []
+    assert any("[HITL / FLAG_SECURE]" in line for line in inside_lines)
+    assert "Verify all viewports remain PASS." not in md_text
+
+    # Verify Fleet.set_soft_keyboard updates cached inspect in place
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    await fleet.web_sync_and_inspect(["mock-android-01"], "http://localhost:3000/checkout")
+    cached = fleet.get_cached_inspect("mock-android-01")
+    assert cached is not None
+    assert cached.soft_keyboard_visible is False
+
+    await fleet.set_soft_keyboard("mock-android-01", True)
+    cached_after = fleet.get_cached_inspect("mock-android-01")
+    assert cached_after is not None
+    assert cached_after.soft_keyboard_visible is True
+
+    # Verify DeviceSession.web_open_and_inspect syncs Fleet state even if driver returns defaults
+    class _MinimalDriver(MockFleetDriver):
+        async def web_open_and_inspect(
+            self, serial: str, url: str, clear_cache: bool = False
+        ) -> WebInspectResult:
+            res = await super().web_open_and_inspect(serial, url, clear_cache=clear_cache)
+            return res.model_copy(update={"scroll_percent": 0, "soft_keyboard_visible": False})
+
+    min_driver = _MinimalDriver()
+    min_fleet = Fleet(driver=min_driver, power_driver=min_driver)
+    await min_fleet.set_scroll("mock-android-01", 60)
+    await min_fleet.set_soft_keyboard("mock-android-01", True)
+    synced = (
+        await min_fleet.web_sync_and_inspect(
+            ["mock-android-01"], "http://localhost:3000/secure-pay"
+        )
+    )[0]
+    assert synced.scroll_percent == 60
+    assert synced.soft_keyboard_visible is True
+

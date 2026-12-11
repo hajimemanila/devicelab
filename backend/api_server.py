@@ -387,8 +387,12 @@ def create_app(
                 item["console_errors"] = sum(
                     1 for c in cached.console_logs if c.level == "error"
                 )
+                item["network_errors"] = sum(
+                    1 for n in cached.network_logs if n.status >= 400
+                )
             else:
                 item["console_errors"] = 0
+                item["network_errors"] = 0
             item["scroll_percent"] = runtime.fleet.get_scroll_percent(
                 dev.serial, current_url=dev.current_url
             )
