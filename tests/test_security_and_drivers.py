@@ -968,7 +968,6 @@ def test_build_qa_issues_prioritizes_errors_and_clamps_bboxes() -> None:
     assert issues[1].label == "QA-02"
 
 
-@pytest.mark.asyncio
 async def test_android_driver_visual_qa_evaluates_cdp_and_reuses_recent_inspect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1025,7 +1024,6 @@ async def test_android_driver_visual_qa_evaluates_cdp_and_reuses_recent_inspect(
     assert driver._current_urls["mock-android-01"] == "http://localhost:3000/pricing"
 
 
-@pytest.mark.asyncio
 async def test_android_driver_perform_action_commands(monkeypatch: pytest.MonkeyPatch) -> None:
     driver = AndroidAdbDriver()
     adb_calls: list[tuple[str, ...]] = []
