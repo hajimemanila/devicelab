@@ -664,5 +664,104 @@ def test_audit_bundle_mixed_os_and_partial_telemetry_resilience(tmp_path: Path) 
     assert listed[0]["summary"] == {"pass": 1, "qa": 1, "err": 1}
 
 
+_DEVICE_AND_HARDWARE_POST_ROUTES: list[tuple[str, dict[str, Any] | None]] = [
+    ("/api/devices/{serial}/touch", {"x_pct": 50.0, "y_pct": 50.0}),
+    (
+        "/api/devices/{serial}/swipe",
+        {"x1_pct": 50.0, "y1_pct": 70.0, "x2_pct": 50.0, "y2_pct": 30.0},
+    ),
+    ("/api/devices/{serial}/soft-keyboard", None),
+    ("/api/devices/{serial}/keyevent", {"keycode": "KEYCODE_BACK"}),
+    ("/api/devices/{serial}/action", {"action": "nav_home"}),
+    ("/api/devices/{serial}/input-text", {"text": "hello", "clear_first": False}),
+    ("/api/devices/{serial}/scroll", {"percent": 25}),
+    ("/api/hardware/{serial}/vbus-cycle", {"delay_sec": 3}),
+    ("/api/hardware/{serial}/charge-limit", {"enabled": True}),
+]
+
+
+@pytest.mark.parametrize(("path_template", "payload"), _DEVICE_AND_HARDWARE_POST_ROUTES)
+def test_device_and_hardware_post_routes_reject_invalid_and_unknown_serials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path_template: str,
+    payload: dict[str, Any] | None,
+) -> None:
+    monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "1")
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    client = TestClient(app)
+
+    bad_serial_resp = client.post(
+        path_template.format(serial="bad;serial"),
+        json=payload,
+        headers=AUTH_HEADERS,
+    )
+    assert bad_serial_resp.status_code == 400
+
+    unknown_serial_resp = client.post(
+        path_template.format(serial="mock-unknown-99"),
+        json=payload,
+        headers=AUTH_HEADERS,
+    )
+    assert unknown_serial_resp.status_code == 404
+
+
+def test_device_post_route_edge_cases_and_cache_invalidation_boundaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "1")
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    client = TestClient(app)
+    serial = "mock-android-01"
+
+    # Omitted request body on soft-keyboard still passes visible=None and toggles state
+    no_body_resp = client.post(f"/api/devices/{serial}/soft-keyboard", headers=AUTH_HEADERS)
+    assert no_body_resp.status_code == 200
+    assert no_body_resp.json()["soft_keyboard_visible"] is True
+
+    # Seed preview_cache and verify failed device route does not invalidate it
+    assert client.get(f"/api/devices/{serial}/screenshot").status_code == 200
+    assert any(k[0] == serial for k in app.state.preview_cache)
+
+    bad_key_resp = client.post(
+        f"/api/devices/{serial}/keyevent",
+        json={"keycode": "BAD;KEY"},
+        headers=AUTH_HEADERS,
+    )
+    assert bad_key_resp.status_code == 400
+    assert any(k[0] == serial for k in app.state.preview_cache)
+
+    # Successful hardware routes must not invalidate preview_cache
+    vbus_resp = client.post(
+        f"/api/hardware/{serial}/vbus-cycle",
+        json={"delay_sec": 3},
+        headers=AUTH_HEADERS,
+    )
+    assert vbus_resp.status_code == 200
+    assert any(k[0] == serial for k in app.state.preview_cache)
+
+    charge_resp = client.post(
+        f"/api/hardware/{serial}/charge-limit",
+        json={"enabled": False},
+        headers=AUTH_HEADERS,
+    )
+    assert charge_resp.status_code == 200
+    assert any(k[0] == serial for k in app.state.preview_cache)
+
+    # Unmapped exceptions (e.g. ValueError on touch_device) must propagate rather than map to 400
+    async def _boom(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise ValueError("unexpected driver failure")
+
+    monkeypatch.setattr(app.state.runtime.fleet, "tap_coordinates", _boom)
+    with pytest.raises(ValueError, match="unexpected driver failure"):
+        client.post(
+            f"/api/devices/{serial}/touch",
+            json={"x_pct": 10.0, "y_pct": 20.0},
+            headers=AUTH_HEADERS,
+        )
+
+
+
 
 
