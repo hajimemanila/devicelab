@@ -340,6 +340,35 @@ def _parse_bundle_timestamp(json_path: Path) -> tuple[float, float] | None:
     return (mtime, mtime)
 
 
+def _resolve_validated_bundle_paths(
+    root: Path, bundle_dir: Path
+) -> tuple[str, Path, Path] | None:
+    """Validate bundle_dir and its audit-bundle.json stay strictly inside root without symlinks."""
+    if bundle_dir.is_symlink() or not bundle_dir.is_dir():
+        return None
+    try:
+        safe_id = validate_safe_filename(bundle_dir.name)
+    except ValueError:
+        return None
+    try:
+        resolved_dir = bundle_dir.resolve()
+    except OSError:
+        return None
+    if resolved_dir.parent != root:
+        return None
+
+    json_candidate = resolved_dir / "audit-bundle.json"
+    if json_candidate.is_symlink() or not json_candidate.is_file():
+        return None
+    try:
+        resolved_json = json_candidate.resolve()
+    except OSError:
+        return None
+    if resolved_json.parent != resolved_dir:
+        return None
+    return (safe_id, resolved_dir, resolved_json)
+
+
 class AuditBundleGenerator:
     """Generates PNG contact sheets, devicelab.audit_bundle.v1 JSON, and fix-plan.md."""
 
@@ -669,27 +698,10 @@ class AuditBundleGenerator:
                 return []
 
             for entry in entries:
-                if entry.is_symlink() or not entry.is_dir():
+                validated = _resolve_validated_bundle_paths(root, entry)
+                if validated is None:
                     continue
-                try:
-                    safe_id = validate_safe_filename(entry.name)
-                except ValueError:
-                    continue
-                try:
-                    resolved_entry = entry.resolve()
-                except OSError:
-                    continue
-                if resolved_entry.parent != root:
-                    continue
-                json_candidate = entry / "audit-bundle.json"
-                if json_candidate.is_symlink() or not json_candidate.is_file():
-                    continue
-                try:
-                    resolved_json = json_candidate.resolve()
-                except OSError:
-                    continue
-                if resolved_json.parent != resolved_entry:
-                    continue
+                safe_id, resolved_entry, resolved_json = validated
                 timestamps = _parse_bundle_timestamp(resolved_json)
                 if timestamps is None:
                     continue
@@ -746,20 +758,22 @@ class AuditBundleGenerator:
         if not root.is_dir():
             return []
 
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            return []
+
         records: list[tuple[str, float, dict[str, Any]]] = []
-        for entry in root.iterdir():
-            if entry.is_symlink() or not entry.is_dir():
+        for entry in entries:
+            validated = _resolve_validated_bundle_paths(root, entry)
+            if validated is None:
                 continue
+            safe_id, resolved_dir, resolved_json = validated
             try:
-                safe_id = validate_safe_filename(entry.name)
-            except ValueError:
-                continue
-            json_path = (entry / "audit-bundle.json").resolve()
-            if root not in json_path.parents or not json_path.is_file():
-                continue
-            try:
-                data = json.loads(json_path.read_text(encoding="utf-8"))
+                data = json.loads(resolved_json.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
                 continue
 
             generated_at = str(data.get("generatedAt") or "")
@@ -798,16 +812,16 @@ class AuditBundleGenerator:
                     )
                     summary_counts[st.lower()] += 1
             archive_name = f"audit-bundle-{safe_id}.zip"
-            archive_path = entry / archive_name
+            archive_path = resolved_dir / archive_name
             try:
-                file_count = sum(1 for p in entry.iterdir() if p.is_file())
+                file_count = sum(1 for p in resolved_dir.iterdir() if p.is_file())
                 has_archive = archive_path.is_file()
-                mtime = json_path.stat().st_mtime
+                mtime = resolved_json.stat().st_mtime
             except OSError:
                 continue
             summary = {
                 "bundle_id": safe_id,
-                "bundle_dir": str(json_path.parent),
+                "bundle_dir": str(resolved_dir),
                 "generatedAt": generated_at,
                 "targetUrl": str(data.get("targetUrl") or ""),
                 "route": str(data.get("route") or "/"),
@@ -831,25 +845,10 @@ class AuditBundleGenerator:
         """Safely load a stored audit-bundle.json by ID under output_root (read-only)."""
         safe_id = validate_safe_filename(bundle_id)
         root = self.output_root.resolve()
-        bundle_dir = self.output_root / safe_id
-        if bundle_dir.is_symlink() or not bundle_dir.is_dir():
+        validated = _resolve_validated_bundle_paths(root, self.output_root / safe_id)
+        if validated is None:
             raise FileNotFoundError(f"Audit bundle not found: {safe_id}")
-        try:
-            resolved_dir = bundle_dir.resolve()
-        except OSError as exc:
-            raise FileNotFoundError(f"Audit bundle not found: {safe_id}") from exc
-        if resolved_dir.parent != root:
-            raise FileNotFoundError(f"Audit bundle not found: {safe_id}")
-
-        json_path = bundle_dir / "audit-bundle.json"
-        if json_path.is_symlink() or not json_path.is_file():
-            raise FileNotFoundError(f"Audit bundle not found: {safe_id}")
-        try:
-            resolved_json = json_path.resolve()
-        except OSError as exc:
-            raise FileNotFoundError(f"Audit bundle not found: {safe_id}") from exc
-        if resolved_json.parent != resolved_dir:
-            raise FileNotFoundError(f"Audit bundle not found: {safe_id}")
+        _safe_id, _resolved_dir, resolved_json = validated
 
         try:
             data = json.loads(resolved_json.read_text(encoding="utf-8"))
