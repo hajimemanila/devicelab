@@ -9,7 +9,7 @@ import pytest
 
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
-from backend.core.models import DeviceStatus
+from backend.core.models import BBox, DeviceStatus, QaIssue
 from backend.core.security import (
     MAX_BATCH_STEPS,
     MAX_BATCH_WAIT_SEC,
@@ -234,6 +234,18 @@ async def test_visual_qa_fresh_true_still_triggers_hitl_on_black_screen() -> Non
     url = "http://localhost:3000/secure-pay"
 
     await fleet.web_sync_and_inspect(["mock-ios-01"], url)
+    cached = fleet.get_cached_inspect("mock-ios-01")
+    assert cached is not None
+    cached.black_screen_detected = False
+    cached.qa_issues = [
+        QaIssue(
+            id="stale-issue",
+            label="QA-99",
+            title="Stale cached issue",
+            selector="#checkout",
+            bbox=BBox(left=0.0, top=0.0, width=10.0, height=10.0),
+        )
+    ]
     driver.screenshot_calls = 0
     driver.visual_qa_calls = 0
 
@@ -241,6 +253,8 @@ async def test_visual_qa_fresh_true_still_triggers_hitl_on_black_screen() -> Non
     assert qa_map["mock-ios-01"] == []
     assert driver.screenshot_calls == 1
     assert driver.visual_qa_calls == 0
+    assert cached.black_screen_detected is True
+    assert cached.qa_issues == []
     dev = await fleet.get_device("mock-ios-01")
     assert dev.status == DeviceStatus.HITL_REQUIRED
 

@@ -156,6 +156,26 @@ class DeviceSession:
         )
         return res
 
+    def _mark_black_screen_hitl(
+        self, clean_url: str, cached: WebInspectResult | None = None
+    ) -> None:
+        self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
+        self.fleet.set_visual_qa_state(
+            self.serial, clean_url, [], black_screen_detected=True
+        )
+        if cached is not None:
+            cached.black_screen_detected = True
+            cached.qa_issues = []
+
+    async def _detect_live_black_screen(
+        self, clean_url: str, cached: WebInspectResult | None
+    ) -> bool:
+        png = await self.fleet.driver.take_screenshot(self.serial)
+        if await asyncio.to_thread(is_black_screen, png):
+            self._mark_black_screen_hitl(clean_url, cached)
+            return True
+        return False
+
     async def run_visual_qa(self, url: str, fresh: bool = False) -> list[QaIssue]:
         clean_url = validate_url(url)
         cached = self.fleet.get_cached_inspect(self.serial)
@@ -170,10 +190,7 @@ class DeviceSession:
             and cached.url == clean_url
             and cached.black_screen_detected
         ):
-            self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
-            self.fleet.set_visual_qa_state(
-                self.serial, clean_url, [], black_screen_detected=True
-            )
+            self._mark_black_screen_hitl(clean_url)
             return []
 
         has_cached_verdict = (
@@ -188,30 +205,12 @@ class DeviceSession:
         else:
             dev = await self.fleet.driver.get_device(self.serial)
             same_url = dev.current_url == clean_url
-            if same_url:
-                png = await self.fleet.driver.take_screenshot(self.serial)
-                if await asyncio.to_thread(is_black_screen, png):
-                    self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
-                    self.fleet.set_visual_qa_state(
-                        self.serial, clean_url, [], black_screen_detected=True
-                    )
-                    if cached:
-                        cached.black_screen_detected = True
-                        cached.qa_issues = []
-                    return []
+            if same_url and await self._detect_live_black_screen(clean_url, cached):
+                return []
 
             issues = await self.fleet.driver.run_visual_qa(self.serial, clean_url)
-            if not same_url:
-                png = await self.fleet.driver.take_screenshot(self.serial)
-                if await asyncio.to_thread(is_black_screen, png):
-                    self.fleet.mark_status(self.serial, DeviceStatus.HITL_REQUIRED)
-                    self.fleet.set_visual_qa_state(
-                        self.serial, clean_url, [], black_screen_detected=True
-                    )
-                    if cached:
-                        cached.black_screen_detected = True
-                        cached.qa_issues = []
-                    return []
+            if not same_url and await self._detect_live_black_screen(clean_url, cached):
+                return []
 
         if cached is None and self.fleet.get_status_override(self.serial) in {
             DeviceStatus.ERROR,
