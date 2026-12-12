@@ -35,7 +35,7 @@ def _run_mock_server(
         driver = runtime.fleet.driver
         for idx in range(5, device_count + 1):
             serial = f"mock-android-{idx:02d}"
-            driver._devices[serial] = DeviceInfo(  # noqa: SLF001
+            driver._devices[serial] = DeviceInfo(
                 serial=serial,
                 name=f"Pixel Mock {idx:02d} (Mock)",
                 os="Android 15",

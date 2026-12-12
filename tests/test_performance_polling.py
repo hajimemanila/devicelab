@@ -181,7 +181,7 @@ def _run_mock_server(tmp_path: Path, *, device_count: int = 4) -> Iterator[str]:
     if device_count > 4:
         for idx in range(5, device_count + 1):
             serial = f"mock-android-{idx:02d}"
-            driver._devices[serial] = DeviceInfo(  # noqa: SLF001
+            driver._devices[serial] = DeviceInfo(
                 serial=serial,
                 name=f"Pixel Extra {idx:02d} (Mock)",
                 os="Android 15",
@@ -250,10 +250,6 @@ def test_live_polling_preserves_dom_nodes_and_uses_304_not_modified(
         shot_statuses.clear()
 
         # Wait for at least one Live polling sweep (~1.5s interval)
-        page.wait_for_function(
-            "() => true",
-            timeout=5_000,
-        )
         deadline = time.monotonic() + 5.0
         while len(shot_statuses) < 4 and time.monotonic() < deadline:
             page.wait_for_timeout(150)

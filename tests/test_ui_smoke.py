@@ -736,12 +736,12 @@ def test_fit_all_3col_no_clipped_metrics_and_grid_2x2_scroll_with_8_devices(
 
     app = create_app(driver_mode="mock", output_dir=tmp_path)
     driver = app.state.runtime.fleet.driver
-    templates = list(driver._devices.values())  # noqa: SLF001
+    templates = list(driver._devices.values())
     for idx in range(4):
         tpl = deepcopy(templates[idx % len(templates)])
         tpl.serial = f"mock-extra-{idx + 1:02d}"
         tpl.name = f"Extra {tpl.name.replace(' (Mock)', '')} #{idx + 1}"
-        driver._devices[tpl.serial] = tpl  # noqa: SLF001
+        driver._devices[tpl.serial] = tpl
 
     with run_uvicorn_server(app) as base_url, browser_page(1280, 800) as page:
         page.goto(base_url, wait_until="networkidle")
@@ -2549,7 +2549,6 @@ def test_wcag_nontext_contrast_interactive_control_borders(
         assert total_checked >= 47, f"Expected >= 47 controls audited, got {total_checked}"
 
 
-@pytest.mark.ui
 def test_audit_modal_regression_diff_tab(tmp_path: Path, browser_page: BrowserPageFactory) -> None:
     """Verify baseline selector, overview delta summary, Diff tab, and clearing baseline."""
     import json
