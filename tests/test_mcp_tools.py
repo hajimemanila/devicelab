@@ -3,19 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
-import socket
 import threading
 import time
-from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-import uvicorn
 
 import backend.mcp_server as mcp_server_module
 from backend.core.audit_bundle import AuditBundleGenerator
@@ -28,6 +24,7 @@ from backend.mcp_server import (
     create_mcp_http_app,
     create_mcp_server,
 )
+from tests.conftest import find_free_port, run_asgi_server
 
 
 def _build_mcp(tmp_path: Path, include_tags: set[str] | None = None):
@@ -284,32 +281,6 @@ async def test_mcp_export_audit_bundle_does_not_block_event_loop(
     assert unblocked_by_concurrent_task is True
 
 
-def _pick_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = int(sock.getsockname()[1])
-    assert port >= 8801
-    return port
-
-
-@contextlib.asynccontextmanager
-async def _run_asgi_server(app: Any, port: int) -> AsyncIterator[str]:
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    task = asyncio.create_task(server.serve())
-    try:
-        deadline = time.monotonic() + 5.0
-        while not server.started:
-            if task.done():
-                await task
-            assert time.monotonic() < deadline, "uvicorn server failed to start"
-            await asyncio.sleep(0.02)
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(task, timeout=5.0)
-
-
 def _parse_mcp_http_response(resp: httpx.Response) -> dict[str, Any]:
     content_type = resp.headers.get("content-type", "")
     if "application/json" in content_type:
@@ -324,7 +295,7 @@ def _parse_mcp_http_response(resp: httpx.Response) -> dict[str, Any]:
 
 async def test_mcp_streamable_http_bearer_auth(tmp_path: Path) -> None:
     token = "test-mcp-http-secret-token"
-    port = _pick_free_port()
+    port = find_free_port(min_port=8801)
     driver = MockFleetDriver()
     fleet = Fleet(driver=driver, power_driver=driver)
     mcp = create_mcp_server(
@@ -355,7 +326,7 @@ async def test_mcp_streamable_http_bearer_auth(tmp_path: Path) -> None:
     }
     base_headers = {"Accept": "application/json, text/event-stream"}
 
-    async with _run_asgi_server(app, port) as base_url, httpx.AsyncClient(
+    async with run_asgi_server(app, port) as base_url, httpx.AsyncClient(
         base_url=base_url, timeout=5.0
     ) as client:
         # Missing token rejected across initialize, tools/list, and tools/call
@@ -410,7 +381,7 @@ async def test_mcp_streamable_http_bearer_auth(tmp_path: Path) -> None:
 
 async def test_mcp_sse_bearer_auth(tmp_path: Path) -> None:
     token = "test-mcp-sse-secret-token"
-    port = _pick_free_port()
+    port = find_free_port(min_port=8801)
     driver = MockFleetDriver()
     fleet = Fleet(driver=driver, power_driver=driver)
     mcp = create_mcp_server(
@@ -422,7 +393,7 @@ async def test_mcp_sse_bearer_auth(tmp_path: Path) -> None:
     )
     app = create_mcp_http_app(mcp, transport="sse", api_token=token)
 
-    async with _run_asgi_server(app, port) as base_url, httpx.AsyncClient(
+    async with run_asgi_server(app, port) as base_url, httpx.AsyncClient(
         base_url=base_url, timeout=5.0
     ) as client:
         # Missing and wrong tokens rejected on /sse and /messages/
@@ -634,7 +605,7 @@ async def test_mcp_serials_and_batch_actions_bounds(tmp_path: Path) -> None:
 
 async def test_mcp_streamable_http_rejects_oversized_batch_actions(tmp_path: Path) -> None:
     token = "test-mcp-bounds-secret-token"
-    port = _pick_free_port()
+    port = find_free_port(min_port=8801)
     driver = MockFleetDriver()
     fleet = Fleet(driver=driver, power_driver=driver)
     mcp = create_mcp_server(
@@ -650,7 +621,7 @@ async def test_mcp_streamable_http_rejects_oversized_batch_actions(tmp_path: Pat
         "Authorization": f"Bearer {token}",
     }
 
-    async with _run_asgi_server(app, port) as base_url, httpx.AsyncClient(
+    async with run_asgi_server(app, port) as base_url, httpx.AsyncClient(
         base_url=base_url, timeout=5.0
     ) as client:
         init_resp = await client.post(

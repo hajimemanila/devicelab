@@ -1217,3 +1217,117 @@ async def test_audit_bundle_hitl_sanitizes_device_name_and_fleet_syncs_viewport(
     assert synced.scroll_percent == 60
     assert synced.soft_keyboard_visible is True
 
+
+def test_audit_bundle_rejects_symlinked_json_and_broken_symlinks(tmp_path: Path) -> None:
+    output_dir = tmp_path / "bundles"
+    output_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_json = outside_dir / "audit-bundle.json"
+    outside_json.write_text(
+        json.dumps(
+            {
+                "schema": "devicelab.audit_bundle.v1",
+                "generatedAt": "2020-01-01T00:00:00+00:00",
+                "targetUrl": "http://localhost:3000/checkout",
+                "route": "/checkout",
+                "scope": "issues",
+                "sheetMode": "single",
+                "contactSheetFiles": [],
+                "devices": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    valid_dir = _write_synthetic_bundle(
+        output_dir,
+        "bundle-valid",
+        generated_at="2026-12-11T10:00:00+00:00",
+        devices=[],
+    )
+
+    # Bundle directory with symlinked audit-bundle.json pointing outside output_root
+    symlink_json_dir = output_dir / "bundle-symlink-json"
+    symlink_json_dir.mkdir()
+    (symlink_json_dir / "audit-bundle.json").symlink_to(outside_json)
+
+    # Bundle directory with symlinked audit-bundle.json pointing inside output_root
+    internal_symlink_dir = output_dir / "bundle-internal-symlink-json"
+    internal_symlink_dir.mkdir()
+    (internal_symlink_dir / "audit-bundle.json").symlink_to(valid_dir / "audit-bundle.json")
+
+    # Broken/dangling bundle directory symlink
+    broken_dir_link = output_dir / "bundle-broken-dir"
+    broken_dir_link.symlink_to(tmp_path / "does-not-exist", target_is_directory=True)
+
+    # Bundle directory with broken/dangling audit-bundle.json symlink
+    broken_json_dir = output_dir / "bundle-broken-json"
+    broken_json_dir.mkdir()
+    (broken_json_dir / "audit-bundle.json").symlink_to(tmp_path / "missing-audit-bundle.json")
+
+    gen = AuditBundleGenerator(output_root=output_dir, max_bundles=1, max_total_bytes=None)
+
+    listed = gen.list_bundles(limit=20)
+    assert [item["bundle_id"] for item in listed] == ["bundle-valid"]
+    assert listed[0]["bundle_dir"] == str(valid_dir.resolve())
+
+    loaded = gen.load_bundle("bundle-valid")
+    assert loaded["schema"] == "devicelab.audit_bundle.v1"
+
+    for rejected_id in (
+        "bundle-symlink-json",
+        "bundle-internal-symlink-json",
+        "bundle-broken-dir",
+        "bundle-broken-json",
+    ):
+        with pytest.raises(FileNotFoundError):
+            gen.load_bundle(rejected_id)
+
+    for invalid_id in ("../escape", "bad/id", "..", ""):
+        with pytest.raises(ValueError):
+            gen.load_bundle(invalid_id)
+
+    deleted = gen._prune_old_bundles(keep_id="bundle-valid")
+    assert deleted == []
+    assert symlink_json_dir.is_dir()
+    assert internal_symlink_dir.is_dir()
+    assert broken_dir_link.is_symlink()
+    assert broken_json_dir.is_dir()
+    assert outside_json.is_file()
+
+
+def test_audit_bundle_skips_entries_when_resolve_raises_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_synthetic_bundle(
+        tmp_path,
+        "bundle-ok",
+        generated_at="2026-12-11T10:05:00+00:00",
+        devices=[],
+    )
+    failing_dir = _write_synthetic_bundle(
+        tmp_path,
+        "bundle-oserror",
+        generated_at="2020-01-01T00:00:00+00:00",
+        devices=[],
+    )
+
+    original_resolve = Path.resolve
+
+    def flaky_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "bundle-oserror" or self.parent.name == "bundle-oserror":
+            raise OSError("simulated resolve failure")
+        return original_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", flaky_resolve)
+
+    gen = AuditBundleGenerator(output_root=tmp_path, max_bundles=1, max_total_bytes=None)
+
+    assert [item["bundle_id"] for item in gen.list_bundles(limit=20)] == ["bundle-ok"]
+    with pytest.raises(FileNotFoundError):
+        gen.load_bundle("bundle-oserror")
+    assert gen._prune_old_bundles() == []
+    assert failing_dir.is_dir()
+
+
