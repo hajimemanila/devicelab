@@ -846,6 +846,54 @@ function syncPreviewOverlayBounds(root = document) {
   }
 }
 
+function patchPreviewImageSrc(container, shotUrl) {
+  const img = container?.querySelector('img[data-preview-serial]') || null;
+  if (img && shotUrl && img.src !== shotUrl) img.src = shotUrl;
+  return img;
+}
+
+function patchPreviewFrameState(container, options) {
+  const { width, height, alt, bboxesHtml, bboxCache, cacheKey, frameSelector } = options;
+  const img = options.img !== undefined ? options.img : container?.querySelector('img[data-preview-serial]') || null;
+  let dimsChanged = false;
+  if (img) {
+    const nextW = String(width || 0);
+    const nextH = String(height || 0);
+    if (img.getAttribute('data-device-width') !== nextW) {
+      img.setAttribute('data-device-width', nextW);
+      dimsChanged = true;
+    }
+    if (img.getAttribute('data-device-height') !== nextH) {
+      img.setAttribute('data-device-height', nextH);
+      dimsChanged = true;
+    }
+    if (alt !== undefined && img.alt !== alt) img.alt = alt;
+  }
+  if (bboxCache && bboxCache[cacheKey] !== bboxesHtml) {
+    const overlay = container?.querySelector('.preview-overlay-layer');
+    if (overlay) overlay.innerHTML = bboxesHtml;
+    bboxCache[cacheKey] = bboxesHtml;
+    dimsChanged = true;
+  }
+  if (dimsChanged && frameSelector) {
+    syncPreviewOverlayForFrame(container?.querySelector(frameSelector));
+  }
+}
+
+function patchStatusDot(container, st, selector = '.status-dot') {
+  if (!container || !st) return;
+  const statusEl = container.querySelector(selector);
+  if (!statusEl) return;
+  const nextCls = `status-dot mono ${st.cls}`;
+  if (statusEl.className !== nextCls) statusEl.className = nextCls;
+  if (statusEl.textContent !== st.label) statusEl.textContent = st.label;
+}
+
+function schedulePreviewOverlaySync(root = document) {
+  syncPreviewOverlayBounds(root);
+  requestAnimationFrame(() => syncPreviewOverlayBounds(root));
+}
+
 let previewOverlayResizeObserver = null;
 function ensurePreviewOverlayObserver() {
   if (previewOverlayResizeObserver || typeof ResizeObserver === 'undefined') return;
@@ -1530,10 +1578,7 @@ function renderGrid() {
       const dev = state.devices[idx];
       const card = existingCards[idx];
       const vm = buildGridCardViewModel(dev);
-      const img = card.querySelector('img[data-preview-serial]');
-      if (img && vm.shotUrl && img.src !== vm.shotUrl) {
-        img.src = vm.shotUrl;
-      }
+      const img = patchPreviewImageSrc(card, vm.shotUrl);
       if (state.renderCache.gridCardSigs[dev.serial] === vm.cardSig) {
         continue;
       }
@@ -1542,35 +1587,11 @@ function renderGrid() {
       card.setAttribute('aria-current', vm.isSelected ? 'true' : 'false');
       card.setAttribute('aria-label', `${dev.name} (${vm.st.label})`);
 
-      let dimsChanged = false;
-      if (img) {
-        const nextW = String(dev.width || 0);
-        const nextH = String(dev.height || 0);
-        if (img.getAttribute('data-device-width') !== nextW) {
-          img.setAttribute('data-device-width', nextW);
-          dimsChanged = true;
-        }
-        if (img.getAttribute('data-device-height') !== nextH) {
-          img.setAttribute('data-device-height', nextH);
-          dimsChanged = true;
-        }
-        const nextAlt = `${dev.name} live screen`;
-        if (img.alt !== nextAlt) {
-          img.alt = nextAlt;
-        }
-      }
-
-      if (state.renderCache.gridCardBboxSigs[dev.serial] !== vm.bboxesHtml) {
-        const overlay = card.querySelector('.preview-overlay-layer');
-        if (overlay) {
-          overlay.innerHTML = vm.bboxesHtml;
-        }
-        state.renderCache.gridCardBboxSigs[dev.serial] = vm.bboxesHtml;
-        dimsChanged = true;
-      }
-      if (dimsChanged) {
-        syncPreviewOverlayForFrame(card.querySelector('.preview-frame'));
-      }
+      patchPreviewFrameState(card, {
+        img, width: dev.width, height: dev.height, alt: `${dev.name} live screen`,
+        bboxesHtml: vm.bboxesHtml, bboxCache: state.renderCache.gridCardBboxSigs,
+        cacheKey: dev.serial, frameSelector: '.preview-frame',
+      });
 
       const nameEl = card.querySelector('.device-name');
       if (nameEl && nameEl.textContent !== dev.name) {
@@ -1580,12 +1601,7 @@ function renderGrid() {
       if (subEl && subEl.textContent !== vm.subText) {
         subEl.textContent = vm.subText;
       }
-      const statusEl = card.querySelector('.status-dot');
-      if (statusEl) {
-        const nextCls = `status-dot mono ${vm.st.cls}`;
-        if (statusEl.className !== nextCls) statusEl.className = nextCls;
-        if (statusEl.textContent !== vm.st.label) statusEl.textContent = vm.st.label;
-      }
+      patchStatusDot(card, vm.st, '.status-dot');
       const metricsEl = card.querySelector('.card-metrics');
       if (metricsEl && metricsEl.innerHTML !== vm.metricsInnerHtml) {
         metricsEl.innerHTML = vm.metricsInnerHtml;
@@ -1668,8 +1684,7 @@ function renderGrid() {
     }
   }
 
-  syncPreviewOverlayBounds(els.gridView);
-  requestAnimationFrame(() => syncPreviewOverlayBounds(els.gridView));
+  schedulePreviewOverlaySync(els.gridView);
 }
 
 function formatDpr(dpr) {
@@ -1905,10 +1920,7 @@ function renderCompare() {
     for (let slotIdx = 0; slotIdx < 3; slotIdx += 1) {
       const slot = existingSlots[slotIdx];
       const vm = buildCompareSlotViewModel(slotIdx, slotSerials[slotIdx]);
-      const img = slot.querySelector('img[data-preview-serial]');
-      if (img && vm.shotUrl && img.src !== vm.shotUrl) {
-        img.src = vm.shotUrl;
-      }
+      const img = patchPreviewImageSrc(slot, vm.shotUrl);
       if (state.renderCache.compareSlotSigs[slotIdx] === vm.slotSig) {
         continue;
       }
@@ -1917,38 +1929,12 @@ function renderCompare() {
       slot.setAttribute('aria-current', vm.isSelected ? 'true' : 'false');
       slot.setAttribute('aria-label', vm.dev?.name || `Compare slot ${slotIdx + 1}`);
 
-      const statusEl = slot.querySelector('.compare-slot__head .status-dot');
-      if (vm.st && statusEl) {
-        const nextCls = `status-dot mono ${vm.st.cls}`;
-        if (statusEl.className !== nextCls) statusEl.className = nextCls;
-        if (statusEl.textContent !== vm.st.label) statusEl.textContent = vm.st.label;
-      }
-
-      let dimsChanged = false;
-      if (img) {
-        const nextW = String(vm.dev?.width || 0);
-        const nextH = String(vm.dev?.height || 0);
-        if (img.getAttribute('data-device-width') !== nextW) {
-          img.setAttribute('data-device-width', nextW);
-          dimsChanged = true;
-        }
-        if (img.getAttribute('data-device-height') !== nextH) {
-          img.setAttribute('data-device-height', nextH);
-          dimsChanged = true;
-        }
-      }
-
-      if (state.renderCache.compareSlotBboxSigs[slotIdx] !== vm.bboxesHtml) {
-        const overlay = slot.querySelector('.preview-overlay-layer');
-        if (overlay) {
-          overlay.innerHTML = vm.bboxesHtml;
-        }
-        state.renderCache.compareSlotBboxSigs[slotIdx] = vm.bboxesHtml;
-        dimsChanged = true;
-      }
-      if (dimsChanged) {
-        syncPreviewOverlayForFrame(slot.querySelector('.compare-shot-wrap'));
-      }
+      patchStatusDot(slot, vm.st, '.compare-slot__head .status-dot');
+      patchPreviewFrameState(slot, {
+        img, width: vm.dev?.width, height: vm.dev?.height, alt: vm.dev?.name || vm.serial,
+        bboxesHtml: vm.bboxesHtml, bboxCache: state.renderCache.compareSlotBboxSigs,
+        cacheKey: slotIdx, frameSelector: '.compare-shot-wrap',
+      });
 
       const existingMetrics = slot.querySelector('.metrics-grid');
       if (vm.metricsHtml) {
@@ -2037,8 +2023,7 @@ function renderCompare() {
     }
   }
 
-  syncPreviewOverlayBounds(els.compareSlots);
-  requestAnimationFrame(() => syncPreviewOverlayBounds(els.compareSlots));
+  schedulePreviewOverlaySync(els.compareSlots);
 }
 
 function setActiveInspectorTab(tabKey) {
