@@ -1807,6 +1807,7 @@ dialog.audit-modal::backdrop {
 
 .audit-modal__header {
   flex-wrap: nowrap;
+  max-width: 100%;
 }
 
 .audit-modal__footer {
@@ -1839,6 +1840,13 @@ dialog.audit-modal::backdrop {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.audit-baseline-wrap .control-label,
+.audit-history-wrap .control-label {
+  flex-shrink: 0;
   min-width: 0;
   max-width: 100%;
 }
@@ -2397,6 +2405,8 @@ dialog.audit-modal::backdrop {
 @media (max-width: 720px) {
   .audit-modal__header {
     flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .audit-modal__header h2 {
@@ -2408,20 +2418,33 @@ dialog.audit-modal::backdrop {
   .audit-modal__header-right {
     flex-wrap: wrap;
     width: 100%;
+    min-width: 0;
+    max-width: 100%;
     justify-content: space-between;
   }
 
-  .audit-baseline-wrap,
+  .audit-baseline-wrap {
+    flex: 1 1 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+
   .audit-history-wrap {
-    flex: 1 1 auto;
+    flex: 1 1 0%;
     min-width: 0;
     max-width: 100%;
   }
 
   .audit-baseline-select,
   .audit-history-select {
+    flex: 1 1 0%;
+    width: 0;
+    min-width: 0;
     max-width: 100%;
-    flex: 1 1 auto;
+  }
+
+  .audit-modal__header-right .btn {
+    flex-shrink: 0;
   }
 
   .audit-diff-row {
@@ -2434,18 +2457,6 @@ dialog.audit-modal::backdrop {
   }
 
   .audit-diff-row__device {
-    min-width: 0;
-  }
-
-  .audit-history-wrap {
-    flex: 1 1 0;
-    min-width: 0;
-  }
-
-  .audit-history-select {
-    flex: 1 1 auto;
-    width: 100%;
-    max-width: 100%;
     min-width: 0;
   }
 
