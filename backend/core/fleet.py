@@ -51,10 +51,9 @@ class VisualQaState:
 class DeviceSession:
     """Active locked session bound to a single device serial."""
 
-    def __init__(self, fleet: Fleet, serial: str, operation: str) -> None:
+    def __init__(self, fleet: Fleet, serial: str) -> None:
         self.fleet = fleet
         self.serial = serial
-        self.operation = operation
         self.last_black_screen_detected: bool = False
 
     async def take_screenshot(self) -> bytes:
@@ -379,7 +378,7 @@ class Fleet:
             )
             await self.broadcast("lock_changed", self.get_lock_state(clean))
             try:
-                yield DeviceSession(self, clean, operation)
+                yield DeviceSession(self, clean)
             except KeyError:
                 disconnected = True
                 raise
