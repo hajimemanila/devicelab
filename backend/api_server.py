@@ -10,7 +10,7 @@ import logging
 import os
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -218,6 +218,33 @@ class VbusCycleRequest(BaseModel):
 
 class ChargeLimitRequest(BaseModel):
     enabled: bool
+
+
+async def _execute_device_route(
+    serial: str,
+    operation: Callable[[str], Awaitable[dict[str, Any]]],
+    *,
+    error_status_map: Mapping[type[Exception], int],
+    invalidate_cache: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Validate serial, run a device/hardware operation, and map configured errors."""
+    try:
+        clean = validate_serial(serial)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    handled_errors = tuple(error_status_map)
+    try:
+        res = await operation(clean)
+    except handled_errors as exc:
+        for exc_type, status_code in error_status_map.items():
+            if isinstance(exc, exc_type):
+                raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        raise  # pragma: no cover
+
+    if invalidate_cache is not None:
+        invalidate_cache(clean)
+    return res
 
 
 def create_app(
@@ -706,117 +733,98 @@ def create_app(
 
     @app.post("/api/devices/{serial}/touch", dependencies=[Depends(require_auth)])
     async def touch_device(serial: str, body: TouchRequest) -> dict[str, Any]:
-        clean = _safe_serial(serial)
-        try:
-            res = await runtime.fleet.tap_coordinates(clean, body.x_pct, body.y_pct)
-            _invalidate_preview_cache(clean)
-            return res
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return await _execute_device_route(
+            serial,
+            lambda clean: runtime.fleet.tap_coordinates(clean, body.x_pct, body.y_pct),
+            error_status_map={KeyError: 404},
+            invalidate_cache=_invalidate_preview_cache,
+        )
 
     @app.post("/api/devices/{serial}/swipe", dependencies=[Depends(require_auth)])
     async def swipe_device(serial: str, body: SwipeRequest) -> dict[str, Any]:
-        clean = _safe_serial(serial)
-        try:
-            res = await runtime.fleet.swipe(
+        return await _execute_device_route(
+            serial,
+            lambda clean: runtime.fleet.swipe(
                 clean,
                 body.x1_pct,
                 body.y1_pct,
                 body.x2_pct,
                 body.y2_pct,
                 duration_ms=body.duration_ms,
-            )
-            _invalidate_preview_cache(clean)
-            return res
-        except NotImplementedError as exc:
-            raise HTTPException(status_code=501, detail=str(exc)) from exc
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            ),
+            error_status_map={NotImplementedError: 501, KeyError: 404},
+            invalidate_cache=_invalidate_preview_cache,
+        )
 
     @app.post("/api/devices/{serial}/soft-keyboard", dependencies=[Depends(require_auth)])
     async def soft_keyboard_device(
         serial: str, body: SoftKeyboardRequest | None = None
     ) -> dict[str, Any]:
-        clean = _safe_serial(serial)
-        try:
-            res = await runtime.fleet.set_soft_keyboard(
-                clean, visible=body.visible if body is not None else None
-            )
-            _invalidate_preview_cache(clean)
-            return res
-        except NotImplementedError as exc:
-            raise HTTPException(status_code=501, detail=str(exc)) from exc
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        visible = body.visible if body is not None else None
+        return await _execute_device_route(
+            serial,
+            lambda clean: runtime.fleet.set_soft_keyboard(clean, visible=visible),
+            error_status_map={NotImplementedError: 501, KeyError: 404},
+            invalidate_cache=_invalidate_preview_cache,
+        )
 
     @app.post("/api/devices/{serial}/keyevent", dependencies=[Depends(require_auth)])
     async def keyevent_device(serial: str, body: KeyeventRequest) -> dict[str, Any]:
-        clean = _safe_serial(serial)
-        try:
+        async def _run(clean: str) -> dict[str, Any]:
             validate_keycode(body.keycode)
-            res = await runtime.fleet.keyevent(clean, body.keycode)
-            _invalidate_preview_cache(clean)
-            return res
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            return await runtime.fleet.keyevent(clean, body.keycode)
+
+        return await _execute_device_route(
+            serial,
+            _run,
+            error_status_map={ValueError: 400, KeyError: 404},
+            invalidate_cache=_invalidate_preview_cache,
+        )
 
     @app.post("/api/devices/{serial}/action", dependencies=[Depends(require_auth)])
     async def action_device(serial: str, body: DeviceActionRequest) -> dict[str, Any]:
-        clean = _safe_serial(serial)
-        try:
-            res = await runtime.fleet.perform_action(clean, body.action, params=body.params)
-            _invalidate_preview_cache(clean)
-            return res
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except NotImplementedError as exc:
-            raise HTTPException(status_code=501, detail=str(exc)) from exc
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return await _execute_device_route(
+            serial,
+            lambda clean: runtime.fleet.perform_action(clean, body.action, params=body.params),
+            error_status_map={ValueError: 400, NotImplementedError: 501, KeyError: 404},
+            invalidate_cache=_invalidate_preview_cache,
+        )
 
     @app.post("/api/devices/{serial}/input-text", dependencies=[Depends(require_auth)])
     async def input_text_device(serial: str, body: InputTextRequest) -> dict[str, Any]:
-        clean = _safe_serial(serial)
-        try:
-            res = await runtime.fleet.input_text_safe(
+        return await _execute_device_route(
+            serial,
+            lambda clean: runtime.fleet.input_text_safe(
                 clean, body.text, clear_first=body.clear_first
-            )
-            _invalidate_preview_cache(clean)
-            return res
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            ),
+            error_status_map={KeyError: 404},
+            invalidate_cache=_invalidate_preview_cache,
+        )
 
     @app.post("/api/devices/{serial}/scroll", dependencies=[Depends(require_auth)])
     async def scroll_device(serial: str, body: ScrollRequest) -> dict[str, Any]:
-        clean = _safe_serial(serial)
-        try:
-            res = await runtime.fleet.set_scroll(clean, body.percent)
-            _invalidate_preview_cache(clean)
-            return res
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return await _execute_device_route(
+            serial,
+            lambda clean: runtime.fleet.set_scroll(clean, body.percent),
+            error_status_map={KeyError: 404},
+            invalidate_cache=_invalidate_preview_cache,
+        )
 
     @app.post("/api/hardware/{serial}/vbus-cycle", dependencies=[Depends(require_auth)])
     async def hardware_vbus_cycle(serial: str, body: VbusCycleRequest) -> dict[str, Any]:
-        clean = _safe_serial(serial)
-        try:
-            return await runtime.fleet.hardware_vbus_cycle(clean, delay_sec=body.delay_sec)
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return await _execute_device_route(
+            serial,
+            lambda clean: runtime.fleet.hardware_vbus_cycle(clean, delay_sec=body.delay_sec),
+            error_status_map={PermissionError: 403, KeyError: 404},
+        )
 
     @app.post("/api/hardware/{serial}/charge-limit", dependencies=[Depends(require_auth)])
     async def hardware_charge_limit(serial: str, body: ChargeLimitRequest) -> dict[str, Any]:
-        clean = _safe_serial(serial)
-        try:
-            return await runtime.fleet.set_charge_limit(clean, body.enabled)
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return await _execute_device_route(
+            serial,
+            lambda clean: runtime.fleet.set_charge_limit(clean, body.enabled),
+            error_status_map={PermissionError: 403, KeyError: 404},
+        )
 
     @app.websocket("/ws/events")
     async def ws_events(
