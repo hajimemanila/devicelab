@@ -286,11 +286,9 @@ def create_app(
         encoded: bytes,
         media_type: str,
         etag: str,
-        *,
-        now: float | None = None,
     ) -> None:
         nonlocal preview_cache_bytes
-        ts = time.monotonic() if now is None else now
+        ts = time.monotonic()
         _prune_expired_preview_cache(ts)
         _evict_preview_key(cache_key)
         max_entries = PREVIEW_CACHE_MAX_ENTRIES
@@ -312,12 +310,7 @@ def create_app(
         preview_cache[cache_key] = (ts, encoded, media_type, etag)
         preview_cache_bytes += entry_bytes
 
-    def _invalidate_preview_cache(serial: str | None = None) -> None:
-        nonlocal preview_cache_bytes
-        if serial is None:
-            preview_cache.clear()
-            preview_cache_bytes = 0
-            return
+    def _invalidate_preview_cache(serial: str) -> None:
         for key in [k for k in preview_cache if k[0] == serial]:
             _evict_preview_key(key)
 
