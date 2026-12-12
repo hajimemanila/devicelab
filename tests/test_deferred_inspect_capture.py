@@ -319,3 +319,57 @@ def test_black_screen_detection_after_scroll_or_keyboard_on_screenshot_audit_and
     devices = {d["serial"]: d for d in client.get("/api/devices").json()}
     assert devices[serial]["status"] == DeviceStatus.HITL_REQUIRED
     assert cached.black_screen_detected is True
+
+
+async def test_collect_inspections_for_audit_demotes_failed_and_mismatched_refreshes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.core.drivers.mock_driver import MockFleetDriver
+
+    driver = MockFleetDriver()
+    fleet = fleet_mod.Fleet(driver=driver, power_driver=driver)
+    fresh_serial = "mock-android-01"
+    none_refresh_serial = "mock-android-02"
+    url_mismatch_serial = "mock-ios-01"
+    missing_serial = "mock-ios-02"
+    selected = [fresh_serial, none_refresh_serial, url_mismatch_serial]
+
+    # Seed cache for the three selected devices, then mark two as stale.
+    await fleet.web_sync_and_inspect(selected, TARGET_URL)
+    await fleet.set_scroll(none_refresh_serial, 40)
+    await fleet.set_scroll(url_mismatch_serial, 60)
+
+    assert not fleet.is_inspect_screenshot_stale(fresh_serial)
+    assert fleet.is_inspect_screenshot_stale(none_refresh_serial)
+    assert fleet.is_inspect_screenshot_stale(url_mismatch_serial)
+    assert fleet.get_cached_inspect(missing_serial) is None
+
+    async def fake_refresh(serial: str) -> object | None:
+        if serial == none_refresh_serial:
+            return None
+        if serial == url_mismatch_serial:
+            cached = fleet.get_cached_inspect(serial)
+            assert cached is not None
+            return cached.model_copy(update={"url": "http://localhost:3000/other"})
+        raise AssertionError(f"Unexpected refresh for {serial}")
+
+    sync_calls: list[tuple[list[str] | None, str]] = []
+    original_sync = fleet.web_sync_and_inspect
+
+    async def spy_sync(
+        serials: list[str] | None, url: str, clear_cache: bool = False
+    ) -> list[object]:
+        sync_calls.append((list(serials) if serials is not None else None, url))
+        return await original_sync(serials, url, clear_cache=clear_cache)
+
+    monkeypatch.setattr(fleet, "refresh_stale_inspect_screenshot", fake_refresh)
+    monkeypatch.setattr(fleet, "web_sync_and_inspect", spy_sync)
+
+    devices, inspections = await fleet.collect_inspections_for_audit(TARGET_URL, selected)
+
+    assert [d.serial for d in devices] == selected
+    assert set(inspections) == set(selected)
+    assert missing_serial not in inspections
+    assert sync_calls == [([none_refresh_serial, url_mismatch_serial], TARGET_URL)]
+    assert all(res.url == TARGET_URL for res in inspections.values())
+

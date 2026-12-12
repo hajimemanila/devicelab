@@ -615,6 +615,44 @@ class Fleet:
         )
         return list(results)
 
+    async def collect_inspections_for_audit(
+        self,
+        url: str,
+        serials: list[str] | None = None,
+    ) -> tuple[list[DeviceInfo], dict[str, WebInspectResult]]:
+        clean_url = validate_url(url)
+        clean_serials = validate_serials(serials) if serials is not None else None
+        devices = await self.list_devices()
+        if clean_serials is not None:
+            allowed = set(clean_serials)
+            devices = [d for d in devices if d.serial in allowed]
+
+        inspections: dict[str, WebInspectResult] = {}
+        missing: list[str] = []
+        stale: list[str] = []
+        for dev in devices:
+            cached = self.get_cached_inspect(dev.serial)
+            if cached and cached.url == clean_url:
+                inspections[dev.serial] = cached
+                if self.is_inspect_screenshot_stale(dev.serial):
+                    stale.append(dev.serial)
+            else:
+                missing.append(dev.serial)
+        if stale:
+            refreshed_list = await asyncio.gather(
+                *(self.refresh_stale_inspect_screenshot(s) for s in stale)
+            )
+            for serial, refreshed in zip(stale, refreshed_list, strict=True):
+                if refreshed and refreshed.url == clean_url:
+                    inspections[serial] = refreshed
+                else:
+                    inspections.pop(serial, None)
+                    missing.append(serial)
+        if missing:
+            for res in await self.web_sync_and_inspect(missing, clean_url):
+                inspections[res.serial] = res
+        return devices, inspections
+
     async def run_visual_qa(
         self, serials: list[str] | None, url: str, fresh: bool = False
     ) -> dict[str, list[QaIssue]]:

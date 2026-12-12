@@ -213,35 +213,9 @@ def create_mcp_server(
                         await asyncio.to_thread(bundle_gen.load_bundle, safe_baseline)
                         resolved_baseline_id = safe_baseline
 
-            devices = await fleet.list_devices()
-            if clean_serials is not None:
-                allowed = set(clean_serials)
-                devices = [d for d in devices if d.serial in allowed]
-
-            inspections = {}
-            missing = []
-            stale = []
-            for dev in devices:
-                cached = fleet.get_cached_inspect(dev.serial)
-                if cached and cached.url == clean_url:
-                    inspections[dev.serial] = cached
-                    if fleet.is_inspect_screenshot_stale(dev.serial):
-                        stale.append(dev.serial)
-                else:
-                    missing.append(dev.serial)
-            if stale:
-                refreshed_list = await asyncio.gather(
-                    *(fleet.refresh_stale_inspect_screenshot(s) for s in stale)
-                )
-                for serial, refreshed in zip(stale, refreshed_list, strict=True):
-                    if refreshed and refreshed.url == clean_url:
-                        inspections[serial] = refreshed
-                    else:
-                        inspections.pop(serial, None)
-                        missing.append(serial)
-            if missing:
-                for res in await fleet.web_sync_and_inspect(missing, clean_url):
-                    inspections[res.serial] = res
+            devices, inspections = await fleet.collect_inspections_for_audit(
+                clean_url, clean_serials
+            )
             bundle = await asyncio.to_thread(
                 bundle_gen.generate,
                 devices,
