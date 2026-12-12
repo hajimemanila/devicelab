@@ -2,359 +2,244 @@
 
 from __future__ import annotations
 
-import os
-import socket
-import threading
-import time
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-import uvicorn
 
-sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
+from tests.conftest import BrowserPageFactory, run_uvicorn_server
 
 pytestmark = pytest.mark.ui
 
 
-def _find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+def test_grid_and_compare_visibility_toggle(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    with browser_page(1280, 800) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+
+        # Grid view is visible initially; Compare view is hidden
+        assert page.locator("#gridView").is_visible()
+        assert not page.locator("#compareView").is_visible()
+
+        # Switch to Compare View: .device-grid must be truly hidden (display: none)
+        page.click('[data-view="compare"]')
+        page.wait_for_selector(".compare-slot", timeout=5_000)
+
+        assert page.locator("#compareView").is_visible()
+        assert not page.locator("#gridView").is_visible()
+        grid_display = page.evaluate(
+            "getComputedStyle(document.getElementById('gridView')).display"
+        )
+        assert grid_display == "none"
+
+        # Switch back to Grid View
+        page.click('[data-view="grid"]')
+        assert page.locator("#gridView").is_visible()
+        assert not page.locator("#compareView").is_visible()
 
 
-@pytest.fixture(scope="module")
-def live_server_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Start the FastAPI app with MockFleetDriver on an ephemeral 127.0.0.1 port."""
-    prev_driver = os.environ.get("DEVICELAB_DRIVER")
-    os.environ["DEVICELAB_DRIVER"] = "mock"
-    audit_dir: Path = tmp_path_factory.mktemp("ui_smoke_audits")
+def test_live_touch_tap_and_soft_keyboard_requests(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    with browser_page(1280, 800) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
 
-    from backend.api_server import create_app
+        # Open Live Touch inspector tab
+        page.click('[data-tab="live-touch"]')
+        page.wait_for_selector("#touchStageImg", timeout=5_000)
+        page.wait_for_selector("#btnTestSoftKbd", timeout=5_000)
 
-    app = create_app(driver_mode="mock", output_dir=audit_dir)
-    port = _find_free_port()
-    config = uvicorn.Config(
-        app,
-        host="127.0.0.1",
-        port=port,
-        log_level="error",
-        loop="asyncio",
-        http="h11",
-    )
-    server = uvicorn.Server(config)
+        # Clicking the touch stage sends POST /api/devices/{serial}/touch
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and "/touch" in r.url,
+            timeout=5_000,
+        ) as touch_info:
+            page.click("#touchStageImg", position={"x": 20, "y": 40})
+        touch_resp = touch_info.value
+        assert touch_resp.status == 200
+        assert touch_resp.json()["status"] == "ok"
 
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
+        # Clicking #btnTestSoftKbd sends POST /api/devices/{serial}/soft-keyboard
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and "/soft-keyboard" in r.url,
+            timeout=5_000,
+        ) as kbd_on_info:
+            page.click("#btnTestSoftKbd")
+        kbd_on_resp = kbd_on_info.value
+        assert kbd_on_resp.status == 200
+        assert kbd_on_resp.json()["soft_keyboard_visible"] is True
 
-    deadline = time.monotonic() + 10.0
-    while not server.started:
-        if time.monotonic() > deadline:
-            server.should_exit = True
-            thread.join(timeout=2.0)
-            raise RuntimeError("Timed out waiting for DeviceLab UI smoke server to start")
-        time.sleep(0.05)
-
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
-        if thread.is_alive():
-            server.force_exit = True
-            thread.join(timeout=2.0)
-        if prev_driver is None:
-            os.environ.pop("DEVICELAB_DRIVER", None)
-        else:
-            os.environ["DEVICELAB_DRIVER"] = prev_driver
+        # Second click toggles soft keyboard back off
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and "/soft-keyboard" in r.url,
+            timeout=5_000,
+        ) as kbd_off_info:
+            page.click("#btnTestSoftKbd")
+        kbd_off_resp = kbd_off_info.value
+        assert kbd_off_resp.status == 200
+        assert kbd_off_resp.json()["soft_keyboard_visible"] is False
 
 
-def test_grid_and_compare_visibility_toggle(live_server_url: str) -> None:
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1280, "height": 800})
-            page.goto(live_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
+def test_compare_sync_scroll_and_audit_bundle_modal(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    with browser_page(1280, 800) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
 
-            # Grid view is visible initially; Compare view is hidden
-            assert page.locator("#gridView").is_visible()
-            assert not page.locator("#compareView").is_visible()
+        # Switch to Compare View
+        page.click('[data-view="compare"]')
+        page.wait_for_selector(".compare-slot", timeout=5_000)
 
-            # Switch to Compare View: .device-grid must be truly hidden (display: none)
-            page.click('[data-view="compare"]')
-            page.wait_for_selector(".compare-slot", timeout=5_000)
+        # Adjust sync scroll slider and verify backend scroll requests + UI update
+        scroll_responses: list[int] = []
 
-            assert page.locator("#compareView").is_visible()
-            assert not page.locator("#gridView").is_visible()
-            grid_display = page.evaluate(
-                "getComputedStyle(document.getElementById('gridView')).display"
-            )
-            assert grid_display == "none"
+        def _capture_scroll(resp: object) -> None:
+            req = getattr(resp, "request", None)
+            if req and req.method == "POST" and "/scroll" in resp.url:  # type: ignore[attr-defined]
+                scroll_responses.append(resp.status)  # type: ignore[attr-defined]
 
-            # Switch back to Grid View
-            page.click('[data-view="grid"]')
-            assert page.locator("#gridView").is_visible()
-            assert not page.locator("#compareView").is_visible()
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+        page.on("response", _capture_scroll)
+        page.eval_on_selector(
+            "#syncScrollSlider",
+            """(el) => {
+                el.value = '60';
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+            }""",
+        )
+        page.wait_for_function(
+            "() => Array.from(document.querySelectorAll('.compare-slot'))"
+            ".every((el) => el.innerText.includes('60%'))",
+            timeout=5_000,
+        )
+        assert page.locator("#syncScrollValue").text_content() == "60%"
+        assert len(scroll_responses) >= 3
+        assert all(code == 200 for code in scroll_responses)
 
+        # Open Compare-scoped Audit Bundle modal and verify sheet, markdown, and JSON previews
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+            timeout=10_000,
+        ) as audit_info:
+            page.click("#btnCompareAudit")
+        assert audit_info.value.status == 200
 
-def test_live_touch_tap_and_soft_keyboard_requests(live_server_url: str) -> None:
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1280, "height": 800})
-            page.goto(live_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
+        page.wait_for_selector("#auditModal[open]", timeout=5_000)
+        assert page.locator("#auditFilterChip").is_visible()
+        assert "比較フィルタ" in (page.locator("#auditFilterChipLabel").text_content() or "")
+        assert page.locator(".audit-sheet-img").first.is_visible()
 
-            # Open Live Touch inspector tab
-            page.click('[data-tab="live-touch"]')
-            page.wait_for_selector("#touchStageImg", timeout=5_000)
-            page.wait_for_selector("#btnTestSoftKbd", timeout=5_000)
+        # Switch preview tabs to fix-plan.md and audit-bundle.json
+        page.click('[data-preview="md"]')
+        md_text = page.locator("#auditModalBody pre").text_content() or ""
+        assert "DeviceLab Audit Report" in md_text
 
-            # Clicking the touch stage sends POST /api/devices/{serial}/touch
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and "/touch" in r.url,
-                timeout=5_000,
-            ) as touch_info:
-                page.click("#touchStageImg", position={"x": 20, "y": 40})
-            touch_resp = touch_info.value
-            assert touch_resp.status == 200
-            assert touch_resp.json()["status"] == "ok"
-
-            # Clicking #btnTestSoftKbd sends POST /api/devices/{serial}/soft-keyboard
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and "/soft-keyboard" in r.url,
-                timeout=5_000,
-            ) as kbd_on_info:
-                page.click("#btnTestSoftKbd")
-            kbd_on_resp = kbd_on_info.value
-            assert kbd_on_resp.status == 200
-            assert kbd_on_resp.json()["soft_keyboard_visible"] is True
-
-            # Second click toggles soft keyboard back off
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and "/soft-keyboard" in r.url,
-                timeout=5_000,
-            ) as kbd_off_info:
-                page.click("#btnTestSoftKbd")
-            kbd_off_resp = kbd_off_info.value
-            assert kbd_off_resp.status == 200
-            assert kbd_off_resp.json()["soft_keyboard_visible"] is False
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
-
-
-def test_compare_sync_scroll_and_audit_bundle_modal(live_server_url: str) -> None:
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1280, "height": 800})
-            page.goto(live_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-
-            # Switch to Compare View
-            page.click('[data-view="compare"]')
-            page.wait_for_selector(".compare-slot", timeout=5_000)
-
-            # Adjust sync scroll slider and verify backend scroll requests + UI update
-            scroll_responses: list[int] = []
-
-            def _capture_scroll(resp: object) -> None:
-                req = getattr(resp, "request", None)
-                if req and req.method == "POST" and "/scroll" in resp.url:  # type: ignore[attr-defined]
-                    scroll_responses.append(resp.status)  # type: ignore[attr-defined]
-
-            page.on("response", _capture_scroll)
-            page.eval_on_selector(
-                "#syncScrollSlider",
-                """(el) => {
-                    el.value = '60';
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                }""",
-            )
-            page.wait_for_function(
-                "() => Array.from(document.querySelectorAll('.compare-slot'))"
-                ".every((el) => el.innerText.includes('60%'))",
-                timeout=5_000,
-            )
-            assert page.locator("#syncScrollValue").text_content() == "60%"
-            assert len(scroll_responses) >= 3
-            assert all(code == 200 for code in scroll_responses)
-
-            # Open Compare-scoped Audit Bundle modal and verify sheet, markdown, and JSON previews
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
-                timeout=10_000,
-            ) as audit_info:
-                page.click("#btnCompareAudit")
-            assert audit_info.value.status == 200
-
-            page.wait_for_selector("#auditModal[open]", timeout=5_000)
-            assert page.locator("#auditFilterChip").is_visible()
-            assert "比較フィルタ" in (page.locator("#auditFilterChipLabel").text_content() or "")
-            assert page.locator(".audit-sheet-img").first.is_visible()
-
-            # Switch preview tabs to fix-plan.md and audit-bundle.json
-            page.click('[data-preview="md"]')
-            md_text = page.locator("#auditModalBody pre").text_content() or ""
-            assert "DeviceLab Audit Report" in md_text
-
-            page.click('[data-preview="json"]')
-            json_text = page.locator("#auditModalBody pre").text_content() or ""
-            assert "devicelab.audit_bundle.v1" in json_text
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
-
-
-@pytest.fixture()
-def fresh_server_url(tmp_path: Path) -> Iterator[str]:
-    """Start an isolated fresh FastAPI app with MockFleetDriver for fresh-start UI tests."""
-    from backend.api_server import create_app
-
-    app = create_app(driver_mode="mock", output_dir=tmp_path)
-    port = _find_free_port()
-    config = uvicorn.Config(
-        app,
-        host="127.0.0.1",
-        port=port,
-        log_level="error",
-        loop="asyncio",
-        http="h11",
-    )
-    server = uvicorn.Server(config)
-
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-
-    deadline = time.monotonic() + 10.0
-    while not server.started:
-        if time.monotonic() > deadline:
-            server.should_exit = True
-            thread.join(timeout=2.0)
-            raise RuntimeError("Timed out waiting for fresh DeviceLab server to start")
-        time.sleep(0.05)
-
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
-        if thread.is_alive():
-            server.force_exit = True
-            thread.join(timeout=2.0)
+        page.click('[data-preview="json"]')
+        json_text = page.locator("#auditModalBody pre").text_content() or ""
+        assert "devicelab.audit_bundle.v1" in json_text
 
 
 def test_visual_qa_button_updates_views_and_refreshes_screenshots(
     fresh_server_url: str,
+    browser_page: BrowserPageFactory,
 ) -> None:
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1280, "height": 800})
-            page.goto(fresh_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
+    with browser_page(1280, 800) as page:
+        page.goto(fresh_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
 
-            screenshot_urls: list[str] = []
+        screenshot_urls: list[str] = []
 
-            def _capture_shot(resp: object) -> None:
-                req = getattr(resp, "request", None)
-                if req and req.method == "GET" and "/screenshot" in resp.url:  # type: ignore[attr-defined]
-                    screenshot_urls.append(resp.url)  # type: ignore[attr-defined]
+        def _capture_shot(resp: object) -> None:
+            req = getattr(resp, "request", None)
+            if req and req.method == "GET" and "/screenshot" in resp.url:  # type: ignore[attr-defined]
+                screenshot_urls.append(resp.url)  # type: ignore[attr-defined]
 
-            page.on("response", _capture_shot)
+        page.on("response", _capture_shot)
 
-            # Click Visual QA on /checkout
-            page.fill("#targetUrlInput", "http://localhost:3000/checkout")
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
-                timeout=5_000,
-            ) as vqa_checkout:
-                page.click("#btnVisualQa")
-            assert vqa_checkout.value.status == 200
+        # Click Visual QA on /checkout
+        page.fill("#targetUrlInput", "http://localhost:3000/checkout")
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+            timeout=5_000,
+        ) as vqa_checkout:
+            page.click("#btnVisualQa")
+        assert vqa_checkout.value.status == 200
 
-            # Grid View cards show QA bounding boxes and issue counts
-            page.wait_for_selector(
-                '.device-card[data-serial="mock-ios-01"] .qa-bbox[data-issue-id="ios-safe-area"]',
-                timeout=5_000,
-            )
-            page.wait_for_selector(
-                '.device-card[data-serial="mock-android-02"] '
-                '.qa-bbox[data-issue-id="android-horizontal-overflow"]',
-                timeout=5_000,
-            )
-            summary_text = page.locator("#summaryStrip").text_content() or ""
-            assert "QA 2" in summary_text
+        # Grid View cards show QA bounding boxes and issue counts
+        page.wait_for_selector(
+            '.device-card[data-serial="mock-ios-01"] .qa-bbox[data-issue-id="ios-safe-area"]',
+            timeout=5_000,
+        )
+        page.wait_for_selector(
+            '.device-card[data-serial="mock-android-02"] '
+            '.qa-bbox[data-issue-id="android-horizontal-overflow"]',
+            timeout=5_000,
+        )
+        summary_text = page.locator("#summaryStrip").text_content() or ""
+        assert "QA 2" in summary_text
 
-            # Visual QA tab shows detected issue for selected mock-ios-01
-            page.click('.device-card[data-serial="mock-ios-01"]')
-            page.wait_for_selector(
-                '#inspectorBody .issue-item[data-issue-id="ios-safe-area"]',
-                timeout=5_000,
-            )
+        # Visual QA tab shows detected issue for selected mock-ios-01
+        page.click('.device-card[data-serial="mock-ios-01"]')
+        page.wait_for_selector(
+            '#inspectorBody .issue-item[data-issue-id="ios-safe-area"]',
+            timeout=5_000,
+        )
 
-            # Switch to /pricing and click Visual QA again
-            screenshot_urls.clear()
-            page.fill("#targetUrlInput", "http://localhost:3000/pricing")
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
-                timeout=5_000,
-            ) as vqa_pricing:
-                page.click("#btnVisualQa")
-            assert vqa_pricing.value.status == 200
+        # Switch to /pricing and click Visual QA again
+        screenshot_urls.clear()
+        page.fill("#targetUrlInput", "http://localhost:3000/pricing")
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+            timeout=5_000,
+        ) as vqa_pricing:
+            page.click("#btnVisualQa")
+        assert vqa_pricing.value.status == 200
 
-            # Updated /pricing issue replaces stale /checkout issues immediately
-            page.wait_for_selector(
-                '.device-card[data-serial="mock-ios-01"] .qa-bbox[data-issue-id="ios-table-clip"]',
-                timeout=5_000,
-            )
-            page.wait_for_selector(
-                '#inspectorBody .issue-item[data-issue-id="ios-table-clip"]',
-                timeout=5_000,
-            )
-            # Completion toast appears only after refreshAll({ refreshShots: true }) finishes
-            page.wait_for_function(
-                "() => document.querySelectorAll('.toast').length >= 2",
-                timeout=5_000,
-            )
-            assert (
-                page.locator(
-                    '.device-card[data-serial="mock-android-02"] .qa-bbox'
-                ).count()
-                == 0
-            )
-            pricing_summary = page.locator("#summaryStrip").text_content() or ""
-            assert "PASS 3" in pricing_summary
-            assert "QA 1" in pricing_summary
-            assert "ERR 0" in pricing_summary
-            assert len(screenshot_urls) >= 4
+        # Updated /pricing issue replaces stale /checkout issues immediately
+        page.wait_for_selector(
+            '.device-card[data-serial="mock-ios-01"] .qa-bbox[data-issue-id="ios-table-clip"]',
+            timeout=5_000,
+        )
+        page.wait_for_selector(
+            '#inspectorBody .issue-item[data-issue-id="ios-table-clip"]',
+            timeout=5_000,
+        )
+        # Completion toast appears only after refreshAll({ refreshShots: true }) finishes
+        page.wait_for_function(
+            "() => document.querySelectorAll('.toast').length >= 2",
+            timeout=5_000,
+        )
+        assert (
+            page.locator(
+                '.device-card[data-serial="mock-android-02"] .qa-bbox'
+            ).count()
+            == 0
+        )
+        pricing_summary = page.locator("#summaryStrip").text_content() or ""
+        assert "PASS 3" in pricing_summary
+        assert "QA 1" in pricing_summary
+        assert "ERR 0" in pricing_summary
+        assert len(screenshot_urls) >= 4
 
-            # Compare View reflects fresh /pricing issue as well
-            page.click('[data-view="compare"]')
-            page.wait_for_selector(
-                '.compare-slot[data-serial="mock-ios-01"] '
-                '.qa-bbox[data-issue-id="ios-table-clip"]',
-                timeout=5_000,
-            )
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+        # Compare View reflects fresh /pricing issue as well
+        page.click('[data-view="compare"]')
+        page.wait_for_selector(
+            '.compare-slot[data-serial="mock-ios-01"] '
+            '.qa-bbox[data-issue-id="ios-table-clip"]',
+            timeout=5_000,
+        )
 
 
-def test_audit_bundle_history_reload_syncs_controls_and_mcp_payload(tmp_path: Path) -> None:
+def test_audit_bundle_history_reload_syncs_controls_and_mcp_payload(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
     import json
 
     from backend.api_server import create_app
@@ -380,508 +265,469 @@ def test_audit_bundle_history_reload_syncs_controls_and_mcp_payload(tmp_path: Pa
     (legacy_dir / "fix-plan.md").write_text("# Legacy Empty Audit\n", encoding="utf-8")
 
     app = create_app(driver_mode="mock", output_dir=tmp_path)
-    port = _find_free_port()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
-    server = uvicorn.Server(config)
+    with run_uvicorn_server(app) as base_url, browser_page(1280, 800) as page:
+        # Intercept clipboard writes to inspect #btnSendMcp payloads deterministically
+        page.add_init_script(
+            """
+                window.__copiedTexts = [];
+                Object.defineProperty(navigator, 'clipboard', {
+                  value: {
+                    writeText: async (text) => {
+                      window.__copiedTexts.push(text);
+                    },
+                  },
+                  configurable: true,
+                });
+                """
+        )
+        page.goto(base_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
 
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 10.0
-    while not server.started:
-        if time.monotonic() > deadline:
-            server.should_exit = True
-            raise RuntimeError("Timed out waiting for DeviceLab audit history server")
-        time.sleep(0.05)
+        # 1. Generate a Compare-filtered bundle with scope="all", sheet_mode="per_device"
+        page.click('[data-view="compare"]')
+        page.wait_for_selector(".compare-slot", timeout=5_000)
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+            timeout=10_000,
+        ) as first_resp:
+            page.click("#btnCompareAudit")
+        assert first_resp.value.status == 200
+        page.wait_for_selector("#auditModal[open]", timeout=5_000)
 
-    base_url = f"http://127.0.0.1:{port}"
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            try:
-                page = browser.new_page(viewport={"width": 1280, "height": 800})
-                # Intercept clipboard writes to inspect #btnSendMcp payloads deterministically
-                page.add_init_script(
-                    """
-                    window.__copiedTexts = [];
-                    Object.defineProperty(navigator, 'clipboard', {
-                      value: {
-                        writeText: async (text) => {
-                          window.__copiedTexts.push(text);
-                        },
-                      },
-                      configurable: true,
-                    });
-                    """
-                )
-                page.goto(base_url, wait_until="networkidle")
-                page.wait_for_selector(".device-card", timeout=10_000)
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+            timeout=10_000,
+        ) as all_resp:
+            page.click('[data-scope="all"]')
+        assert all_resp.value.status == 200
 
-                # 1. Generate a Compare-filtered bundle with scope="all", sheet_mode="per_device"
-                page.click('[data-view="compare"]')
-                page.wait_for_selector(".compare-slot", timeout=5_000)
-                with page.expect_response(
-                    lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
-                    timeout=10_000,
-                ) as first_resp:
-                    page.click("#btnCompareAudit")
-                assert first_resp.value.status == 200
-                page.wait_for_selector("#auditModal[open]", timeout=5_000)
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+            timeout=10_000,
+        ) as per_dev_resp:
+            page.click('[data-sheet="per_device"]')
+        assert per_dev_resp.value.status == 200
+        filtered_bundle = per_dev_resp.value.json()
+        filtered_id = filtered_bundle["bundle_id"]
+        filtered_serials = filtered_bundle["audit_json"]["serials"]
+        assert isinstance(filtered_serials, list) and len(filtered_serials) > 0
 
-                with page.expect_response(
-                    lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
-                    timeout=10_000,
-                ) as all_resp:
-                    page.click('[data-scope="all"]')
-                assert all_resp.value.status == 200
+        # 2. Switch to legacy empty-sheet bundle from history dropdown
+        page.select_option("#auditHistorySelect", "bundle-legacy-empty")
+        page.wait_for_function(
+            "() => document.getElementById('btnDownloadPng')"
+            "?.getAttribute('aria-disabled') === 'true'",
+            timeout=5_000,
+        )
 
-                with page.expect_response(
-                    lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
-                    timeout=10_000,
-                ) as per_dev_resp:
-                    page.click('[data-sheet="per_device"]')
-                assert per_dev_resp.value.status == 200
-                filtered_bundle = per_dev_resp.value.json()
-                filtered_id = filtered_bundle["bundle_id"]
-                filtered_serials = filtered_bundle["audit_json"]["serials"]
-                assert isinstance(filtered_serials, list) and len(filtered_serials) > 0
+        assert not page.locator("#auditFilterChip").is_visible()
+        assert page.locator('[data-scope="issues"]').get_attribute("aria-pressed") == "true"
+        assert page.locator('[data-scope="all"]').get_attribute("aria-pressed") == "false"
+        assert page.locator('[data-sheet="single"]').get_attribute("aria-pressed") == "true"
+        assert (
+            page.locator('[data-sheet="per_device"]').get_attribute("aria-pressed")
+            == "false"
+        )
+        png_btn = page.locator("#btnDownloadPng")
+        assert png_btn.get_attribute("href") is None
+        assert png_btn.get_attribute("download") is None
+        assert png_btn.get_attribute("aria-disabled") == "true"
 
-                # 2. Switch to legacy empty-sheet bundle from history dropdown
-                page.select_option("#auditHistorySelect", "bundle-legacy-empty")
-                page.wait_for_function(
-                    "() => document.getElementById('btnDownloadPng')"
-                    "?.getAttribute('aria-disabled') === 'true'",
-                    timeout=5_000,
-                )
+        # Verify #btnSendMcp payload for legacy bundle
+        page.click("#btnSendMcp")
+        page.wait_for_function("() => window.__copiedTexts.length === 1", timeout=5_000)
+        legacy_mcp = json.loads(page.evaluate("() => window.__copiedTexts[0]"))
+        assert legacy_mcp["bundle_id"] == "bundle-legacy-empty"
+        assert legacy_mcp["bundle_dir"] == str(legacy_dir.resolve())
+        assert legacy_mcp["scope"] == "issues"
+        assert legacy_mcp["sheet_mode"] == "single"
+        assert legacy_mcp["serials"] is None
+        assert legacy_mcp["arguments"] == {
+            "url": "http://localhost:3000/legacy",
+            "scope": "issues",
+            "sheet_mode": "single",
+            "serials": None,
+        }
 
-                assert not page.locator("#auditFilterChip").is_visible()
-                assert page.locator('[data-scope="issues"]').get_attribute("aria-pressed") == "true"
-                assert page.locator('[data-scope="all"]').get_attribute("aria-pressed") == "false"
-                assert page.locator('[data-sheet="single"]').get_attribute("aria-pressed") == "true"
-                assert (
-                    page.locator('[data-sheet="per_device"]').get_attribute("aria-pressed")
-                    == "false"
-                )
-                png_btn = page.locator("#btnDownloadPng")
-                assert png_btn.get_attribute("href") is None
-                assert png_btn.get_attribute("download") is None
-                assert png_btn.get_attribute("aria-disabled") == "true"
+        # 3. Reload the Compare-filtered historical bundle from dropdown
+        page.select_option("#auditHistorySelect", filtered_id)
+        page.wait_for_function(
+            "() => document.getElementById('auditFilterChip')?.hidden === false",
+            timeout=5_000,
+        )
 
-                # Verify #btnSendMcp payload for legacy bundle
-                page.click("#btnSendMcp")
-                page.wait_for_function("() => window.__copiedTexts.length === 1", timeout=5_000)
-                legacy_mcp = json.loads(page.evaluate("() => window.__copiedTexts[0]"))
-                assert legacy_mcp["bundle_id"] == "bundle-legacy-empty"
-                assert legacy_mcp["bundle_dir"] == str(legacy_dir.resolve())
-                assert legacy_mcp["scope"] == "issues"
-                assert legacy_mcp["sheet_mode"] == "single"
-                assert legacy_mcp["serials"] is None
-                assert legacy_mcp["arguments"] == {
-                    "url": "http://localhost:3000/legacy",
-                    "scope": "issues",
-                    "sheet_mode": "single",
-                    "serials": None,
-                }
+        assert page.locator("#auditFilterChip").is_visible()
+        assert page.locator('[data-scope="all"]').get_attribute("aria-pressed") == "true"
+        assert (
+            page.locator('[data-scope="issues"]').get_attribute("aria-pressed") == "false"
+        )
+        assert (
+            page.locator('[data-sheet="per_device"]').get_attribute("aria-pressed")
+            == "true"
+        )
+        assert (
+            page.locator('[data-sheet="single"]').get_attribute("aria-pressed") == "false"
+        )
+        assert png_btn.get_attribute("href") is not None
+        assert png_btn.get_attribute("download") is not None
+        assert png_btn.get_attribute("aria-disabled") is None
 
-                # 3. Reload the Compare-filtered historical bundle from dropdown
-                page.select_option("#auditHistorySelect", filtered_id)
-                page.wait_for_function(
-                    "() => document.getElementById('auditFilterChip')?.hidden === false",
-                    timeout=5_000,
-                )
-
-                assert page.locator("#auditFilterChip").is_visible()
-                assert page.locator('[data-scope="all"]').get_attribute("aria-pressed") == "true"
-                assert (
-                    page.locator('[data-scope="issues"]').get_attribute("aria-pressed") == "false"
-                )
-                assert (
-                    page.locator('[data-sheet="per_device"]').get_attribute("aria-pressed")
-                    == "true"
-                )
-                assert (
-                    page.locator('[data-sheet="single"]').get_attribute("aria-pressed") == "false"
-                )
-                assert png_btn.get_attribute("href") is not None
-                assert png_btn.get_attribute("download") is not None
-                assert png_btn.get_attribute("aria-disabled") is None
-
-                # Verify #btnSendMcp payload for reloaded filtered historical bundle
-                page.click("#btnSendMcp")
-                page.wait_for_function("() => window.__copiedTexts.length === 2", timeout=5_000)
-                filtered_mcp = json.loads(page.evaluate("() => window.__copiedTexts[1]"))
-                assert filtered_mcp["bundle_id"] == filtered_id
-                assert filtered_mcp["bundle_dir"] == str(
-                    Path(filtered_bundle["bundle_dir"]).resolve()
-                )
-                assert filtered_mcp["scope"] == "all"
-                assert filtered_mcp["sheet_mode"] == "per_device"
-                assert filtered_mcp["serials"] == filtered_serials
-                assert filtered_mcp["arguments"] == {
-                    "url": filtered_bundle["audit_json"]["targetUrl"],
-                    "scope": "all",
-                    "sheet_mode": "per_device",
-                    "serials": filtered_serials,
-                }
-            finally:
-                browser.close()
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
+        # Verify #btnSendMcp payload for reloaded filtered historical bundle
+        page.click("#btnSendMcp")
+        page.wait_for_function("() => window.__copiedTexts.length === 2", timeout=5_000)
+        filtered_mcp = json.loads(page.evaluate("() => window.__copiedTexts[1]"))
+        assert filtered_mcp["bundle_id"] == filtered_id
+        assert filtered_mcp["bundle_dir"] == str(
+            Path(filtered_bundle["bundle_dir"]).resolve()
+        )
+        assert filtered_mcp["scope"] == "all"
+        assert filtered_mcp["sheet_mode"] == "per_device"
+        assert filtered_mcp["serials"] == filtered_serials
+        assert filtered_mcp["arguments"] == {
+            "url": filtered_bundle["audit_json"]["targetUrl"],
+            "scope": "all",
+            "sheet_mode": "per_device",
+            "serials": filtered_serials,
+        }
 
 
-def test_right_side_inspector_accordions_quick_jump_and_collapse(live_server_url: str) -> None:
+def test_right_side_inspector_accordions_quick_jump_and_collapse(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
     """Verify 2-column desktop layout, multi-open accordions, badges, quick-jump, and collapse."""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1440, "height": 900})
-            page.goto(live_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
+    with browser_page(1440, 900) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
 
-            def expanded(key: str) -> str | None:
-                return page.get_attribute(f'[data-accordion-toggle="{key}"]', "aria-expanded")
+        def expanded(key: str) -> str | None:
+            return page.get_attribute(f'[data-accordion-toggle="{key}"]', "aria-expanded")
 
-            # 1. Verify 2-column desktop layout: inspector is docked on the right of the grid
-            layout = page.evaluate(
-                """() => {
-                    const topBar = document.querySelector('.top-bar').getBoundingClientRect();
-                    const qaBar = document.getElementById('qaBar').getBoundingClientRect();
-                    const grid = document.getElementById('gridView').getBoundingClientRect();
-                    const drawer = document.getElementById('inspectorDrawer');
-                    const inspector = drawer.getBoundingClientRect();
-                    const gridCols = getComputedStyle(document.getElementById('gridView'))
-                        .gridTemplateColumns.split(' ')
-                        .filter(Boolean).length;
-                    return {
-                        viewportWidth: window.innerWidth,
-                        viewportHeight: window.innerHeight,
-                        docScrollWidth: document.documentElement.scrollWidth,
-                        topBarBottom: topBar.bottom,
-                        modeBarBottom: qaBar.bottom,
-                        gridRight: grid.right,
-                        gridCols,
-                        inspectorLeft: inspector.left,
-                        inspectorRight: inspector.right,
-                        inspectorTop: inspector.top,
-                        inspectorBottom: inspector.bottom,
-                        inspectorWidth: inspector.width,
-                    };
-                }"""
-            )
-            assert layout["docScrollWidth"] <= layout["viewportWidth"], layout
-            assert layout["gridCols"] == 2, layout
-            assert layout["inspectorLeft"] >= layout["gridRight"] - 1, layout
-            assert 350 <= layout["inspectorWidth"] <= 430, layout
-            assert abs(layout["inspectorTop"] - layout["modeBarBottom"]) <= 4, layout
-            assert abs(layout["inspectorBottom"] - layout["viewportHeight"]) <= 4, layout
+        # 1. Verify 2-column desktop layout: inspector is docked on the right of the grid
+        layout = page.evaluate(
+            """() => {
+                const topBar = document.querySelector('.top-bar').getBoundingClientRect();
+                const qaBar = document.getElementById('qaBar').getBoundingClientRect();
+                const grid = document.getElementById('gridView').getBoundingClientRect();
+                const drawer = document.getElementById('inspectorDrawer');
+                const inspector = drawer.getBoundingClientRect();
+                const gridCols = getComputedStyle(document.getElementById('gridView'))
+                    .gridTemplateColumns.split(' ')
+                    .filter(Boolean).length;
+                return {
+                    viewportWidth: window.innerWidth,
+                    viewportHeight: window.innerHeight,
+                    docScrollWidth: document.documentElement.scrollWidth,
+                    topBarBottom: topBar.bottom,
+                    modeBarBottom: qaBar.bottom,
+                    gridRight: grid.right,
+                    gridCols,
+                    inspectorLeft: inspector.left,
+                    inspectorRight: inspector.right,
+                    inspectorTop: inspector.top,
+                    inspectorBottom: inspector.bottom,
+                    inspectorWidth: inspector.width,
+                };
+            }"""
+        )
+        assert layout["docScrollWidth"] <= layout["viewportWidth"], layout
+        assert layout["gridCols"] == 2, layout
+        assert layout["inspectorLeft"] >= layout["gridRight"] - 1, layout
+        assert 350 <= layout["inspectorWidth"] <= 430, layout
+        assert abs(layout["inspectorTop"] - layout["modeBarBottom"]) <= 4, layout
+        assert abs(layout["inspectorBottom"] - layout["viewportHeight"]) <= 4, layout
 
-            # 2. Default accordion state: Visual QA & Fleet Job open; others collapsed with badges
-            assert expanded("visual-qa") == "true"
-            assert expanded("fleet-job") == "true"
-            assert expanded("console-net") == "false"
-            assert expanded("live-touch") == "false"
-            assert expanded("hardware") == "false"
+        # 2. Default accordion state: Visual QA & Fleet Job open; others collapsed with badges
+        assert expanded("visual-qa") == "true"
+        assert expanded("fleet-job") == "true"
+        assert expanded("console-net") == "false"
+        assert expanded("live-touch") == "false"
+        assert expanded("hardware") == "false"
 
-            # Badges visible even when collapsed
-            assert "PASS" in page.locator('[data-accordion-toggle="visual-qa"]').inner_text()
-            assert "err" in page.locator('[data-accordion-toggle="console-net"]').inner_text()
-            assert "%" in page.locator('[data-accordion-toggle="hardware"]').inner_text()
+        # Badges visible even when collapsed
+        assert "PASS" in page.locator('[data-accordion-toggle="visual-qa"]').inner_text()
+        assert "err" in page.locator('[data-accordion-toggle="console-net"]').inner_text()
+        assert "%" in page.locator('[data-accordion-toggle="hardware"]').inner_text()
 
-            # 3. Expand Hardware via header -> Visual QA & Fleet Job stay open (multi-open)
-            page.click('[data-accordion-toggle="hardware"]')
-            assert expanded("hardware") == "true"
-            assert expanded("visual-qa") == "true"
-            assert expanded("fleet-job") == "true"
-            assert page.locator("#btnToggleCharge80").is_visible()
+        # 3. Expand Hardware via header -> Visual QA & Fleet Job stay open (multi-open)
+        page.click('[data-accordion-toggle="hardware"]')
+        assert expanded("hardware") == "true"
+        assert expanded("visual-qa") == "true"
+        assert expanded("fleet-job") == "true"
+        assert page.locator("#btnToggleCharge80").is_visible()
 
-            # Collapse Fleet Job independently -> Visual QA and Hardware remain open
-            page.click('[data-accordion-toggle="fleet-job"]')
-            assert expanded("fleet-job") == "false"
-            assert expanded("visual-qa") == "true"
-            assert expanded("hardware") == "true"
+        # Collapse Fleet Job independently -> Visual QA and Hardware remain open
+        page.click('[data-accordion-toggle="fleet-job"]')
+        assert expanded("fleet-job") == "false"
+        assert expanded("visual-qa") == "true"
+        assert expanded("hardware") == "true"
 
-            # 4. Quick-jump tab bar: clicking Console & Net expands it without closing others
-            page.click('[data-tab="console-net"]')
-            assert page.get_attribute('[data-tab="console-net"]', "aria-pressed") == "true"
-            assert expanded("console-net") == "true"
-            assert expanded("visual-qa") == "true"
-            assert expanded("hardware") == "true"
-            assert page.locator("#accordion-panel-console-net").is_visible()
+        # 4. Quick-jump tab bar: clicking Console & Net expands it without closing others
+        page.click('[data-tab="console-net"]')
+        assert page.get_attribute('[data-tab="console-net"]', "aria-pressed") == "true"
+        assert expanded("console-net") == "true"
+        assert expanded("visual-qa") == "true"
+        assert expanded("hardware") == "true"
+        assert page.locator("#accordion-panel-console-net").is_visible()
 
-            # 5. Panel collapse/expand via #btnToggleDrawer
-            page.click("#btnToggleDrawer")
-            assert page.get_attribute("#btnToggleDrawer", "aria-expanded") == "false"
-            assert "is-collapsed" in (page.get_attribute("#inspectorDrawer", "class") or "")
-            assert not page.locator("#inspectorBody").is_visible()
-            page.wait_for_function(
-                "() => document.getElementById('inspectorDrawer')"
-                ".getBoundingClientRect().width <= 60",
-                timeout=2_000,
-            )
+        # 5. Panel collapse/expand via #btnToggleDrawer
+        page.click("#btnToggleDrawer")
+        assert page.get_attribute("#btnToggleDrawer", "aria-expanded") == "false"
+        assert "is-collapsed" in (page.get_attribute("#inspectorDrawer", "class") or "")
+        assert not page.locator("#inspectorBody").is_visible()
+        page.wait_for_function(
+            "() => document.getElementById('inspectorDrawer')"
+            ".getBoundingClientRect().width <= 60",
+            timeout=2_000,
+        )
 
-            # Expand back
-            page.click("#btnToggleDrawer")
-            assert page.get_attribute("#btnToggleDrawer", "aria-expanded") == "true"
-            assert "is-collapsed" not in (page.get_attribute("#inspectorDrawer", "class") or "")
-            assert page.locator("#inspectorBody").is_visible()
+        # Expand back
+        page.click("#btnToggleDrawer")
+        assert page.get_attribute("#btnToggleDrawer", "aria-expanded") == "true"
+        assert "is-collapsed" not in (page.get_attribute("#inspectorDrawer", "class") or "")
+        assert page.locator("#inspectorBody").is_visible()
 
-            # 6. Narrow viewport stacks inspector cleanly below workspace with zero overflow
-            page.set_viewport_size({"width": 700, "height": 800})
-            page.wait_for_function(
-                "() => document.getElementById('inspectorDrawer')"
-                ".getBoundingClientRect().width >= 650",
-                timeout=2_000,
-            )
-            stacked = page.evaluate(
-                """() => {
-                    const grid = document.getElementById('gridView').getBoundingClientRect();
-                    const drawer = document.getElementById('inspectorDrawer');
-                    const inspector = drawer.getBoundingClientRect();
-                    return {
-                        viewportWidth: window.innerWidth,
-                        docScrollWidth: document.documentElement.scrollWidth,
-                        gridBottom: grid.bottom,
-                        inspectorTop: inspector.top,
-                        inspectorWidth: inspector.width,
-                    };
-                }"""
-            )
-            assert stacked["docScrollWidth"] <= stacked["viewportWidth"], stacked
-            assert stacked["inspectorTop"] >= stacked["gridBottom"] - 1, stacked
-            assert stacked["inspectorWidth"] >= 650, stacked
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+        # 6. Narrow viewport stacks inspector cleanly below workspace with zero overflow
+        page.set_viewport_size({"width": 700, "height": 800})
+        page.wait_for_function(
+            "() => document.getElementById('inspectorDrawer')"
+            ".getBoundingClientRect().width >= 650",
+            timeout=2_000,
+        )
+        stacked = page.evaluate(
+            """() => {
+                const grid = document.getElementById('gridView').getBoundingClientRect();
+                const drawer = document.getElementById('inspectorDrawer');
+                const inspector = drawer.getBoundingClientRect();
+                return {
+                    viewportWidth: window.innerWidth,
+                    docScrollWidth: document.documentElement.scrollWidth,
+                    gridBottom: grid.bottom,
+                    inspectorTop: inspector.top,
+                    inspectorWidth: inspector.width,
+                };
+            }"""
+        )
+        assert stacked["docScrollWidth"] <= stacked["viewportWidth"], stacked
+        assert stacked["inspectorTop"] >= stacked["gridBottom"] - 1, stacked
+        assert stacked["inspectorWidth"] >= 650, stacked
 
 
-def test_visual_qa_and_sync_persist_across_live_refreshes(live_server_url: str) -> None:
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1280, "height": 800})
-            page.goto(live_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
+def test_visual_qa_and_sync_persist_across_live_refreshes(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    with browser_page(1280, 800) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
 
-            # Ensure Live: ON is active and set the fastest interval (1000ms)
-            if page.text_content("#btnLiveMonitor") != "Live: ON":
-                page.click("#btnLiveMonitor")
-            page.select_option("#liveIntervalSelect", "1000")
+        # Ensure Live: ON is active and set the fastest interval (1000ms)
+        if page.text_content("#btnLiveMonitor") != "Live: ON":
+            page.click("#btnLiveMonitor")
+        page.select_option("#liveIntervalSelect", "1000")
 
-            # Run Visual QA on /checkout (mock-ios-01 & mock-android-02 have QA issues)
-            page.fill("#targetUrlInput", "http://localhost:3000/checkout")
+        # Run Visual QA on /checkout (mock-ios-01 & mock-android-02 have QA issues)
+        page.fill("#targetUrlInput", "http://localhost:3000/checkout")
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and "/api/qa/visual" in r.url,
+            timeout=10_000,
+        ):
+            page.click("#btnVisualQa")
+
+        # Select mock-android-02 which has both QA issues and console errors
+        page.click('.device-card[data-serial="mock-android-02"]')
+        page.wait_for_selector("#accordion-panel-visual-qa .issue-item", timeout=5_000)
+
+        # Run 全端末リロード (Sync All) and open Console & Net accordion
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and "/api/qa/sync" in r.url,
+            timeout=10_000,
+        ):
+            page.click("#btnReloadAll")
+
+        page.click('[data-tab="console-net"]')
+        page.wait_for_selector("#accordion-panel-console-net .log-row", timeout=5_000)
+
+        # Wait across multiple Live: ON ticks (1000ms interval)
+        for _ in range(3):
             with page.expect_response(
-                lambda r: r.request.method == "POST" and "/api/qa/visual" in r.url,
-                timeout=10_000,
+                lambda r: r.request.method == "GET" and "/screenshot" in r.url,
+                timeout=5_000,
             ):
-                page.click("#btnVisualQa")
+                pass
 
-            # Select mock-android-02 which has both QA issues and console errors
-            page.click('.device-card[data-serial="mock-android-02"]')
-            page.wait_for_selector("#accordion-panel-visual-qa .issue-item", timeout=5_000)
-
-            # Run 全端末リロード (Sync All) and open Console & Net accordion
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and "/api/qa/sync" in r.url,
-                timeout=10_000,
-            ):
-                page.click("#btnReloadAll")
-
-            page.click('[data-tab="console-net"]')
-            page.wait_for_selector("#accordion-panel-console-net .log-row", timeout=5_000)
-
-            # Wait across multiple Live: ON ticks (1000ms interval)
-            for _ in range(3):
-                with page.expect_response(
-                    lambda r: r.request.method == "GET" and "/screenshot" in r.url,
-                    timeout=5_000,
-                ):
-                    pass
-
-            # Verify Visual QA issues, Console & Net logs, and card badge did NOT disappear
-            assert page.locator("#accordion-panel-visual-qa .issue-item").count() >= 1
-            assert "0 issues detected" not in (
-                page.text_content("#accordion-panel-visual-qa") or ""
-            )
-            assert page.locator("#accordion-panel-console-net .log-row").count() >= 1
-            card_text = page.text_content('.device-card[data-serial="mock-android-02"]') or ""
-            assert "0 issues" not in card_text
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+        # Verify Visual QA issues, Console & Net logs, and card badge did NOT disappear
+        assert page.locator("#accordion-panel-visual-qa .issue-item").count() >= 1
+        assert "0 issues detected" not in (
+            page.text_content("#accordion-panel-visual-qa") or ""
+        )
+        assert page.locator("#accordion-panel-console-net .log-row").count() >= 1
+        card_text = page.text_content('.device-card[data-serial="mock-android-02"]') or ""
+        assert "0 issues" not in card_text
 
 
 def test_grid_layout_switcher_modes_persistence_overlay_and_inspector_tabs(
     fresh_server_url: str,
+    browser_page: BrowserPageFactory,
 ) -> None:
     """Verify 3-mode switcher, localStorage persistence, uniform cards, overlays, and tabs."""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1440, "height": 900})
-            page.goto(fresh_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-            page.click("#btnLiveMonitor")
+    with browser_page(1440, 900) as page:
+        page.goto(fresh_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
 
-            # 1. Default mode is fit-all (2x2 for 4 devices) with zero vertical scroll
-            assert page.get_attribute("#gridView", "data-layout") == "fit-all"
-            assert page.get_attribute('[data-grid-layout="fit-all"]', "aria-pressed") == "true"
+        # 1. Default mode is fit-all (2x2 for 4 devices) with zero vertical scroll
+        assert page.get_attribute("#gridView", "data-layout") == "fit-all"
+        assert page.get_attribute('[data-grid-layout="fit-all"]', "aria-pressed") == "true"
 
-            # Run Visual QA so bounding boxes appear on portrait phone & verify overlay bounds
-            page.fill("#targetUrlInput", "http://localhost:3000/checkout")
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
-                timeout=5_000,
-            ):
-                page.click("#btnVisualQa")
-            page.wait_for_selector(
-                '.device-card[data-serial="mock-ios-01"] .qa-bbox[data-issue-id="ios-safe-area"]',
-                timeout=5_000,
-            )
+        # Run Visual QA so bounding boxes appear on portrait phone & verify overlay bounds
+        page.fill("#targetUrlInput", "http://localhost:3000/checkout")
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+            timeout=5_000,
+        ):
+            page.click("#btnVisualQa")
+        page.wait_for_selector(
+            '.device-card[data-serial="mock-ios-01"] .qa-bbox[data-issue-id="ios-safe-area"]',
+            timeout=5_000,
+        )
 
-            fit_metrics = page.evaluate(
-                """() => {
-                    const grid = document.getElementById('gridView');
-                    const cards = [...grid.querySelectorAll('.device-card')].map((c) => {
-                        const r = c.getBoundingClientRect();
+        fit_metrics = page.evaluate(
+            """() => {
+                const grid = document.getElementById('gridView');
+                const cards = [...grid.querySelectorAll('.device-card')].map((c) => {
+                    const r = c.getBoundingClientRect();
+                    return {
+                        serial: c.dataset.serial,
+                        w: Math.round(r.width),
+                        h: Math.round(r.height),
+                    };
+                });
+                const iosFrame = document.querySelector(
+                    '.device-card[data-serial="mock-ios-01"] .preview-frame'
+                );
+                const iosImg = iosFrame.querySelector('img');
+                const iosOverlay = iosFrame.querySelector('.preview-overlay-layer');
+                const iosBbox = iosFrame.querySelector('.qa-bbox');
+                const fr = iosFrame.getBoundingClientRect();
+                const ov = iosOverlay.getBoundingClientRect();
+                const bb = iosBbox.getBoundingClientRect();
+                const natW = iosImg.naturalWidth || Number(iosImg.dataset.deviceWidth);
+                const natH = iosImg.naturalHeight || Number(iosImg.dataset.deviceHeight);
+                const expectedW = Math.min(fr.width, fr.height * (natW / natH));
+                return {
+                    scrollH: grid.scrollHeight,
+                    clientH: grid.clientHeight,
+                    cards,
+                    frameW: fr.width,
+                    overlayW: ov.width,
+                    expectedW,
+                    overlayInsideFrame: ov.left >= fr.left - 1 && ov.right <= fr.right + 1,
+                    bboxInsideOverlay:
+                        bb.left >= ov.left - 2
+                        && bb.right <= ov.right + 2
+                        && bb.top >= ov.top - 2
+                        && bb.bottom <= ov.bottom + 2,
+                };
+            }"""
+        )
+        assert fit_metrics["scrollH"] <= fit_metrics["clientH"] + 1, fit_metrics
+        widths = {c["w"] for c in fit_metrics["cards"]}
+        heights = {c["h"] for c in fit_metrics["cards"]}
+        assert len(widths) == 1, fit_metrics["cards"]
+        assert len(heights) == 1, fit_metrics["cards"]
+        assert fit_metrics["overlayInsideFrame"], fit_metrics
+        assert fit_metrics["bboxInsideOverlay"], fit_metrics
+        # Portrait phone overlay tracks rendered contain width, not full letterboxed container
+        assert abs(fit_metrics["overlayW"] - fit_metrics["expectedW"]) <= 3, fit_metrics
+        assert fit_metrics["overlayW"] < fit_metrics["frameW"] - 20, fit_metrics
+
+        # 2. Switch to row-scroll (横1列): single horizontal row with uniform dimensions
+        page.click('[data-grid-layout="row-scroll"]')
+        assert page.get_attribute("#gridView", "data-layout") == "row-scroll"
+        assert page.get_attribute('[data-grid-layout="row-scroll"]', "aria-pressed") == "true"
+        assert page.evaluate("localStorage.getItem('devicelab.gridLayout')") == "row-scroll"
+
+        row_metrics = page.evaluate(
+            """() => {
+                const grid = document.getElementById('gridView');
+                const cards = [...grid.querySelectorAll('.device-card')].map((c) => {
+                    const r = c.getBoundingClientRect();
+                    return {
+                        w: Math.round(r.width),
+                        h: Math.round(r.height),
+                        top: Math.round(r.top),
+                    };
+                });
+                return {
+                    docScrollWidth: document.documentElement.scrollWidth,
+                    viewportWidth: window.innerWidth,
+                    scrollW: grid.scrollWidth,
+                    clientW: grid.clientWidth,
+                    cards,
+                };
+            }"""
+        )
+        assert row_metrics["docScrollWidth"] <= row_metrics["viewportWidth"], row_metrics
+        assert row_metrics["scrollW"] > row_metrics["clientW"], row_metrics
+        assert len({c["w"] for c in row_metrics["cards"]}) == 1, row_metrics
+        assert len({c["h"] for c in row_metrics["cards"]}) == 1, row_metrics
+        assert len({c["top"] for c in row_metrics["cards"]}) == 1, row_metrics
+
+        # 3. Switch to grid-2x2 and verify localStorage persistence across reload
+        page.click('[data-grid-layout="grid-2x2"]')
+        assert page.get_attribute("#gridView", "data-layout") == "grid-2x2"
+        assert page.evaluate("localStorage.getItem('devicelab.gridLayout')") == "grid-2x2"
+
+        page.reload(wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        assert page.get_attribute("#gridView", "data-layout") == "grid-2x2"
+        assert page.get_attribute('[data-grid-layout="grid-2x2"]', "aria-pressed") == "true"
+
+        # 4. Right-side inspector top 5 tabs fit completely at 340px and 420px panel widths
+        for panel_width in (340, 420):
+            tab_metrics = page.evaluate(
+                """(w) => {
+                    const drawer = document.getElementById('inspectorDrawer');
+                    drawer.style.transition = 'none';
+                    drawer.style.flex = `0 0 ${w}px`;
+                    drawer.style.width = `${w}px`;
+                    void drawer.offsetWidth;
+                    const wrap = document.querySelector('.inspector-tabs');
+                    const wr = wrap.getBoundingClientRect();
+                    const tabs = [...wrap.querySelectorAll('[data-tab]')].map((b) => {
+                        const br = b.getBoundingClientRect();
                         return {
-                            serial: c.dataset.serial,
-                            w: Math.round(r.width),
-                            h: Math.round(r.height),
+                            key: b.dataset.tab,
+                            left: br.left,
+                            right: br.right,
+                            scrollW: b.scrollWidth,
+                            clientW: b.clientWidth,
                         };
                     });
-                    const iosFrame = document.querySelector(
-                        '.device-card[data-serial="mock-ios-01"] .preview-frame'
-                    );
-                    const iosImg = iosFrame.querySelector('img');
-                    const iosOverlay = iosFrame.querySelector('.preview-overlay-layer');
-                    const iosBbox = iosFrame.querySelector('.qa-bbox');
-                    const fr = iosFrame.getBoundingClientRect();
-                    const ov = iosOverlay.getBoundingClientRect();
-                    const bb = iosBbox.getBoundingClientRect();
-                    const natW = iosImg.naturalWidth || Number(iosImg.dataset.deviceWidth);
-                    const natH = iosImg.naturalHeight || Number(iosImg.dataset.deviceHeight);
-                    const expectedW = Math.min(fr.width, fr.height * (natW / natH));
                     return {
-                        scrollH: grid.scrollHeight,
-                        clientH: grid.clientHeight,
-                        cards,
-                        frameW: fr.width,
-                        overlayW: ov.width,
-                        expectedW,
-                        overlayInsideFrame: ov.left >= fr.left - 1 && ov.right <= fr.right + 1,
-                        bboxInsideOverlay:
-                            bb.left >= ov.left - 2
-                            && bb.right <= ov.right + 2
-                            && bb.top >= ov.top - 2
-                            && bb.bottom <= ov.bottom + 2,
+                        panelWidth: Math.round(drawer.getBoundingClientRect().width),
+                        wrapScrollW: wrap.scrollWidth,
+                        wrapClientW: wrap.clientWidth,
+                        wrapLeft: wr.left,
+                        wrapRight: wr.right,
+                        tabs,
                     };
-                }"""
+                }""",
+                panel_width,
             )
-            assert fit_metrics["scrollH"] <= fit_metrics["clientH"] + 1, fit_metrics
-            widths = {c["w"] for c in fit_metrics["cards"]}
-            heights = {c["h"] for c in fit_metrics["cards"]}
-            assert len(widths) == 1, fit_metrics["cards"]
-            assert len(heights) == 1, fit_metrics["cards"]
-            assert fit_metrics["overlayInsideFrame"], fit_metrics
-            assert fit_metrics["bboxInsideOverlay"], fit_metrics
-            # Portrait phone overlay tracks rendered contain width, not full letterboxed container
-            assert abs(fit_metrics["overlayW"] - fit_metrics["expectedW"]) <= 3, fit_metrics
-            assert fit_metrics["overlayW"] < fit_metrics["frameW"] - 20, fit_metrics
-
-            # 2. Switch to row-scroll (横1列): single horizontal row with uniform dimensions
-            page.click('[data-grid-layout="row-scroll"]')
-            assert page.get_attribute("#gridView", "data-layout") == "row-scroll"
-            assert page.get_attribute('[data-grid-layout="row-scroll"]', "aria-pressed") == "true"
-            assert page.evaluate("localStorage.getItem('devicelab.gridLayout')") == "row-scroll"
-
-            row_metrics = page.evaluate(
-                """() => {
-                    const grid = document.getElementById('gridView');
-                    const cards = [...grid.querySelectorAll('.device-card')].map((c) => {
-                        const r = c.getBoundingClientRect();
-                        return {
-                            w: Math.round(r.width),
-                            h: Math.round(r.height),
-                            top: Math.round(r.top),
-                        };
-                    });
-                    return {
-                        docScrollWidth: document.documentElement.scrollWidth,
-                        viewportWidth: window.innerWidth,
-                        scrollW: grid.scrollWidth,
-                        clientW: grid.clientWidth,
-                        cards,
-                    };
-                }"""
-            )
-            assert row_metrics["docScrollWidth"] <= row_metrics["viewportWidth"], row_metrics
-            assert row_metrics["scrollW"] > row_metrics["clientW"], row_metrics
-            assert len({c["w"] for c in row_metrics["cards"]}) == 1, row_metrics
-            assert len({c["h"] for c in row_metrics["cards"]}) == 1, row_metrics
-            assert len({c["top"] for c in row_metrics["cards"]}) == 1, row_metrics
-
-            # 3. Switch to grid-2x2 and verify localStorage persistence across reload
-            page.click('[data-grid-layout="grid-2x2"]')
-            assert page.get_attribute("#gridView", "data-layout") == "grid-2x2"
-            assert page.evaluate("localStorage.getItem('devicelab.gridLayout')") == "grid-2x2"
-
-            page.reload(wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-            assert page.get_attribute("#gridView", "data-layout") == "grid-2x2"
-            assert page.get_attribute('[data-grid-layout="grid-2x2"]', "aria-pressed") == "true"
-
-            # 4. Right-side inspector top 5 tabs fit completely at 340px and 420px panel widths
-            for panel_width in (340, 420):
-                tab_metrics = page.evaluate(
-                    """(w) => {
-                        const drawer = document.getElementById('inspectorDrawer');
-                        drawer.style.transition = 'none';
-                        drawer.style.flex = `0 0 ${w}px`;
-                        drawer.style.width = `${w}px`;
-                        void drawer.offsetWidth;
-                        const wrap = document.querySelector('.inspector-tabs');
-                        const wr = wrap.getBoundingClientRect();
-                        const tabs = [...wrap.querySelectorAll('[data-tab]')].map((b) => {
-                            const br = b.getBoundingClientRect();
-                            return {
-                                key: b.dataset.tab,
-                                left: br.left,
-                                right: br.right,
-                                scrollW: b.scrollWidth,
-                                clientW: b.clientWidth,
-                            };
-                        });
-                        return {
-                            panelWidth: Math.round(drawer.getBoundingClientRect().width),
-                            wrapScrollW: wrap.scrollWidth,
-                            wrapClientW: wrap.clientWidth,
-                            wrapLeft: wr.left,
-                            wrapRight: wr.right,
-                            tabs,
-                        };
-                    }""",
-                    panel_width,
-                )
-                assert tab_metrics["panelWidth"] == panel_width, tab_metrics
-                assert tab_metrics["wrapScrollW"] <= tab_metrics["wrapClientW"] + 1, tab_metrics
-                assert len(tab_metrics["tabs"]) == 5, tab_metrics
-                for tab in tab_metrics["tabs"]:
-                    assert tab["left"] >= tab_metrics["wrapLeft"] - 1, (panel_width, tab)
-                    assert tab["right"] <= tab_metrics["wrapRight"] + 1, (panel_width, tab)
-                    assert tab["scrollW"] <= tab["clientW"] + 1, (panel_width, tab)
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+            assert tab_metrics["panelWidth"] == panel_width, tab_metrics
+            assert tab_metrics["wrapScrollW"] <= tab_metrics["wrapClientW"] + 1, tab_metrics
+            assert len(tab_metrics["tabs"]) == 5, tab_metrics
+            for tab in tab_metrics["tabs"]:
+                assert tab["left"] >= tab_metrics["wrapLeft"] - 1, (panel_width, tab)
+                assert tab["right"] <= tab_metrics["wrapRight"] + 1, (panel_width, tab)
+                assert tab["scrollW"] <= tab["clientW"] + 1, (panel_width, tab)
 
 
 def test_fit_all_3col_no_clipped_metrics_and_grid_2x2_scroll_with_8_devices(
     tmp_path: Path,
+    browser_page: BrowserPageFactory,
 ) -> None:
     """With 8 mixed devices, fit-all uses 3x3 with no clipped pills; grid-2x2 scrolls vertically."""
     from copy import deepcopy
@@ -897,102 +743,79 @@ def test_fit_all_3col_no_clipped_metrics_and_grid_2x2_scroll_with_8_devices(
         tpl.name = f"Extra {tpl.name.replace(' (Mock)', '')} #{idx + 1}"
         driver._devices[tpl.serial] = tpl  # noqa: SLF001
 
-    port = _find_free_port()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 10.0
-    while not server.started:
-        if time.monotonic() > deadline:
-            server.should_exit = True
-            raise RuntimeError("Timed out waiting for 8-device server")
-        time.sleep(0.05)
+    with run_uvicorn_server(app) as base_url, browser_page(1280, 800) as page:
+        page.goto(base_url, wait_until="networkidle")
+        page.wait_for_function(
+            "() => document.querySelectorAll('.device-card').length === 8",
+            timeout=10_000,
+        )
+        page.click("#btnLiveMonitor")
 
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = None
-            try:
-                page = browser.new_page(viewport={"width": 1280, "height": 800})
-                page.goto(f"http://127.0.0.1:{port}", wait_until="networkidle")
-                page.wait_for_function(
-                    "() => document.querySelectorAll('.device-card').length === 8",
-                    timeout=10_000,
-                )
-                page.click("#btnLiveMonitor")
-
-                fit8 = page.evaluate(
-                    """() => {
-                        const grid = document.getElementById('gridView');
-                        const cards = [...grid.querySelectorAll('.device-card')];
-                        const clipped = [];
-                        for (const card of cards) {
-                            const cr = card.getBoundingClientRect();
-                            for (const pill of card.querySelectorAll('.metric-pill')) {
-                                const pr = pill.getBoundingClientRect();
-                                const rightClip = pr.right > cr.right - 6;
-                                const textClip = pill.scrollWidth > pill.clientWidth + 1;
-                                if (rightClip || textClip) {
-                                    clipped.push({
-                                        serial: card.dataset.serial,
-                                        text: pill.innerText,
-                                    });
-                                }
+        fit8 = page.evaluate(
+            """() => {
+                    const grid = document.getElementById('gridView');
+                    const cards = [...grid.querySelectorAll('.device-card')];
+                    const clipped = [];
+                    for (const card of cards) {
+                        const cr = card.getBoundingClientRect();
+                        for (const pill of card.querySelectorAll('.metric-pill')) {
+                            const pr = pill.getBoundingClientRect();
+                            const rightClip = pr.right > cr.right - 6;
+                            const textClip = pill.scrollWidth > pill.clientWidth + 1;
+                            if (rightClip || textClip) {
+                                clipped.push({
+                                    serial: card.dataset.serial,
+                                    text: pill.innerText,
+                                });
                             }
                         }
-                        const rects = cards.map((c) => c.getBoundingClientRect());
-                        const widths = [...new Set(rects.map((r) => Math.round(r.width)))];
-                        const heights = [...new Set(rects.map((r) => Math.round(r.height)))];
-                        return {
-                            scrollH: grid.scrollHeight,
-                            clientH: grid.clientHeight,
-                            cols: getComputedStyle(grid)
-                                .gridTemplateColumns.split(' ')
-                                .filter(Boolean).length,
-                            rows: getComputedStyle(grid)
-                                .gridTemplateRows.split(' ')
-                                .filter(Boolean).length,
-                            widths,
-                            heights,
-                            clipped,
-                        };
-                    }"""
-                )
-                assert fit8["cols"] == 3, fit8
-                assert fit8["rows"] == 3, fit8
-                assert fit8["scrollH"] <= fit8["clientH"] + 1, fit8
-                assert len(fit8["widths"]) == 1, fit8
-                assert len(fit8["heights"]) == 1, fit8
-                assert fit8["clipped"] == [], fit8
+                    }
+                    const rects = cards.map((c) => c.getBoundingClientRect());
+                    const widths = [...new Set(rects.map((r) => Math.round(r.width)))];
+                    const heights = [...new Set(rects.map((r) => Math.round(r.height)))];
+                    return {
+                        scrollH: grid.scrollHeight,
+                        clientH: grid.clientHeight,
+                        cols: getComputedStyle(grid)
+                            .gridTemplateColumns.split(' ')
+                            .filter(Boolean).length,
+                        rows: getComputedStyle(grid)
+                            .gridTemplateRows.split(' ')
+                            .filter(Boolean).length,
+                        widths,
+                        heights,
+                        clipped,
+                    };
+                }"""
+        )
+        assert fit8["cols"] == 3, fit8
+        assert fit8["rows"] == 3, fit8
+        assert fit8["scrollH"] <= fit8["clientH"] + 1, fit8
+        assert len(fit8["widths"]) == 1, fit8
+        assert len(fit8["heights"]) == 1, fit8
+        assert fit8["clipped"] == [], fit8
 
-                # Switch to grid-2x2: 2 cols, first 4 fit 1 screen, 5th-8th scroll vertically
-                page.click('[data-grid-layout="grid-2x2"]')
-                g2x2 = page.evaluate(
-                    """() => {
-                        const grid = document.getElementById('gridView');
-                        return {
-                            scrollH: grid.scrollHeight,
-                            clientH: grid.clientHeight,
-                            cols: getComputedStyle(grid)
-                                .gridTemplateColumns.split(' ')
-                                .filter(Boolean).length,
-                        };
-                    }"""
-                )
-                assert g2x2["cols"] == 2, g2x2
-                assert g2x2["scrollH"] > g2x2["clientH"] + 50, g2x2
-            finally:
-                if page is not None:
-                    page.close()
-                browser.close()
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
+        # Switch to grid-2x2: 2 cols, first 4 fit 1 screen, 5th-8th scroll vertically
+        page.click('[data-grid-layout="grid-2x2"]')
+        g2x2 = page.evaluate(
+            """() => {
+                    const grid = document.getElementById('gridView');
+                    return {
+                        scrollH: grid.scrollHeight,
+                        clientH: grid.clientHeight,
+                        cols: getComputedStyle(grid)
+                            .gridTemplateColumns.split(' ')
+                            .filter(Boolean).length,
+                    };
+                }"""
+        )
+        assert g2x2["cols"] == 2, g2x2
+        assert g2x2["scrollH"] > g2x2["clientH"] + 50, g2x2
 
 
 def test_card_selection_uses_cache_only_inspect_and_explicit_actions_run_active_checks(
     tmp_path: Path,
+    browser_page: BrowserPageFactory,
 ) -> None:
     """Card clicks send cache_only=1 (no forced navigation); explicit actions still sync/verify."""
     from urllib.parse import parse_qs, urlparse
@@ -1012,1413 +835,1330 @@ def test_card_selection_uses_cache_only_inspect_and_explicit_actions_run_active_
 
     fleet.web_sync_and_inspect = spy_sync  # type: ignore[method-assign]
 
-    port = _find_free_port()
-    config = uvicorn.Config(
-        app, host="127.0.0.1", port=port, log_level="error", loop="asyncio", http="h11"
-    )
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 10.0
-    while not server.started:
-        if time.monotonic() > deadline:
-            server.should_exit = True
-            raise RuntimeError("Timed out waiting for cache_only UI smoke server")
-        time.sleep(0.05)
+    with run_uvicorn_server(app) as base_url, browser_page(1440, 900) as page:
+        inspect_requests: list[str] = []
 
-    base_url = f"http://127.0.0.1:{port}"
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = None
-            try:
-                page = browser.new_page(viewport={"width": 1440, "height": 900})
-                inspect_requests: list[str] = []
+        def on_request(req: object) -> None:
+            url_str = getattr(req, "url", "")
+            if "/inspect" in url_str:
+                inspect_requests.append(url_str)
 
-                def on_request(req: object) -> None:
-                    url_str = getattr(req, "url", "")
-                    if "/inspect" in url_str:
-                        inspect_requests.append(url_str)
+        page.on("request", on_request)
+        page.goto(base_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
 
-                page.on("request", on_request)
-                page.goto(base_url, wait_until="networkidle")
-                page.wait_for_selector(".device-card", timeout=10_000)
+        # Pause Live monitor to avoid background noise
+        page.click("#btnLiveMonitor")
 
-                # Pause Live monitor to avoid background noise
-                page.click("#btnLiveMonitor")
+        # Click multiple device cards -> every inspect request must include cache_only=1
+        for serial in ("mock-android-02", "mock-ios-01", "mock-ipad-01"):
+            with page.expect_response(
+                lambda r, s=serial: f"/api/devices/{s}/inspect" in r.url,
+                timeout=5_000,
+            ) as resp_info:
+                page.click(f'.device-card[data-serial="{serial}"]')
+            assert resp_info.value.status == 200
+            assert resp_info.value.json()["cached"] is False
 
-                # Click multiple device cards -> every inspect request must include cache_only=1
-                for serial in ("mock-android-02", "mock-ios-01", "mock-ipad-01"):
-                    with page.expect_response(
-                        lambda r, s=serial: f"/api/devices/{s}/inspect" in r.url,
-                        timeout=5_000,
-                    ) as resp_info:
-                        page.click(f'.device-card[data-serial="{serial}"]')
-                    assert resp_info.value.status == 200
-                    assert resp_info.value.json()["cached"] is False
+        assert len(inspect_requests) >= 4
+        for req_url in inspect_requests:
+            qs = parse_qs(urlparse(req_url).query)
+            assert qs.get("cache_only") == ["1"], req_url
 
-                assert len(inspect_requests) >= 4
-                for req_url in inspect_requests:
-                    qs = parse_qs(urlparse(req_url).query)
-                    assert qs.get("cache_only") == ["1"], req_url
+        # Zero forced web_sync_and_inspect calls from passive hydration / card clicks
+        assert sync_calls == []
 
-                # Zero forced web_sync_and_inspect calls from passive hydration / card clicks
-                assert sync_calls == []
+        # Explicit "Visual QA" triggers active visual scan
+        page.fill("#targetUrlInput", "http://localhost:3000/checkout")
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+            timeout=5_000,
+        ) as vqa_resp:
+            page.click("#btnVisualQa")
+        assert vqa_resp.value.status == 200
+        page.wait_for_selector(
+            '.device-card[data-serial="mock-android-02"] .qa-bbox',
+            timeout=5_000,
+        )
 
-                # Explicit "Visual QA" triggers active visual scan
-                page.fill("#targetUrlInput", "http://localhost:3000/checkout")
-                with page.expect_response(
-                    lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
-                    timeout=5_000,
-                ) as vqa_resp:
-                    page.click("#btnVisualQa")
-                assert vqa_resp.value.status == 200
-                page.wait_for_selector(
-                    '.device-card[data-serial="mock-android-02"] .qa-bbox',
-                    timeout=5_000,
-                )
+        # Explicit "全端末リロード" triggers active web_sync_and_inspect
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
+            timeout=5_000,
+        ) as sync_resp:
+            page.click("#btnReloadAll")
+        assert sync_resp.value.status == 200
+        assert len(sync_calls) == 1
 
-                # Explicit "全端末リロード" triggers active web_sync_and_inspect
-                with page.expect_response(
-                    lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
-                    timeout=5_000,
-                ) as sync_resp:
-                    page.click("#btnReloadAll")
-                assert sync_resp.value.status == 200
-                assert len(sync_calls) == 1
-
-                # Select mock-android-02 and verify explicit "修正を再検証" runs sync + visual QA
-                page.click('.device-card[data-serial="mock-android-02"]')
-                page.wait_for_selector("#btnReverifyDevice", timeout=5_000)
-                with page.expect_response(
-                    lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
-                    timeout=5_000,
-                ) as rev_sync:
-                    page.click("#btnReverifyDevice")
-                assert rev_sync.value.status == 200
-                assert len(sync_calls) == 2
-                assert sync_calls[-1][0] == ["mock-android-02"]
-                assert sync_calls[-1][2] is True
-            finally:
-                if page is not None:
-                    page.close()
-                browser.close()
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
+        # Select mock-android-02 and verify explicit "修正を再検証" runs sync + visual QA
+        page.click('.device-card[data-serial="mock-android-02"]')
+        page.wait_for_selector("#btnReverifyDevice", timeout=5_000)
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
+            timeout=5_000,
+        ) as rev_sync:
+            page.click("#btnReverifyDevice")
+        assert rev_sync.value.status == 200
+        assert len(sync_calls) == 2
+        assert sync_calls[-1][0] == ["mock-android-02"]
+        assert sync_calls[-1][2] is True
 
 
-def test_live_touch_modal_responsive_aspect_fit_width(live_server_url: str) -> None:
+def test_live_touch_modal_responsive_aspect_fit_width(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
     """Portrait phone opens compact vertical modal; landscape tablet opens wide modal."""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1440, "height": 900})
-            page.goto(live_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-            page.click("#btnLiveMonitor")
+    with browser_page(1440, 900) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
 
-            # 1. Portrait phone (Pixel 8 Pro: 412x915)
-            page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
-            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
-            phone_metrics = page.evaluate(
-                """() => {
-                    const modal = document.getElementById('liveTouchModal');
-                    const header = modal.querySelector('.live-touch-modal__header');
-                    const stage = document.getElementById('liveTouchStage');
-                    const iframe = document.getElementById('liveTouchIframe');
-                    const rect = modal.getBoundingClientRect();
-                    const stageRect = stage.getBoundingClientRect();
-                    const iframeRect = iframe.getBoundingClientRect();
-                    const iframeStyle = getComputedStyle(iframe);
-                    return {
-                        cssVar: modal.style.getPropertyValue('--live-touch-modal-width').trim(),
-                        orientation: modal.dataset.orientation,
-                        width: rect.width,
-                        height: rect.height,
-                        stageHeight: stageRect.height,
-                        iframeHeight: iframeRect.height,
-                        iframeWidth: iframeRect.width,
-                        iframePadTop: parseFloat(iframeStyle.paddingTop) || 0,
-                        iframePadBottom: parseFloat(iframeStyle.paddingBottom) || 0,
-                        iframeMarginTop: parseFloat(iframeStyle.marginTop) || 0,
-                        iframeMarginBottom: parseFloat(iframeStyle.marginBottom) || 0,
-                        headerOverflow: header.scrollWidth > header.clientWidth + 1,
-                    };
-                }"""
-            )
-            assert phone_metrics["cssVar"].startswith("clamp(340px,"), phone_metrics
-            assert phone_metrics["orientation"] == "portrait", phone_metrics
-            assert 340 <= phone_metrics["width"] <= 460, phone_metrics
-            assert abs(phone_metrics["iframeHeight"] - phone_metrics["stageHeight"]) <= 1, (
-                phone_metrics
-            )
-            expected_stream_w = phone_metrics["stageHeight"] * (412 / 915)
-            assert abs(phone_metrics["iframeWidth"] - expected_stream_w) <= 3, phone_metrics
-            assert phone_metrics["iframePadTop"] == 0 and phone_metrics["iframePadBottom"] == 0
-            assert (
-                phone_metrics["iframeMarginTop"] == 0 and phone_metrics["iframeMarginBottom"] == 0
-            )
-            assert not phone_metrics["headerOverflow"], phone_metrics
+        # 1. Portrait phone (Pixel 8 Pro: 412x915)
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        phone_metrics = page.evaluate(
+            """() => {
+                const modal = document.getElementById('liveTouchModal');
+                const header = modal.querySelector('.live-touch-modal__header');
+                const stage = document.getElementById('liveTouchStage');
+                const iframe = document.getElementById('liveTouchIframe');
+                const rect = modal.getBoundingClientRect();
+                const stageRect = stage.getBoundingClientRect();
+                const iframeRect = iframe.getBoundingClientRect();
+                const iframeStyle = getComputedStyle(iframe);
+                return {
+                    cssVar: modal.style.getPropertyValue('--live-touch-modal-width').trim(),
+                    orientation: modal.dataset.orientation,
+                    width: rect.width,
+                    height: rect.height,
+                    stageHeight: stageRect.height,
+                    iframeHeight: iframeRect.height,
+                    iframeWidth: iframeRect.width,
+                    iframePadTop: parseFloat(iframeStyle.paddingTop) || 0,
+                    iframePadBottom: parseFloat(iframeStyle.paddingBottom) || 0,
+                    iframeMarginTop: parseFloat(iframeStyle.marginTop) || 0,
+                    iframeMarginBottom: parseFloat(iframeStyle.marginBottom) || 0,
+                    headerOverflow: header.scrollWidth > header.clientWidth + 1,
+                };
+            }"""
+        )
+        assert phone_metrics["cssVar"].startswith("clamp(340px,"), phone_metrics
+        assert phone_metrics["orientation"] == "portrait", phone_metrics
+        assert 340 <= phone_metrics["width"] <= 460, phone_metrics
+        assert abs(phone_metrics["iframeHeight"] - phone_metrics["stageHeight"]) <= 1, (
+            phone_metrics
+        )
+        expected_stream_w = phone_metrics["stageHeight"] * (412 / 915)
+        assert abs(phone_metrics["iframeWidth"] - expected_stream_w) <= 3, phone_metrics
+        assert phone_metrics["iframePadTop"] == 0 and phone_metrics["iframePadBottom"] == 0
+        assert (
+            phone_metrics["iframeMarginTop"] == 0 and phone_metrics["iframeMarginBottom"] == 0
+        )
+        assert not phone_metrics["headerOverflow"], phone_metrics
 
-            # Resizing browser window recomputes --live-touch-modal-width for the open modal
-            page.set_viewport_size({"width": 1440, "height": 720})
-            page.wait_for_function(
-                f"() => document.getElementById('liveTouchModal')"
-                f".style.getPropertyValue('--live-touch-modal-width').trim()"
-                f" !== {phone_metrics['cssVar']!r}",
-                timeout=5_000,
-            )
-            resized_css_var = page.evaluate(
-                "document.getElementById('liveTouchModal')"
-                ".style.getPropertyValue('--live-touch-modal-width').trim()"
-            )
-            assert resized_css_var.startswith("clamp(340px,"), resized_css_var
-            page.set_viewport_size({"width": 1440, "height": 900})
+        # Resizing browser window recomputes --live-touch-modal-width for the open modal
+        page.set_viewport_size({"width": 1440, "height": 720})
+        page.wait_for_function(
+            f"() => document.getElementById('liveTouchModal')"
+            f".style.getPropertyValue('--live-touch-modal-width').trim()"
+            f" !== {phone_metrics['cssVar']!r}",
+            timeout=5_000,
+        )
+        resized_css_var = page.evaluate(
+            "document.getElementById('liveTouchModal')"
+            ".style.getPropertyValue('--live-touch-modal-width').trim()"
+        )
+        assert resized_css_var.startswith("clamp(340px,"), resized_css_var
+        page.set_viewport_size({"width": 1440, "height": 900})
 
-            # Close via button resets --live-touch-modal-width
-            page.click("#btnCloseLiveTouch")
-            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
-            reset_after_btn = page.evaluate(
-                "document.getElementById('liveTouchModal')"
-                ".style.getPropertyValue('--live-touch-modal-width')"
-            )
-            assert reset_after_btn == ""
+        # Close via button resets --live-touch-modal-width
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+        reset_after_btn = page.evaluate(
+            "document.getElementById('liveTouchModal')"
+            ".style.getPropertyValue('--live-touch-modal-width')"
+        )
+        assert reset_after_btn == ""
 
-            # 2. Landscape tablet (iPad Air 11: 1180x820)
-            page.click('.device-card[data-serial="mock-ipad-01"] .btn-open-fullscreen')
-            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
-            tablet_metrics = page.evaluate(
-                """() => {
-                    const modal = document.getElementById('liveTouchModal');
-                    const header = modal.querySelector('.live-touch-modal__header');
-                    const rect = modal.getBoundingClientRect();
-                    return {
-                        cssVar: modal.style.getPropertyValue('--live-touch-modal-width').trim(),
-                        orientation: modal.dataset.orientation,
-                        width: rect.width,
-                        height: rect.height,
-                        headerOverflow: header.scrollWidth > header.clientWidth + 1,
-                    };
-                }"""
-            )
-            assert tablet_metrics["cssVar"].startswith("clamp(340px,"), tablet_metrics
-            assert tablet_metrics["orientation"] == "landscape", tablet_metrics
-            assert tablet_metrics["cssVar"] != phone_metrics["cssVar"]
-            assert tablet_metrics["width"] > phone_metrics["width"] + 400, (
-                phone_metrics,
-                tablet_metrics,
-            )
-            assert tablet_metrics["width"] >= 900, tablet_metrics
-            assert tablet_metrics["width"] <= 1440 * 0.94 + 2, tablet_metrics
-            assert not tablet_metrics["headerOverflow"], tablet_metrics
+        # 2. Landscape tablet (iPad Air 11: 1180x820)
+        page.click('.device-card[data-serial="mock-ipad-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        tablet_metrics = page.evaluate(
+            """() => {
+                const modal = document.getElementById('liveTouchModal');
+                const header = modal.querySelector('.live-touch-modal__header');
+                const rect = modal.getBoundingClientRect();
+                return {
+                    cssVar: modal.style.getPropertyValue('--live-touch-modal-width').trim(),
+                    orientation: modal.dataset.orientation,
+                    width: rect.width,
+                    height: rect.height,
+                    headerOverflow: header.scrollWidth > header.clientWidth + 1,
+                };
+            }"""
+        )
+        assert tablet_metrics["cssVar"].startswith("clamp(340px,"), tablet_metrics
+        assert tablet_metrics["orientation"] == "landscape", tablet_metrics
+        assert tablet_metrics["cssVar"] != phone_metrics["cssVar"]
+        assert tablet_metrics["width"] > phone_metrics["width"] + 400, (
+            phone_metrics,
+            tablet_metrics,
+        )
+        assert tablet_metrics["width"] >= 900, tablet_metrics
+        assert tablet_metrics["width"] <= 1440 * 0.94 + 2, tablet_metrics
+        assert not tablet_metrics["headerOverflow"], tablet_metrics
 
-            # Close via Escape key also resets --live-touch-modal-width
-            page.keyboard.press("Escape")
-            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
-            page.wait_for_function(
-                "() => document.getElementById('liveTouchModal')"
-                ".style.getPropertyValue('--live-touch-modal-width') === ''",
-                timeout=5_000,
-            )
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+        # Close via Escape key also resets --live-touch-modal-width
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+        page.wait_for_function(
+            "() => document.getElementById('liveTouchModal')"
+            ".style.getPropertyValue('--live-touch-modal-width') === ''",
+            timeout=5_000,
+        )
 
 
 def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
     live_server_url: str,
+    browser_page: BrowserPageFactory,
 ) -> None:
     """Verify Live Touch toolbar, popovers, OS capabilities, 詳細バー toggle, and hotkeys."""
     from urllib.parse import parse_qs, urlparse
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1440, "height": 900})
-            page.goto(live_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-            page.click("#btnLiveMonitor")
+    with browser_page(1440, 900) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
 
-            # 1. Open Live Touch modal for Mock Android device (mock-android-01)
-            page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
-            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
-            assert page.locator(".live-touch-toolbar").is_visible()
+        # 1. Open Live Touch modal for Mock Android device (mock-android-01)
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        assert page.locator(".live-touch-toolbar").is_visible()
 
-            # Verify default 詳細バー is OFF -> toolbar=0 is present in iframe URL
-            assert page.get_attribute("#btnLiveTouchNativeBar", "aria-pressed") == "false"
-            iframe_src_off = page.get_attribute("#liveTouchIframe", "src") or ""
-            qs_off = parse_qs(urlparse(iframe_src_off).query)
-            assert qs_off.get("device") == ["mock-android-01"]
-            assert qs_off.get("audio") == ["false"]
-            assert qs_off.get("deviceKind") == ["phone"]
-            assert qs_off.get("toolbar") == ["0"]
-            width_off = page.evaluate(
-                "document.getElementById('liveTouchModal').getBoundingClientRect().width"
-            )
+        # Verify default 詳細バー is OFF -> toolbar=0 is present in iframe URL
+        assert page.get_attribute("#btnLiveTouchNativeBar", "aria-pressed") == "false"
+        iframe_src_off = page.get_attribute("#liveTouchIframe", "src") or ""
+        qs_off = parse_qs(urlparse(iframe_src_off).query)
+        assert qs_off.get("device") == ["mock-android-01"]
+        assert qs_off.get("audio") == ["false"]
+        assert qs_off.get("deviceKind") == ["phone"]
+        assert qs_off.get("toolbar") == ["0"]
+        width_off = page.evaluate(
+            "document.getElementById('liveTouchModal').getBoundingClientRect().width"
+        )
 
-            # Toggle 詳細バー ON -> toolbar=0 omitted and modal widens by ~60px
-            page.click("#btnLiveTouchNativeBar")
-            assert page.get_attribute("#btnLiveTouchNativeBar", "aria-pressed") == "true"
-            iframe_src_on = page.get_attribute("#liveTouchIframe", "src") or ""
-            qs_on = parse_qs(urlparse(iframe_src_on).query)
-            assert qs_on.get("device") == ["mock-android-01"]
-            assert "toolbar" not in qs_on
-            page.wait_for_function(
-                f"() => {{"
-                f" const modal = document.getElementById('liveTouchModal');"
-                f" const w = modal.getBoundingClientRect().width;"
-                f" const settled = modal.getAnimations().every("
-                f"  (a) => a.transitionProperty !== 'width' || a.playState === 'finished'"
-                f" );"
-                f" return settled && Math.abs((w - {width_off}) - 60) <= 2;"
-                f"}}",
-                timeout=5_000,
-            )
-            width_on = page.evaluate(
-                "document.getElementById('liveTouchModal').getBoundingClientRect().width"
-            )
-            assert abs((width_on - width_off) - 60) <= 5, (width_off, width_on)
+        # Toggle 詳細バー ON -> toolbar=0 omitted and modal widens by ~60px
+        page.click("#btnLiveTouchNativeBar")
+        assert page.get_attribute("#btnLiveTouchNativeBar", "aria-pressed") == "true"
+        iframe_src_on = page.get_attribute("#liveTouchIframe", "src") or ""
+        qs_on = parse_qs(urlparse(iframe_src_on).query)
+        assert qs_on.get("device") == ["mock-android-01"]
+        assert "toolbar" not in qs_on
+        page.wait_for_function(
+            f"() => {{"
+            f" const modal = document.getElementById('liveTouchModal');"
+            f" const w = modal.getBoundingClientRect().width;"
+            f" const settled = modal.getAnimations().every("
+            f"  (a) => a.transitionProperty !== 'width' || a.playState === 'finished'"
+            f" );"
+            f" return settled && Math.abs((w - {width_off}) - 60) <= 2;"
+            f"}}",
+            timeout=5_000,
+        )
+        width_on = page.evaluate(
+            "document.getElementById('liveTouchModal').getBoundingClientRect().width"
+        )
+        assert abs((width_on - width_off) - 60) <= 5, (width_off, width_on)
 
-            # Toggle 詳細バー back OFF via Alt+T hotkey -> width shrinks back accurately
-            page.keyboard.press("Alt+t")
-            assert page.get_attribute("#btnLiveTouchNativeBar", "aria-pressed") == "false"
-            qs_off_again = parse_qs(
-                urlparse(page.get_attribute("#liveTouchIframe", "src") or "").query
-            )
-            assert qs_off_again.get("toolbar") == ["0"]
-            page.wait_for_function(
-                f"() => {{"
-                f" const modal = document.getElementById('liveTouchModal');"
-                f" const w = modal.getBoundingClientRect().width;"
-                f" const settled = modal.getAnimations().every("
-                f"  (a) => a.transitionProperty !== 'width' || a.playState === 'finished'"
-                f" );"
-                f" return settled && Math.abs(w - {width_off}) <= 2;"
-                f"}}",
-                timeout=5_000,
-            )
+        # Toggle 詳細バー back OFF via Alt+T hotkey -> width shrinks back accurately
+        page.keyboard.press("Alt+t")
+        assert page.get_attribute("#btnLiveTouchNativeBar", "aria-pressed") == "false"
+        qs_off_again = parse_qs(
+            urlparse(page.get_attribute("#liveTouchIframe", "src") or "").query
+        )
+        assert qs_off_again.get("toolbar") == ["0"]
+        page.wait_for_function(
+            f"() => {{"
+            f" const modal = document.getElementById('liveTouchModal');"
+            f" const w = modal.getBoundingClientRect().width;"
+            f" const settled = modal.getAnimations().every("
+            f"  (a) => a.transitionProperty !== 'width' || a.playState === 'finished'"
+            f" );"
+            f" return settled && Math.abs(w - {width_off}) <= 2;"
+            f"}}",
+            timeout=5_000,
+        )
 
-            # Rotate toggle (toolbar click) dynamically expands portrait phone to landscape width
-            assert page.get_attribute("#liveTouchModal", "data-orientation") == "portrait"
-            iframe_src_before_rotate = page.get_attribute("#liveTouchIframe", "src") or ""
-            with page.expect_response(
-                lambda r: r.request.method == "POST"
-                and r.url.endswith("/api/devices/mock-android-01/action"),
-                timeout=5_000,
-            ) as rotate_land_resp:
-                page.click('[data-lt-action="rotate_toggle"]')
-            assert rotate_land_resp.value.status == 200
-            assert rotate_land_resp.value.request.post_data_json["action"] == "rotate_toggle"
-            page.wait_for_function(
-                "() => document.getElementById('liveTouchModal')"
-                ".dataset.orientation === 'landscape'",
-                timeout=5_000,
-            )
-            assert (page.get_attribute("#liveTouchIframe", "src") or "") == iframe_src_before_rotate
-            min_landscape_width = max(900, width_off + 400)
-            page.wait_for_function(
-                f"() => {{"
-                f" const modal = document.getElementById('liveTouchModal');"
-                f" const w = modal.getBoundingClientRect().width;"
-                f" const settled = modal.getAnimations().every("
-                f"  (a) => a.transitionProperty !== 'width' || a.playState === 'finished'"
-                f" );"
-                f" return settled && w >= {min_landscape_width};"
-                f"}}",
-                timeout=5_000,
-            )
-            width_landscape = page.evaluate(
-                "document.getElementById('liveTouchModal').getBoundingClientRect().width"
-            )
-            assert width_landscape >= 900, (width_off, width_landscape)
+        # Rotate toggle (toolbar click) dynamically expands portrait phone to landscape width
+        assert page.get_attribute("#liveTouchModal", "data-orientation") == "portrait"
+        iframe_src_before_rotate = page.get_attribute("#liveTouchIframe", "src") or ""
+        with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/api/devices/mock-android-01/action"),
+            timeout=5_000,
+        ) as rotate_land_resp:
+            page.click('[data-lt-action="rotate_toggle"]')
+        assert rotate_land_resp.value.status == 200
+        assert rotate_land_resp.value.request.post_data_json["action"] == "rotate_toggle"
+        page.wait_for_function(
+            "() => document.getElementById('liveTouchModal')"
+            ".dataset.orientation === 'landscape'",
+            timeout=5_000,
+        )
+        assert (page.get_attribute("#liveTouchIframe", "src") or "") == iframe_src_before_rotate
+        min_landscape_width = max(900, width_off + 400)
+        page.wait_for_function(
+            f"() => {{"
+            f" const modal = document.getElementById('liveTouchModal');"
+            f" const w = modal.getBoundingClientRect().width;"
+            f" const settled = modal.getAnimations().every("
+            f"  (a) => a.transitionProperty !== 'width' || a.playState === 'finished'"
+            f" );"
+            f" return settled && w >= {min_landscape_width};"
+            f"}}",
+            timeout=5_000,
+        )
+        width_landscape = page.evaluate(
+            "document.getElementById('liveTouchModal').getBoundingClientRect().width"
+        )
+        assert width_landscape >= 900, (width_off, width_landscape)
 
-            # Second rotate_toggle via Alt+O hotkey shrinks back to portrait width
-            with page.expect_response(
-                lambda r: r.request.method == "POST"
-                and r.url.endswith("/api/devices/mock-android-01/action"),
-                timeout=5_000,
-            ) as rotate_port_resp:
-                page.keyboard.press("Alt+o")
-            assert rotate_port_resp.value.status == 200
-            assert rotate_port_resp.value.request.post_data_json["action"] == "rotate_toggle"
-            page.wait_for_function(
-                "() => document.getElementById('liveTouchModal')"
-                ".dataset.orientation === 'portrait'",
-                timeout=5_000,
-            )
-            page.wait_for_function(
-                f"() => {{"
-                f" const modal = document.getElementById('liveTouchModal');"
-                f" const w = modal.getBoundingClientRect().width;"
-                f" const settled = modal.getAnimations().every("
-                f"  (a) => a.transitionProperty !== 'width' || a.playState === 'finished'"
-                f" );"
-                f" return settled && Math.abs(w - {width_off}) <= 2;"
-                f"}}",
-                timeout=5_000,
-            )
+        # Second rotate_toggle via Alt+O hotkey shrinks back to portrait width
+        with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/api/devices/mock-android-01/action"),
+            timeout=5_000,
+        ) as rotate_port_resp:
+            page.keyboard.press("Alt+o")
+        assert rotate_port_resp.value.status == 200
+        assert rotate_port_resp.value.request.post_data_json["action"] == "rotate_toggle"
+        page.wait_for_function(
+            "() => document.getElementById('liveTouchModal')"
+            ".dataset.orientation === 'portrait'",
+            timeout=5_000,
+        )
+        page.wait_for_function(
+            f"() => {{"
+            f" const modal = document.getElementById('liveTouchModal');"
+            f" const w = modal.getBoundingClientRect().width;"
+            f" const settled = modal.getAnimations().every("
+            f"  (a) => a.transitionProperty !== 'width' || a.playState === 'finished'"
+            f" );"
+            f" return settled && Math.abs(w - {width_off}) <= 2;"
+            f"}}",
+            timeout=5_000,
+        )
 
-            # Android hardware/statusbar/input/Visual QA buttons are enabled
-            for selector in (
-                '[data-lt-action="nav_back"]',
-                '[data-lt-action="open_notifications"]',
-                '[data-lt-action="swipe_prev"]',
-                '[data-lt-action="wake_or_power"]',
-                '[data-lt-action="rotate_toggle"]',
-                '[data-lt-popover="text"]',
-                '[data-lt-action="visual_qa"]',
-            ):
-                assert not page.locator(selector).is_disabled(), selector
+        # Android hardware/statusbar/input/Visual QA buttons are enabled
+        for selector in (
+            '[data-lt-action="nav_back"]',
+            '[data-lt-action="open_notifications"]',
+            '[data-lt-action="swipe_prev"]',
+            '[data-lt-action="wake_or_power"]',
+            '[data-lt-action="rotate_toggle"]',
+            '[data-lt-popover="text"]',
+            '[data-lt-action="visual_qa"]',
+        ):
+            assert not page.locator(selector).is_disabled(), selector
 
-            # Clicking 戻る dispatches POST /api/devices/mock-android-01/action {action: "nav_back"}
-            with page.expect_response(
-                lambda r: r.request.method == "POST"
-                and r.url.endswith("/api/devices/mock-android-01/action"),
-                timeout=5_000,
-            ) as back_resp:
-                page.click('[data-lt-action="nav_back"]')
-            assert back_resp.value.status == 200
-            assert back_resp.value.request.post_data_json["action"] == "nav_back"
+        # Clicking 戻る dispatches POST /api/devices/mock-android-01/action {action: "nav_back"}
+        with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/api/devices/mock-android-01/action"),
+            timeout=5_000,
+        ) as back_resp:
+            page.click('[data-lt-action="nav_back"]')
+        assert back_resp.value.status == 200
+        assert back_resp.value.request.post_data_json["action"] == "nav_back"
 
-            # Clicking 通知ドロワー dispatches action: "open_notifications"
-            with page.expect_response(
-                lambda r: r.request.method == "POST"
-                and r.url.endswith("/api/devices/mock-android-01/action"),
-                timeout=5_000,
-            ) as notif_resp:
-                page.click('[data-lt-action="open_notifications"]')
-            assert notif_resp.value.status == 200
-            assert notif_resp.value.request.post_data_json["action"] == "open_notifications"
+        # Clicking 通知ドロワー dispatches action: "open_notifications"
+        with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/api/devices/mock-android-01/action"),
+            timeout=5_000,
+        ) as notif_resp:
+            page.click('[data-lt-action="open_notifications"]')
+        assert notif_resp.value.status == 200
+        assert notif_resp.value.request.post_data_json["action"] == "open_notifications"
 
-            # Open ⚡ ショートカット popover and click items
-            page.click('[data-lt-popover="shortcuts"]')
-            assert page.locator("#liveTouchShortcutsPopover").is_visible()
+        # Open ⚡ ショートカット popover and click items
+        page.click('[data-lt-popover="shortcuts"]')
+        assert page.locator("#liveTouchShortcutsPopover").is_visible()
 
-            with page.expect_response(
-                lambda r: r.request.method == "POST"
-                and r.url.endswith("/api/devices/mock-android-01/action"),
-                timeout=5_000,
-            ) as vol_resp:
-                page.click('#liveTouchShortcutsPopover [data-lt-action="volume_up"]')
-            assert vol_resp.value.status == 200
-            assert vol_resp.value.request.post_data_json["action"] == "volume_up"
+        with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/api/devices/mock-android-01/action"),
+            timeout=5_000,
+        ) as vol_resp:
+            page.click('#liveTouchShortcutsPopover [data-lt-action="volume_up"]')
+        assert vol_resp.value.status == 200
+        assert vol_resp.value.request.post_data_json["action"] == "volume_up"
 
-            with page.expect_response(
-                lambda r: r.request.method == "POST"
-                and r.url.endswith("/api/devices/mock-android-01/action"),
-                timeout=5_000,
-            ) as open_url_resp:
-                page.click('#liveTouchShortcutsPopover [data-lt-action="open_url"]')
-            assert open_url_resp.value.status == 200
-            open_url_payload = open_url_resp.value.request.post_data_json
-            assert open_url_payload["action"] == "open_url"
-            assert open_url_payload["params"]["url"] == "http://localhost:3000"
-            page.wait_for_selector("#liveTouchShortcutsPopover", state="hidden", timeout=5_000)
+        with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/api/devices/mock-android-01/action"),
+            timeout=5_000,
+        ) as open_url_resp:
+            page.click('#liveTouchShortcutsPopover [data-lt-action="open_url"]')
+        assert open_url_resp.value.status == 200
+        open_url_payload = open_url_resp.value.request.post_data_json
+        assert open_url_payload["action"] == "open_url"
+        assert open_url_payload["params"]["url"] == "http://localhost:3000"
+        page.wait_for_selector("#liveTouchShortcutsPopover", state="hidden", timeout=5_000)
 
-            # Text input popover submits POST /api/devices/mock-android-01/input-text
-            page.click('[data-lt-popover="text"]')
-            assert page.locator("#liveTouchTextPopover").is_visible()
-            page.fill("#liveTouchTextInput", "SAVE20")
-            page.check("#liveTouchTextClear")
-            with page.expect_response(
-                lambda r: r.request.method == "POST"
-                and r.url.endswith("/api/devices/mock-android-01/input-text"),
-                timeout=5_000,
-            ) as text_resp:
-                page.click("#btnLiveTouchSendText")
-            assert text_resp.value.status == 200
-            assert text_resp.value.request.post_data_json == {
-                "text": "SAVE20",
-                "clear_first": True,
-            }
-            page.wait_for_selector("#liveTouchTextPopover", state="hidden", timeout=5_000)
+        # Text input popover submits POST /api/devices/mock-android-01/input-text
+        page.click('[data-lt-popover="text"]')
+        assert page.locator("#liveTouchTextPopover").is_visible()
+        page.fill("#liveTouchTextInput", "SAVE20")
+        page.check("#liveTouchTextClear")
+        with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/api/devices/mock-android-01/input-text"),
+            timeout=5_000,
+        ) as text_resp:
+            page.click("#btnLiveTouchSendText")
+        assert text_resp.value.status == 200
+        assert text_resp.value.request.post_data_json == {
+            "text": "SAVE20",
+            "clear_first": True,
+        }
+        page.wait_for_selector("#liveTouchTextPopover", state="hidden", timeout=5_000)
 
-            # Visual QA button triggers POST /api/qa/visual for current device
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
-                timeout=5_000,
-            ) as vqa_resp:
-                page.click('[data-lt-action="visual_qa"]')
-            assert vqa_resp.value.status == 200
-            assert vqa_resp.value.request.post_data_json["serials"] == ["mock-android-01"]
+        # Visual QA button triggers POST /api/qa/visual for current device
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+            timeout=5_000,
+        ) as vqa_resp:
+            page.click('[data-lt-action="visual_qa"]')
+        assert vqa_resp.value.status == 200
+        assert vqa_resp.value.request.post_data_json["serials"] == ["mock-android-01"]
 
-            # Hotkey Alt+H dispatches nav_home
-            with page.expect_response(
-                lambda r: r.request.method == "POST"
-                and r.url.endswith("/api/devices/mock-android-01/action"),
-                timeout=5_000,
-            ) as home_resp:
-                page.keyboard.press("Alt+h")
-            assert home_resp.value.status == 200
-            assert home_resp.value.request.post_data_json["action"] == "nav_home"
+        # Hotkey Alt+H dispatches nav_home
+        with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/api/devices/mock-android-01/action"),
+            timeout=5_000,
+        ) as home_resp:
+            page.keyboard.press("Alt+h")
+        assert home_resp.value.status == 200
+        assert home_resp.value.request.post_data_json["action"] == "nav_home"
 
-            # Escape closes an open popover FIRST before closing the modal
-            page.click('[data-lt-popover="hotkeys"]')
-            assert page.locator("#liveTouchHotkeysPopover").is_visible()
-            page.keyboard.press("Escape")
-            assert not page.locator("#liveTouchHotkeysPopover").is_visible()
-            assert page.locator("#liveTouchModal[open]").is_visible()
+        # Escape closes an open popover FIRST before closing the modal
+        page.click('[data-lt-popover="hotkeys"]')
+        assert page.locator("#liveTouchHotkeysPopover").is_visible()
+        page.keyboard.press("Escape")
+        assert not page.locator("#liveTouchHotkeysPopover").is_visible()
+        assert page.locator("#liveTouchModal[open]").is_visible()
 
-            # Second Escape closes the modal
-            page.keyboard.press("Escape")
-            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+        # Second Escape closes the modal
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
 
-            # 2. Open Live Touch modal for Mock iOS device (iPhone 15 Pro (Mock))
-            page.click('.device-card[data-serial="mock-ios-01"] .btn-open-fullscreen')
-            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        # 2. Open Live Touch modal for Mock iOS device (iPhone 15 Pro (Mock))
+        page.click('.device-card[data-serial="mock-ios-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
 
-            for selector in (
-                '[data-lt-action="nav_back"]',
-                '[data-lt-action="nav_home"]',
-                '[data-lt-action="open_notifications"]',
-                '[data-lt-action="swipe_prev"]',
-                '[data-lt-action="wake_or_power"]',
-                '[data-lt-action="rotate_toggle"]',
-                '[data-lt-popover="text"]',
-            ):
-                loc = page.locator(selector)
-                assert loc.is_disabled(), selector
-                assert "この端末では非対応" in (loc.get_attribute("title") or ""), selector
+        for selector in (
+            '[data-lt-action="nav_back"]',
+            '[data-lt-action="nav_home"]',
+            '[data-lt-action="open_notifications"]',
+            '[data-lt-action="swipe_prev"]',
+            '[data-lt-action="wake_or_power"]',
+            '[data-lt-action="rotate_toggle"]',
+            '[data-lt-popover="text"]',
+        ):
+            loc = page.locator(selector)
+            assert loc.is_disabled(), selector
+            assert "この端末では非対応" in (loc.get_attribute("title") or ""), selector
 
-            # Visual QA remains enabled on iOS mock device
-            assert not page.locator('[data-lt-action="visual_qa"]').is_disabled()
+        # Visual QA remains enabled on iOS mock device
+        assert not page.locator('[data-lt-action="visual_qa"]').is_disabled()
 
-            page.click("#btnCloseLiveTouch")
-            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
 
 
-def test_url_history_bookmarks_and_two_tier_mode_bars(fresh_server_url: str) -> None:
+def test_url_history_bookmarks_and_two_tier_mode_bars(
+    fresh_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
     """Verify URL history/bookmark persistence in localStorage and 2-tier mode sub-bars."""
     import json
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1440, "height": 900})
-            page.goto(fresh_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-            page.click("#btnLiveMonitor")
+    with browser_page(1440, 900) as page:
+        page.goto(fresh_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
 
-            # 1. Fresh state: default URL is http://localhost:3000 with no prototype routes
-            assert page.input_value("#targetUrlInput") == "http://localhost:3000"
-            preset_values = page.eval_on_selector_all(
-                "#routePreset option", "opts => opts.map(o => o.value)"
-            )
-            for legacy_route in ("/checkout", "/pricing", "/dashboard", "/secure-pay"):
-                assert not any(legacy_route in val for val in preset_values), preset_values
+        # 1. Fresh state: default URL is http://localhost:3000 with no prototype routes
+        assert page.input_value("#targetUrlInput") == "http://localhost:3000"
+        preset_values = page.eval_on_selector_all(
+            "#routePreset option", "opts => opts.map(o => o.value)"
+        )
+        for legacy_route in ("/checkout", "/pricing", "/dashboard", "/secure-pay"):
+            assert not any(legacy_route in val for val in preset_values), preset_values
 
-            # 2. Tier 2 in QA mode: #qaBar visible with QA actions; #fleetBar hidden
-            assert page.locator("#qaBar").is_visible()
-            assert not page.locator("#fleetBar").is_visible()
-            assert page.locator("#qaBar #btnVisualQa").is_visible()
-            assert page.locator("#qaBar #btnAuditBundle").is_visible()
+        # 2. Tier 2 in QA mode: #qaBar visible with QA actions; #fleetBar hidden
+        assert page.locator("#qaBar").is_visible()
+        assert not page.locator("#fleetBar").is_visible()
+        assert page.locator("#qaBar #btnVisualQa").is_visible()
+        assert page.locator("#qaBar #btnAuditBundle").is_visible()
 
-            # 3. Sync a URL -> recorded in localStorage history; pin it via #btnPinUrl
-            url_one = "http://localhost:3000/checkout"
-            page.fill("#targetUrlInput", url_one)
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
-                timeout=5_000,
-            ) as sync_one:
-                page.click("#btnReloadAll")
-            assert sync_one.value.status == 200
+        # 3. Sync a URL -> recorded in localStorage history; pin it via #btnPinUrl
+        url_one = "http://localhost:3000/checkout"
+        page.fill("#targetUrlInput", url_one)
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
+            timeout=5_000,
+        ) as sync_one:
+            page.click("#btnReloadAll")
+        assert sync_one.value.status == 200
 
-            page.click("#btnPinUrl")
-            assert page.get_attribute("#btnPinUrl", "aria-pressed") == "true"
+        page.click("#btnPinUrl")
+        assert page.get_attribute("#btnPinUrl", "aria-pressed") == "true"
 
-            # 4. Run Visual QA on a second URL -> prepended to history (newest first)
-            url_two = "http://localhost:3000/pricing"
-            page.fill("#targetUrlInput", url_two)
-            assert page.get_attribute("#btnPinUrl", "aria-pressed") == "false"
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
-                timeout=5_000,
-            ) as vqa_two:
-                page.click("#btnVisualQa")
-            assert vqa_two.value.status == 200
+        # 4. Run Visual QA on a second URL -> prepended to history (newest first)
+        url_two = "http://localhost:3000/pricing"
+        page.fill("#targetUrlInput", url_two)
+        assert page.get_attribute("#btnPinUrl", "aria-pressed") == "false"
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+            timeout=5_000,
+        ) as vqa_two:
+            page.click("#btnVisualQa")
+        assert vqa_two.value.status == 200
 
-            stored_history = json.loads(
-                page.evaluate("localStorage.getItem('devicelab.urlHistory')") or "[]"
-            )
-            stored_pinned = json.loads(
-                page.evaluate("localStorage.getItem('devicelab.pinnedUrls')") or "[]"
-            )
-            assert stored_history[:2] == [url_two, url_one]
-            assert stored_pinned == [url_one]
+        stored_history = json.loads(
+            page.evaluate("localStorage.getItem('devicelab.urlHistory')") or "[]"
+        )
+        stored_pinned = json.loads(
+            page.evaluate("localStorage.getItem('devicelab.pinnedUrls')") or "[]"
+        )
+        assert stored_history[:2] == [url_two, url_one]
+        assert stored_pinned == [url_one]
 
-            # 5. Reload page -> restores most recently used URL & bookmarks from localStorage
-            page.reload(wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-            page.click("#btnLiveMonitor")
-            assert page.input_value("#targetUrlInput") == url_two
+        # 5. Reload page -> restores most recently used URL & bookmarks from localStorage
+        page.reload(wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
+        assert page.input_value("#targetUrlInput") == url_two
 
-            reloaded_options = page.eval_on_selector_all(
-                "#routePreset option", "opts => opts.map(o => o.value)"
-            )
-            assert url_one in reloaded_options
-            assert url_two in reloaded_options
+        reloaded_options = page.eval_on_selector_all(
+            "#routePreset option", "opts => opts.map(o => o.value)"
+        )
+        assert url_one in reloaded_options
+        assert url_two in reloaded_options
 
-            # 6. Selecting a URL from #routePreset populates #targetUrlInput & triggers sync
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
-                timeout=5_000,
-            ) as preset_sync:
-                page.select_option("#routePreset", url_one)
-            assert preset_sync.value.status == 200
-            assert preset_sync.value.request.post_data_json["url"] == url_one
-            assert page.input_value("#targetUrlInput") == url_one
-            assert page.get_attribute("#btnPinUrl", "aria-pressed") == "true"
+        # 6. Selecting a URL from #routePreset populates #targetUrlInput & triggers sync
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
+            timeout=5_000,
+        ) as preset_sync:
+            page.select_option("#routePreset", url_one)
+        assert preset_sync.value.status == 200
+        assert preset_sync.value.request.post_data_json["url"] == url_one
+        assert page.input_value("#targetUrlInput") == url_one
+        assert page.get_attribute("#btnPinUrl", "aria-pressed") == "true"
 
-            # Unpin via #btnPinUrl persists to localStorage
-            page.click("#btnPinUrl")
-            assert page.get_attribute("#btnPinUrl", "aria-pressed") == "false"
-            assert (
-                json.loads(page.evaluate("localStorage.getItem('devicelab.pinnedUrls')") or "[]")
-                == []
-            )
+        # Unpin via #btnPinUrl persists to localStorage
+        page.click("#btnPinUrl")
+        assert page.get_attribute("#btnPinUrl", "aria-pressed") == "false"
+        assert (
+            json.loads(page.evaluate("localStorage.getItem('devicelab.pinnedUrls')") or "[]")
+            == []
+        )
 
-            # 7. Switch to Fleet Dispatch -> #qaBar hidden, #fleetBar visible, URL-agnostic presets
-            page.click('[data-mode="fleet"]')
-            assert not page.locator("#qaBar").is_visible()
-            assert page.locator("#fleetBar").is_visible()
+        # 7. Switch to Fleet Dispatch -> #qaBar hidden, #fleetBar visible, URL-agnostic presets
+        page.click('[data-mode="fleet"]')
+        assert not page.locator("#qaBar").is_visible()
+        assert page.locator("#fleetBar").is_visible()
 
-            fleet_preset_vals = page.eval_on_selector_all(
-                "#fleetPreset option", "opts => opts.map(o => o.value)"
-            )
-            expected_preset = (
-                "現在の対象URLで全端末のレイアウト崩れ・tap領域・safe-areaを並列検証"
-            )
-            assert expected_preset in fleet_preset_vals
-            assert not any("/checkout" in v or "/pricing" in v for v in fleet_preset_vals)
+        fleet_preset_vals = page.eval_on_selector_all(
+            "#fleetPreset option", "opts => opts.map(o => o.value)"
+        )
+        expected_preset = (
+            "現在の対象URLで全端末のレイアウト崩れ・tap領域・safe-areaを並列検証"
+        )
+        assert expected_preset in fleet_preset_vals
+        assert not any("/checkout" in v or "/pricing" in v for v in fleet_preset_vals)
 
-            page.select_option("#fleetPreset", expected_preset)
-            assert page.input_value("#fleetInstruction") == expected_preset
+        page.select_option("#fleetPreset", expected_preset)
+        assert page.input_value("#fleetInstruction") == expected_preset
 
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/fleet/dispatch"),
-                timeout=5_000,
-            ) as dispatch_resp:
-                page.click("#btnDispatchFleet")
-            assert dispatch_resp.value.status == 200
-            dispatch_payload = dispatch_resp.value.request.post_data_json
-            assert dispatch_payload["instruction"] == expected_preset
-            assert dispatch_payload["target_url"] == url_one
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/fleet/dispatch"),
+            timeout=5_000,
+        ) as dispatch_resp:
+            page.click("#btnDispatchFleet")
+        assert dispatch_resp.value.status == 200
+        dispatch_payload = dispatch_resp.value.request.post_data_json
+        assert dispatch_payload["instruction"] == expected_preset
+        assert dispatch_payload["target_url"] == url_one
 
 
 def test_compare_view_diff_strip_swap_sync_toggle_and_inspector_selection(
     fresh_server_url: str,
+    browser_page: BrowserPageFactory,
 ) -> None:
     """Verify Compare diff strip, Swap, Sync Scroll toggle, Compare Visual QA, and inspector."""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1280, "height": 800})
-            page.goto(fresh_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-            page.click("#btnLiveMonitor")
+    with browser_page(1280, 800) as page:
+        page.goto(fresh_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
 
-            # Switch to Compare View
-            page.click('[data-view="compare"]')
-            page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
-            page.wait_for_selector("#compareDiffStrip", timeout=5_000)
+        # Switch to Compare View
+        page.click('[data-view="compare"]')
+        page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
+        page.wait_for_selector("#compareDiffStrip", timeout=5_000)
 
-            # Set Slot 0 = mock-ios-01 (portrait phone), Slot 1 = mock-ipad-01 (landscape tablet)
-            page.locator('.compare-select[data-slot="0"]').select_option("mock-ios-01")
-            page.locator('.compare-select[data-slot="1"]').select_option("mock-ipad-01")
-            slot2_serial = page.locator('.compare-select[data-slot="2"]').input_value()
+        # Set Slot 0 = mock-ios-01 (portrait phone), Slot 1 = mock-ipad-01 (landscape tablet)
+        page.locator('.compare-select[data-slot="0"]').select_option("mock-ios-01")
+        page.locator('.compare-select[data-slot="1"]').select_option("mock-ipad-01")
+        slot2_serial = page.locator('.compare-select[data-slot="2"]').input_value()
 
-            diff_text = page.locator("#compareDiffStrip").inner_text()
-            assert "基準" in diff_text
-            assert "iPhone 15 Pro" in diff_text
-            assert "393×852" in diff_text
-            assert "iPad Air" in diff_text
-            assert "QA" in diff_text
-            assert "ERR" in diff_text
-            assert "LCP" in diff_text
-            assert page.locator("#compareDiffStrip .compare-diff-target").count() == 2
+        diff_text = page.locator("#compareDiffStrip").inner_text()
+        assert "基準" in diff_text
+        assert "iPhone 15 Pro" in diff_text
+        assert "393×852" in diff_text
+        assert "iPad Air" in diff_text
+        assert "QA" in diff_text
+        assert "ERR" in diff_text
+        assert "LCP" in diff_text
+        assert page.locator("#compareDiffStrip .compare-diff-target").count() == 2
 
-            # Rotate (スロット回転) cycles [slot0, slot1, slot2] -> [slot1, slot2, slot0]
-            assert page.locator("#btnCompareSwap").inner_text().strip() == "スロット回転"
-            page.click("#btnCompareSwap")
-            assert page.locator('.compare-select[data-slot="0"]').input_value() == "mock-ipad-01"
-            assert page.locator('.compare-select[data-slot="1"]').input_value() == slot2_serial
-            assert page.locator('.compare-select[data-slot="2"]').input_value() == "mock-ios-01"
-            rotated_diff = page.locator("#compareDiffStrip").inner_text()
-            assert (
-                page.locator("#compareDiffStrip .compare-diff-baseline").get_attribute(
-                    "data-baseline-serial"
-                )
-                == "mock-ipad-01"
+        # Rotate (スロット回転) cycles [slot0, slot1, slot2] -> [slot1, slot2, slot0]
+        assert page.locator("#btnCompareSwap").inner_text().strip() == "スロット回転"
+        page.click("#btnCompareSwap")
+        assert page.locator('.compare-select[data-slot="0"]').input_value() == "mock-ipad-01"
+        assert page.locator('.compare-select[data-slot="1"]').input_value() == slot2_serial
+        assert page.locator('.compare-select[data-slot="2"]').input_value() == "mock-ios-01"
+        rotated_diff = page.locator("#compareDiffStrip").inner_text()
+        assert (
+            page.locator("#compareDiffStrip .compare-diff-baseline").get_attribute(
+                "data-baseline-serial"
             )
-            assert "1180×820" in rotated_diff
+            == "mock-ipad-01"
+        )
+        assert "1180×820" in rotated_diff
 
-            # Clicking either Compare pane updates the right-side Device Inspector selection
-            right_slot = page.locator('#compareSlots .compare-slot[data-slot="2"]')
-            right_slot.click()
-            assert "mock-ios-01" in page.locator("#inspectorDeviceMeta").inner_text()
+        # Clicking either Compare pane updates the right-side Device Inspector selection
+        right_slot = page.locator('#compareSlots .compare-slot[data-slot="2"]')
+        right_slot.click()
+        assert "mock-ios-01" in page.locator("#inspectorDeviceMeta").inner_text()
 
-            left_slot = page.locator('#compareSlots .compare-slot[data-slot="0"]')
-            left_slot.click()
-            assert "mock-ipad-01" in page.locator("#inspectorDeviceMeta").inner_text()
+        left_slot = page.locator('#compareSlots .compare-slot[data-slot="0"]')
+        left_slot.click()
+        assert "mock-ipad-01" in page.locator("#inspectorDeviceMeta").inner_text()
 
-            # Sync Scroll toggle OFF scrolls only the selected device instead of all 3
-            assert page.get_attribute("#btnCompareSyncScroll", "aria-pressed") == "true"
-            page.click("#btnCompareSyncScroll")
-            assert page.get_attribute("#btnCompareSyncScroll", "aria-pressed") == "false"
+        # Sync Scroll toggle OFF scrolls only the selected device instead of all 3
+        assert page.get_attribute("#btnCompareSyncScroll", "aria-pressed") == "true"
+        page.click("#btnCompareSyncScroll")
+        assert page.get_attribute("#btnCompareSyncScroll", "aria-pressed") == "false"
 
-            scroll_urls: list[str] = []
-            page.on(
-                "request",
-                lambda req: scroll_urls.append(req.url)
-                if req.method == "POST" and "/scroll" in req.url
-                else None,
-            )
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and "/scroll" in r.url,
-                timeout=5_000,
-            ):
-                page.click('[data-scroll-preset="50"]')
-            page.wait_for_timeout(200)
-            assert len(scroll_urls) == 1
-            assert "mock-ipad-01" in scroll_urls[0]
+        scroll_urls: list[str] = []
+        page.on(
+            "request",
+            lambda req: scroll_urls.append(req.url)
+            if req.method == "POST" and "/scroll" in req.url
+            else None,
+        )
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and "/scroll" in r.url,
+            timeout=5_000,
+        ):
+            page.click('[data-scroll-preset="50"]')
+        page.wait_for_timeout(200)
+        assert len(scroll_urls) == 1
+        assert "mock-ipad-01" in scroll_urls[0]
 
-            # Toggle Sync Scroll back ON
-            page.click("#btnCompareSyncScroll")
-            assert page.get_attribute("#btnCompareSyncScroll", "aria-pressed") == "true"
+        # Toggle Sync Scroll back ON
+        page.click("#btnCompareSyncScroll")
+        assert page.get_attribute("#btnCompareSyncScroll", "aria-pressed") == "true"
 
-            # Compare Visual QA runs scoped to compared devices and aligns bboxes cleanly
-            page.fill("#targetUrlInput", "http://localhost:3000/checkout")
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
-                timeout=5_000,
-            ) as vqa_resp:
-                page.click("#btnCompareVisualQa")
-            assert vqa_resp.value.status == 200
-            sent_serials = vqa_resp.value.request.post_data_json.get("serials")
-            assert set(sent_serials) == {
-                page.locator(f'.compare-select[data-slot="{i}"]').input_value() for i in range(3)
-            }
+        # Compare Visual QA runs scoped to compared devices and aligns bboxes cleanly
+        page.fill("#targetUrlInput", "http://localhost:3000/checkout")
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+            timeout=5_000,
+        ) as vqa_resp:
+            page.click("#btnCompareVisualQa")
+        assert vqa_resp.value.status == 200
+        sent_serials = vqa_resp.value.request.post_data_json.get("serials")
+        assert set(sent_serials) == {
+            page.locator(f'.compare-select[data-slot="{i}"]').input_value() for i in range(3)
+        }
 
-            page.wait_for_selector(
-                '.compare-slot[data-serial="mock-ios-01"] .qa-bbox[data-issue-id="ios-safe-area"]',
-                timeout=5_000,
-            )
-            overlay_check = page.evaluate(
-                """() => {
-                    const frame = document.querySelector(
-                        '.compare-slot[data-serial="mock-ios-01"] .compare-shot-wrap'
-                    );
-                    const overlay = frame.querySelector('.preview-overlay-layer');
-                    const bbox = frame.querySelector('.qa-bbox');
-                    const fr = frame.getBoundingClientRect();
-                    const ov = overlay.getBoundingClientRect();
-                    const bb = bbox.getBoundingClientRect();
-                    return {
-                        overlayInsideFrame:
-                            ov.left >= fr.left - 2 && ov.right <= fr.right + 2
-                            && ov.top >= fr.top - 2 && ov.bottom <= fr.bottom + 2,
-                        bboxInsideOverlay:
-                            bb.left >= ov.left - 2 && bb.right <= ov.right + 2
-                            && bb.top >= ov.top - 2 && bb.bottom <= ov.bottom + 2,
-                    };
-                }"""
-            )
-            assert overlay_check["overlayInsideFrame"], overlay_check
-            assert overlay_check["bboxInsideOverlay"], overlay_check
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+        page.wait_for_selector(
+            '.compare-slot[data-serial="mock-ios-01"] .qa-bbox[data-issue-id="ios-safe-area"]',
+            timeout=5_000,
+        )
+        overlay_check = page.evaluate(
+            """() => {
+                const frame = document.querySelector(
+                    '.compare-slot[data-serial="mock-ios-01"] .compare-shot-wrap'
+                );
+                const overlay = frame.querySelector('.preview-overlay-layer');
+                const bbox = frame.querySelector('.qa-bbox');
+                const fr = frame.getBoundingClientRect();
+                const ov = overlay.getBoundingClientRect();
+                const bb = bbox.getBoundingClientRect();
+                return {
+                    overlayInsideFrame:
+                        ov.left >= fr.left - 2 && ov.right <= fr.right + 2
+                        && ov.top >= fr.top - 2 && ov.bottom <= fr.bottom + 2,
+                    bboxInsideOverlay:
+                        bb.left >= ov.left - 2 && bb.right <= ov.right + 2
+                        && bb.top >= ov.top - 2 && bb.bottom <= ov.bottom + 2,
+                };
+            }"""
+        )
+        assert overlay_check["overlayInsideFrame"], overlay_check
+        assert overlay_check["bboxInsideOverlay"], overlay_check
 
 
 def test_audit_bundle_modal_summary_breakdown_and_actions_mixed_os(
     fresh_server_url: str,
+    browser_page: BrowserPageFactory,
 ) -> None:
     """Verify Audit Bundle modal overview, mixed-OS breakdown, and one-click actions."""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1280, "height": 800})
-            page.add_init_script(
-                """
-                window.__copiedAuditTexts = [];
-                Object.defineProperty(navigator, 'clipboard', {
-                  value: {
-                    writeText: async (text) => {
-                      window.__copiedAuditTexts.push(text);
-                    },
-                  },
-                  configurable: true,
-                });
-                """
-            )
-            page.goto(fresh_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-            page.click("#btnLiveMonitor")
+    with browser_page(1280, 800) as page:
+        page.add_init_script(
+            """
+            window.__copiedAuditTexts = [];
+            Object.defineProperty(navigator, 'clipboard', {
+              value: {
+                writeText: async (text) => {
+                  window.__copiedAuditTexts.push(text);
+                },
+              },
+              configurable: true,
+            });
+            """
+        )
+        page.goto(fresh_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
 
-            # Run Visual QA on /checkout so mixed Android + iOS devices have PASS/QA/ERR states
-            page.fill("#targetUrlInput", "http://localhost:3000/checkout")
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
-                timeout=5_000,
-            ):
-                page.click("#btnVisualQa")
+        # Run Visual QA on /checkout so mixed Android + iOS devices have PASS/QA/ERR states
+        page.fill("#targetUrlInput", "http://localhost:3000/checkout")
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+            timeout=5_000,
+        ):
+            page.click("#btnVisualQa")
 
-            # Open Audit Bundle modal and switch scope to 'all' (2 Android + 2 Mock iOS)
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
-                timeout=10_000,
-            ):
-                page.click("#btnAuditBundle")
-            page.wait_for_selector("#auditModal[open]", timeout=5_000)
-
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
-                timeout=10_000,
-            ):
-                page.click('[data-scope="all"]')
-
-            page.wait_for_function(
-                "() => document.querySelectorAll('#auditDeviceStrip .audit-device-chip')"
-                ".length === 4",
-                timeout=5_000,
-            )
-
-            # Summary bar shows URL, timestamp, device count, and PASS / QA / ERR badges
-            summary_bar_text = page.locator("#auditSummaryBar").inner_text()
-            assert "http://localhost:3000/checkout" in summary_bar_text
-            assert "4台" in summary_bar_text
-            badges_text = page.locator("#auditSummaryBadges").inner_text()
-            assert "PASS 2" in badges_text
-            assert "QA 1" in badges_text
-            assert "ERR 1" in badges_text
-
-            # Per-device strip renders mixed Android + Mock iOS (capabilities: ["visual_qa"])
-            strip_text = page.locator("#auditDeviceStrip").inner_text()
-            assert "Pixel 8 Pro" in strip_text
-            assert "Xiaomi 15 HyperOS" in strip_text
-            assert "iPhone 15 Pro" in strip_text
-            assert "iPad Air 11" in strip_text
-            assert "visual_qa" in strip_text
-
-            # Switch to fix-plan.md tab: device breakdown remains visible alongside Markdown preview
-            page.click('[data-preview="md"]')
-            assert page.locator("#auditDeviceStrip").is_visible()
-            md_text = page.locator("#auditModalBody pre").text_content() or ""
-            assert "DeviceLab Audit Report" in md_text
-
-            # Verify one-click actions: ZIP ダウンロード, Markdown コピー, 最新履歴から再表示
-            zip_btn = page.locator("#btnDownloadZip")
-            assert "ZIP" in zip_btn.inner_text()
-            assert "/archive" in (zip_btn.get_attribute("href") or "")
-
-            page.click("#btnCopyMd")
-            page.wait_for_function("() => window.__copiedAuditTexts.length >= 1", timeout=5_000)
-            copied_md = page.evaluate("() => window.__copiedAuditTexts[0]")
-            assert "DeviceLab Audit Report" in copied_md
-
-            with page.expect_response(
-                lambda r: r.request.method == "GET" and "/api/audit-bundles" in r.url,
-                timeout=5_000,
-            ):
-                page.click("#btnAuditReloadLatest")
-            assert page.locator("#auditModal[open]").is_visible()
-            assert page.locator("#auditDeviceStrip .audit-device-chip").count() == 4
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
-
-
-def test_wcag_landmarks_headings_tablists_accordions_and_labels(live_server_url: str) -> None:
-    """Verify WCAG 2.2 landmarks, heading hierarchy, tablists, 5 accordions, and labels."""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1280, "height": 800})
-            page.goto(live_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-            page.click("#btnLiveMonitor")
-
-            # 1. Landmarks & single h1 -> h2 -> h3 heading hierarchy
-            structure = page.evaluate(
-                """() => {
-                    const header = document.querySelector('header');
-                    const main = document.querySelector('main');
-                    const inspector = document.querySelector('aside#inspectorDrawer');
-                    const visibleHeadings = [...document.querySelectorAll('h1, h2, h3, h4, h5, h6')]
-                        .filter((el) => !el.closest('dialog:not([open])'))
-                        .map((el) => ({
-                            level: Number(el.tagName[1]),
-                            text: el.textContent.trim(),
-                        }));
-                    const allH1s = [...document.querySelectorAll('h1')].length;
-                    return {
-                        hasHeader: Boolean(header && header.getAttribute('aria-label')),
-                        hasMain: Boolean(main && main.getAttribute('aria-label')),
-                        hasInspector: Boolean(inspector && inspector.getAttribute('aria-label')),
-                        allH1s,
-                        visibleHeadings,
-                    };
-                }"""
-            )
-            assert structure["hasHeader"]
-            assert structure["hasMain"]
-            assert structure["hasInspector"]
-            assert structure["allH1s"] == 1
-            levels = [h["level"] for h in structure["visibleHeadings"]]
-            assert levels[0] == 1
-            assert 2 in levels and 3 in levels
-            for prev_lvl, curr_lvl in zip(levels, levels[1:], strict=False):
-                assert curr_lvl <= prev_lvl + 1, structure["visibleHeadings"]
-
-            # 2. Toggle-group / aria-pressed semantics on workspace mode & view switchers,
-            #    plus toolbar/region roles on #gridToolbar & #compareDiffStrip
-            mode_group = page.locator('[role="group"][aria-label="Workspace mode"]')
-            assert mode_group.locator("button[data-mode]").count() == 2
-            assert mode_group.locator('[role="tab"]').count() == 0
-            assert page.get_attribute('[data-mode="qa"]', "aria-pressed") == "true"
-            assert page.get_attribute('[data-mode="fleet"]', "aria-pressed") == "false"
-            assert page.get_attribute('[data-mode="qa"]', "aria-selected") is None
-            assert page.get_attribute('[data-mode="qa"]', "aria-controls") is None
-
-            # Keyboard Space/Enter activation switches mode & updates aria-pressed
-            page.locator('[data-mode="fleet"]').focus()
-            page.keyboard.press("Enter")
-            assert page.get_attribute('[data-mode="fleet"]', "aria-pressed") == "true"
-            assert page.get_attribute('[data-mode="qa"]', "aria-pressed") == "false"
-            assert page.locator("#fleetBar").is_visible()
-            page.locator('[data-mode="qa"]').focus()
-            page.keyboard.press("Space")
-            assert page.get_attribute('[data-mode="qa"]', "aria-pressed") == "true"
-            assert page.get_attribute('[data-mode="fleet"]', "aria-pressed") == "false"
-
-            view_group = page.locator('[role="group"][aria-label="View layout"]')
-            assert view_group.locator("button[data-view]").count() == 2
-            assert view_group.locator('[role="tab"]').count() == 0
-            assert page.get_attribute('[data-view="grid"]', "aria-pressed") == "true"
-            assert page.get_attribute('[data-view="compare"]', "aria-pressed") == "false"
-            assert page.get_attribute('[data-view="grid"]', "aria-selected") is None
-            assert page.get_attribute('[data-view="grid"]', "aria-controls") is None
-
-            assert page.get_attribute("#gridToolbar", "role") == "toolbar"
-            assert page.get_attribute("#gridToolbar", "aria-label") == "Grid Layout Controls"
-            assert page.get_attribute("#compareDiffStrip", "role") == "region"
-            assert page.get_attribute("#compareDiffStrip", "aria-live") == "polite"
-            assert (
-                page.get_attribute("#compareDiffStrip", "aria-label")
-                == "Left vs Right comparison summary"
-            )
-
-            page.locator('[data-view="compare"]').focus()
-            page.keyboard.press("Enter")
-            assert page.get_attribute('[data-view="compare"]', "aria-pressed") == "true"
-            assert page.get_attribute('[data-view="grid"]', "aria-pressed") == "false"
-            assert page.locator("#compareView").is_visible()
-            page.locator('[data-view="grid"]').focus()
-            page.keyboard.press("Space")
-            assert page.get_attribute('[data-view="grid"]', "aria-pressed") == "true"
-            assert page.get_attribute('[data-view="compare"]', "aria-pressed") == "false"
-
-            # 2b. Audit preview tablist, roving tabindex, and #auditModalBody tabpanel semantics
+        # Open Audit Bundle modal and switch scope to 'all' (2 Android + 2 Mock iOS)
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+            timeout=10_000,
+        ):
             page.click("#btnAuditBundle")
-            page.wait_for_selector("#auditModal[open]", timeout=10_000)
-            audit_tablist = page.locator('[role="tablist"][aria-label="Audit preview tab"]')
-            assert audit_tablist.locator('[role="tab"]').count() == 4
-            assert page.get_attribute("#auditTabSheet", "aria-selected") == "true"
-            assert page.get_attribute("#auditTabSheet", "tabindex") == "0"
-            assert page.get_attribute("#auditTabMd", "aria-selected") == "false"
-            assert page.get_attribute("#auditTabMd", "tabindex") == "-1"
-            assert page.get_attribute("#auditTabJson", "aria-selected") == "false"
-            assert page.get_attribute("#auditTabJson", "tabindex") == "-1"
-            assert page.get_attribute("#auditTabDiff", "aria-selected") == "false"
-            assert page.get_attribute("#auditTabDiff", "tabindex") == "-1"
-            assert page.get_attribute("#auditModalBody", "role") == "tabpanel"
-            assert page.get_attribute("#auditModalBody", "tabindex") == "0"
-            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabSheet"
+        page.wait_for_selector("#auditModal[open]", timeout=5_000)
 
-            page.locator("#auditTabSheet").focus()
-            page.keyboard.press("ArrowRight")
-            assert page.evaluate("document.activeElement?.id") == "auditTabMd"
-            assert page.get_attribute("#auditTabMd", "aria-selected") == "true"
-            assert page.get_attribute("#auditTabMd", "tabindex") == "0"
-            assert page.get_attribute("#auditTabSheet", "tabindex") == "-1"
-            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabMd"
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+            timeout=10_000,
+        ):
+            page.click('[data-scope="all"]')
 
-            page.keyboard.press("End")
-            assert page.evaluate("document.activeElement?.id") == "auditTabDiff"
-            assert page.get_attribute("#auditTabDiff", "aria-selected") == "true"
-            assert page.get_attribute("#auditTabDiff", "tabindex") == "0"
-            assert page.get_attribute("#auditTabMd", "tabindex") == "-1"
-            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabDiff"
+        page.wait_for_function(
+            "() => document.querySelectorAll('#auditDeviceStrip .audit-device-chip')"
+            ".length === 4",
+            timeout=5_000,
+        )
 
-            page.keyboard.press("ArrowLeft")
-            assert page.evaluate("document.activeElement?.id") == "auditTabJson"
-            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabJson"
+        # Summary bar shows URL, timestamp, device count, and PASS / QA / ERR badges
+        summary_bar_text = page.locator("#auditSummaryBar").inner_text()
+        assert "http://localhost:3000/checkout" in summary_bar_text
+        assert "4台" in summary_bar_text
+        badges_text = page.locator("#auditSummaryBadges").inner_text()
+        assert "PASS 2" in badges_text
+        assert "QA 1" in badges_text
+        assert "ERR 1" in badges_text
 
-            page.keyboard.press("Home")
-            assert page.evaluate("document.activeElement?.id") == "auditTabSheet"
-            assert page.get_attribute("#auditTabSheet", "aria-selected") == "true"
-            assert page.get_attribute("#auditTabSheet", "tabindex") == "0"
-            assert page.get_attribute("#auditTabJson", "tabindex") == "-1"
-            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabSheet"
+        # Per-device strip renders mixed Android + Mock iOS (capabilities: ["visual_qa"])
+        strip_text = page.locator("#auditDeviceStrip").inner_text()
+        assert "Pixel 8 Pro" in strip_text
+        assert "Xiaomi 15 HyperOS" in strip_text
+        assert "iPhone 15 Pro" in strip_text
+        assert "iPad Air 11" in strip_text
+        assert "visual_qa" in strip_text
 
-            page.click("#auditTabJson")
-            assert page.get_attribute("#auditTabJson", "aria-selected") == "true"
-            assert page.get_attribute("#auditTabJson", "tabindex") == "0"
-            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabJson"
+        # Switch to fix-plan.md tab: device breakdown remains visible alongside Markdown preview
+        page.click('[data-preview="md"]')
+        assert page.locator("#auditDeviceStrip").is_visible()
+        md_text = page.locator("#auditModalBody pre").text_content() or ""
+        assert "DeviceLab Audit Report" in md_text
 
-            page.click("#auditTabSheet")
-            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabSheet"
-            page.click("#btnCloseAuditModal")
-            page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
+        # Verify one-click actions: ZIP ダウンロード, Markdown コピー, 最新履歴から再表示
+        zip_btn = page.locator("#btnDownloadZip")
+        assert "ZIP" in zip_btn.inner_text()
+        assert "/archive" in (zip_btn.get_attribute("href") or "")
 
-            # 3. All 5 right-side inspector accordions have aria-expanded & aria-controls
-            accordion_keys = ["visual-qa", "fleet-job", "console-net", "live-touch", "hardware"]
-            for key in accordion_keys:
-                trigger = page.locator(f'[data-accordion-toggle="{key}"]')
-                assert trigger.count() == 1
-                assert trigger.get_attribute("aria-controls") == f"accordion-panel-{key}"
-                assert trigger.get_attribute("aria-expanded") in {"true", "false"}
-                panel = page.locator(f"#accordion-panel-{key}")
-                assert panel.count() == 1
-                assert panel.get_attribute("role") == "region"
+        page.click("#btnCopyMd")
+        page.wait_for_function("() => window.__copiedAuditTexts.length >= 1", timeout=5_000)
+        copied_md = page.evaluate("() => window.__copiedAuditTexts[0]")
+        assert "DeviceLab Audit Report" in copied_md
 
-            # Keyboard toggle on Hardware accordion updates aria-expanded & preserves focus
-            hw_trigger = page.locator('[data-accordion-toggle="hardware"]')
-            assert hw_trigger.get_attribute("aria-expanded") == "false"
-            hw_trigger.focus()
-            page.keyboard.press("Enter")
-            assert (
-                page.get_attribute('[data-accordion-toggle="hardware"]', "aria-expanded")
-                == "true"
-            )
-            focused_toggle = page.evaluate(
-                "document.activeElement?.getAttribute('data-accordion-toggle')"
-            )
-            assert focused_toggle == "hardware"
+        with page.expect_response(
+            lambda r: r.request.method == "GET" and "/api/audit-bundles" in r.url,
+            timeout=5_000,
+        ):
+            page.click("#btnAuditReloadLatest")
+        assert page.locator("#auditModal[open]").is_visible()
+        assert page.locator("#auditDeviceStrip .audit-device-chip").count() == 4
 
-            # 4. Icon-only buttons in .live-touch-toolbar and modal headers have aria-label,
-            #    and all decorative SVGs have aria-hidden="true"
-            toolbar_audit = page.evaluate(
-                """() => {
-                    const ltBtns = [
-                        ...document.querySelectorAll('.live-touch-toolbar .lt-tool-btn'),
-                    ];
-                    const missingLabels = ltBtns
-                        .filter((b) => !(b.getAttribute('aria-label') || '').trim())
-                        .map((b) => b.outerHTML);
-                    const svgsWithoutHidden = [...document.querySelectorAll('svg')]
-                        .filter((s) => s.getAttribute('aria-hidden') !== 'true')
-                        .map((s) => s.outerHTML);
-                    const closeBtns = [
-                        document.getElementById('btnCloseAuditModal'),
-                        document.getElementById('btnCloseLiveTouch'),
-                        ...document.querySelectorAll('[data-lt-close-popover]'),
-                    ];
-                    const missingCloseLabels = closeBtns
-                        .filter((b) => !b || !(b.getAttribute('aria-label') || '').trim())
-                        .length;
-                    return {
-                        toolbarCount: ltBtns.length,
-                        missingLabels,
-                        svgsWithoutHidden,
-                        missingCloseLabels,
-                    };
-                }"""
-            )
-            assert toolbar_audit["toolbarCount"] >= 10
-            assert toolbar_audit["missingLabels"] == []
-            assert toolbar_audit["svgsWithoutHidden"] == []
-            assert toolbar_audit["missingCloseLabels"] == 0
 
-            # 5. Programmatic labels on key form inputs & selects
-            labeled_controls = page.evaluate(
-                """() => {
-                    const ids = [
-                        'routePreset',
-                        'targetUrlInput',
-                        'liveIntervalSelect',
-                        'fleetPreset',
-                        'fleetInstruction',
-                        'syncScrollSlider',
-                        'auditHistorySelect',
-                        'liveTouchTextInput',
-                    ];
-                    return ids.map((id) => {
-                        const el = document.getElementById(id);
-                        const hasLabel = Boolean(
-                            el && (
-                                document.querySelector(`label[for="${id}"]`) ||
-                                (el.getAttribute('aria-label') || '').trim()
-                            )
-                        );
-                        return { id, hasLabel };
-                    });
-                }"""
-            )
-            assert all(item["hasLabel"] for item in labeled_controls), labeled_controls
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+def test_wcag_landmarks_headings_tablists_accordions_and_labels(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Verify WCAG 2.2 landmarks, heading hierarchy, tablists, 5 accordions, and labels."""
+    with browser_page(1280, 800) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
+
+        # 1. Landmarks & single h1 -> h2 -> h3 heading hierarchy
+        structure = page.evaluate(
+            """() => {
+                const header = document.querySelector('header');
+                const main = document.querySelector('main');
+                const inspector = document.querySelector('aside#inspectorDrawer');
+                const visibleHeadings = [...document.querySelectorAll('h1, h2, h3, h4, h5, h6')]
+                    .filter((el) => !el.closest('dialog:not([open])'))
+                    .map((el) => ({
+                        level: Number(el.tagName[1]),
+                        text: el.textContent.trim(),
+                    }));
+                const allH1s = [...document.querySelectorAll('h1')].length;
+                return {
+                    hasHeader: Boolean(header && header.getAttribute('aria-label')),
+                    hasMain: Boolean(main && main.getAttribute('aria-label')),
+                    hasInspector: Boolean(inspector && inspector.getAttribute('aria-label')),
+                    allH1s,
+                    visibleHeadings,
+                };
+            }"""
+        )
+        assert structure["hasHeader"]
+        assert structure["hasMain"]
+        assert structure["hasInspector"]
+        assert structure["allH1s"] == 1
+        levels = [h["level"] for h in structure["visibleHeadings"]]
+        assert levels[0] == 1
+        assert 2 in levels and 3 in levels
+        for prev_lvl, curr_lvl in zip(levels, levels[1:], strict=False):
+            assert curr_lvl <= prev_lvl + 1, structure["visibleHeadings"]
+
+        # 2. Toggle-group / aria-pressed semantics on workspace mode & view switchers,
+        #    plus toolbar/region roles on #gridToolbar & #compareDiffStrip
+        mode_group = page.locator('[role="group"][aria-label="Workspace mode"]')
+        assert mode_group.locator("button[data-mode]").count() == 2
+        assert mode_group.locator('[role="tab"]').count() == 0
+        assert page.get_attribute('[data-mode="qa"]', "aria-pressed") == "true"
+        assert page.get_attribute('[data-mode="fleet"]', "aria-pressed") == "false"
+        assert page.get_attribute('[data-mode="qa"]', "aria-selected") is None
+        assert page.get_attribute('[data-mode="qa"]', "aria-controls") is None
+
+        # Keyboard Space/Enter activation switches mode & updates aria-pressed
+        page.locator('[data-mode="fleet"]').focus()
+        page.keyboard.press("Enter")
+        assert page.get_attribute('[data-mode="fleet"]', "aria-pressed") == "true"
+        assert page.get_attribute('[data-mode="qa"]', "aria-pressed") == "false"
+        assert page.locator("#fleetBar").is_visible()
+        page.locator('[data-mode="qa"]').focus()
+        page.keyboard.press("Space")
+        assert page.get_attribute('[data-mode="qa"]', "aria-pressed") == "true"
+        assert page.get_attribute('[data-mode="fleet"]', "aria-pressed") == "false"
+
+        view_group = page.locator('[role="group"][aria-label="View layout"]')
+        assert view_group.locator("button[data-view]").count() == 2
+        assert view_group.locator('[role="tab"]').count() == 0
+        assert page.get_attribute('[data-view="grid"]', "aria-pressed") == "true"
+        assert page.get_attribute('[data-view="compare"]', "aria-pressed") == "false"
+        assert page.get_attribute('[data-view="grid"]', "aria-selected") is None
+        assert page.get_attribute('[data-view="grid"]', "aria-controls") is None
+
+        assert page.get_attribute("#gridToolbar", "role") == "toolbar"
+        assert page.get_attribute("#gridToolbar", "aria-label") == "Grid Layout Controls"
+        assert page.get_attribute("#compareDiffStrip", "role") == "region"
+        assert page.get_attribute("#compareDiffStrip", "aria-live") == "polite"
+        assert (
+            page.get_attribute("#compareDiffStrip", "aria-label")
+            == "Left vs Right comparison summary"
+        )
+
+        page.locator('[data-view="compare"]').focus()
+        page.keyboard.press("Enter")
+        assert page.get_attribute('[data-view="compare"]', "aria-pressed") == "true"
+        assert page.get_attribute('[data-view="grid"]', "aria-pressed") == "false"
+        assert page.locator("#compareView").is_visible()
+        page.locator('[data-view="grid"]').focus()
+        page.keyboard.press("Space")
+        assert page.get_attribute('[data-view="grid"]', "aria-pressed") == "true"
+        assert page.get_attribute('[data-view="compare"]', "aria-pressed") == "false"
+
+        # 2b. Audit preview tablist, roving tabindex, and #auditModalBody tabpanel semantics
+        page.click("#btnAuditBundle")
+        page.wait_for_selector("#auditModal[open]", timeout=10_000)
+        audit_tablist = page.locator('[role="tablist"][aria-label="Audit preview tab"]')
+        assert audit_tablist.locator('[role="tab"]').count() == 4
+        assert page.get_attribute("#auditTabSheet", "aria-selected") == "true"
+        assert page.get_attribute("#auditTabSheet", "tabindex") == "0"
+        assert page.get_attribute("#auditTabMd", "aria-selected") == "false"
+        assert page.get_attribute("#auditTabMd", "tabindex") == "-1"
+        assert page.get_attribute("#auditTabJson", "aria-selected") == "false"
+        assert page.get_attribute("#auditTabJson", "tabindex") == "-1"
+        assert page.get_attribute("#auditTabDiff", "aria-selected") == "false"
+        assert page.get_attribute("#auditTabDiff", "tabindex") == "-1"
+        assert page.get_attribute("#auditModalBody", "role") == "tabpanel"
+        assert page.get_attribute("#auditModalBody", "tabindex") == "0"
+        assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabSheet"
+
+        page.locator("#auditTabSheet").focus()
+        page.keyboard.press("ArrowRight")
+        assert page.evaluate("document.activeElement?.id") == "auditTabMd"
+        assert page.get_attribute("#auditTabMd", "aria-selected") == "true"
+        assert page.get_attribute("#auditTabMd", "tabindex") == "0"
+        assert page.get_attribute("#auditTabSheet", "tabindex") == "-1"
+        assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabMd"
+
+        page.keyboard.press("End")
+        assert page.evaluate("document.activeElement?.id") == "auditTabDiff"
+        assert page.get_attribute("#auditTabDiff", "aria-selected") == "true"
+        assert page.get_attribute("#auditTabDiff", "tabindex") == "0"
+        assert page.get_attribute("#auditTabMd", "tabindex") == "-1"
+        assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabDiff"
+
+        page.keyboard.press("ArrowLeft")
+        assert page.evaluate("document.activeElement?.id") == "auditTabJson"
+        assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabJson"
+
+        page.keyboard.press("Home")
+        assert page.evaluate("document.activeElement?.id") == "auditTabSheet"
+        assert page.get_attribute("#auditTabSheet", "aria-selected") == "true"
+        assert page.get_attribute("#auditTabSheet", "tabindex") == "0"
+        assert page.get_attribute("#auditTabJson", "tabindex") == "-1"
+        assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabSheet"
+
+        page.click("#auditTabJson")
+        assert page.get_attribute("#auditTabJson", "aria-selected") == "true"
+        assert page.get_attribute("#auditTabJson", "tabindex") == "0"
+        assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabJson"
+
+        page.click("#auditTabSheet")
+        assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabSheet"
+        page.click("#btnCloseAuditModal")
+        page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
+
+        # 3. All 5 right-side inspector accordions have aria-expanded & aria-controls
+        accordion_keys = ["visual-qa", "fleet-job", "console-net", "live-touch", "hardware"]
+        for key in accordion_keys:
+            trigger = page.locator(f'[data-accordion-toggle="{key}"]')
+            assert trigger.count() == 1
+            assert trigger.get_attribute("aria-controls") == f"accordion-panel-{key}"
+            assert trigger.get_attribute("aria-expanded") in {"true", "false"}
+            panel = page.locator(f"#accordion-panel-{key}")
+            assert panel.count() == 1
+            assert panel.get_attribute("role") == "region"
+
+        # Keyboard toggle on Hardware accordion updates aria-expanded & preserves focus
+        hw_trigger = page.locator('[data-accordion-toggle="hardware"]')
+        assert hw_trigger.get_attribute("aria-expanded") == "false"
+        hw_trigger.focus()
+        page.keyboard.press("Enter")
+        assert (
+            page.get_attribute('[data-accordion-toggle="hardware"]', "aria-expanded")
+            == "true"
+        )
+        focused_toggle = page.evaluate(
+            "document.activeElement?.getAttribute('data-accordion-toggle')"
+        )
+        assert focused_toggle == "hardware"
+
+        # 4. Icon-only buttons in .live-touch-toolbar and modal headers have aria-label,
+        #    and all decorative SVGs have aria-hidden="true"
+        toolbar_audit = page.evaluate(
+            """() => {
+                const ltBtns = [
+                    ...document.querySelectorAll('.live-touch-toolbar .lt-tool-btn'),
+                ];
+                const missingLabels = ltBtns
+                    .filter((b) => !(b.getAttribute('aria-label') || '').trim())
+                    .map((b) => b.outerHTML);
+                const svgsWithoutHidden = [...document.querySelectorAll('svg')]
+                    .filter((s) => s.getAttribute('aria-hidden') !== 'true')
+                    .map((s) => s.outerHTML);
+                const closeBtns = [
+                    document.getElementById('btnCloseAuditModal'),
+                    document.getElementById('btnCloseLiveTouch'),
+                    ...document.querySelectorAll('[data-lt-close-popover]'),
+                ];
+                const missingCloseLabels = closeBtns
+                    .filter((b) => !b || !(b.getAttribute('aria-label') || '').trim())
+                    .length;
+                return {
+                    toolbarCount: ltBtns.length,
+                    missingLabels,
+                    svgsWithoutHidden,
+                    missingCloseLabels,
+                };
+            }"""
+        )
+        assert toolbar_audit["toolbarCount"] >= 10
+        assert toolbar_audit["missingLabels"] == []
+        assert toolbar_audit["svgsWithoutHidden"] == []
+        assert toolbar_audit["missingCloseLabels"] == 0
+
+        # 5. Programmatic labels on key form inputs & selects
+        labeled_controls = page.evaluate(
+            """() => {
+                const ids = [
+                    'routePreset',
+                    'targetUrlInput',
+                    'liveIntervalSelect',
+                    'fleetPreset',
+                    'fleetInstruction',
+                    'syncScrollSlider',
+                    'auditHistorySelect',
+                    'liveTouchTextInput',
+                ];
+                return ids.map((id) => {
+                    const el = document.getElementById(id);
+                    const hasLabel = Boolean(
+                        el && (
+                            document.querySelector(`label[for="${id}"]`) ||
+                            (el.getAttribute('aria-label') || '').trim()
+                        )
+                    );
+                    return { id, hasLabel };
+                });
+            }"""
+        )
+        assert all(item["hasLabel"] for item in labeled_controls), labeled_controls
 
 
 def test_wcag_keyboard_focus_visibility_navigation_and_restoration(
     live_server_url: str,
+    browser_page: BrowserPageFactory,
 ) -> None:
     """Verify :focus-visible rings, nested card keyboard activation, and dialog/popover focus."""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1280, "height": 800})
-            page.goto(live_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-            page.click("#btnLiveMonitor")
+    with browser_page(1280, 800) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
 
-            # 1. Keyboard Tab triggers visible :focus-visible outline on interactive controls
-            page.locator("#targetUrlInput").focus()
-            page.keyboard.press("Tab")
-            focus_style = page.evaluate(
-                """() => {
-                    const el = document.activeElement;
-                    const cs = getComputedStyle(el);
-                    return {
-                        id: el.id,
-                        matchesFocusVisible: el.matches(':focus-visible'),
-                        outlineStyle: cs.outlineStyle,
-                        outlineWidth: parseFloat(cs.outlineWidth) || 0,
-                    };
-                }"""
-            )
-            assert focus_style["id"] == "btnPinUrl", focus_style
-            assert focus_style["matchesFocusVisible"], focus_style
-            assert focus_style["outlineStyle"] != "none", focus_style
-            assert focus_style["outlineWidth"] >= 2.0, focus_style
+        # 1. Keyboard Tab triggers visible :focus-visible outline on interactive controls
+        page.locator("#targetUrlInput").focus()
+        page.keyboard.press("Tab")
+        focus_style = page.evaluate(
+            """() => {
+                const el = document.activeElement;
+                const cs = getComputedStyle(el);
+                return {
+                    id: el.id,
+                    matchesFocusVisible: el.matches(':focus-visible'),
+                    outlineStyle: cs.outlineStyle,
+                    outlineWidth: parseFloat(cs.outlineWidth) || 0,
+                };
+            }"""
+        )
+        assert focus_style["id"] == "btnPinUrl", focus_style
+        assert focus_style["matchesFocusVisible"], focus_style
+        assert focus_style["outlineStyle"] != "none", focus_style
+        assert focus_style["outlineWidth"] >= 2.0, focus_style
 
-            # 2. Device card keyboard selection preserves focus and shows :focus-visible ring
-            second_card = page.locator('.device-card[data-serial="mock-android-02"]')
-            second_card.focus()
-            page.keyboard.press("Space")
-            assert page.get_attribute(
-                '.device-card[data-serial="mock-android-02"]', "aria-current"
-            ) == "true"
-            assert (
-                page.evaluate("document.activeElement?.getAttribute('data-serial')")
-                == "mock-android-02"
-            )
+        # 2. Device card keyboard selection preserves focus and shows :focus-visible ring
+        second_card = page.locator('.device-card[data-serial="mock-android-02"]')
+        second_card.focus()
+        page.keyboard.press("Space")
+        assert page.get_attribute(
+            '.device-card[data-serial="mock-android-02"]', "aria-current"
+        ) == "true"
+        assert (
+            page.evaluate("document.activeElement?.getAttribute('data-serial')")
+            == "mock-android-02"
+        )
 
-            # 3. Pressing Enter on nested .btn-open-fullscreen opens #liveTouchModal
-            #    without colliding with card selection
-            first_fs_btn = page.locator(
-                '.device-card[data-serial="mock-android-01"] .btn-open-fullscreen'
-            )
-            first_fs_btn.focus()
+        # 3. Pressing Enter on nested .btn-open-fullscreen opens #liveTouchModal
+        #    without colliding with card selection
+        first_fs_btn = page.locator(
+            '.device-card[data-serial="mock-android-01"] .btn-open-fullscreen'
+        )
+        first_fs_btn.focus()
+        page.keyboard.press("Enter")
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        # Selected device remains mock-android-02 (no card selection collision)
+        assert (
+            page.locator(".device-card.is-selected").get_attribute("data-serial")
+            == "mock-android-02"
+        )
+
+        # Modal has dialog semantics & focus moved inside
+        modal_a11y = page.evaluate(
+            """() => {
+                const m = document.getElementById('liveTouchModal');
+                return {
+                    role: m.getAttribute('role'),
+                    ariaModal: m.getAttribute('aria-modal'),
+                    ariaLabelledby: m.getAttribute('aria-labelledby'),
+                    focusInside: m.contains(document.activeElement),
+                };
+            }"""
+        )
+        assert modal_a11y == {
+            "role": "dialog",
+            "ariaModal": "true",
+            "ariaLabelledby": "liveTouchTitle",
+            "focusInside": True,
+        }, modal_a11y
+
+        # 4. Open Live Touch shortcuts popover via keyboard, then Escape restores trigger focus
+        shortcuts_btn = page.locator('[data-lt-popover="shortcuts"]')
+        shortcuts_btn.focus()
+        page.keyboard.press("Enter")
+        page.wait_for_selector("#liveTouchShortcutsPopover:not([hidden])", timeout=5_000)
+        page.wait_for_function(
+            "() => document.getElementById('liveTouchShortcutsPopover')"
+            ".contains(document.activeElement)",
+            timeout=5_000,
+        )
+        assert shortcuts_btn.get_attribute("aria-expanded") == "true"
+
+        page.keyboard.press("Escape")
+        assert not page.locator("#liveTouchShortcutsPopover").is_visible()
+        assert shortcuts_btn.get_attribute("aria-expanded") == "false"
+        assert (
+            page.evaluate("document.activeElement?.getAttribute('data-lt-popover')")
+            == "shortcuts"
+        )
+
+        # 5. Second Escape closes #liveTouchModal and restores focus to .btn-open-fullscreen
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+        page.wait_for_function(
+            "() => document.activeElement?.getAttribute('data-fullscreen-serial')"
+            " === 'mock-android-01'",
+            timeout=5_000,
+        )
+
+        # 6. #auditModal dialog semantics, tablist preview, and Escape focus restoration
+        audit_btn = page.locator("#btnAuditBundle")
+        audit_btn.focus()
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+            timeout=10_000,
+        ):
             page.keyboard.press("Enter")
-            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        page.wait_for_selector("#auditModal[open]", timeout=5_000)
+        audit_a11y = page.evaluate(
+            """() => {
+                const m = document.getElementById('auditModal');
+                return {
+                    role: m.getAttribute('role'),
+                    ariaModal: m.getAttribute('aria-modal'),
+                    ariaLabelledby: m.getAttribute('aria-labelledby'),
+                    focusInside: m.contains(document.activeElement),
+                };
+            }"""
+        )
+        assert audit_a11y == {
+            "role": "dialog",
+            "ariaModal": "true",
+            "ariaLabelledby": "auditModalTitle",
+            "focusInside": True,
+        }, audit_a11y
 
-            # Selected device remains mock-android-02 (no card selection collision)
-            assert (
-                page.locator(".device-card.is-selected").get_attribute("data-serial")
-                == "mock-android-02"
-            )
+        # Tab from active preview tab (#auditTabSheet) into scrollable #auditModalBody
+        page.locator("#auditTabSheet").focus()
+        page.keyboard.press("Tab")
+        audit_body_focus = page.evaluate(
+            """() => {
+                const el = document.activeElement;
+                const cs = getComputedStyle(el);
+                const rootCs = getComputedStyle(document.documentElement);
+                return {
+                    id: el.id,
+                    matchesFocusVisible: el.matches(':focus-visible'),
+                    outlineStyle: cs.outlineStyle,
+                    outlineWidth: parseFloat(cs.outlineWidth) || 0,
+                    outlineColor: cs.outlineColor,
+                    outlineOffset: cs.outlineOffset,
+                    rootColorScheme: rootCs.colorScheme,
+                };
+            }"""
+        )
+        assert audit_body_focus["id"] == "auditModalBody", audit_body_focus
+        assert audit_body_focus["matchesFocusVisible"], audit_body_focus
+        assert audit_body_focus["outlineStyle"] == "solid", audit_body_focus
+        assert audit_body_focus["outlineWidth"] >= 2.0, audit_body_focus
+        assert audit_body_focus["outlineColor"] == "rgb(56, 189, 248)", audit_body_focus
+        assert audit_body_focus["outlineOffset"] == "-2px", audit_body_focus
+        assert audit_body_focus["rootColorScheme"] == "dark", audit_body_focus
 
-            # Modal has dialog semantics & focus moved inside
-            modal_a11y = page.evaluate(
-                """() => {
-                    const m = document.getElementById('liveTouchModal');
-                    return {
-                        role: m.getAttribute('role'),
-                        ariaModal: m.getAttribute('aria-modal'),
-                        ariaLabelledby: m.getAttribute('aria-labelledby'),
-                        focusInside: m.contains(document.activeElement),
-                    };
-                }"""
-            )
-            assert modal_a11y == {
-                "role": "dialog",
-                "ariaModal": "true",
-                "ariaLabelledby": "liveTouchTitle",
-                "focusInside": True,
-            }, modal_a11y
-
-            # 4. Open Live Touch shortcuts popover via keyboard, then Escape restores trigger focus
-            shortcuts_btn = page.locator('[data-lt-popover="shortcuts"]')
-            shortcuts_btn.focus()
-            page.keyboard.press("Enter")
-            page.wait_for_selector("#liveTouchShortcutsPopover:not([hidden])", timeout=5_000)
-            page.wait_for_function(
-                "() => document.getElementById('liveTouchShortcutsPopover')"
-                ".contains(document.activeElement)",
-                timeout=5_000,
-            )
-            assert shortcuts_btn.get_attribute("aria-expanded") == "true"
-
-            page.keyboard.press("Escape")
-            assert not page.locator("#liveTouchShortcutsPopover").is_visible()
-            assert shortcuts_btn.get_attribute("aria-expanded") == "false"
-            assert (
-                page.evaluate("document.activeElement?.getAttribute('data-lt-popover')")
-                == "shortcuts"
-            )
-
-            # 5. Second Escape closes #liveTouchModal and restores focus to .btn-open-fullscreen
-            page.keyboard.press("Escape")
-            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
-            page.wait_for_function(
-                "() => document.activeElement?.getAttribute('data-fullscreen-serial')"
-                " === 'mock-android-01'",
-                timeout=5_000,
-            )
-
-            # 6. #auditModal dialog semantics, tablist preview, and Escape focus restoration
-            audit_btn = page.locator("#btnAuditBundle")
-            audit_btn.focus()
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
-                timeout=10_000,
-            ):
-                page.keyboard.press("Enter")
-            page.wait_for_selector("#auditModal[open]", timeout=5_000)
-            audit_a11y = page.evaluate(
-                """() => {
-                    const m = document.getElementById('auditModal');
-                    return {
-                        role: m.getAttribute('role'),
-                        ariaModal: m.getAttribute('aria-modal'),
-                        ariaLabelledby: m.getAttribute('aria-labelledby'),
-                        focusInside: m.contains(document.activeElement),
-                    };
-                }"""
-            )
-            assert audit_a11y == {
-                "role": "dialog",
-                "ariaModal": "true",
-                "ariaLabelledby": "auditModalTitle",
-                "focusInside": True,
-            }, audit_a11y
-
-            # Tab from active preview tab (#auditTabSheet) into scrollable #auditModalBody
-            page.locator("#auditTabSheet").focus()
-            page.keyboard.press("Tab")
-            audit_body_focus = page.evaluate(
-                """() => {
-                    const el = document.activeElement;
-                    const cs = getComputedStyle(el);
-                    const rootCs = getComputedStyle(document.documentElement);
-                    return {
-                        id: el.id,
-                        matchesFocusVisible: el.matches(':focus-visible'),
-                        outlineStyle: cs.outlineStyle,
-                        outlineWidth: parseFloat(cs.outlineWidth) || 0,
-                        outlineColor: cs.outlineColor,
-                        outlineOffset: cs.outlineOffset,
-                        rootColorScheme: rootCs.colorScheme,
-                    };
-                }"""
-            )
-            assert audit_body_focus["id"] == "auditModalBody", audit_body_focus
-            assert audit_body_focus["matchesFocusVisible"], audit_body_focus
-            assert audit_body_focus["outlineStyle"] == "solid", audit_body_focus
-            assert audit_body_focus["outlineWidth"] >= 2.0, audit_body_focus
-            assert audit_body_focus["outlineColor"] == "rgb(56, 189, 248)", audit_body_focus
-            assert audit_body_focus["outlineOffset"] == "-2px", audit_body_focus
-            assert audit_body_focus["rootColorScheme"] == "dark", audit_body_focus
-
-            page.keyboard.press("Escape")
-            page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
-            page.wait_for_function(
-                "() => document.activeElement?.id === 'btnAuditBundle'",
-                timeout=5_000,
-            )
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
+        page.wait_for_function(
+            "() => document.activeElement?.id === 'btnAuditBundle'",
+            timeout=5_000,
+        )
 
 
 def test_wcag_1280px_zero_horizontal_overflow_across_modes_and_views(
     live_server_url: str,
+    browser_page: BrowserPageFactory,
 ) -> None:
     """Verify zero horizontal document overflow at 1280px across Web QA/Fleet and Grid/Compare."""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1280, "height": 800})
-            page.goto(live_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-            page.click("#btnLiveMonitor")
+    with browser_page(1280, 800) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
 
-            for mode in ("qa", "fleet"):
-                page.click(f'[data-mode="{mode}"]')
-                for view in ("grid", "compare"):
-                    page.click(f'[data-view="{view}"]')
-                    if view == "compare":
-                        page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
-                    else:
-                        page.wait_for_selector("#gridView:not([hidden])", timeout=5_000)
-                    metrics = page.evaluate(
-                        """() => ({
-                            innerWidth: window.innerWidth,
-                            scrollWidth: document.documentElement.scrollWidth,
-                        })"""
-                    )
-                    assert metrics["scrollWidth"] <= metrics["innerWidth"], (mode, view, metrics)
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+        for mode in ("qa", "fleet"):
+            page.click(f'[data-mode="{mode}"]')
+            for view in ("grid", "compare"):
+                page.click(f'[data-view="{view}"]')
+                if view == "compare":
+                    page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
+                else:
+                    page.wait_for_selector("#gridView:not([hidden])", timeout=5_000)
+                metrics = page.evaluate(
+                    """() => ({
+                        innerWidth: window.innerWidth,
+                        scrollWidth: document.documentElement.scrollWidth,
+                    })"""
+                )
+                assert metrics["scrollWidth"] <= metrics["innerWidth"], (mode, view, metrics)
 
 
 def test_wcag_320px_reflow_grid_toolbar_and_audit_modal(
     live_server_url: str,
+    browser_page: BrowserPageFactory,
 ) -> None:
     """Verify WCAG 2.2 SC 1.4.10 reflow at 320x640 and desktop preservation at 1280x800."""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 320, "height": 640})
-            page.goto(live_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-            page.click("#btnLiveMonitor")
+    with browser_page(320, 640) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
 
-            grid_metrics = page.evaluate(
-                """() => {
-                    const switcher = document.getElementById('gridLayoutSwitcher');
-                    const swRect = switcher.getBoundingClientRect();
-                    return {
-                        innerWidth: window.innerWidth,
-                        scrollWidth: document.documentElement.scrollWidth,
-                        switcherRight: swRect.right,
-                        switcherLeft: swRect.left,
-                        buttonCount: switcher.querySelectorAll('.seg-btn').length,
-                    };
-                }"""
-            )
-            assert grid_metrics["scrollWidth"] == grid_metrics["innerWidth"] == 320, grid_metrics
-            assert grid_metrics["switcherLeft"] >= 0, grid_metrics
-            assert grid_metrics["switcherRight"] <= 320.5, grid_metrics
-            assert grid_metrics["buttonCount"] == 3, grid_metrics
+        grid_metrics = page.evaluate(
+            """() => {
+                const switcher = document.getElementById('gridLayoutSwitcher');
+                const swRect = switcher.getBoundingClientRect();
+                return {
+                    innerWidth: window.innerWidth,
+                    scrollWidth: document.documentElement.scrollWidth,
+                    switcherRight: swRect.right,
+                    switcherLeft: swRect.left,
+                    buttonCount: switcher.querySelectorAll('.seg-btn').length,
+                };
+            }"""
+        )
+        assert grid_metrics["scrollWidth"] == grid_metrics["innerWidth"] == 320, grid_metrics
+        assert grid_metrics["switcherLeft"] >= 0, grid_metrics
+        assert grid_metrics["switcherRight"] <= 320.5, grid_metrics
+        assert grid_metrics["buttonCount"] == 3, grid_metrics
 
-            page.click("#btnAuditBundle")
-            page.wait_for_selector("#auditModal[open]", timeout=10_000)
-            page.wait_for_selector("#auditDeviceStrip .audit-device-chip", timeout=10_000)
+        page.click("#btnAuditBundle")
+        page.wait_for_selector("#auditModal[open]", timeout=10_000)
+        page.wait_for_selector("#auditDeviceStrip .audit-device-chip", timeout=10_000)
 
-            modal_metrics = page.evaluate(
-                """() => {
-                    const modal = document.getElementById('auditModal');
-                    const title = document.getElementById('auditModalTitle');
-                    const header = modal.querySelector('.audit-modal__header');
-                    const controls = modal.querySelector('.audit-modal__controls');
-                    const footer = modal.querySelector('.audit-modal__footer');
-                    const strip = document.getElementById('auditDeviceStrip');
-                    const chips = Array.from(strip.querySelectorAll('.audit-device-chip'));
-                    const mRect = modal.getBoundingClientRect();
-                    const tRect = title.getBoundingClientRect();
-                    const sRect = strip.getBoundingClientRect();
-                    return {
-                        modalScrollLeft: modal.scrollLeft,
-                        modalOverflow: modal.scrollWidth - modal.clientWidth,
-                        headerOverflow: header.scrollWidth - header.clientWidth,
-                        controlsOverflow: controls.scrollWidth - controls.clientWidth,
-                        footerOverflow: footer.scrollWidth - footer.clientWidth,
-                        stripOverflow: strip.scrollWidth - strip.clientWidth,
-                        titleVisible: (
-                            tRect.width > 0
-                            && tRect.height > 0
-                            && tRect.left >= mRect.left - 1
-                            && tRect.right <= mRect.right + 1
-                        ),
-                        chipCount: chips.length,
-                        chipTops: chips.map((c) => Math.round(c.getBoundingClientRect().top)),
-                        chipsWithinStrip: chips.every((c) => {
-                            const r = c.getBoundingClientRect();
-                            return r.left >= sRect.left - 1 && r.right <= sRect.right + 1;
-                        }),
-                    };
-                }"""
-            )
-            assert modal_metrics["modalScrollLeft"] == 0, modal_metrics
-            assert modal_metrics["titleVisible"], modal_metrics
-            assert modal_metrics["modalOverflow"] <= 0, modal_metrics
-            assert modal_metrics["headerOverflow"] <= 0, modal_metrics
-            assert modal_metrics["controlsOverflow"] <= 0, modal_metrics
-            assert modal_metrics["footerOverflow"] <= 0, modal_metrics
-            assert modal_metrics["stripOverflow"] <= 0, modal_metrics
-            assert modal_metrics["chipCount"] == 4, modal_metrics
-            assert modal_metrics["chipsWithinStrip"], modal_metrics
-            tops = modal_metrics["chipTops"]
-            assert all(tops[i] < tops[i + 1] for i in range(len(tops) - 1)), modal_metrics
+        modal_metrics = page.evaluate(
+            """() => {
+                const modal = document.getElementById('auditModal');
+                const title = document.getElementById('auditModalTitle');
+                const header = modal.querySelector('.audit-modal__header');
+                const controls = modal.querySelector('.audit-modal__controls');
+                const footer = modal.querySelector('.audit-modal__footer');
+                const strip = document.getElementById('auditDeviceStrip');
+                const chips = Array.from(strip.querySelectorAll('.audit-device-chip'));
+                const mRect = modal.getBoundingClientRect();
+                const tRect = title.getBoundingClientRect();
+                const sRect = strip.getBoundingClientRect();
+                return {
+                    modalScrollLeft: modal.scrollLeft,
+                    modalOverflow: modal.scrollWidth - modal.clientWidth,
+                    headerOverflow: header.scrollWidth - header.clientWidth,
+                    controlsOverflow: controls.scrollWidth - controls.clientWidth,
+                    footerOverflow: footer.scrollWidth - footer.clientWidth,
+                    stripOverflow: strip.scrollWidth - strip.clientWidth,
+                    titleVisible: (
+                        tRect.width > 0
+                        && tRect.height > 0
+                        && tRect.left >= mRect.left - 1
+                        && tRect.right <= mRect.right + 1
+                    ),
+                    chipCount: chips.length,
+                    chipTops: chips.map((c) => Math.round(c.getBoundingClientRect().top)),
+                    chipsWithinStrip: chips.every((c) => {
+                        const r = c.getBoundingClientRect();
+                        return r.left >= sRect.left - 1 && r.right <= sRect.right + 1;
+                    }),
+                };
+            }"""
+        )
+        assert modal_metrics["modalScrollLeft"] == 0, modal_metrics
+        assert modal_metrics["titleVisible"], modal_metrics
+        assert modal_metrics["modalOverflow"] <= 0, modal_metrics
+        assert modal_metrics["headerOverflow"] <= 0, modal_metrics
+        assert modal_metrics["controlsOverflow"] <= 0, modal_metrics
+        assert modal_metrics["footerOverflow"] <= 0, modal_metrics
+        assert modal_metrics["stripOverflow"] <= 0, modal_metrics
+        assert modal_metrics["chipCount"] == 4, modal_metrics
+        assert modal_metrics["chipsWithinStrip"], modal_metrics
+        tops = modal_metrics["chipTops"]
+        assert all(tops[i] < tops[i + 1] for i in range(len(tops) - 1)), modal_metrics
 
-            page.set_viewport_size({"width": 1280, "height": 800})
-            desktop_metrics = page.evaluate(
-                """() => {
-                    const modal = document.getElementById('auditModal');
-                    const header = modal.querySelector('.audit-modal__header');
-                    const title = document.getElementById('auditModalTitle');
-                    const headerRight = modal.querySelector('.audit-modal__header-right');
-                    const strip = document.getElementById('auditDeviceStrip');
-                    const chips = Array.from(strip.querySelectorAll('.audit-device-chip'));
-                    const toolbar = document.getElementById('gridToolbar');
-                    const meta = document.getElementById('gridLayoutMeta');
-                    const tbRight = toolbar.querySelector('.grid-toolbar__right');
-                    const tRect = title.getBoundingClientRect();
-                    const hrRect = headerRight.getBoundingClientRect();
-                    const chipTops = chips.map((c) => Math.round(c.getBoundingClientRect().top));
-                    return {
-                        docOverflow: (
-                            document.documentElement.scrollWidth - window.innerWidth
-                        ),
-                        modalOverflow: modal.scrollWidth - modal.clientWidth,
-                        headerOverflow: header.scrollWidth - header.clientWidth,
-                        stripOverflow: strip.scrollWidth - strip.clientWidth,
-                        headerSingleRow: Math.abs(tRect.top - hrRect.top) < 20,
-                        toolbarSingleRow: (
-                            Math.abs(
-                                meta.getBoundingClientRect().top
-                                - tbRight.getBoundingClientRect().top
-                            ) < 20
-                        ),
-                        chipCount: chips.length,
-                        uniqueChipRows: new Set(chipTops).size,
-                    };
-                }"""
-            )
-            assert desktop_metrics["docOverflow"] <= 0, desktop_metrics
-            assert desktop_metrics["modalOverflow"] <= 0, desktop_metrics
-            assert desktop_metrics["headerOverflow"] <= 0, desktop_metrics
-            assert desktop_metrics["stripOverflow"] <= 0, desktop_metrics
-            assert desktop_metrics["headerSingleRow"], desktop_metrics
-            assert desktop_metrics["toolbarSingleRow"], desktop_metrics
-            assert desktop_metrics["chipCount"] == 4, desktop_metrics
-            assert desktop_metrics["uniqueChipRows"] == 1, desktop_metrics
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+        page.set_viewport_size({"width": 1280, "height": 800})
+        desktop_metrics = page.evaluate(
+            """() => {
+                const modal = document.getElementById('auditModal');
+                const header = modal.querySelector('.audit-modal__header');
+                const title = document.getElementById('auditModalTitle');
+                const headerRight = modal.querySelector('.audit-modal__header-right');
+                const strip = document.getElementById('auditDeviceStrip');
+                const chips = Array.from(strip.querySelectorAll('.audit-device-chip'));
+                const toolbar = document.getElementById('gridToolbar');
+                const meta = document.getElementById('gridLayoutMeta');
+                const tbRight = toolbar.querySelector('.grid-toolbar__right');
+                const tRect = title.getBoundingClientRect();
+                const hrRect = headerRight.getBoundingClientRect();
+                const chipTops = chips.map((c) => Math.round(c.getBoundingClientRect().top));
+                return {
+                    docOverflow: (
+                        document.documentElement.scrollWidth - window.innerWidth
+                    ),
+                    modalOverflow: modal.scrollWidth - modal.clientWidth,
+                    headerOverflow: header.scrollWidth - header.clientWidth,
+                    stripOverflow: strip.scrollWidth - strip.clientWidth,
+                    headerSingleRow: Math.abs(tRect.top - hrRect.top) < 20,
+                    toolbarSingleRow: (
+                        Math.abs(
+                            meta.getBoundingClientRect().top
+                            - tbRight.getBoundingClientRect().top
+                        ) < 20
+                    ),
+                    chipCount: chips.length,
+                    uniqueChipRows: new Set(chipTops).size,
+                };
+            }"""
+        )
+        assert desktop_metrics["docOverflow"] <= 0, desktop_metrics
+        assert desktop_metrics["modalOverflow"] <= 0, desktop_metrics
+        assert desktop_metrics["headerOverflow"] <= 0, desktop_metrics
+        assert desktop_metrics["stripOverflow"] <= 0, desktop_metrics
+        assert desktop_metrics["headerSingleRow"], desktop_metrics
+        assert desktop_metrics["toolbarSingleRow"], desktop_metrics
+        assert desktop_metrics["chipCount"] == 4, desktop_metrics
+        assert desktop_metrics["uniqueChipRows"] == 1, desktop_metrics
 
 
 def test_wcag_focus_not_obscured_and_sticky_scroll_padding(
     live_server_url: str,
+    browser_page: BrowserPageFactory,
 ) -> None:
     """Verify WCAG 2.2 SC 2.4.11 focus visibility and sticky scroll-padding-top sync."""
     inspect_focus_js = """() => {
@@ -2506,143 +2246,136 @@ def test_wcag_focus_not_obscured_and_sticky_scroll_padding(
             page.keyboard.press(key)
         return visited
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            # 1. 320x640 mobile viewport: static .top-bar, 0px overflow, zero obscured controls
-            page = browser.new_page(viewport={"width": 320, "height": 640})
-            page.goto(live_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-            page.click("#btnLiveMonitor")
+    with browser_page(320, 640) as page:
+        # 1. 320x640 mobile viewport: static .top-bar, 0px overflow, zero obscured controls
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
 
-            mobile_state = page.evaluate(
-                """() => {
-                    const topBar = document.querySelector('.top-bar');
-                    const rootStyle = document.documentElement.style;
-                    return {
-                        position: getComputedStyle(topBar).position,
-                        stickyOffset: rootStyle.getPropertyValue('--sticky-top-offset').trim(),
-                        scrollWidth: document.documentElement.scrollWidth,
-                        innerWidth: window.innerWidth,
-                    };
-                }"""
-            )
-            assert mobile_state["position"] == "static", mobile_state
-            assert mobile_state["stickyOffset"] == "0px", mobile_state
-            assert mobile_state["scrollWidth"] == mobile_state["innerWidth"] == 320, mobile_state
+        mobile_state = page.evaluate(
+            """() => {
+                const topBar = document.querySelector('.top-bar');
+                const rootStyle = document.documentElement.style;
+                return {
+                    position: getComputedStyle(topBar).position,
+                    stickyOffset: rootStyle.getPropertyValue('--sticky-top-offset').trim(),
+                    scrollWidth: document.documentElement.scrollWidth,
+                    innerWidth: window.innerWidth,
+                };
+            }"""
+        )
+        assert mobile_state["position"] == "static", mobile_state
+        assert mobile_state["stickyOffset"] == "0px", mobile_state
+        assert mobile_state["scrollWidth"] == mobile_state["innerWidth"] == 320, mobile_state
 
-            page.locator("#accordion-trigger-visual-qa").scroll_into_view_if_needed()
-            page.locator("#accordion-trigger-visual-qa").focus()
-            mobile_visited = check_tab_traversal(
-                page,
-                "Shift+Tab",
-                lambda item: bool(item["inTopBar"]),
-            )
-            assert any(item["inTopBar"] for item in mobile_visited), mobile_visited
-            assert any(item["id"] == "btnToggleDrawer" for item in mobile_visited), mobile_visited
-            assert len({item["dataTab"] for item in mobile_visited if item["dataTab"]}) == 5, (
-                mobile_visited
-            )
-            assert any(
-                "btn-open-fullscreen" in str(item["className"]) for item in mobile_visited
-            ), mobile_visited
-            assert len(
-                {item["dataGridLayout"] for item in mobile_visited if item["dataGridLayout"]}
-            ) == 3, mobile_visited
+        page.locator("#accordion-trigger-visual-qa").scroll_into_view_if_needed()
+        page.locator("#accordion-trigger-visual-qa").focus()
+        mobile_visited = check_tab_traversal(
+            page,
+            "Shift+Tab",
+            lambda item: bool(item["inTopBar"]),
+        )
+        assert any(item["inTopBar"] for item in mobile_visited), mobile_visited
+        assert any(item["id"] == "btnToggleDrawer" for item in mobile_visited), mobile_visited
+        assert len({item["dataTab"] for item in mobile_visited if item["dataTab"]}) == 5, (
+            mobile_visited
+        )
+        assert any(
+            "btn-open-fullscreen" in str(item["className"]) for item in mobile_visited
+        ), mobile_visited
+        assert len(
+            {item["dataGridLayout"] for item in mobile_visited if item["dataGridLayout"]}
+        ) == 3, mobile_visited
 
-            # Forward Tab back down to #btnToggleDrawer on 320x640
-            mobile_forward = check_tab_traversal(
-                page,
-                "Tab",
-                lambda item: item["id"] == "btnToggleDrawer",
-            )
-            assert any(item["id"] == "btnToggleDrawer" for item in mobile_forward), mobile_forward
+        # Forward Tab back down to #btnToggleDrawer on 320x640
+        mobile_forward = check_tab_traversal(
+            page,
+            "Tab",
+            lambda item: item["id"] == "btnToggleDrawer",
+        )
+        assert any(item["id"] == "btnToggleDrawer" for item in mobile_forward), mobile_forward
 
-            # 2. 1024x600 tablet viewport: static .top-bar, zero obscured controls
-            page.set_viewport_size({"width": 1024, "height": 600})
+        # 2. 1024x600 tablet viewport: static .top-bar, zero obscured controls
+        page.set_viewport_size({"width": 1024, "height": 600})
+        page.wait_for_function(
+            """() => {
+                const pos = getComputedStyle(document.querySelector('.top-bar')).position;
+                const off = document.documentElement.style
+                    .getPropertyValue('--sticky-top-offset')
+                    .trim();
+                return pos === 'static' && off === '0px';
+            }""",
+            timeout=5_000,
+        )
+        page.locator("#btnToggleDrawer").scroll_into_view_if_needed()
+        page.locator("#btnToggleDrawer").focus()
+        tablet_visited = check_tab_traversal(
+            page,
+            "Shift+Tab",
+            lambda item: bool(item["inTopBar"]),
+        )
+        assert any(item["inTopBar"] for item in tablet_visited), tablet_visited
+        assert any(
+            "btn-open-fullscreen" in str(item["className"]) for item in tablet_visited
+        ), tablet_visited
+        assert len(
+            {item["dataGridLayout"] for item in tablet_visited if item["dataGridLayout"]}
+        ) == 3, tablet_visited
+
+        # 3. 1280x800 and 1440x900 desktop: sticky .top-bar + synced scroll-padding-top
+        for width, height in ((1280, 800), (1440, 900)):
+            page.set_viewport_size({"width": width, "height": height})
             page.wait_for_function(
                 """() => {
-                    const pos = getComputedStyle(document.querySelector('.top-bar')).position;
+                    const topBar = document.querySelector('.top-bar');
+                    const h = Math.ceil(topBar.getBoundingClientRect().height);
+                    const expected = `${h + 8}px`;
                     const off = document.documentElement.style
                         .getPropertyValue('--sticky-top-offset')
                         .trim();
-                    return pos === 'static' && off === '0px';
+                    return getComputedStyle(topBar).position === 'sticky' && off === expected;
                 }""",
                 timeout=5_000,
             )
-            page.locator("#btnToggleDrawer").scroll_into_view_if_needed()
-            page.locator("#btnToggleDrawer").focus()
-            tablet_visited = check_tab_traversal(
-                page,
-                "Shift+Tab",
-                lambda item: bool(item["inTopBar"]),
+            desktop_state = page.evaluate(
+                """() => {
+                    const topBar = document.querySelector('.top-bar');
+                    const h = Math.ceil(topBar.getBoundingClientRect().height);
+                    const expected = `${h + 8}px`;
+                    const root = document.documentElement;
+                    return {
+                        position: getComputedStyle(topBar).position,
+                        expected,
+                        stickyOffset: root.style.getPropertyValue('--sticky-top-offset').trim(),
+                        scrollPaddingTop: getComputedStyle(root).scrollPaddingTop,
+                    };
+                }"""
             )
-            assert any(item["inTopBar"] for item in tablet_visited), tablet_visited
-            assert any(
-                "btn-open-fullscreen" in str(item["className"]) for item in tablet_visited
-            ), tablet_visited
-            assert len(
-                {item["dataGridLayout"] for item in tablet_visited if item["dataGridLayout"]}
-            ) == 3, tablet_visited
-
-            # 3. 1280x800 and 1440x900 desktop: sticky .top-bar + synced scroll-padding-top
-            for width, height in ((1280, 800), (1440, 900)):
-                page.set_viewport_size({"width": width, "height": height})
-                page.wait_for_function(
-                    """() => {
-                        const topBar = document.querySelector('.top-bar');
-                        const h = Math.ceil(topBar.getBoundingClientRect().height);
-                        const expected = `${h + 8}px`;
-                        const off = document.documentElement.style
-                            .getPropertyValue('--sticky-top-offset')
-                            .trim();
-                        return getComputedStyle(topBar).position === 'sticky' && off === expected;
-                    }""",
-                    timeout=5_000,
-                )
-                desktop_state = page.evaluate(
-                    """() => {
-                        const topBar = document.querySelector('.top-bar');
-                        const h = Math.ceil(topBar.getBoundingClientRect().height);
-                        const expected = `${h + 8}px`;
-                        const root = document.documentElement;
-                        return {
-                            position: getComputedStyle(topBar).position,
-                            expected,
-                            stickyOffset: root.style.getPropertyValue('--sticky-top-offset').trim(),
-                            scrollPaddingTop: getComputedStyle(root).scrollPaddingTop,
-                        };
-                    }"""
-                )
-                assert desktop_state["position"] == "sticky", (width, height, desktop_state)
-                assert desktop_state["stickyOffset"] == desktop_state["expected"], (
-                    width,
-                    height,
-                    desktop_state,
-                )
-                assert desktop_state["scrollPaddingTop"] == desktop_state["expected"], (
-                    width,
-                    height,
-                    desktop_state,
-                )
-
-            page.set_viewport_size({"width": 1280, "height": 800})
-            page.locator("#accordion-trigger-visual-qa").focus()
-            desktop_visited = check_tab_traversal(
-                page,
-                "Shift+Tab",
-                lambda item: bool(item["inTopBar"]),
+            assert desktop_state["position"] == "sticky", (width, height, desktop_state)
+            assert desktop_state["stickyOffset"] == desktop_state["expected"], (
+                width,
+                height,
+                desktop_state,
             )
-            assert any(item["inTopBar"] for item in desktop_visited), desktop_visited
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+            assert desktop_state["scrollPaddingTop"] == desktop_state["expected"], (
+                width,
+                height,
+                desktop_state,
+            )
+
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.locator("#accordion-trigger-visual-qa").focus()
+        desktop_visited = check_tab_traversal(
+            page,
+            "Shift+Tab",
+            lambda item: bool(item["inTopBar"]),
+        )
+        assert any(item["inTopBar"] for item in desktop_visited), desktop_visited
 
 
 def test_wcag_nontext_contrast_interactive_control_borders(
     live_server_url: str,
+    browser_page: BrowserPageFactory,
 ) -> None:
     """Verify WCAG 2.2 SC 1.4.11 (>= 3.0:1) border contrast across interactive controls."""
     audit_js = r"""
@@ -2745,87 +2478,79 @@ def test_wcag_nontext_contrast_interactive_control_borders(
       return items;
     }
     """
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1440, "height": 900})
-            page.goto(live_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
+    with browser_page(1440, 900) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
 
-            # Verify non-interactive device card keeps subtle --border (#1f2b40)
-            unselected_card_border = page.evaluate(
-                """() => {
-                    const cards = Array.from(document.querySelectorAll('.device-card'));
-                    const card = cards.find((c) => !c.classList.contains('is-selected'));
-                    return card ? getComputedStyle(card).borderTopColor : null;
-                }"""
-            )
-            assert unselected_card_border == "rgb(31, 43, 64)", unselected_card_border
+        # Verify non-interactive device card keeps subtle --border (#1f2b40)
+        unselected_card_border = page.evaluate(
+            """() => {
+                const cards = Array.from(document.querySelectorAll('.device-card'));
+                const card = cards.find((c) => !c.classList.contains('is-selected'));
+                return card ? getComputedStyle(card).borderTopColor : null;
+            }"""
+        )
+        assert unselected_card_border == "rgb(31, 43, 64)", unselected_card_border
 
-            # Audit Web QA Grid (with Live ON)
-            views_results: dict[str, list[dict[str, object]]] = {}
-            views_results["web_qa_grid"] = page.evaluate(audit_js)
+        # Audit Web QA Grid (with Live ON)
+        views_results: dict[str, list[dict[str, object]]] = {}
+        views_results["web_qa_grid"] = page.evaluate(audit_js)
 
-            # Toggle Pin ON and Live OFF to audit both states
-            page.click("#btnPinUrl")
-            page.click("#btnLiveMonitor")
-            views_results["pinned_and_live_off"] = page.evaluate(audit_js)
-            page.click("#btnPinUrl")
+        # Toggle Pin ON and Live OFF to audit both states
+        page.click("#btnPinUrl")
+        page.click("#btnLiveMonitor")
+        views_results["pinned_and_live_off"] = page.evaluate(audit_js)
+        page.click("#btnPinUrl")
 
-            # Fleet Dispatch Grid
-            page.click('[data-mode="fleet"]')
-            page.wait_for_selector("#fleetBar:not([hidden])", timeout=5_000)
-            views_results["fleet_dispatch"] = page.evaluate(audit_js)
-            page.click('[data-mode="qa"]')
+        # Fleet Dispatch Grid
+        page.click('[data-mode="fleet"]')
+        page.wait_for_selector("#fleetBar:not([hidden])", timeout=5_000)
+        views_results["fleet_dispatch"] = page.evaluate(audit_js)
+        page.click('[data-mode="qa"]')
 
-            # Compare View
-            page.click('[data-view="compare"]')
-            page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
-            views_results["compare"] = page.evaluate(audit_js)
-            page.click('[data-view="grid"]')
-            page.wait_for_selector("#gridView:not([hidden])", timeout=5_000)
+        # Compare View
+        page.click('[data-view="compare"]')
+        page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
+        views_results["compare"] = page.evaluate(audit_js)
+        page.click('[data-view="grid"]')
+        page.wait_for_selector("#gridView:not([hidden])", timeout=5_000)
 
-            # Inspector Hardware tab (includes .btn-danger)
-            page.click('[data-tab="hardware"]')
-            page.wait_for_selector("#accordion-panel-hardware:not([hidden])", timeout=5_000)
-            views_results["inspector_hardware"] = page.evaluate(audit_js)
+        # Inspector Hardware tab (includes .btn-danger)
+        page.click('[data-tab="hardware"]')
+        page.wait_for_selector("#accordion-panel-hardware:not([hidden])", timeout=5_000)
+        views_results["inspector_hardware"] = page.evaluate(audit_js)
 
-            # Audit Bundle Modal
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
-                timeout=10_000,
-            ):
-                page.click("#btnAuditBundle")
-            page.wait_for_selector("#auditModal[open]", timeout=5_000)
-            views_results["audit_modal"] = page.evaluate(audit_js)
-            page.keyboard.press("Escape")
-            page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
+        # Audit Bundle Modal
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+            timeout=10_000,
+        ):
+            page.click("#btnAuditBundle")
+        page.wait_for_selector("#auditModal[open]", timeout=5_000)
+        views_results["audit_modal"] = page.evaluate(audit_js)
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
 
-            # Live Touch Modal + Shortcuts Popover
-            page.locator(".btn-open-fullscreen").first.click()
-            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
-            page.click('[data-lt-popover="shortcuts"]')
-            page.wait_for_selector("#liveTouchShortcutsPopover:not([hidden])", timeout=5_000)
-            views_results["live_touch_modal"] = page.evaluate(audit_js)
+        # Live Touch Modal + Shortcuts Popover
+        page.locator(".btn-open-fullscreen").first.click()
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        page.click('[data-lt-popover="shortcuts"]')
+        page.wait_for_selector("#liveTouchShortcutsPopover:not([hidden])", timeout=5_000)
+        views_results["live_touch_modal"] = page.evaluate(audit_js)
 
-            total_checked = 0
-            for view_name, items in views_results.items():
-                assert items, f"No controls audited in {view_name}"
-                for item in items:
-                    total_checked += 1
-                    assert float(item["borderContrast"]) >= 3.0, (view_name, item)
-                    if item["textContrast"] is not None:
-                        assert float(item["textContrast"]) >= 4.5, (view_name, item)
-            assert total_checked >= 47, f"Expected >= 47 controls audited, got {total_checked}"
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+        total_checked = 0
+        for view_name, items in views_results.items():
+            assert items, f"No controls audited in {view_name}"
+            for item in items:
+                total_checked += 1
+                assert float(item["borderContrast"]) >= 3.0, (view_name, item)
+                if item["textContrast"] is not None:
+                    assert float(item["textContrast"]) >= 4.5, (view_name, item)
+        assert total_checked >= 47, f"Expected >= 47 controls audited, got {total_checked}"
 
 
 @pytest.mark.ui
-def test_audit_modal_regression_diff_tab(tmp_path: Path) -> None:
+def test_audit_modal_regression_diff_tab(tmp_path: Path, browser_page: BrowserPageFactory) -> None:
     """Verify baseline selector, overview delta summary, Diff tab, and clearing baseline."""
     import json
 
@@ -2937,218 +2662,183 @@ def test_audit_modal_regression_diff_tab(tmp_path: Path) -> None:
     (target_dir / "fix-plan.md").write_text("# Target Report\n", encoding="utf-8")
 
     app = create_app(driver_mode="mock", output_dir=output_dir)
-    port = _find_free_port()
-    config = uvicorn.Config(
-        app, host="127.0.0.1", port=port, log_level="error", loop="asyncio", http="h11"
-    )
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 10.0
-    while not server.started:
-        if time.monotonic() > deadline:
-            server.should_exit = True
-            raise RuntimeError("Timed out waiting for DeviceLab audit diff server")
-        time.sleep(0.05)
+    with run_uvicorn_server(app) as server_url, browser_page(1280, 800) as page:
+        page.add_init_script(
+            """
+                window.__copiedTexts = [];
+                Object.defineProperty(navigator, 'clipboard', {
+                  value: {
+                    writeText: async (text) => {
+                      window.__copiedTexts.push(text);
+                    },
+                  },
+                  configurable: true,
+                });
+                """
+        )
+        page.goto(server_url, wait_until="networkidle")
+        page.wait_for_selector("#gridView .device-card", timeout=10_000)
 
-    server_url = f"http://127.0.0.1:{port}"
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = None
-            try:
-                page = browser.new_page(viewport={"width": 1280, "height": 800})
-                page.add_init_script(
-                    """
-                    window.__copiedTexts = [];
-                    Object.defineProperty(navigator, 'clipboard', {
-                      value: {
-                        writeText: async (text) => {
-                          window.__copiedTexts.push(text);
-                        },
-                      },
-                      configurable: true,
-                    });
-                    """
-                )
-                page.goto(server_url, wait_until="networkidle")
-                page.wait_for_selector("#gridView .device-card", timeout=10_000)
+        page.click("#btnAuditBundle")
+        page.wait_for_selector("#auditModal[open]", timeout=10_000)
+        page.wait_for_function(
+            """() => {
+                    const sel = document.getElementById('auditHistorySelect');
+                    return sel && Array.from(sel.options).some(
+                        (o) => o.value === 'bundle-diff-target'
+                    );
+                }""",
+            timeout=10_000,
+        )
 
-                page.click("#btnAuditBundle")
-                page.wait_for_selector("#auditModal[open]", timeout=10_000)
-                page.wait_for_function(
-                    """() => {
-                        const sel = document.getElementById('auditHistorySelect');
-                        return sel && Array.from(sel.options).some(
-                            (o) => o.value === 'bundle-diff-target'
-                        );
-                    }""",
-                    timeout=10_000,
-                )
+        # Load target bundle from history
+        page.select_option("#auditHistorySelect", "bundle-diff-target")
+        page.wait_for_function(
+            """() => {
+                    const sel = document.getElementById('auditBaselineSelect');
+                    return sel && Array.from(sel.options).some(
+                        (o) => o.value === 'bundle-diff-base'
+                    );
+                }""",
+            timeout=10_000,
+        )
+        assert page.locator("#auditDeltaSummary").count() == 0
 
-                # Load target bundle from history
-                page.select_option("#auditHistorySelect", "bundle-diff-target")
-                page.wait_for_function(
-                    """() => {
-                        const sel = document.getElementById('auditBaselineSelect');
-                        return sel && Array.from(sel.options).some(
-                            (o) => o.value === 'bundle-diff-base'
-                        );
-                    }""",
-                    timeout=10_000,
-                )
-                assert page.locator("#auditDeltaSummary").count() == 0
+        # Select baseline and wait for GET /api/audit-bundles/diff
+        with page.expect_response(
+            lambda r: (
+                r.request.method == "GET"
+                and "/api/audit-bundles/diff" in r.url
+                and r.status == 200
+            ),
+            timeout=10_000,
+        ):
+            page.select_option("#auditBaselineSelect", "bundle-diff-base")
 
-                # Select baseline and wait for GET /api/audit-bundles/diff
-                with page.expect_response(
-                    lambda r: (
-                        r.request.method == "GET"
-                        and "/api/audit-bundles/diff" in r.url
-                        and r.status == 200
-                    ),
-                    timeout=10_000,
-                ):
-                    page.select_option("#auditBaselineSelect", "bundle-diff-base")
+        page.wait_for_selector("#auditDeltaSummary", timeout=5_000)
+        delta_text = page.locator("#auditDeltaSummary").text_content() or ""
+        assert "解消 1" in delta_text
+        assert "回帰 1" in delta_text
+        assert "継続 0" in delta_text
 
-                page.wait_for_selector("#auditDeltaSummary", timeout=5_000)
-                delta_text = page.locator("#auditDeltaSummary").text_content() or ""
-                assert "解消 1" in delta_text
-                assert "回帰 1" in delta_text
-                assert "継続 0" in delta_text
+        # Switch to Diff tab and verify per-device rows & copy button
+        page.click("#auditTabDiff")
+        page.wait_for_selector("#auditDiffPanel", timeout=5_000)
+        diff_text = page.locator("#auditDiffPanel").text_content() or ""
+        assert "bundle-diff-base → bundle-diff-target" in diff_text
+        assert "QA → PASS" in diff_text
+        assert "PASS → ERR" in diff_text
+        assert "-0.2s" in diff_text
+        assert "+0.4s" in diff_text
+        assert "Uncaught TypeError" in diff_text
+        assert page.locator("#btnCopyDiffMd").is_visible()
 
-                # Switch to Diff tab and verify per-device rows & copy button
-                page.click("#auditTabDiff")
-                page.wait_for_selector("#auditDiffPanel", timeout=5_000)
-                diff_text = page.locator("#auditDiffPanel").text_content() or ""
-                assert "bundle-diff-base → bundle-diff-target" in diff_text
-                assert "QA → PASS" in diff_text
-                assert "PASS → ERR" in diff_text
-                assert "-0.2s" in diff_text
-                assert "+0.4s" in diff_text
-                assert "Uncaught TypeError" in diff_text
-                assert page.locator("#btnCopyDiffMd").is_visible()
+        page.click("#btnCopyDiffMd")
+        page.wait_for_function(
+            "() => Array.isArray(window.__copiedTexts) && window.__copiedTexts.length > 0",
+            timeout=5_000,
+        )
+        copied_md = page.evaluate("window.__copiedTexts[window.__copiedTexts.length - 1]")
+        assert "bundle-diff-base" in copied_md
+        assert "bundle-diff-target" in copied_md
 
-                page.click("#btnCopyDiffMd")
-                page.wait_for_function(
-                    "() => Array.isArray(window.__copiedTexts) && window.__copiedTexts.length > 0",
-                    timeout=5_000,
-                )
-                copied_md = page.evaluate("window.__copiedTexts[window.__copiedTexts.length - 1]")
-                assert "bundle-diff-base" in copied_md
-                assert "bundle-diff-target" in copied_md
-
-                # Clear baseline and verify single-run display with no stale diff state
-                page.select_option("#auditBaselineSelect", "")
-                page.wait_for_function(
-                    "() => !document.getElementById('auditDeltaSummary')",
-                    timeout=5_000,
-                )
-                assert page.locator("#auditDiffPanel").count() == 0
-                assert page.locator(".audit-diff-empty").is_visible()
-            finally:
-                if page is not None:
-                    page.close()
-                browser.close()
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
-        if thread.is_alive():
-            server.force_exit = True
-            thread.join(timeout=2.0)
+        # Clear baseline and verify single-run display with no stale diff state
+        page.select_option("#auditBaselineSelect", "")
+        page.wait_for_function(
+            "() => !document.getElementById('auditDeltaSummary')",
+            timeout=5_000,
+        )
+        assert page.locator("#auditDiffPanel").count() == 0
+        assert page.locator(".audit-diff-empty").is_visible()
 
 
-def test_audit_bundle_modal_hitl_and_viewport_tags(fresh_server_url: str) -> None:
+def test_audit_bundle_modal_hitl_and_viewport_tags(
+    fresh_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
     """Verify Audit Bundle modal shows HITL, Scroll, and KBD tags on /secure-pay."""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = None
-        try:
-            page = browser.new_page(viewport={"width": 1280, "height": 800})
-            page.goto(fresh_server_url, wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
-            page.click("#btnLiveMonitor")
+    with browser_page(1280, 800) as page:
+        page.goto(fresh_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
 
-            # Set scroll=45% and soft keyboard open on mock-android-01 via API using session token
-            token_resp = page.evaluate(
-                """
-                async () => {
-                  const meta = document.querySelector('meta[name="devicelab-token"]');
-                  const token = meta?.getAttribute('content') || '';
-                  const headers = {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${token}`,
-                  };
-                  const r1 = await fetch('/api/devices/mock-android-01/scroll', {
-                    method: 'POST',
-                    headers,
-                    body: JSON.stringify({ percent: 45 }),
-                  });
-                  const r2 = await fetch('/api/devices/mock-android-01/soft-keyboard', {
-                    method: 'POST',
-                    headers,
-                    body: JSON.stringify({ visible: true }),
-                  });
-                  return r1.ok && r2.ok;
-                }
-                """
-            )
-            assert token_resp is True
+        # Set scroll=45% and soft keyboard open on mock-android-01 via API using session token
+        token_resp = page.evaluate(
+            """
+            async () => {
+              const meta = document.querySelector('meta[name="devicelab-token"]');
+              const token = meta?.getAttribute('content') || '';
+              const headers = {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              };
+              const r1 = await fetch('/api/devices/mock-android-01/scroll', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ percent: 45 }),
+              });
+              const r2 = await fetch('/api/devices/mock-android-01/soft-keyboard', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ visible: true }),
+              });
+              return r1.ok && r2.ok;
+            }
+            """
+        )
+        assert token_resp is True
 
-            # Navigate fleet to /secure-pay (FLAG_SECURE black screen -> HITL_REQUIRED)
-            page.fill("#targetUrlInput", "http://localhost:3000/secure-pay")
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
-                timeout=10_000,
-            ):
-                page.click("#btnReloadAll")
+        # Navigate fleet to /secure-pay (FLAG_SECURE black screen -> HITL_REQUIRED)
+        page.fill("#targetUrlInput", "http://localhost:3000/secure-pay")
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
+            timeout=10_000,
+        ):
+            page.click("#btnReloadAll")
 
-            # Open Audit Bundle modal
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
-                timeout=10_000,
-            ):
-                page.click("#btnAuditBundle")
-            page.wait_for_selector("#auditModal[open]", timeout=5_000)
-            page.wait_for_function(
-                "() => document.querySelectorAll('#auditDeviceStrip .audit-device-chip')"
-                ".length === 4",
-                timeout=5_000,
-            )
+        # Open Audit Bundle modal
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+            timeout=10_000,
+        ):
+            page.click("#btnAuditBundle")
+        page.wait_for_selector("#auditModal[open]", timeout=5_000)
+        page.wait_for_function(
+            "() => document.querySelectorAll('#auditDeviceStrip .audit-device-chip')"
+            ".length === 4",
+            timeout=5_000,
+        )
 
-            badges_text = page.locator("#auditSummaryBadges").inner_text()
-            assert "ERR 4" in badges_text
+        badges_text = page.locator("#auditSummaryBadges").inner_text()
+        assert "ERR 4" in badges_text
 
-            pixel_chip = page.locator(
-                '#auditDeviceStrip .audit-device-chip[data-audit-serial="mock-android-01"]'
-            )
-            assert "ERR" in pixel_chip.inner_text()
-            assert pixel_chip.locator(".audit-hitl-tag").inner_text() == "HITL"
-            vp_tags = pixel_chip.locator(".audit-vp-tag").all_inner_texts()
-            assert "Scroll 45%" in vp_tags
-            assert "KBD" in vp_tags
+        pixel_chip = page.locator(
+            '#auditDeviceStrip .audit-device-chip[data-audit-serial="mock-android-01"]'
+        )
+        assert "ERR" in pixel_chip.inner_text()
+        assert pixel_chip.locator(".audit-hitl-tag").inner_text() == "HITL"
+        vp_tags = pixel_chip.locator(".audit-vp-tag").all_inner_texts()
+        assert "Scroll 45%" in vp_tags
+        assert "KBD" in vp_tags
 
-            ios_chip = page.locator(
-                '#auditDeviceStrip .audit-device-chip[data-audit-serial="mock-ios-01"]'
-            )
-            assert ios_chip.locator(".audit-hitl-tag").inner_text() == "HITL"
-            assert ios_chip.locator(".audit-cap-tag").inner_text() == "visual_qa"
-            assert ios_chip.locator(".audit-vp-tag").count() == 0
+        ios_chip = page.locator(
+            '#auditDeviceStrip .audit-device-chip[data-audit-serial="mock-ios-01"]'
+        )
+        assert ios_chip.locator(".audit-hitl-tag").inner_text() == "HITL"
+        assert ios_chip.locator(".audit-cap-tag").inner_text() == "visual_qa"
+        assert ios_chip.locator(".audit-vp-tag").count() == 0
 
-            # Switch to fix-plan.md tab and verify HITL & viewport evidence
-            page.click('[data-preview="md"]')
-            md_text = page.locator("#auditModalBody pre").text_content() or ""
-            assert "[HITL / FLAG_SECURE]" in md_text
-            assert "scroll=45%" in md_text
-            assert "keyboard=open" in md_text
-            assert "Verify all viewports remain PASS." not in md_text
+        # Switch to fix-plan.md tab and verify HITL & viewport evidence
+        page.click('[data-preview="md"]')
+        md_text = page.locator("#auditModalBody pre").text_content() or ""
+        assert "[HITL / FLAG_SECURE]" in md_text
+        assert "scroll=45%" in md_text
+        assert "keyboard=open" in md_text
+        assert "Verify all viewports remain PASS." not in md_text
 
-            # Switch to audit-bundle.json tab and verify serialized fields
-            page.click('[data-preview="json"]')
-            json_text = page.locator("#auditModalBody pre").text_content() or ""
-            assert '"blackScreenDetected": true' in json_text
-            assert '"scrollPercent": 45' in json_text
-            assert '"softKeyboardVisible": true' in json_text
-        finally:
-            if page is not None:
-                page.close()
-            browser.close()
+        # Switch to audit-bundle.json tab and verify serialized fields
+        page.click('[data-preview="json"]')
+        json_text = page.locator("#auditModalBody pre").text_content() or ""
+        assert '"blackScreenDetected": true' in json_text
+        assert '"scrollPercent": 45' in json_text
+        assert '"softKeyboardVisible": true' in json_text
