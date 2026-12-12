@@ -212,3 +212,53 @@ def test_visual_qa_highlight_audit_export_and_single_device_reverify(
         assert sync_payloads[-1]["serials"] == ["mock-android-02"]
         assert sync_payloads[-1]["clear_cache"] is True
         assert visual_payloads[-1]["serials"] == ["mock-android-02"]
+
+
+def test_compare_visual_qa_clears_stale_highlight_dimming(
+    fresh_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Compare Visual QA clears stale highlight state so remaining bboxes are not dimmed."""
+    with browser_page(1440, 900) as page:
+        page.goto(fresh_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+
+        # Populate checkout issues: mock-ios-01 (ios-safe-area) and mock-android-02 (QA-02)
+        page.fill("#targetUrlInput", "http://localhost:3000/checkout")
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+            timeout=10_000,
+        ):
+            page.click("#btnVisualQa")
+
+        # Select Xiaomi 15 and highlight android-horizontal-overflow
+        page.click('.device-card[data-serial="mock-android-02"]')
+        issue_row = page.locator('.issue-item[data-issue-id="android-horizontal-overflow"]')
+        issue_row.wait_for(timeout=10_000)
+        issue_row.click()
+        assert issue_row.get_attribute("aria-pressed") == "true"
+
+        # Switch to Compare view and confirm sibling bbox is dimmed
+        page.click('[data-view="compare"]')
+        page.wait_for_selector("#compareView:not([hidden])", timeout=5_000)
+        cmp_qa02 = page.locator(
+            '#compareView .qa-bbox[data-issue-id="android-horizontal-overflow"]'
+        )
+        cmp_qa01 = page.locator('#compareView .qa-bbox[data-issue-id="ios-safe-area"]')
+        assert "is-highlighted" in (cmp_qa02.get_attribute("class") or "")
+        assert "is-dimmed" in (cmp_qa01.get_attribute("class") or "")
+
+        # Re-scan Compare devices on /pricing where mock-android-02 has no issues
+        # and mock-ios-01 has ios-table-clip
+        page.fill("#targetUrlInput", "http://localhost:3000/pricing")
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+            timeout=10_000,
+        ):
+            page.click("#btnCompareVisualQa")
+
+        remaining_bbox = page.locator('#compareView .qa-bbox[data-issue-id="ios-table-clip"]')
+        remaining_bbox.wait_for(timeout=10_000)
+        assert "is-dimmed" not in (remaining_bbox.get_attribute("class") or "")
+        assert page.locator("#compareView .qa-bbox.is-dimmed").count() == 0
+

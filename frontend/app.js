@@ -3598,6 +3598,53 @@ async function syncAllDevices(url) {
   }
 }
 
+async function runVisualQaScan({ serials = null, successMessage, errorPrefix }) {
+  try {
+    refreshScheduler.localQaSyncInFlight += 1;
+    try {
+      const url = els.targetUrlInput.value.trim();
+      const payload = serials ? { url, serials } : { url };
+      const visualMap = await apiPost('/api/qa/visual', payload);
+      recordUrlHistory(url);
+      if (visualMap && typeof visualMap === 'object') {
+        for (const dev of state.devices) {
+          if (Object.prototype.hasOwnProperty.call(visualMap, dev.serial)) {
+            dev.qa_issues = Array.isArray(visualMap[dev.serial]) ? visualMap[dev.serial] : [];
+            dev.current_url = url || dev.current_url;
+            if (state.inspections[dev.serial]) {
+              if (state.inspectHydratedUrl[dev.serial] === url) {
+                state.inspections[dev.serial].qa_issues = dev.qa_issues;
+              } else {
+                delete state.inspections[dev.serial];
+                delete state.inspectHydratedUrl[dev.serial];
+              }
+            }
+          }
+        }
+        const selectedDev = getSelectedDevice();
+        if (
+          state.highlightedIssueId &&
+          selectedDev &&
+          !(selectedDev.qa_issues || []).some((issue) => issue.id === state.highlightedIssueId)
+        ) {
+          state.highlightedIssueId = null;
+        }
+        renderAll();
+      }
+      refreshScheduler.lastLocalQaVisualAt = Date.now();
+      clearPreviewEtags(serials);
+      await scheduleRefresh(
+        serials ? { shotSerials: serials, immediate: true } : { refreshShots: true, immediate: true }
+      );
+      showToast(successMessage, 'warn');
+    } finally {
+      refreshScheduler.localQaSyncInFlight = Math.max(0, refreshScheduler.localQaSyncInFlight - 1);
+    }
+  } catch (err) {
+    showToast(`${errorPrefix}: ${err.message}`, 'fail');
+  }
+}
+
 function setupWebSocket() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/ws/events?token=${encodeURIComponent(apiToken)}`);
@@ -3890,48 +3937,11 @@ function bindEvents() {
     syncAllDevices(els.targetUrlInput.value.trim());
   });
 
-  document.getElementById('btnVisualQa').addEventListener('click', async () => {
-    try {
-      refreshScheduler.localQaSyncInFlight += 1;
-      try {
-        const url = els.targetUrlInput.value.trim();
-        const visualMap = await apiPost('/api/qa/visual', { url });
-        recordUrlHistory(url);
-        if (visualMap && typeof visualMap === 'object') {
-          for (const dev of state.devices) {
-            if (Object.prototype.hasOwnProperty.call(visualMap, dev.serial)) {
-              dev.qa_issues = Array.isArray(visualMap[dev.serial]) ? visualMap[dev.serial] : [];
-              dev.current_url = url || dev.current_url;
-              if (state.inspections[dev.serial]) {
-                if (state.inspectHydratedUrl[dev.serial] === url) {
-                  state.inspections[dev.serial].qa_issues = dev.qa_issues;
-                } else {
-                  delete state.inspections[dev.serial];
-                  delete state.inspectHydratedUrl[dev.serial];
-                }
-              }
-            }
-          }
-          const selectedDev = getSelectedDevice();
-          if (
-            state.highlightedIssueId &&
-            selectedDev &&
-            !(selectedDev.qa_issues || []).some((issue) => issue.id === state.highlightedIssueId)
-          ) {
-            state.highlightedIssueId = null;
-          }
-          renderAll();
-        }
-        refreshScheduler.lastLocalQaVisualAt = Date.now();
-        clearPreviewEtags();
-        await scheduleRefresh({ refreshShots: true, immediate: true });
-        showToast('Visual QA スキャン完了', 'warn');
-      } finally {
-        refreshScheduler.localQaSyncInFlight = Math.max(0, refreshScheduler.localQaSyncInFlight - 1);
-      }
-    } catch (err) {
-      showToast(`Visual QA failed: ${err.message}`, 'fail');
-    }
+  document.getElementById('btnVisualQa').addEventListener('click', () => {
+    runVisualQaScan({
+      successMessage: 'Visual QA スキャン完了',
+      errorPrefix: 'Visual QA failed',
+    });
   });
 
   document.getElementById('btnAuditBundle').addEventListener('click', () => {
@@ -3964,42 +3974,14 @@ function bindEvents() {
     );
   });
 
-  els.btnCompareVisualQa?.addEventListener('click', async () => {
+  els.btnCompareVisualQa?.addEventListener('click', () => {
     const serials = [...new Set(state.compareSerials.filter(Boolean))];
     if (!serials.length) return;
-    try {
-      refreshScheduler.localQaSyncInFlight += 1;
-      try {
-        const url = els.targetUrlInput.value.trim();
-        const visualMap = await apiPost('/api/qa/visual', { url, serials });
-        recordUrlHistory(url);
-        if (visualMap && typeof visualMap === 'object') {
-          for (const dev of state.devices) {
-            if (Object.prototype.hasOwnProperty.call(visualMap, dev.serial)) {
-              dev.qa_issues = Array.isArray(visualMap[dev.serial]) ? visualMap[dev.serial] : [];
-              dev.current_url = url || dev.current_url;
-              if (state.inspections[dev.serial]) {
-                if (state.inspectHydratedUrl[dev.serial] === url) {
-                  state.inspections[dev.serial].qa_issues = dev.qa_issues;
-                } else {
-                  delete state.inspections[dev.serial];
-                  delete state.inspectHydratedUrl[dev.serial];
-                }
-              }
-            }
-          }
-          renderAll();
-        }
-        refreshScheduler.lastLocalQaVisualAt = Date.now();
-        clearPreviewEtags(serials);
-        await scheduleRefresh({ shotSerials: serials, immediate: true });
-        showToast(`比較中の${serials.length}台で Visual QA スキャン完了`, 'warn');
-      } finally {
-        refreshScheduler.localQaSyncInFlight = Math.max(0, refreshScheduler.localQaSyncInFlight - 1);
-      }
-    } catch (err) {
-      showToast(`Compare Visual QA failed: ${err.message}`, 'fail');
-    }
+    runVisualQaScan({
+      serials,
+      successMessage: `比較中の${serials.length}台で Visual QA スキャン完了`,
+      errorPrefix: 'Compare Visual QA failed',
+    });
   });
 
   document.getElementById('btnCompareAudit').addEventListener('click', () => {
