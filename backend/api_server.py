@@ -623,35 +623,9 @@ def create_app(
                 clean_serials = validate_serials(body.serials)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-        devices = await runtime.fleet.list_devices()
-        if clean_serials is not None:
-            allowed = set(clean_serials)
-            devices = [d for d in devices if d.serial in allowed]
-
-        inspections = {}
-        missing = []
-        stale = []
-        for dev in devices:
-            cached = runtime.fleet.get_cached_inspect(dev.serial)
-            if cached and cached.url == clean_url:
-                inspections[dev.serial] = cached
-                if runtime.fleet.is_inspect_screenshot_stale(dev.serial):
-                    stale.append(dev.serial)
-            else:
-                missing.append(dev.serial)
-        if stale:
-            refreshed_list = await asyncio.gather(
-                *(runtime.fleet.refresh_stale_inspect_screenshot(s) for s in stale)
-            )
-            for serial, refreshed in zip(stale, refreshed_list, strict=True):
-                if refreshed and refreshed.url == clean_url:
-                    inspections[serial] = refreshed
-                else:
-                    inspections.pop(serial, None)
-                    missing.append(serial)
-        if missing:
-            for res in await runtime.fleet.web_sync_and_inspect(missing, clean_url):
-                inspections[res.serial] = res
+        devices, inspections = await runtime.fleet.collect_inspections_for_audit(
+            clean_url, clean_serials
+        )
 
         bundle = await asyncio.to_thread(
             runtime.bundle_gen.generate,
