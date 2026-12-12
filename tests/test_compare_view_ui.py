@@ -430,3 +430,80 @@ def test_compare_view_non_selected_network_errors_three_slot_summary_and_rotatio
                 .map((t) => t.getAttribute('data-serial'))"""
         )
         assert rotated_targets == [before_slots[2], before_slots[0]]
+
+
+def test_compare_in_place_patching_updates_alt_dims_overlay_and_status(
+    fresh_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Compare in-place patching updates img.alt, dimensions, QA overlays, and status dot."""
+    with browser_page(1280, 800) as page:
+        _open_compare_view(page, fresh_server_url)
+        page.click("#btnLiveMonitor")
+
+        # Observe #compareSlots childList to guarantee slots are patched in place, not rebuilt
+        initial = page.evaluate(
+            """() => {
+                window.__compareSlotMutations = 0;
+                const wrap = document.getElementById('compareSlots');
+                new MutationObserver((records) => {
+                    window.__compareSlotMutations += records.length;
+                }).observe(wrap, { childList: true });
+
+                const slot = wrap.querySelector('.compare-slot[data-serial="mock-ios-01"]');
+                const img = slot.querySelector('img[data-preview-serial]');
+                const expectedAlt = img.alt;
+                const expectedW = img.getAttribute('data-device-width');
+                const expectedH = img.getAttribute('data-device-height');
+
+                // Introduce drift on img.alt and dimensions to verify in-place reconciliation
+                img.alt = 'stale-compare-alt';
+                img.setAttribute('data-device-width', '1');
+                img.setAttribute('data-device-height', '1');
+                return { expectedAlt, expectedW, expectedH };
+            }"""
+        )
+
+        # Trigger Visual QA on /checkout in Compare View (slotSig changes, optionsSig unchanged)
+        page.fill("#targetUrlInput", "http://localhost:3000/checkout")
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/visual"),
+            timeout=10_000,
+        ):
+            page.click("#btnCompareVisualQa")
+
+        page.wait_for_selector(
+            '.compare-slot[data-serial="mock-ios-01"] .qa-bbox[data-issue-id="ios-safe-area"]',
+            timeout=5_000,
+        )
+
+        patched = page.evaluate(
+            """() => {
+                const slot = document.querySelector(
+                    '#compareSlots .compare-slot[data-serial="mock-ios-01"]'
+                );
+                const img = slot.querySelector('img[data-preview-serial]');
+                const overlay = slot.querySelector('.preview-overlay-layer');
+                const statusDot = slot.querySelector('.compare-slot__head .status-dot');
+                const bbox = overlay.querySelector('.qa-bbox[data-issue-id="ios-safe-area"]');
+                return {
+                    mutations: window.__compareSlotMutations,
+                    alt: img.alt,
+                    width: img.getAttribute('data-device-width'),
+                    height: img.getAttribute('data-device-height'),
+                    hasBbox: Boolean(bbox),
+                    overlayBounds: overlay.dataset.overlayBounds || '',
+                    statusLabel: statusDot?.textContent?.trim() || '',
+                    statusClass: statusDot?.className || '',
+                };
+            }"""
+        )
+        assert patched["mutations"] == 0, patched
+        assert patched["alt"] == initial["expectedAlt"], patched
+        assert patched["width"] == initial["expectedW"], patched
+        assert patched["height"] == initial["expectedH"], patched
+        assert patched["hasBbox"] is True, patched
+        assert patched["overlayBounds"] != "", patched
+        assert patched["statusLabel"] == "QA", patched
+        assert "status-dot mono" in patched["statusClass"], patched
+
