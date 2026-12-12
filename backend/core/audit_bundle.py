@@ -826,3 +826,417 @@ class AuditBundleGenerator:
 
         records.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return [item[2] for item in records[: max(0, limit)]]
+
+    def load_bundle(self, bundle_id: str) -> dict[str, Any]:
+        """Safely load a stored audit-bundle.json by ID under output_root (read-only)."""
+        safe_id = validate_safe_filename(bundle_id)
+        root = self.output_root.resolve()
+        bundle_dir = self.output_root / safe_id
+        if bundle_dir.is_symlink() or not bundle_dir.is_dir():
+            raise FileNotFoundError(f"Audit bundle not found: {safe_id}")
+        try:
+            resolved_dir = bundle_dir.resolve()
+        except OSError as exc:
+            raise FileNotFoundError(f"Audit bundle not found: {safe_id}") from exc
+        if resolved_dir.parent != root:
+            raise FileNotFoundError(f"Audit bundle not found: {safe_id}")
+
+        json_path = bundle_dir / "audit-bundle.json"
+        if json_path.is_symlink() or not json_path.is_file():
+            raise FileNotFoundError(f"Audit bundle not found: {safe_id}")
+        try:
+            resolved_json = json_path.resolve()
+        except OSError as exc:
+            raise FileNotFoundError(f"Audit bundle not found: {safe_id}") from exc
+        if resolved_json.parent != resolved_dir:
+            raise FileNotFoundError(f"Audit bundle not found: {safe_id}")
+
+        try:
+            data = json.loads(resolved_json.read_text(encoding="utf-8"))
+        except OSError as exc:
+            raise FileNotFoundError(f"Audit bundle not found: {safe_id}") from exc
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid audit bundle JSON: {safe_id}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid audit bundle JSON: {safe_id}")
+        return data
+
+    def find_latest_bundle_id(
+        self,
+        *,
+        route: str | None = None,
+        exclude_id: str | None = None,
+    ) -> str | None:
+        """Return the newest stored bundle_id, optionally filtered by route and excluding one ID."""
+        bundles = self.list_bundles(limit=1000)
+        for item in bundles:
+            bid = item.get("bundle_id")
+            if not isinstance(bid, str) or not bid:
+                continue
+            if exclude_id is not None and bid == exclude_id:
+                continue
+            if route is not None and item.get("route") != route:
+                continue
+            return bid
+        return None
+
+    def diff_bundles(self, baseline_id: str, target_id: str) -> dict[str, Any]:
+        """Compute a stateless structured regression diff between two stored audit bundles."""
+        clean_baseline = validate_safe_filename(baseline_id)
+        clean_target = validate_safe_filename(target_id)
+        base_data = self.load_bundle(clean_baseline)
+        target_data = self.load_bundle(clean_target)
+        return compute_bundle_diff(
+            baseline_id=clean_baseline,
+            baseline_data=base_data,
+            target_id=clean_target,
+            target_data=target_data,
+        )
+
+
+_STATUS_SEVERITY_RANK: dict[str, int] = {"PASS": 0, "QA": 1, "ERR": 2}
+
+
+def _extract_device_status(entry: dict[str, Any]) -> str:
+    raw = entry.get("status")
+    if isinstance(raw, str):
+        upper = raw.strip().upper()
+        if upper in _STATUS_SEVERITY_RANK:
+            return upper
+    return _classify_device_status(
+        qa_issue_count=len(entry.get("qaIssues") or []),
+        console_error_count=len(entry.get("consoleErrors") or []),
+        net_error_count=len(entry.get("failedRequests") or []),
+    )
+
+
+def _as_finite_float(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        fval = float(value)
+        if math.isfinite(fval):
+            return fval
+    return None
+
+
+def _normalize_device_issues(entry: dict[str, Any]) -> dict[tuple[str, ...], dict[str, Any]]:
+    """Build an ordered map of canonical issue key -> normalized issue dict for one device."""
+    items: dict[tuple[str, ...], dict[str, Any]] = {}
+
+    for raw in entry.get("qaIssues") or []:
+        if not isinstance(raw, dict):
+            continue
+        issue_id = str(raw.get("id") or "").strip()
+        label = str(raw.get("label") or "QA").strip() or "QA"
+        severity = str(raw.get("severity") or "warn").strip() or "warn"
+        selector = str(raw.get("selector") or "").strip()
+        title = str(raw.get("title") or "").strip()
+        suggestion = str(raw.get("suggestion") or "").strip()
+        key = ("qa", issue_id, selector, title)
+        if key in items:
+            continue
+        summary = f"[{label}] {title}" if title else f"[{label}] {selector or issue_id or 'QA'}"
+        items[key] = {
+            "category": "qa",
+            "id": issue_id,
+            "label": label,
+            "severity": severity,
+            "selector": selector,
+            "title": title,
+            "suggestion": suggestion,
+            "summary": summary,
+        }
+
+    for raw in entry.get("consoleErrors") or []:
+        if not isinstance(raw, dict):
+            continue
+        message = str(raw.get("message") or "").strip()
+        source = str(raw.get("source") or "").strip()
+        level = str(raw.get("level") or "error").strip() or "error"
+        key = ("console", message)
+        if key in items:
+            continue
+        items[key] = {
+            "category": "console",
+            "level": level,
+            "message": message,
+            "source": source,
+            "summary": f"Console Error: {message}" if message else "Console Error",
+        }
+
+    for raw in entry.get("failedRequests") or []:
+        if not isinstance(raw, dict):
+            continue
+        method = str(raw.get("method") or "GET").strip().upper() or "GET"
+        url = str(raw.get("url") or "").strip()
+        raw_status = raw.get("status")
+        status = int(raw_status) if isinstance(raw_status, (int, float)) else 0
+        key = ("network", method, url, str(status))
+        if key in items:
+            continue
+        items[key] = {
+            "category": "network",
+            "method": method,
+            "url": url,
+            "status": status,
+            "summary": f"HTTP {status} {method} {url}".strip(),
+        }
+
+    return items
+
+
+def _summarize_unmatched_device(entry: dict[str, Any]) -> dict[str, Any]:
+    qa_count = len(entry.get("qaIssues") or [])
+    console_count = len(entry.get("consoleErrors") or [])
+    net_count = len(entry.get("failedRequests") or [])
+    return {
+        "serial": str(entry.get("serial") or ""),
+        "device": str(entry.get("device") or entry.get("serial") or ""),
+        "os": str(entry.get("os") or ""),
+        "browser": str(entry.get("browser") or ""),
+        "viewport": str(entry.get("viewport") or ""),
+        "status": _extract_device_status(entry),
+        "lcpSec": _as_finite_float(entry.get("lcpSec")),
+        "latencyMs": _as_finite_float(entry.get("latencyMs")),
+        "issueCount": qa_count + console_count + net_count,
+    }
+
+
+def _summarize_bundle_statuses(devices: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {"pass": 0, "qa": 0, "err": 0}
+    for entry in devices:
+        st = _extract_device_status(entry)
+        counts[st.lower()] += 1
+    return counts
+
+
+def _format_lcp_delta(delta: float | None) -> str:
+    if delta is None:
+        return "N/A"
+    if abs(delta) < 0.005:
+        return "0.0s"
+    sign = "+" if delta > 0 else ""
+    return f"{sign}{delta:.1f}s"
+
+
+def _format_latency_delta(delta: float | None) -> str:
+    if delta is None:
+        return "N/A"
+    rounded = int(round(delta))
+    if rounded == 0:
+        return "0ms"
+    sign = "+" if rounded > 0 else ""
+    return f"{sign}{rounded}ms"
+
+
+def _render_diff_markdown(diff: dict[str, Any]) -> str:
+    base_meta = diff["baseline"]
+    target_meta = diff["target"]
+    summary = diff["summary"]
+    base_id_code = _md_inline_code(base_meta["bundle_id"])
+    target_id_code = _md_inline_code(target_meta["bundle_id"])
+    target_route_code = _md_inline_code(target_meta.get("route") or "/", fallback="/")
+
+    lines: list[str] = [
+        f"# DeviceLab Audit Diff ({base_id_code} -> {target_id_code})",
+        "",
+        f"- Route: {target_route_code}",
+        (
+            f"- Delta: `resolved {summary['resolvedCount']}` · "
+            f"`regressed {summary['regressedCount']}` · "
+            f"`persisting {summary['persistingCount']}` "
+            f"(net `{summary['netIssueDelta']:+d}`)"
+        ),
+        (
+            f"- Devices: `{summary['sharedDeviceCount']}` matched · "
+            f"`+{summary['addedDeviceCount']}` added · "
+            f"`-{summary['removedDeviceCount']}` removed"
+        ),
+        "",
+        "| Device | Status | LCP Delta | Latency Delta | Resolved | Regressed | Persisting |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+
+    detail_lines: list[str] = []
+    for dev in diff["devices"]:
+        dev_cell = _md_table_cell(dev.get("device"), fallback="—")
+        status_cell = _md_inline_code(dev.get("statusTransition"), escape_pipes=True)
+        lcp_cell = _format_lcp_delta(dev.get("lcpDeltaSec"))
+        lat_cell = _format_latency_delta(dev.get("latencyDeltaMs"))
+        counts = dev["counts"]
+        lines.append(
+            f"| {dev_cell} | {status_cell} | {lcp_cell} | {lat_cell} | "
+            f"{counts['resolved']} | {counts['regressed']} | {counts['persisting']} |"
+        )
+        dev_label = _sanitize_md_text(dev.get("device"), fallback="(unknown)")
+        for item in dev["regressed"]:
+            detail_lines.append(
+                f"- **[REGRESSED] {dev_label}**: {_sanitize_md_text(item.get('summary'))}"
+            )
+        for item in dev["resolved"]:
+            detail_lines.append(
+                f"- **[RESOLVED] {dev_label}**: {_sanitize_md_text(item.get('summary'))}"
+            )
+        for item in dev["persisting"]:
+            detail_lines.append(
+                f"- **[PERSISTING] {dev_label}**: {_sanitize_md_text(item.get('summary'))}"
+            )
+
+    if diff["addedDevices"]:
+        for dev in diff["addedDevices"]:
+            dev_label = _sanitize_md_text(dev.get("device"), fallback="(unknown)")
+            detail_lines.append(f"- **[ADDED DEVICE] {dev_label}** ({dev['status']})")
+    if diff["removedDevices"]:
+        for dev in diff["removedDevices"]:
+            dev_label = _sanitize_md_text(dev.get("device"), fallback="(unknown)")
+            detail_lines.append(f"- **[REMOVED DEVICE] {dev_label}** ({dev['status']})")
+
+    lines.extend(["", "## Issue Changes", ""])
+    lines.extend(detail_lines or ["- No issue changes detected between baseline and target."])
+    return "\n".join(lines) + "\n"
+
+
+def compute_bundle_diff(
+    *,
+    baseline_id: str,
+    baseline_data: dict[str, Any],
+    target_id: str,
+    target_data: dict[str, Any],
+) -> dict[str, Any]:
+    """Pure function computing structured regression diff between two audit-bundle.json payloads."""
+    raw_base_devices = [
+        d for d in (baseline_data.get("devices") or []) if isinstance(d, dict) and d.get("serial")
+    ]
+    raw_target_devices = [
+        d for d in (target_data.get("devices") or []) if isinstance(d, dict) and d.get("serial")
+    ]
+
+    base_by_serial = {str(d["serial"]): d for d in raw_base_devices}
+    target_by_serial = {str(d["serial"]): d for d in raw_target_devices}
+
+    device_diffs: list[dict[str, Any]] = []
+    added_devices: list[dict[str, Any]] = []
+    removed_devices: list[dict[str, Any]] = []
+
+    total_resolved = 0
+    total_regressed = 0
+    total_persisting = 0
+    improved_devices = 0
+    regressed_devices = 0
+    unchanged_devices = 0
+
+    for target_dev in raw_target_devices:
+        serial = str(target_dev["serial"])
+        base_dev = base_by_serial.get(serial)
+        if base_dev is None:
+            added_devices.append(_summarize_unmatched_device(target_dev))
+            continue
+
+        base_status = _extract_device_status(base_dev)
+        target_status = _extract_device_status(target_dev)
+        base_rank = _STATUS_SEVERITY_RANK[base_status]
+        target_rank = _STATUS_SEVERITY_RANK[target_status]
+        if target_rank < base_rank:
+            improved_devices += 1
+        elif target_rank > base_rank:
+            regressed_devices += 1
+        else:
+            unchanged_devices += 1
+
+        base_lcp = _as_finite_float(base_dev.get("lcpSec"))
+        target_lcp = _as_finite_float(target_dev.get("lcpSec"))
+        lcp_delta = (
+            round(target_lcp - base_lcp, 2)
+            if base_lcp is not None and target_lcp is not None
+            else None
+        )
+
+        base_lat = _as_finite_float(base_dev.get("latencyMs"))
+        target_lat = _as_finite_float(target_dev.get("latencyMs"))
+        lat_delta = (
+            round(target_lat - base_lat, 1)
+            if base_lat is not None and target_lat is not None
+            else None
+        )
+
+        base_issues = _normalize_device_issues(base_dev)
+        target_issues = _normalize_device_issues(target_dev)
+
+        resolved = [item for key, item in base_issues.items() if key not in target_issues]
+        regressed = [item for key, item in target_issues.items() if key not in base_issues]
+        persisting = [item for key, item in target_issues.items() if key in base_issues]
+
+        total_resolved += len(resolved)
+        total_regressed += len(regressed)
+        total_persisting += len(persisting)
+
+        device_diffs.append(
+            {
+                "serial": serial,
+                "device": str(target_dev.get("device") or base_dev.get("device") or serial),
+                "os": str(target_dev.get("os") or base_dev.get("os") or ""),
+                "browser": str(target_dev.get("browser") or base_dev.get("browser") or ""),
+                "viewport": str(target_dev.get("viewport") or base_dev.get("viewport") or ""),
+                "baselineStatus": base_status,
+                "targetStatus": target_status,
+                "statusTransition": f"{base_status} -> {target_status}",
+                "lcpBaselineSec": base_lcp,
+                "lcpTargetSec": target_lcp,
+                "lcpDeltaSec": lcp_delta,
+                "latencyBaselineMs": base_lat,
+                "latencyTargetMs": target_lat,
+                "latencyDeltaMs": lat_delta,
+                "resolved": resolved,
+                "regressed": regressed,
+                "persisting": persisting,
+                "counts": {
+                    "resolved": len(resolved),
+                    "regressed": len(regressed),
+                    "persisting": len(persisting),
+                },
+            }
+        )
+
+    for base_dev in raw_base_devices:
+        serial = str(base_dev["serial"])
+        if serial not in target_by_serial:
+            removed_devices.append(_summarize_unmatched_device(base_dev))
+
+    diff: dict[str, Any] = {
+        "schema": "devicelab.audit_diff.v1",
+        "baseline": {
+            "bundle_id": baseline_id,
+            "generatedAt": str(baseline_data.get("generatedAt") or ""),
+            "targetUrl": str(baseline_data.get("targetUrl") or ""),
+            "route": str(baseline_data.get("route") or "/"),
+            "deviceCount": len(raw_base_devices),
+        },
+        "target": {
+            "bundle_id": target_id,
+            "generatedAt": str(target_data.get("generatedAt") or ""),
+            "targetUrl": str(target_data.get("targetUrl") or ""),
+            "route": str(target_data.get("route") or "/"),
+            "deviceCount": len(raw_target_devices),
+        },
+        "summary": {
+            "sharedDeviceCount": len(device_diffs),
+            "addedDeviceCount": len(added_devices),
+            "removedDeviceCount": len(removed_devices),
+            "resolvedCount": total_resolved,
+            "regressedCount": total_regressed,
+            "persistingCount": total_persisting,
+            "netIssueDelta": total_regressed - total_resolved,
+            "statusTransitions": {
+                "improved": improved_devices,
+                "regressed": regressed_devices,
+                "unchanged": unchanged_devices,
+            },
+            "baselineSummary": _summarize_bundle_statuses(raw_base_devices),
+            "targetSummary": _summarize_bundle_statuses(raw_target_devices),
+        },
+        "devices": device_diffs,
+        "addedDevices": added_devices,
+        "removedDevices": removed_devices,
+    }
+    diff["diff_md"] = _render_diff_markdown(diff)
+    return diff
+

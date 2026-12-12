@@ -643,6 +643,18 @@ def create_app(
     ) -> list[dict[str, Any]]:
         return await asyncio.to_thread(runtime.bundle_gen.list_bundles, limit=limit)
 
+    @app.get("/api/audit-bundles/diff")
+    async def diff_audit_bundles(
+        baseline: str = Query(..., min_length=1),
+        target: str = Query(..., min_length=1),
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(runtime.bundle_gen.diff_bundles, baseline, target)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get("/api/audit-bundle/{bundle_id}/archive")
     async def get_audit_bundle_archive(bundle_id: str) -> FileResponse:
         try:

@@ -700,3 +700,86 @@ async def test_mcp_streamable_http_rejects_oversized_batch_actions(tmp_path: Pat
         assert call_data["result"]["isError"] is True
         assert fleet._locks == {}
 
+
+async def test_mcp_export_audit_bundle_with_baseline_diff(tmp_path: Path) -> None:
+    mcp = _build_mcp(tmp_path)
+    # TOOL_TAGS stays strictly at 10 tools
+    assert len(mcp_server_module.TOOL_TAGS) == 10
+    assert len(await mcp.list_tools()) == 10
+
+    checkout_url = "http://localhost:3000/checkout"
+    pricing_url = "http://localhost:3000/pricing"
+
+    # First run with baseline_bundle_id="latest" when no prior bundle exists for route
+    _, first = await mcp.call_tool(
+        "export_audit_bundle",
+        {
+            "scope": "all",
+            "sheet_mode": "single",
+            "url": checkout_url,
+            "baseline_bundle_id": "latest",
+        },
+    )
+    assert first["audit_json"]["schema"] == "devicelab.audit_bundle.v1"
+    assert first["regression_diff"] is None
+    assert first["diff_md"] == ""
+    first_id = first["bundle_id"]
+
+    # Generate an unrelated bundle on a different route (/pricing)
+    time.sleep(0.02)
+    _, pricing_bundle = await mcp.call_tool(
+        "export_audit_bundle",
+        {"scope": "all", "sheet_mode": "single", "url": pricing_url},
+    )
+    assert "regression_diff" not in pricing_bundle
+
+    # Second /checkout run with baseline_bundle_id="latest" must compare against first /checkout run
+    time.sleep(0.02)
+    _, second = await mcp.call_tool(
+        "export_audit_bundle",
+        {
+            "scope": "all",
+            "sheet_mode": "single",
+            "url": checkout_url,
+            "baseline_bundle_id": "latest",
+        },
+    )
+    diff = second["regression_diff"]
+    assert diff is not None
+    assert diff["schema"] == "devicelab.audit_diff.v1"
+    assert diff["baseline"]["bundle_id"] == first_id
+    assert diff["target"]["bundle_id"] == second["bundle_id"]
+    assert diff["summary"]["sharedDeviceCount"] == 4
+    assert diff["summary"]["resolvedCount"] == 0
+    assert diff["summary"]["regressedCount"] == 0
+    assert second["diff_md"] == diff["diff_md"]
+    assert first_id in second["diff_md"]
+
+    # Explicit baseline_bundle_id works across any stored bundle
+    _, explicit = await mcp.call_tool(
+        "export_audit_bundle",
+        {
+            "scope": "all",
+            "sheet_mode": "single",
+            "url": checkout_url,
+            "baseline_bundle_id": first_id,
+        },
+    )
+    assert explicit["regression_diff"]["baseline"]["bundle_id"] == first_id
+    assert explicit["regression_diff"]["target"]["bundle_id"] == explicit["bundle_id"]
+
+    # Invalid or missing baseline_bundle_id fails cleanly without creating a new bundle
+    existing_dirs = sorted(p.name for p in tmp_path.iterdir())
+    with pytest.raises(Exception, match="Invalid identifier or filename"):
+        await mcp.call_tool(
+            "export_audit_bundle",
+            {"url": checkout_url, "baseline_bundle_id": "../escape"},
+        )
+    with pytest.raises(Exception, match="not found"):
+        await mcp.call_tool(
+            "export_audit_bundle",
+            {"url": checkout_url, "baseline_bundle_id": "bundle-nonexistent"},
+        )
+    assert sorted(p.name for p in tmp_path.iterdir()) == existing_dirs
+
+

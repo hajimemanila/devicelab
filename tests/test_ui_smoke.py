@@ -1940,13 +1940,15 @@ def test_wcag_landmarks_headings_tablists_accordions_and_labels(live_server_url:
             page.click("#btnAuditBundle")
             page.wait_for_selector("#auditModal[open]", timeout=10_000)
             audit_tablist = page.locator('[role="tablist"][aria-label="Audit preview tab"]')
-            assert audit_tablist.locator('[role="tab"]').count() == 3
+            assert audit_tablist.locator('[role="tab"]').count() == 4
             assert page.get_attribute("#auditTabSheet", "aria-selected") == "true"
             assert page.get_attribute("#auditTabSheet", "tabindex") == "0"
             assert page.get_attribute("#auditTabMd", "aria-selected") == "false"
             assert page.get_attribute("#auditTabMd", "tabindex") == "-1"
             assert page.get_attribute("#auditTabJson", "aria-selected") == "false"
             assert page.get_attribute("#auditTabJson", "tabindex") == "-1"
+            assert page.get_attribute("#auditTabDiff", "aria-selected") == "false"
+            assert page.get_attribute("#auditTabDiff", "tabindex") == "-1"
             assert page.get_attribute("#auditModalBody", "role") == "tabpanel"
             assert page.get_attribute("#auditModalBody", "tabindex") == "0"
             assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabSheet"
@@ -1960,15 +1962,15 @@ def test_wcag_landmarks_headings_tablists_accordions_and_labels(live_server_url:
             assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabMd"
 
             page.keyboard.press("End")
-            assert page.evaluate("document.activeElement?.id") == "auditTabJson"
-            assert page.get_attribute("#auditTabJson", "aria-selected") == "true"
-            assert page.get_attribute("#auditTabJson", "tabindex") == "0"
+            assert page.evaluate("document.activeElement?.id") == "auditTabDiff"
+            assert page.get_attribute("#auditTabDiff", "aria-selected") == "true"
+            assert page.get_attribute("#auditTabDiff", "tabindex") == "0"
             assert page.get_attribute("#auditTabMd", "tabindex") == "-1"
-            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabJson"
+            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabDiff"
 
             page.keyboard.press("ArrowLeft")
-            assert page.evaluate("document.activeElement?.id") == "auditTabMd"
-            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabMd"
+            assert page.evaluate("document.activeElement?.id") == "auditTabJson"
+            assert page.get_attribute("#auditModalBody", "aria-labelledby") == "auditTabJson"
 
             page.keyboard.press("Home")
             assert page.evaluate("document.activeElement?.id") == "auditTabSheet"
@@ -2820,6 +2822,239 @@ def test_wcag_nontext_contrast_interactive_control_borders(
             if page is not None:
                 page.close()
             browser.close()
+
+
+@pytest.mark.ui
+def test_audit_modal_regression_diff_tab(tmp_path: Path) -> None:
+    """Verify baseline selector, overview delta summary, Diff tab, and clearing baseline."""
+    import json
+
+    from backend.api_server import create_app
+
+    output_dir = tmp_path
+
+    base_dir = output_dir / "bundle-diff-base"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    base_payload = {
+        "schema": "devicelab.audit_bundle.v1",
+        "generatedAt": "2026-12-11T10:00:00+00:00",
+        "targetUrl": "http://localhost:3000/checkout",
+        "route": "/checkout",
+        "scope": "all",
+        "sheetMode": "single",
+        "contactSheetFiles": [],
+        "devices": [
+            {
+                "device": "iPhone 15 Pro (Mock)",
+                "serial": "mock-ios-01",
+                "os": "iOS 18.4",
+                "browser": "Safari 18",
+                "viewport": "393x852 · 3x",
+                "status": "QA",
+                "latencyMs": 100,
+                "lcpSec": 1.3,
+                "qaIssues": [
+                    {
+                        "id": "ios-safe-area",
+                        "label": "QA-01",
+                        "severity": "warn",
+                        "selector": "footer.checkout-sticky-bar",
+                        "title": "Safe-area bottom overflow on sticky checkout bar",
+                        "suggestion": "Add env(safe-area-inset-bottom)",
+                    }
+                ],
+                "consoleErrors": [],
+                "failedRequests": [],
+            },
+            {
+                "device": "Xiaomi 15 HyperOS (Mock)",
+                "serial": "mock-android-02",
+                "os": "Android 17 (SDK 37)",
+                "browser": "Chrome 134",
+                "viewport": "393x873 · 3x",
+                "status": "PASS",
+                "latencyMs": 80,
+                "lcpSec": 0.9,
+                "qaIssues": [],
+                "consoleErrors": [],
+                "failedRequests": [],
+            },
+        ],
+    }
+    (base_dir / "audit-bundle.json").write_text(
+        json.dumps(base_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (base_dir / "fix-plan.md").write_text("# Baseline Report\n", encoding="utf-8")
+
+    target_dir = output_dir / "bundle-diff-target"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_payload = {
+        "schema": "devicelab.audit_bundle.v1",
+        "generatedAt": "2026-12-11T10:05:00+00:00",
+        "targetUrl": "http://localhost:3000/checkout",
+        "route": "/checkout",
+        "scope": "all",
+        "sheetMode": "single",
+        "contactSheetFiles": [],
+        "devices": [
+            {
+                "device": "iPhone 15 Pro (Mock)",
+                "serial": "mock-ios-01",
+                "os": "iOS 18.4",
+                "browser": "Safari 18",
+                "viewport": "393x852 · 3x",
+                "status": "PASS",
+                "latencyMs": 85,
+                "lcpSec": 1.1,
+                "qaIssues": [],
+                "consoleErrors": [],
+                "failedRequests": [],
+            },
+            {
+                "device": "Xiaomi 15 HyperOS (Mock)",
+                "serial": "mock-android-02",
+                "os": "Android 17 (SDK 37)",
+                "browser": "Chrome 134",
+                "viewport": "393x873 · 3x",
+                "status": "ERR",
+                "latencyMs": 130,
+                "lcpSec": 1.3,
+                "qaIssues": [],
+                "consoleErrors": [
+                    {
+                        "level": "error",
+                        "message": "Uncaught TypeError: Cannot read properties of undefined",
+                        "source": "checkout.js:142",
+                    }
+                ],
+                "failedRequests": [],
+            },
+        ],
+    }
+    (target_dir / "audit-bundle.json").write_text(
+        json.dumps(target_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (target_dir / "fix-plan.md").write_text("# Target Report\n", encoding="utf-8")
+
+    app = create_app(driver_mode="mock", output_dir=output_dir)
+    port = _find_free_port()
+    config = uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_level="error", loop="asyncio", http="h11"
+    )
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10.0
+    while not server.started:
+        if time.monotonic() > deadline:
+            server.should_exit = True
+            raise RuntimeError("Timed out waiting for DeviceLab audit diff server")
+        time.sleep(0.05)
+
+    server_url = f"http://127.0.0.1:{port}"
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = None
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                page.add_init_script(
+                    """
+                    window.__copiedTexts = [];
+                    Object.defineProperty(navigator, 'clipboard', {
+                      value: {
+                        writeText: async (text) => {
+                          window.__copiedTexts.push(text);
+                        },
+                      },
+                      configurable: true,
+                    });
+                    """
+                )
+                page.goto(server_url, wait_until="networkidle")
+                page.wait_for_selector("#gridView .device-card", timeout=10_000)
+
+                page.click("#btnAuditBundle")
+                page.wait_for_selector("#auditModal[open]", timeout=10_000)
+                page.wait_for_function(
+                    """() => {
+                        const sel = document.getElementById('auditHistorySelect');
+                        return sel && Array.from(sel.options).some(
+                            (o) => o.value === 'bundle-diff-target'
+                        );
+                    }""",
+                    timeout=10_000,
+                )
+
+                # Load target bundle from history
+                page.select_option("#auditHistorySelect", "bundle-diff-target")
+                page.wait_for_function(
+                    """() => {
+                        const sel = document.getElementById('auditBaselineSelect');
+                        return sel && Array.from(sel.options).some(
+                            (o) => o.value === 'bundle-diff-base'
+                        );
+                    }""",
+                    timeout=10_000,
+                )
+                assert page.locator("#auditDeltaSummary").count() == 0
+
+                # Select baseline and wait for GET /api/audit-bundles/diff
+                with page.expect_response(
+                    lambda r: (
+                        r.request.method == "GET"
+                        and "/api/audit-bundles/diff" in r.url
+                        and r.status == 200
+                    ),
+                    timeout=10_000,
+                ):
+                    page.select_option("#auditBaselineSelect", "bundle-diff-base")
+
+                page.wait_for_selector("#auditDeltaSummary", timeout=5_000)
+                delta_text = page.locator("#auditDeltaSummary").text_content() or ""
+                assert "解消 1" in delta_text
+                assert "回帰 1" in delta_text
+                assert "継続 0" in delta_text
+
+                # Switch to Diff tab and verify per-device rows & copy button
+                page.click("#auditTabDiff")
+                page.wait_for_selector("#auditDiffPanel", timeout=5_000)
+                diff_text = page.locator("#auditDiffPanel").text_content() or ""
+                assert "bundle-diff-base → bundle-diff-target" in diff_text
+                assert "QA → PASS" in diff_text
+                assert "PASS → ERR" in diff_text
+                assert "-0.2s" in diff_text
+                assert "+0.4s" in diff_text
+                assert "Uncaught TypeError" in diff_text
+                assert page.locator("#btnCopyDiffMd").is_visible()
+
+                page.click("#btnCopyDiffMd")
+                page.wait_for_function(
+                    "() => Array.isArray(window.__copiedTexts) && window.__copiedTexts.length > 0",
+                    timeout=5_000,
+                )
+                copied_md = page.evaluate("window.__copiedTexts[window.__copiedTexts.length - 1]")
+                assert "bundle-diff-base" in copied_md
+                assert "bundle-diff-target" in copied_md
+
+                # Clear baseline and verify single-run display with no stale diff state
+                page.select_option("#auditBaselineSelect", "")
+                page.wait_for_function(
+                    "() => !document.getElementById('auditDeltaSummary')",
+                    timeout=5_000,
+                )
+                assert page.locator("#auditDiffPanel").count() == 0
+                assert page.locator(".audit-diff-empty").is_visible()
+            finally:
+                if page is not None:
+                    page.close()
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        if thread.is_alive():
+            server.force_exit = True
+            thread.join(timeout=2.0)
 
 
 def test_audit_bundle_modal_hitl_and_viewport_tags(fresh_server_url: str) -> None:

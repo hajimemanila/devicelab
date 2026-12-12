@@ -175,6 +175,12 @@
     <div class="audit-modal__header">
       <h2 id="auditModalTitle">監査バンドル出力 (devicelab.audit_bundle.v1)</h2>
       <div class="audit-modal__header-right">
+        <div class="audit-baseline-wrap">
+          <label for="auditBaselineSelect" class="control-label">比較基準</label>
+          <select id="auditBaselineSelect" class="control-select mono audit-baseline-select" aria-label="比較基準バンドル">
+            <option value="">比較なし</option>
+          </select>
+        </div>
         <div class="audit-history-wrap">
           <label for="auditHistorySelect" class="control-label">履歴</label>
           <select id="auditHistorySelect" class="control-select mono audit-history-select" aria-label="監査バンドル履歴">
@@ -214,6 +220,7 @@
             <button type="button" id="auditTabSheet" class="seg-btn is-active" role="tab" data-preview="sheet" aria-selected="true" tabindex="0" aria-controls="auditModalBody">Contact Sheet</button>
             <button type="button" id="auditTabMd" class="seg-btn" role="tab" data-preview="md" aria-selected="false" tabindex="-1" aria-controls="auditModalBody">fix-plan.md</button>
             <button type="button" id="auditTabJson" class="seg-btn" role="tab" data-preview="json" aria-selected="false" tabindex="-1" aria-controls="auditModalBody">audit-bundle.json</button>
+            <button type="button" id="auditTabDiff" class="seg-btn" role="tab" data-preview="diff" aria-selected="false" tabindex="-1" aria-controls="auditModalBody">Diff</button>
           </div>
         </div>
       </div>
