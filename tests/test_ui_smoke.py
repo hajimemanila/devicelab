@@ -1042,6 +1042,7 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
         def post_stream_dimensions(width: int, height: int) -> None:
             iframe_frame = page.locator("#liveTouchIframe").element_handle().content_frame()
             assert iframe_frame is not None
+            iframe_frame.wait_for_load_state("domcontentloaded")
             iframe_frame.evaluate(
                 "([w, h]) => window.parent.postMessage("
                 "{ type: 'devicelab:scrcpy-dimensions', width: w, height: h }, '*')",
@@ -1343,6 +1344,7 @@ def test_live_touch_modal_stream_dimensions_sync_and_validation(
         def post_from_live_iframe(payload: dict) -> None:
             iframe_frame = page.locator("#liveTouchIframe").element_handle().content_frame()
             assert iframe_frame is not None
+            iframe_frame.wait_for_load_state("domcontentloaded")
             iframe_frame.evaluate(
                 "(data) => window.parent.postMessage(data, '*')",
                 payload,
@@ -1421,6 +1423,7 @@ def test_live_touch_modal_stream_dimensions_sync_and_validation(
         # Also test NaN and Infinity directly from the iframe
         iframe_frame = page.locator("#liveTouchIframe").element_handle().content_frame()
         assert iframe_frame is not None
+        iframe_frame.wait_for_load_state("domcontentloaded")
         iframe_frame.evaluate(
             """() => {
                 window.parent.postMessage(
@@ -1529,6 +1532,13 @@ def test_url_history_bookmarks_and_two_tier_mode_bars(
         ) as sync_one:
             page.click("#btnReloadAll")
         assert sync_one.value.status == 200
+        page.wait_for_function(
+            f"() => {{"
+            f" const list = JSON.parse(localStorage.getItem('devicelab.urlHistory') || '[]');"
+            f" return list[0] === {url_one!r};"
+            f"}}",
+            timeout=5_000,
+        )
 
         page.click("#btnPinUrl")
         assert page.get_attribute("#btnPinUrl", "aria-pressed") == "true"
@@ -1543,6 +1553,13 @@ def test_url_history_bookmarks_and_two_tier_mode_bars(
         ) as vqa_two:
             page.click("#btnVisualQa")
         assert vqa_two.value.status == 200
+        page.wait_for_function(
+            f"() => {{"
+            f" const list = JSON.parse(localStorage.getItem('devicelab.urlHistory') || '[]');"
+            f" return list[0] === {url_two!r};"
+            f"}}",
+            timeout=5_000,
+        )
 
         stored_history = json.loads(
             page.evaluate("localStorage.getItem('devicelab.urlHistory')") or "[]"
