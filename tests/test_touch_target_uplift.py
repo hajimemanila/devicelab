@@ -1,0 +1,266 @@
+"""Playwright multi-viewport regression tests for handheld touch-target uplift."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
+import pytest
+
+from tests.conftest import BrowserPageFactory
+
+pytestmark = pytest.mark.ui
+
+HANDHELD_VIEWPORTS = [
+    (390, 844, True),
+    (844, 390, True),
+    (768, 1024, True),
+    (1024, 768, False),
+]
+
+
+@contextmanager
+def _open_touch_page(width: int, height: int, *, is_mobile: bool) -> Iterator[Any]:
+    sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        context = browser.new_context(
+            viewport={"width": width, "height": height},
+            has_touch=True,
+            is_mobile=is_mobile,
+        )
+        page = context.new_page()
+        try:
+            yield page
+        finally:
+            page.close()
+            context.close()
+            browser.close()
+
+
+def _measure_touch_targets(page: Any) -> dict[str, Any]:
+    return page.evaluate(
+        """() => {
+            const rectOf = (el) => {
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                return {
+                    width: r.width,
+                    height: r.height,
+                    left: r.left,
+                    right: r.right,
+                    top: r.top,
+                    bottom: r.bottom,
+                };
+            };
+
+            const collect = (selector) =>
+                Array.from(document.querySelectorAll(selector))
+                    .filter((el) => {
+                        const style = getComputedStyle(el);
+                        const r = el.getBoundingClientRect();
+                        return style.display !== 'none' && r.width > 0 && r.height > 0;
+                    })
+                    .map((el) => ({
+                        id: el.id || null,
+                        text: (el.textContent || '').trim().slice(0, 32),
+                        ...rectOf(el),
+                        scrollWidth: el.scrollWidth,
+                        clientWidth: el.clientWidth,
+                    }));
+
+            const clearCacheInput = document.getElementById('qaClearCache');
+            const clearCacheToggle = document.querySelector('.qa-bar__toggle');
+            const pinBtn = document.getElementById('btnPinUrl');
+            const firstCard = document.querySelector('#gridView .device-card');
+            const firstCardLog = firstCard?.querySelector('.card-log');
+            const inspectorTabs = document.querySelector('.inspector-tabs');
+
+            return {
+                innerWidth: window.innerWidth,
+                scrollWidth: document.documentElement.scrollWidth,
+                topBarPrimary: collect(
+                    '.top-bar .btn, .top-bar .control-input, '
+                    + '.top-bar .control-select, .top-bar .seg-btn'
+                ),
+                pinBtn: rectOf(pinBtn),
+                qaBarPrimary: collect('#qaBar .btn, #qaBar .qa-bar__toggle'),
+                qaClearCache: rectOf(clearCacheInput),
+                qaClearCacheToggle: rectOf(clearCacheToggle),
+                accordionHeaders: collect('.accordion-header'),
+                gridSwitcherBtns: collect('#gridLayoutSwitcher .seg-btn'),
+                fullscreenBtns: collect('.device-card__footer .btn-open-fullscreen'),
+                inspectorTabBtns: collect('.inspector-tabs__group .seg-btn'),
+                inspectorTabsOverflowOk: inspectorTabs
+                    ? inspectorTabs.getBoundingClientRect().right <= window.innerWidth + 1
+                    : true,
+                firstCardLogOverflow: firstCardLog && firstCard
+                    ? firstCardLog.getBoundingClientRect().right
+                        <= firstCard.getBoundingClientRect().right + 1
+                    : true,
+            };
+        }"""
+    )
+
+
+@pytest.mark.parametrize("width,height,is_mobile", HANDHELD_VIEWPORTS)
+def test_handheld_touch_targets_and_zero_overflow(
+    live_server_url: str,
+    width: int,
+    height: int,
+    is_mobile: bool,
+) -> None:
+    """Verify primary (>=44px), compact (>=36px), checkbox (>=20px), and 0px overflow."""
+    with _open_touch_page(width, height, is_mobile=is_mobile) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+
+        # Collapsed Web QA mode has zero horizontal overflow
+        collapsed_overflow = page.evaluate(
+            "() => ({ w: window.innerWidth, s: document.documentElement.scrollWidth })"
+        )
+        assert collapsed_overflow["s"] <= collapsed_overflow["w"], collapsed_overflow
+
+        # Expand mobile chrome drawer and stacked inspector so all handheld controls are visible
+        if page.locator("#btnToggleMobileChrome").is_visible():
+            page.click("#btnToggleMobileChrome")
+        if page.get_attribute("#btnToggleDrawer", "aria-expanded") == "false":
+            page.click("#btnToggleDrawer")
+        page.wait_for_selector(".accordion-header", state="visible", timeout=5_000)
+
+        qa_metrics = _measure_touch_targets(page)
+        assert qa_metrics["scrollWidth"] <= qa_metrics["innerWidth"], qa_metrics
+
+        # Primary controls >= 44px height
+        assert len(qa_metrics["topBarPrimary"]) >= 8, qa_metrics["topBarPrimary"]
+        for ctrl in qa_metrics["topBarPrimary"]:
+            assert ctrl["height"] >= 44, (width, height, "topBar", ctrl)
+
+        assert qa_metrics["pinBtn"] is not None
+        assert qa_metrics["pinBtn"]["width"] >= 44, (width, height, qa_metrics["pinBtn"])
+        assert qa_metrics["pinBtn"]["height"] >= 44, (width, height, qa_metrics["pinBtn"])
+
+        assert len(qa_metrics["qaBarPrimary"]) >= 3, qa_metrics["qaBarPrimary"]
+        for ctrl in qa_metrics["qaBarPrimary"]:
+            assert ctrl["height"] >= 44, (width, height, "qaBar", ctrl)
+
+        assert qa_metrics["qaClearCacheToggle"]["height"] >= 44, qa_metrics
+        assert qa_metrics["qaClearCache"]["width"] >= 20, qa_metrics
+        assert qa_metrics["qaClearCache"]["height"] >= 20, qa_metrics
+
+        assert len(qa_metrics["accordionHeaders"]) == 5, qa_metrics["accordionHeaders"]
+        for ctrl in qa_metrics["accordionHeaders"]:
+            assert ctrl["height"] >= 44, (width, height, "accordion", ctrl)
+
+        # Compact secondary controls >= 36px height
+        assert len(qa_metrics["gridSwitcherBtns"]) == 3
+        for ctrl in qa_metrics["gridSwitcherBtns"]:
+            assert ctrl["height"] >= 36, (width, height, "gridSwitcher", ctrl)
+
+        assert len(qa_metrics["fullscreenBtns"]) >= 1
+        for ctrl in qa_metrics["fullscreenBtns"]:
+            assert ctrl["height"] >= 36, (width, height, "fullscreen", ctrl)
+
+        assert len(qa_metrics["inspectorTabBtns"]) == 5
+        for ctrl in qa_metrics["inspectorTabBtns"]:
+            assert ctrl["height"] >= 36, (width, height, "inspectorTab", ctrl)
+            assert ctrl["scrollWidth"] <= ctrl["clientWidth"] + 1, (width, height, ctrl)
+
+        assert qa_metrics["inspectorTabsOverflowOk"] is True
+        assert qa_metrics["firstCardLogOverflow"] is True
+
+        # Switch to Compare view and verify compact scroll presets >= 36px
+        page.click('[data-view="compare"]')
+        page.wait_for_selector(".compare-scroll-presets .seg-btn", state="visible", timeout=5_000)
+        compare_metrics = page.evaluate(
+            """() => ({
+                innerWidth: window.innerWidth,
+                scrollWidth: document.documentElement.scrollWidth,
+                presets: Array.from(
+                    document.querySelectorAll('.compare-scroll-presets .seg-btn')
+                ).map((el) => {
+                    const r = el.getBoundingClientRect();
+                    return { text: el.textContent.trim(), width: r.width, height: r.height };
+                }),
+            })"""
+        )
+        assert compare_metrics["scrollWidth"] <= compare_metrics["innerWidth"], compare_metrics
+        assert len(compare_metrics["presets"]) == 3
+        for preset in compare_metrics["presets"]:
+            assert preset["height"] >= 36, (width, height, preset)
+
+        # Switch back to Grid and verify Live Touch modal toolbar buttons >= 44x44px
+        page.click('[data-view="grid"]')
+        page.click(".device-card__footer .btn-open-fullscreen")
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        lt_metrics = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#liveTouchToolbar .lt-tool-btn'))
+                .map((el) => {
+                    const r = el.getBoundingClientRect();
+                    return {
+                        label: el.getAttribute('aria-label'),
+                        width: r.width,
+                        height: r.height,
+                    };
+                })"""
+        )
+        assert len(lt_metrics) >= 10
+        for btn in lt_metrics:
+            assert btn["width"] >= 44 and btn["height"] >= 44, (width, height, btn)
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        # Switch to Fleet Dispatch mode and verify primary controls >= 44px & zero overflow
+        page.click('[data-mode="fleet"]')
+        page.wait_for_selector("#fleetBar:not([hidden])", timeout=5_000)
+        fleet_metrics = page.evaluate(
+            """() => ({
+                innerWidth: window.innerWidth,
+                scrollWidth: document.documentElement.scrollWidth,
+                controls: Array.from(
+                    document.querySelectorAll(
+                        '#fleetBar .control-select, #fleetBar .control-input, #fleetBar .btn'
+                    )
+                ).map((el) => {
+                    const r = el.getBoundingClientRect();
+                    return { id: el.id, width: r.width, height: r.height };
+                }),
+            })"""
+        )
+        assert fleet_metrics["scrollWidth"] <= fleet_metrics["innerWidth"], fleet_metrics
+        assert len(fleet_metrics["controls"]) == 3, fleet_metrics
+        for ctrl in fleet_metrics["controls"]:
+            assert ctrl["height"] >= 44, (width, height, "fleetBar", ctrl)
+
+
+def test_desktop_fine_pointer_preserves_compact_top_bar(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Desktop fine-pointer viewports (>= 1025px) keep compact single-line top bar."""
+    with browser_page(1280, 800) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+
+        metrics = page.evaluate(
+            """() => {
+                const topBar = document.querySelector('.top-bar');
+                const reloadBtn = document.getElementById('btnReloadAll');
+                const visualBtn = document.getElementById('btnVisualQa');
+                const clearCache = document.getElementById('qaClearCache');
+                return {
+                    innerWidth: window.innerWidth,
+                    scrollWidth: document.documentElement.scrollWidth,
+                    topBarHeight: topBar.getBoundingClientRect().height,
+                    reloadBtnHeight: reloadBtn.getBoundingClientRect().height,
+                    visualBtnHeight: visualBtn.getBoundingClientRect().height,
+                    clearCacheWidth: clearCache.getBoundingClientRect().width,
+                };
+            }"""
+        )
+        assert metrics["scrollWidth"] <= metrics["innerWidth"], metrics
+        assert metrics["topBarHeight"] <= 60, metrics
+        assert metrics["reloadBtnHeight"] < 40, metrics
+        assert metrics["visualBtnHeight"] < 40, metrics
+        assert metrics["clearCacheWidth"] < 20, metrics
