@@ -34,6 +34,7 @@ from backend.core.security import (
     validate_url,
     verify_bearer_token,
 )
+from backend.wda_proxy import create_wda_router
 
 logger = logging.getLogger("devicelab.api")
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -843,6 +844,13 @@ def create_app(
             pass
         finally:
             runtime.fleet.unsubscribe(queue)
+
+    app.include_router(
+        create_wda_router(
+            require_auth=require_auth,
+            invalidate_cache=_invalidate_preview_cache,
+        )
+    )
 
     return app
 

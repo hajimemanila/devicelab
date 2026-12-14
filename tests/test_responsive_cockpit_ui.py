@@ -520,43 +520,123 @@ def test_live_touch_modal_guards_ios_from_scrcpy(
     live_server_url: str,
     browser_page: BrowserPageFactory,
 ) -> None:
-    """iOS devices show a fallback notice in Live Touch instead of loading ws-scrcpy-web."""
+    """iOS devices connect to WDA Live Touch (or show guidance) without loading ws-scrcpy-web."""
+    tiny_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x02"
+        b"\x08\x02\x00\x00\x00\xfd\xd4\x9as\x00\x00\x00\x0cIDATx\x9cc```\x00\x00"
+        b"\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    wda_mode = {"ready": False}
+    wda_posts: list[tuple[str, dict]] = []
+
     with browser_page(1280, 800) as page:
+
+        def _handle_wda(route):
+            req = route.request
+            url = req.url
+            if "/wda/status" in url:
+                if not wda_mode["ready"]:
+                    route.fulfill(
+                        status=503,
+                        content_type="application/json",
+                        body='{"detail":"WDA unreachable"}',
+                    )
+                else:
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body='{"serial":"mock-ios-01","ready":true,"has_session":true,"windowSize":{"width":390,"height":844}}',
+                    )
+                return
+            if "/wda/mjpeg" in url:
+                route.fulfill(status=200, content_type="image/png", body=tiny_png)
+                return
+            if "/wda/home" in url or "/wda/keys" in url or "/wda/tap" in url:
+                payload = req.post_data_json or {}
+                wda_posts.append((url, payload))
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body='{"status":"ok"}',
+                )
+                return
+            route.continue_()
+
+        page.route("**/api/devices/mock-ios-01/wda/**", _handle_wda)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-ios-01"]', timeout=10_000)
 
+        # 1. WDA unavailable (503) -> shows start_wda.sh notice and retry button
         page.locator(
             '.device-card[data-serial="mock-ios-01"] .btn-open-fullscreen'
         ).click()
         page.wait_for_selector("#liveTouchModal[open]", timeout=10_000)
+        page.wait_for_selector("#liveTouchWdaUnavailable", timeout=10_000)
 
-        ios_state = page.evaluate(
+        offline_state = page.evaluate(
             """() => {
                 const iframe = document.getElementById('liveTouchIframe');
-                const notice = document.getElementById('liveTouchUnsupportedNotice');
+                const unavail = document.getElementById('liveTouchWdaUnavailable');
                 const pill = document.getElementById('liveTouchStatusPill');
-                const ext = document.getElementById('liveTouchExternalLink');
+                const retryBtn = document.getElementById('btnLiveTouchWdaRetry');
                 return {
                     iframeSrc: iframe?.getAttribute('src') || '',
                     iframeHidden: Boolean(iframe?.hidden),
-                    noticeHidden: notice ? Boolean(notice.hidden) : true,
-                    noticeText: notice?.textContent || '',
+                    unavailText: unavail?.textContent || '',
                     pillText: pill?.textContent || '',
-                    extHidden: Boolean(ext?.hidden),
+                    hasRetry: Boolean(retryBtn),
                 };
             }"""
         )
-        assert "embed.html" not in ios_state["iframeSrc"], ios_state
-        assert ios_state["iframeHidden"] is True, ios_state
-        assert ios_state["noticeHidden"] is False, ios_state
-        assert "ws-scrcpy-web" in ios_state["noticeText"], ios_state
-        assert "iOS" in ios_state["pillText"], ios_state
-        assert ios_state["extHidden"] is True, ios_state
+        assert "embed.html" not in offline_state["iframeSrc"], offline_state
+        assert offline_state["iframeHidden"] is True, offline_state
+        assert "start_wda.sh" in offline_state["unavailText"], offline_state
+        assert "iOS WDA" in offline_state["pillText"], offline_state
+        assert offline_state["hasRetry"] is True, offline_state
 
+        # 2. Switch WDA mock to ready and click Retry -> mounts MJPEG img + Home + Keys
+        wda_mode["ready"] = True
+        page.click("#btnLiveTouchWdaRetry")
+        page.wait_for_selector("#liveTouchWdaImg", timeout=10_000)
+
+        ready_state = page.evaluate(
+            """() => {
+                const iframe = document.getElementById('liveTouchIframe');
+                const img = document.getElementById('liveTouchWdaImg');
+                const pill = document.getElementById('liveTouchStatusPill');
+                return {
+                    iframeSrc: iframe?.getAttribute('src') || '',
+                    iframeHidden: Boolean(iframe?.hidden),
+                    imgSrc: img?.getAttribute('src') || '',
+                    pillText: pill?.textContent || '',
+                };
+            }"""
+        )
+        assert "embed.html" not in ready_state["iframeSrc"], ready_state
+        assert ready_state["iframeHidden"] is True, ready_state
+        assert "/api/devices/mock-ios-01/wda/mjpeg" in ready_state["imgSrc"], ready_state
+        assert "390×844" in ready_state["pillText"], ready_state
+
+        page.click("#btnLiveTouchWdaHome")
+        page.fill("#liveTouchWdaKeysInput", "hello")
+        page.click("#btnLiveTouchWdaKeysSend")
+        page.wait_for_timeout(150)
+
+        assert any(url.endswith("/wda/home") for url, _ in wda_posts), wda_posts
+        assert any(
+            url.endswith("/wda/keys") and body.get("text") == "hello"
+            for url, body in wda_posts
+        ), wda_posts
+
+        # Closing modal removes WDA container & MJPEG img cleanly
         page.click("#btnCloseLiveTouch")
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+        assert (
+            page.evaluate("() => document.getElementById('liveTouchWdaContainer') === null")
+            is True
+        )
 
-        # Android device still loads ws-scrcpy-web embed.html and hides the notice
+        # 3. Android device still loads ws-scrcpy-web embed.html without WDA container
         page.locator(
             '.device-card[data-serial="mock-android-01"] .btn-open-fullscreen'
         ).click()
@@ -565,17 +645,17 @@ def test_live_touch_modal_guards_ios_from_scrcpy(
         android_state = page.evaluate(
             """() => {
                 const iframe = document.getElementById('liveTouchIframe');
-                const notice = document.getElementById('liveTouchUnsupportedNotice');
+                const wda = document.getElementById('liveTouchWdaContainer');
                 return {
                     iframeSrc: iframe?.getAttribute('src') || '',
                     iframeHidden: Boolean(iframe?.hidden),
-                    noticeHidden: notice ? Boolean(notice.hidden) : true,
+                    hasWda: Boolean(wda),
                 };
             }"""
         )
         assert "embed.html" in android_state["iframeSrc"], android_state
         assert android_state["iframeHidden"] is False, android_state
-        assert android_state["noticeHidden"] is True, android_state
+        assert android_state["hasWda"] is False, android_state
 
         page.click("#btnCloseLiveTouch")
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)

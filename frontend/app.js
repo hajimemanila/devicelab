@@ -1446,8 +1446,294 @@ function ensureLiveTouchUnsupportedNotice() {
   return notice;
 }
 
+function teardownLiveTouchWdaView() {
+  state.liveTouchWdaRequestId = (state.liveTouchWdaRequestId || 0) + 1;
+  const container = document.getElementById('liveTouchWdaContainer');
+  if (!container) return;
+  for (const img of container.querySelectorAll('img')) {
+    img.removeAttribute('src');
+    img.src = '';
+  }
+  container.remove();
+}
+
+function getContainedImagePoint(img, clientX, clientY) {
+  const rect = img.getBoundingClientRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) {
+    return null;
+  }
+  let drawLeft = rect.left;
+  let drawTop = rect.top;
+  let drawWidth = rect.width;
+  let drawHeight = rect.height;
+
+  const natW = Number(img.naturalWidth) || 0;
+  const natH = Number(img.naturalHeight) || 0;
+  if (natW > 0 && natH > 0) {
+    const imgAspect = natW / natH;
+    const boxAspect = rect.width / rect.height;
+    if (boxAspect > imgAspect) {
+      drawHeight = rect.height;
+      drawWidth = drawHeight * imgAspect;
+      drawLeft = rect.left + (rect.width - drawWidth) / 2;
+    } else {
+      drawWidth = rect.width;
+      drawHeight = drawWidth / imgAspect;
+      drawTop = rect.top + (rect.height - drawHeight) / 2;
+    }
+  }
+
+  const rawX = (clientX - drawLeft) / (drawWidth || 1);
+  const rawY = (clientY - drawTop) / (drawHeight || 1);
+  const x = Math.min(1, Math.max(0, rawX));
+  const y = Math.min(1, Math.max(0, rawY));
+  return { x: Number(x.toFixed(4)), y: Number(y.toFixed(4)) };
+}
+
+function renderIosWdaUnavailable(container, dev, detailText = '') {
+  container.replaceChildren();
+  if (els.liveTouchStatusPill) {
+    els.liveTouchStatusPill.textContent = 'iOS WDA · 未接続';
+  }
+  const box = document.createElement('div');
+  box.id = 'liveTouchWdaUnavailable';
+  box.className = 'live-touch-wda__unavailable';
+  box.setAttribute('role', 'status');
+
+  const title = document.createElement('strong');
+  title.textContent = 'WDA が起動していません';
+
+  const desc = document.createElement('p');
+  desc.append(
+    document.createTextNode('iOS Live Touch を利用するには Mac mini で '),
+    (() => {
+      const code = document.createElement('code');
+      code.textContent = './scripts/start_wda.sh';
+      return code;
+    })(),
+    document.createTextNode(' を実行してください。')
+  );
+
+  box.append(title, desc);
+  if (detailText) {
+    const detail = document.createElement('p');
+    detail.textContent = detailText;
+    box.appendChild(detail);
+  }
+
+  const retryBtn = document.createElement('button');
+  retryBtn.id = 'btnLiveTouchWdaRetry';
+  retryBtn.type = 'button';
+  retryBtn.className = 'live-touch-wda__retry-btn';
+  retryBtn.textContent = '再試行';
+  retryBtn.addEventListener('click', () => {
+    void mountIosWdaView(dev);
+  });
+  box.appendChild(retryBtn);
+
+  container.appendChild(box);
+}
+
+function renderIosWdaLiveView(container, dev, status) {
+  container.replaceChildren();
+  const winW = Number(status?.windowSize?.width) || 0;
+  const winH = Number(status?.windowSize?.height) || 0;
+  if (winW > 0 && winH > 0) {
+    state.liveTouchStreamDimensions = { width: winW, height: winH };
+    updateLiveTouchModalWidth(dev);
+  }
+  if (els.liveTouchStatusPill) {
+    els.liveTouchStatusPill.textContent =
+      winW > 0 && winH > 0 ? `iOS WDA · ${winW}×${winH}` : 'iOS WDA · Live Touch';
+  }
+
+  const encodedSerial = encodeURIComponent(dev.serial);
+  const viewport = document.createElement('div');
+  viewport.className = 'live-touch-wda__viewport';
+
+  const img = document.createElement('img');
+  img.id = 'liveTouchWdaImg';
+  img.className = 'live-touch-wda__img';
+  img.draggable = false;
+  img.alt = `${dev.name} WDA ライブ画面`;
+  img.src = `/api/devices/${encodedSerial}/wda/mjpeg?t=${Date.now()}`;
+
+  let activePointer = null;
+  img.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const startNorm = getContainedImagePoint(img, e.clientX, e.clientY);
+    if (!startNorm) return;
+    activePointer = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startNorm,
+    };
+    img.setPointerCapture?.(e.pointerId);
+  });
+
+  img.addEventListener('pointerup', (e) => {
+    if (!activePointer || activePointer.pointerId !== e.pointerId) return;
+    const gesture = activePointer;
+    activePointer = null;
+    const endNorm = getContainedImagePoint(img, e.clientX, e.clientY) || gesture.startNorm;
+    const dist = Math.hypot(e.clientX - gesture.startClientX, e.clientY - gesture.startClientY);
+    if (dist < 10) {
+      apiPost(`/api/devices/${encodedSerial}/wda/tap`, {
+        x: gesture.startNorm.x,
+        y: gesture.startNorm.y,
+      }).catch((err) => {
+        showToast(`WDA タップ失敗: ${err.message}`, 'fail');
+      });
+    } else {
+      apiPost(`/api/devices/${encodedSerial}/wda/swipe`, {
+        from_x: gesture.startNorm.x,
+        from_y: gesture.startNorm.y,
+        to_x: endNorm.x,
+        to_y: endNorm.y,
+        duration: 0.25,
+      }).catch((err) => {
+        showToast(`WDA スワイプ失敗: ${err.message}`, 'fail');
+      });
+    }
+  });
+
+  img.addEventListener('pointercancel', (e) => {
+    if (activePointer && activePointer.pointerId === e.pointerId) {
+      activePointer = null;
+    }
+  });
+
+  viewport.appendChild(img);
+
+  const controls = document.createElement('div');
+  controls.className = 'live-touch-wda__controls';
+
+  const homeBtn = document.createElement('button');
+  homeBtn.id = 'btnLiveTouchWdaHome';
+  homeBtn.type = 'button';
+  homeBtn.className = 'live-touch-wda__home-btn';
+  homeBtn.textContent = 'Home';
+  homeBtn.setAttribute('aria-label', 'iOS ホーム画面へ戻る');
+  homeBtn.addEventListener('click', () => {
+    apiPost(`/api/devices/${encodedSerial}/wda/home`, {}).catch((err) => {
+      showToast(`WDA Home 失敗: ${err.message}`, 'fail');
+    });
+  });
+
+  const keysForm = document.createElement('form');
+  keysForm.className = 'live-touch-wda__keys-form';
+
+  const keysInput = document.createElement('input');
+  keysInput.id = 'liveTouchWdaKeysInput';
+  keysInput.type = 'text';
+  keysInput.className = 'live-touch-wda__keys-input';
+  keysInput.placeholder = 'iOS へテキスト送信...';
+  keysInput.setAttribute('aria-label', 'iOS テキスト入力');
+
+  const keysBtn = document.createElement('button');
+  keysBtn.id = 'btnLiveTouchWdaKeysSend';
+  keysBtn.type = 'submit';
+  keysBtn.className = 'live-touch-wda__keys-btn';
+  keysBtn.textContent = '送信';
+
+  keysForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = keysInput.value;
+    if (!text) return;
+    apiPost(`/api/devices/${encodedSerial}/wda/keys`, { text })
+      .then(() => {
+        keysInput.value = '';
+        showToast('iOS へテキストを送信しました', 'pass');
+      })
+      .catch((err) => {
+        showToast(`WDA テキスト送信失敗: ${err.message}`, 'fail');
+      });
+  });
+
+  keysForm.append(keysInput, keysBtn);
+  controls.append(homeBtn, keysForm);
+  container.append(viewport, controls);
+}
+
+async function mountIosWdaView(dev) {
+  if (!dev || !els.liveTouchStage) return;
+  teardownLiveTouchWdaView();
+  const reqId = state.liveTouchWdaRequestId;
+
+  if (els.liveTouchIframe) {
+    els.liveTouchIframe.hidden = true;
+    els.liveTouchIframe.src = 'about:blank';
+  }
+  if (els.liveTouchExternalLink) {
+    els.liveTouchExternalLink.hidden = true;
+    els.liveTouchExternalLink.removeAttribute('href');
+  }
+  if (els.btnLiveTouchNativeBar) {
+    els.btnLiveTouchNativeBar.hidden = true;
+  }
+  const legacyNotice = document.getElementById('liveTouchUnsupportedNotice');
+  if (legacyNotice) {
+    legacyNotice.hidden = true;
+    legacyNotice.style.display = 'none';
+  }
+  if (els.liveTouchStatusPill) {
+    els.liveTouchStatusPill.textContent = 'iOS WDA · 確認中...';
+  }
+
+  const container = document.createElement('div');
+  container.id = 'liveTouchWdaContainer';
+  container.className = 'live-touch-wda';
+  const loadingBox = document.createElement('div');
+  loadingBox.className = 'live-touch-wda__unavailable';
+  const loadingText = document.createElement('p');
+  loadingText.textContent = 'WebDriverAgent へ接続中...';
+  loadingBox.appendChild(loadingText);
+  container.appendChild(loadingBox);
+
+  const toolbar = document.getElementById('liveTouchToolbar');
+  if (toolbar && toolbar.parentElement === els.liveTouchStage) {
+    els.liveTouchStage.insertBefore(container, toolbar);
+  } else {
+    els.liveTouchStage.appendChild(container);
+  }
+
+  try {
+    const status = await apiGet(`/api/devices/${encodeURIComponent(dev.serial)}/wda/status`);
+    if (
+      reqId !== state.liveTouchWdaRequestId ||
+      state.liveTouchSerial !== dev.serial ||
+      !els.liveTouchModal?.open ||
+      !container.isConnected
+    ) {
+      return;
+    }
+    if (status?.ready) {
+      renderIosWdaLiveView(container, dev, status);
+    } else {
+      renderIosWdaUnavailable(container, dev);
+    }
+  } catch (err) {
+    if (
+      reqId !== state.liveTouchWdaRequestId ||
+      state.liveTouchSerial !== dev.serial ||
+      !els.liveTouchModal?.open ||
+      !container.isConnected
+    ) {
+      return;
+    }
+    renderIosWdaUnavailable(container, dev, err?.message || '');
+  }
+}
+
 function applyLiveTouchEmbed(dev) {
   if (!dev) return;
+  if (isIosDevice(dev)) {
+    updateLiveTouchModalWidth(dev);
+    void mountIosWdaView(dev);
+    return;
+  }
+  teardownLiveTouchWdaView();
   const notice = ensureLiveTouchUnsupportedNotice();
   updateLiveTouchModalWidth(dev);
   if (!isLiveTouchSupported(dev)) {
@@ -1587,6 +1873,7 @@ async function sendLiveTouchText() {
 }
 
 function resetLiveTouchModalState() {
+  teardownLiveTouchWdaView();
   state.liveTouchSerial = null;
   state.liveTouchNativeBar = false;
   state.liveTouchOrientation = null;
