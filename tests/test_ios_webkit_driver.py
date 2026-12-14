@@ -6,6 +6,7 @@ import io
 import json
 import subprocess
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -285,3 +286,29 @@ async def test_ios_driver_rejects_invalid_serial_and_url() -> None:
             await driver.web_open_and_inspect("mock-ios-udid-01", bad_url)
         with pytest.raises(ValueError):
             await driver.run_visual_qa("mock-ios-udid-01", bad_url)
+
+
+@pytest.mark.asyncio
+async def test_take_screenshot_writes_and_reads_temp_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = IosWebKitDriver()
+    captured: dict[str, Any] = {}
+    expected_png = _png_bytes((20, 40, 80))
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env", {})
+        out_path = Path(cmd[-1])
+        out_path.write_bytes(expected_png)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr("backend.core.drivers.ios_webkit.subprocess.run", _fake_run)
+
+    result = await driver.take_screenshot("mock-ios-udid-01")
+    assert result == expected_png
+    assert captured["cmd"][1:6] == ["developer", "dvt", "screenshot", "--udid", "mock-ios-udid-01"]
+    assert captured["cmd"][-1] != "-"
+    assert captured["cmd"][-1].endswith(".png")
+    assert captured["env"].get("NO_COLOR") == "1"
+    assert not Path(captured["cmd"][-1]).exists()

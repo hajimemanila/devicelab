@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from contextlib import suppress
@@ -253,25 +254,29 @@ class IosWebKitDriver:
 
         def _grab() -> bytes:
             env = {**os.environ, "NO_COLOR": "1"}
-            try:
-                proc = subprocess.run(
-                    [
-                        resolve_pymobiledevice3_bin(),
-                        "developer",
-                        "dvt",
-                        "screenshot",
-                        "--udid",
-                        clean,
-                        "-",
-                    ],
-                    capture_output=True,
-                    timeout=15.0,
-                    shell=False,
-                    env=env,
-                )
-            except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-                return b""
-            return proc.stdout if proc.returncode == 0 else b""
+            with tempfile.TemporaryDirectory(prefix="devicelab-ios-shot-") as tmpdir:
+                out_path = Path(tmpdir) / "screenshot.png"
+                try:
+                    proc = subprocess.run(
+                        [
+                            resolve_pymobiledevice3_bin(),
+                            "developer",
+                            "dvt",
+                            "screenshot",
+                            "--udid",
+                            clean,
+                            str(out_path),
+                        ],
+                        capture_output=True,
+                        timeout=15.0,
+                        shell=False,
+                        env=env,
+                    )
+                except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+                    return b""
+                if proc.returncode != 0 or not out_path.is_file():
+                    return b""
+                return out_path.read_bytes()
 
         return await asyncio.to_thread(_grab)
 
