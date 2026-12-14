@@ -1803,6 +1803,11 @@ dialog.audit-modal::backdrop {
   padding: 12px 16px;
   background: var(--surface-elevated);
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.audit-modal__content {
+  display: contents;
 }
 
 .audit-modal__header {
@@ -1948,6 +1953,50 @@ dialog.audit-modal::backdrop {
   flex-shrink: 0;
 }
 
+.audit-overview-bar {
+  display: contents;
+}
+
+.audit-devices-toggle {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--control-border);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms var(--ease), border-color 150ms var(--ease);
+}
+
+.audit-devices-toggle:hover {
+  background: var(--bg);
+  border-color: var(--control-border-strong);
+}
+
+.audit-devices-toggle:focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: 2px;
+}
+
+.audit-devices-toggle__chevron {
+  display: inline-block;
+  font-size: 10px;
+  color: var(--text-muted);
+  transition: transform 150ms var(--ease);
+}
+
+.audit-devices-toggle[aria-expanded='true'] .audit-devices-toggle__chevron {
+  transform: rotate(180deg);
+}
+
 .audit-summary-bar {
   display: flex;
   flex-wrap: wrap;
@@ -2019,6 +2068,10 @@ dialog.audit-modal::backdrop {
   align-items: stretch;
   gap: 8px;
   padding-bottom: 2px;
+}
+
+.audit-device-strip[hidden] {
+  display: none;
 }
 
 .audit-device-chip {
@@ -2400,6 +2453,132 @@ dialog.audit-modal::backdrop {
   gap: 8px;
   min-width: 0;
   max-width: 100%;
+}
+
+@media (max-width: 720px), (max-height: 540px) and (max-width: 1024px) {
+  dialog.audit-modal {
+    max-height: min(92dvh, 92vh);
+    overflow: hidden;
+  }
+
+  .audit-modal__header {
+    padding: 8px 12px;
+    gap: 6px 8px;
+    flex-shrink: 0;
+  }
+
+  .audit-modal__content {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .audit-modal__controls {
+    flex-shrink: 0;
+    padding: 8px 12px;
+    gap: 6px;
+  }
+
+  .audit-modal__controls-row {
+    gap: 8px;
+  }
+
+  .audit-modal__controls-left {
+    gap: 8px 12px;
+  }
+
+  .audit-modal__controls .seg-group[role='tablist'] {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .audit-modal__controls .seg-group[role='tablist']::-webkit-scrollbar {
+    display: none;
+  }
+
+  .audit-modal__controls .seg-group[role='tablist'] .seg-btn {
+    flex-shrink: 0;
+    white-space: nowrap;
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+
+  .audit-modal__overview {
+    flex-shrink: 0;
+    padding: 8px 12px;
+    gap: 6px;
+  }
+
+  .audit-overview-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 8px;
+    min-width: 0;
+  }
+
+  .audit-summary-bar {
+    display: contents;
+  }
+
+  .audit-summary-bar__meta {
+    flex: 1 1 100%;
+    justify-content: space-between;
+    font-size: 11px;
+    gap: 4px 8px;
+  }
+
+  .audit-devices-toggle {
+    display: inline-flex;
+  }
+
+  .audit-modal__body {
+    flex: 1 0 auto;
+    min-height: 200px;
+    overflow-y: visible;
+    padding: 10px 12px;
+  }
+
+  .audit-modal__footer {
+    flex-shrink: 0;
+    flex-wrap: nowrap;
+    gap: 8px;
+    padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .audit-modal__footer form {
+    flex-shrink: 0;
+  }
+
+  .audit-modal__actions {
+    flex: 1 1 auto;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    min-width: 0;
+    gap: 6px;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .audit-modal__actions::-webkit-scrollbar {
+    display: none;
+  }
+
+  .audit-modal__actions .btn,
+  .audit-modal__footer form .btn {
+    flex-shrink: 0;
+    white-space: nowrap;
+    padding: 6px 10px;
+    font-size: 11.5px;
+  }
 }
 
 @media (max-width: 720px) {
