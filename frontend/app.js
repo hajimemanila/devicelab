@@ -2,12 +2,14 @@ const apiToken =
   document.querySelector('meta[name="devicelab-token"]')?.getAttribute('content') || '';
 
 const GRID_LAYOUT_STORAGE_KEY = 'devicelab.gridLayout';
+const DRAWER_COLLAPSED_STACKED_STORAGE_KEY = 'devicelab.drawerCollapsedStacked';
 const URL_HISTORY_STORAGE_KEY = 'devicelab.urlHistory';
 const PINNED_URLS_STORAGE_KEY = 'devicelab.pinnedUrls';
 const DEFAULT_TARGET_URL = 'http://localhost:3000';
 const MAX_URL_HISTORY = 12;
 const VALID_GRID_LAYOUTS = new Set(['row-scroll', 'grid-2x2', 'fit-all']);
 const COMPACT_CHROME_MEDIA_QUERY = '(max-width: 1024px), (max-height: 500px)';
+const STACKED_INSPECTOR_MEDIA_QUERY = '(max-width: 1024px)';
 
 function normalizeUrlEntry(raw) {
   if (typeof raw !== 'string') return '';
@@ -69,6 +71,35 @@ function loadStoredGridLayout() {
 function saveGridLayout(mode) {
   try {
     window.localStorage.setItem(GRID_LAYOUT_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+function isStackedInspectorViewport() {
+  if (typeof window.matchMedia === 'function') {
+    return window.matchMedia(STACKED_INSPECTOR_MEDIA_QUERY).matches;
+  }
+  return window.innerWidth <= 1024;
+}
+
+function loadStoredStackedDrawerCollapsed() {
+  try {
+    const saved = window.localStorage.getItem(DRAWER_COLLAPSED_STACKED_STORAGE_KEY);
+    if (saved === 'true') return true;
+    if (saved === 'false') return false;
+  } catch {
+    // Ignore storage access errors
+  }
+  return null;
+}
+
+function saveStackedDrawerCollapsed(collapsed) {
+  try {
+    window.localStorage.setItem(
+      DRAWER_COLLAPSED_STACKED_STORAGE_KEY,
+      collapsed ? 'true' : 'false'
+    );
   } catch {
     // Ignore storage access errors
   }
@@ -2133,13 +2164,17 @@ function setActiveInspectorTab(tabKey) {
   }
 }
 
-function setDrawerCollapsed(collapsed) {
+function setDrawerCollapsed(collapsed, options = {}) {
+  const { persist = false } = options;
   state.drawerCollapsed = Boolean(collapsed);
   els.inspectorDrawer?.classList.toggle('is-collapsed', state.drawerCollapsed);
   els.workspaceShell?.classList.toggle('is-inspector-collapsed', state.drawerCollapsed);
   if (els.btnToggleDrawer) {
     els.btnToggleDrawer.textContent = state.drawerCollapsed ? '展開する' : '折りたたむ';
     els.btnToggleDrawer.setAttribute('aria-expanded', String(!state.drawerCollapsed));
+  }
+  if (persist && isStackedInspectorViewport()) {
+    saveStackedDrawerCollapsed(state.drawerCollapsed);
   }
 }
 
@@ -4029,7 +4064,7 @@ function bindEvents() {
       if (!tabKey) return;
       setActiveInspectorTab(tabKey);
       if (state.drawerCollapsed) {
-        setDrawerCollapsed(false);
+        setDrawerCollapsed(false, { persist: true });
       }
       state.openAccordions[tabKey] = true;
       renderInspector();
@@ -4041,7 +4076,7 @@ function bindEvents() {
   }
 
   els.btnToggleDrawer.addEventListener('click', () => {
-    setDrawerCollapsed(!state.drawerCollapsed);
+    setDrawerCollapsed(!state.drawerCollapsed, { persist: true });
   });
 
   els.routePreset.addEventListener('change', () => {
@@ -4576,6 +4611,10 @@ function bindEvents() {
 installDialogFallback();
 initUrlControls();
 bindEvents();
+const initialDrawerCollapsed = isStackedInspectorViewport()
+  ? (loadStoredStackedDrawerCollapsed() ?? true)
+  : false;
+setDrawerCollapsed(initialDrawerCollapsed, { persist: false });
 setMobileChromeExpanded(false);
 ensureStickyTopOffsetObserver();
 renderLiveControls();

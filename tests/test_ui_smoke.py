@@ -2763,6 +2763,7 @@ def test_wcag_focus_not_obscured_and_sticky_scroll_padding(
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnToggleMobileChrome")
+        page.click("#btnToggleDrawer")
         page.click("#btnLiveMonitor")
 
         mobile_state = page.evaluate(

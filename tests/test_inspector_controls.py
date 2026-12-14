@@ -262,3 +262,127 @@ def test_compare_visual_qa_clears_stale_highlight_dimming(
         assert "is-dimmed" not in (remaining_bbox.get_attribute("class") or "")
         assert page.locator("#compareView .qa-bbox.is-dimmed").count() == 0
 
+
+def _measure_inspector_drawer(page: Any) -> dict[str, Any]:
+    return page.evaluate(
+        """() => {
+            const drawer = document.getElementById('inspectorDrawer');
+            const toggleBtn = document.getElementById('btnToggleDrawer');
+            const title = document.getElementById('inspectorDeviceTitle');
+            const meta = document.getElementById('inspectorDeviceMeta');
+            const body = document.getElementById('inspectorBody');
+            const toggleStyle = getComputedStyle(toggleBtn);
+            const toggleRect = toggleBtn.getBoundingClientRect();
+            const drawerRect = drawer.getBoundingClientRect();
+            return {
+                collapsedClass: drawer.classList.contains('is-collapsed'),
+                ariaExpanded: toggleBtn.getAttribute('aria-expanded'),
+                toggleText: toggleBtn.textContent.trim(),
+                toggleWidth: toggleRect.width,
+                toggleHeight: toggleRect.height,
+                toggleWhiteSpace: toggleStyle.whiteSpace,
+                toggleWordBreak: toggleStyle.wordBreak,
+                drawerHeight: drawerRect.height,
+                titleDisplay: getComputedStyle(title).display,
+                metaDisplay: getComputedStyle(meta).display,
+                bodyDisplay: getComputedStyle(body).display,
+                storedValue: window.localStorage.getItem('devicelab.drawerCollapsedStacked'),
+            };
+        }"""
+    )
+
+
+@pytest.mark.parametrize("viewport", [(768, 1024), (1024, 768)])
+def test_stacked_inspector_defaults_collapsed_with_horizontal_toggle_and_persistence(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+    viewport: tuple[int, int],
+) -> None:
+    """Stacked viewports (<= 1024px) start collapsed with horizontal toggle and persist choice."""
+    width, height = viewport
+    with browser_page(width, height) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+
+        initial = _measure_inspector_drawer(page)
+        assert initial["collapsedClass"] is True, initial
+        assert initial["ariaExpanded"] == "false", initial
+        assert initial["toggleText"] == "展開する", initial
+        assert initial["toggleWidth"] > 40, initial
+        assert initial["toggleHeight"] <= 36, initial
+        assert initial["toggleWhiteSpace"] == "nowrap", initial
+        assert initial["toggleWordBreak"] == "normal", initial
+        assert initial["titleDisplay"] != "none", initial
+        assert initial["metaDisplay"] != "none", initial
+        assert initial["bodyDisplay"] == "none", initial
+        assert initial["storedValue"] is None, initial
+
+        # Expand inspector -> persists 'false' across reload
+        page.click("#btnToggleDrawer")
+        expanded = _measure_inspector_drawer(page)
+        assert expanded["collapsedClass"] is False, expanded
+        assert expanded["ariaExpanded"] == "true", expanded
+        assert expanded["toggleText"] == "折りたたむ", expanded
+        assert expanded["bodyDisplay"] != "none", expanded
+        assert expanded["storedValue"] == "false", expanded
+
+        page.reload(wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        after_reload_expanded = _measure_inspector_drawer(page)
+        assert after_reload_expanded["collapsedClass"] is False, after_reload_expanded
+        assert after_reload_expanded["ariaExpanded"] == "true", after_reload_expanded
+        assert after_reload_expanded["bodyDisplay"] != "none", after_reload_expanded
+
+        # Collapse inspector -> persists 'true' across reload
+        page.click("#btnToggleDrawer")
+        recollapsed = _measure_inspector_drawer(page)
+        assert recollapsed["collapsedClass"] is True, recollapsed
+        assert recollapsed["ariaExpanded"] == "false", recollapsed
+        assert recollapsed["storedValue"] == "true", recollapsed
+
+        page.reload(wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        after_reload_collapsed = _measure_inspector_drawer(page)
+        assert after_reload_collapsed["collapsedClass"] is True, after_reload_collapsed
+        assert after_reload_collapsed["ariaExpanded"] == "false", after_reload_collapsed
+
+        # Invalid localStorage value falls back cleanly to collapsed
+        page.evaluate(
+            "() => window.localStorage.setItem('devicelab.drawerCollapsedStacked', 'invalid')"
+        )
+        page.reload(wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        fallback = _measure_inspector_drawer(page)
+        assert fallback["collapsedClass"] is True, fallback
+        assert fallback["ariaExpanded"] == "false", fallback
+
+
+@pytest.mark.parametrize("viewport", [(1280, 800), (1440, 900)])
+def test_desktop_inspector_defaults_expanded_regardless_of_stacked_storage(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+    viewport: tuple[int, int],
+) -> None:
+    """Desktop viewports (>= 1025px) keep #inspectorDrawer expanded by default."""
+    width, height = viewport
+    with browser_page(width, height) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+
+        initial = _measure_inspector_drawer(page)
+        assert initial["collapsedClass"] is False, initial
+        assert initial["ariaExpanded"] == "true", initial
+        assert initial["toggleText"] == "折りたたむ", initial
+        assert initial["bodyDisplay"] != "none", initial
+
+        # Even if stacked storage has 'true', desktop stays expanded on reload
+        page.evaluate(
+            "() => window.localStorage.setItem('devicelab.drawerCollapsedStacked', 'true')"
+        )
+        page.reload(wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        reloaded = _measure_inspector_drawer(page)
+        assert reloaded["collapsedClass"] is False, reloaded
+        assert reloaded["ariaExpanded"] == "true", reloaded
+        assert reloaded["bodyDisplay"] != "none", reloaded
+

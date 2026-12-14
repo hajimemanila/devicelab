@@ -149,3 +149,61 @@ def test_top_bar_wide_and_narrow_breakpoints(
         assert narrow_metrics["topBarFlexWrap"] == "wrap", narrow_metrics
         assert narrow_metrics["topBarScrollWidth"] <= narrow_metrics["topBarClientWidth"]
         assert narrow_metrics["docScrollWidth"] <= 1100
+
+
+def test_tablet_qa_bar_single_row_and_desktop_hint_visibility(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """At 768x1024 #qaBar hides .qa-bar__hint and stays on a single row; desktop keeps hint."""
+    with browser_page(768, 1024) as tablet_page:
+        tablet_page.goto(live_server_url, wait_until="networkidle")
+        tablet_page.wait_for_selector(".device-card", timeout=10_000)
+
+        # Expand compact chrome so #qaBar is revealed on tablet
+        tablet_page.click("#btnToggleMobileChrome")
+        qa_metrics = tablet_page.evaluate(
+            """() => {
+                const qaBar = document.getElementById('qaBar');
+                const hint = document.querySelector('.qa-bar__hint');
+                const label = document.querySelector('.qa-bar__label');
+                const visualBtn = document.getElementById('btnVisualQa');
+                const auditBtn = document.getElementById('btnAuditBundle');
+                const clearCacheToggle = document.querySelector('.qa-bar__toggle');
+                const rectOf = (el) => {
+                    const r = el.getBoundingClientRect();
+                    return { top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+                };
+                return {
+                    viewportWidth: window.innerWidth,
+                    docScrollWidth: document.documentElement.scrollWidth,
+                    qaBarScrollWidth: qaBar.scrollWidth,
+                    qaBarClientWidth: qaBar.clientWidth,
+                    qaBarRect: rectOf(qaBar),
+                    hintDisplay: getComputedStyle(hint).display,
+                    labelRect: rectOf(label),
+                    visualBtnRect: rectOf(visualBtn),
+                    auditBtnRect: rectOf(auditBtn),
+                    clearCacheRect: rectOf(clearCacheToggle),
+                };
+            }"""
+        )
+
+        assert qa_metrics["hintDisplay"] == "none", qa_metrics
+        assert qa_metrics["qaBarScrollWidth"] <= qa_metrics["qaBarClientWidth"], qa_metrics
+        assert qa_metrics["docScrollWidth"] <= qa_metrics["viewportWidth"], qa_metrics
+        assert 36 <= qa_metrics["qaBarRect"]["height"] <= 54, qa_metrics
+        ref_top = qa_metrics["visualBtnRect"]["top"]
+        assert abs(qa_metrics["labelRect"]["top"] - ref_top) <= 8, qa_metrics
+        assert abs(qa_metrics["auditBtnRect"]["top"] - ref_top) <= 8, qa_metrics
+        assert abs(qa_metrics["clearCacheRect"]["top"] - ref_top) <= 8, qa_metrics
+
+    # Desktop (>= 1025px) keeps .qa-bar__hint visible
+    for width, height in ((1280, 800), (1440, 900)):
+        with browser_page(width, height) as desktop_page:
+            desktop_page.goto(live_server_url, wait_until="networkidle")
+            desktop_page.wait_for_selector(".device-card", timeout=10_000)
+            hint_display = desktop_page.evaluate(
+                "() => getComputedStyle(document.querySelector('.qa-bar__hint')).display"
+            )
+            assert hint_display != "none", (width, height, hint_display)
