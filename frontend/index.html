@@ -195,46 +195,60 @@
         <button type="button" class="btn btn-ghost" id="btnCloseAuditModal" aria-label="閉じる"><span aria-hidden="true">✕</span></button>
       </div>
     </div>
-    <div class="audit-modal__controls">
-      <div class="audit-modal__controls-row">
-        <div class="audit-modal__controls-left">
-          <div class="control-group">
-            <span class="control-label">対象範囲</span>
-            <div class="seg-group" role="group" aria-label="Audit scope">
-              <button type="button" class="seg-btn is-active" data-scope="issues" aria-pressed="true">異常端末のみ</button>
-              <button type="button" class="seg-btn" data-scope="all" aria-pressed="false">全端末</button>
+    <div class="audit-modal__content">
+      <div class="audit-modal__controls">
+        <div class="audit-modal__controls-row">
+          <div class="audit-modal__controls-left">
+            <div class="control-group">
+              <span class="control-label">対象範囲</span>
+              <div class="seg-group" role="group" aria-label="Audit scope">
+                <button type="button" class="seg-btn is-active" data-scope="issues" aria-pressed="true">異常端末のみ</button>
+                <button type="button" class="seg-btn" data-scope="all" aria-pressed="false">全端末</button>
+              </div>
+            </div>
+            <div class="control-group">
+              <span class="control-label">シート形式</span>
+              <div class="seg-group" role="group" aria-label="Contact sheet mode">
+                <button type="button" class="seg-btn is-active" data-sheet="single" aria-pressed="true">1枚コンタクトシート</button>
+                <button type="button" class="seg-btn" data-sheet="per_device" aria-pressed="false">端末別シート</button>
+              </div>
             </div>
           </div>
+          <button type="button" class="audit-filter-chip" id="auditFilterChip" hidden aria-label="比較フィルタを解除">
+            <span id="auditFilterChipLabel">比較フィルタ: 0台</span>
+            <span class="audit-filter-chip__close" aria-hidden="true">×</span>
+          </button>
+        </div>
+        <div class="audit-modal__controls-row">
           <div class="control-group">
-            <span class="control-label">シート形式</span>
-            <div class="seg-group" role="group" aria-label="Contact sheet mode">
-              <button type="button" class="seg-btn is-active" data-sheet="single" aria-pressed="true">1枚コンタクトシート</button>
-              <button type="button" class="seg-btn" data-sheet="per_device" aria-pressed="false">端末別シート</button>
+            <span class="control-label">プレビュー</span>
+            <div class="seg-group" role="tablist" aria-label="Audit preview tab">
+              <button type="button" id="auditTabSheet" class="seg-btn is-active" role="tab" data-preview="sheet" aria-selected="true" tabindex="0" aria-controls="auditModalBody">Contact Sheet</button>
+              <button type="button" id="auditTabMd" class="seg-btn" role="tab" data-preview="md" aria-selected="false" tabindex="-1" aria-controls="auditModalBody">fix-plan.md</button>
+              <button type="button" id="auditTabJson" class="seg-btn" role="tab" data-preview="json" aria-selected="false" tabindex="-1" aria-controls="auditModalBody">audit-bundle.json</button>
+              <button type="button" id="auditTabDiff" class="seg-btn" role="tab" data-preview="diff" aria-selected="false" tabindex="-1" aria-controls="auditModalBody">Diff</button>
             </div>
           </div>
         </div>
-        <button type="button" class="audit-filter-chip" id="auditFilterChip" hidden aria-label="比較フィルタを解除">
-          <span id="auditFilterChipLabel">比較フィルタ: 0台</span>
-          <span class="audit-filter-chip__close" aria-hidden="true">×</span>
-        </button>
       </div>
-      <div class="audit-modal__controls-row">
-        <div class="control-group">
-          <span class="control-label">プレビュー</span>
-          <div class="seg-group" role="tablist" aria-label="Audit preview tab">
-            <button type="button" id="auditTabSheet" class="seg-btn is-active" role="tab" data-preview="sheet" aria-selected="true" tabindex="0" aria-controls="auditModalBody">Contact Sheet</button>
-            <button type="button" id="auditTabMd" class="seg-btn" role="tab" data-preview="md" aria-selected="false" tabindex="-1" aria-controls="auditModalBody">fix-plan.md</button>
-            <button type="button" id="auditTabJson" class="seg-btn" role="tab" data-preview="json" aria-selected="false" tabindex="-1" aria-controls="auditModalBody">audit-bundle.json</button>
-            <button type="button" id="auditTabDiff" class="seg-btn" role="tab" data-preview="diff" aria-selected="false" tabindex="-1" aria-controls="auditModalBody">Diff</button>
-          </div>
+      <section class="audit-modal__overview" id="auditModalOverview" aria-label="Audit bundle summary">
+        <div class="audit-overview-bar">
+          <div class="audit-summary-bar" id="auditSummaryBar"></div>
+          <button
+            type="button"
+            class="audit-devices-toggle"
+            id="btnToggleAuditDevices"
+            aria-controls="auditDeviceStrip"
+            aria-expanded="true"
+          >
+            <span id="auditDevicesToggleLabel">端末一覧 (0台)</span>
+            <span class="audit-devices-toggle__chevron" aria-hidden="true">▾</span>
+          </button>
         </div>
-      </div>
+        <div class="audit-device-strip" id="auditDeviceStrip"></div>
+      </section>
+      <div class="audit-modal__body" id="auditModalBody" role="tabpanel" tabindex="0" aria-labelledby="auditTabSheet"></div>
     </div>
-    <section class="audit-modal__overview" id="auditModalOverview" aria-label="Audit bundle summary">
-      <div class="audit-summary-bar" id="auditSummaryBar"></div>
-      <div class="audit-device-strip" id="auditDeviceStrip"></div>
-    </section>
-    <div class="audit-modal__body" id="auditModalBody" role="tabpanel" tabindex="0" aria-labelledby="auditTabSheet"></div>
     <div class="audit-modal__footer">
       <div class="audit-modal__actions">
         <a id="btnDownloadZip" class="btn btn-zip" download="audit-bundle.zip" href="#">ZIP ダウンロード</a>

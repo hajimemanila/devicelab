@@ -232,8 +232,11 @@ const els = {
   liveTouchHttpsNotice: document.getElementById('liveTouchHttpsNotice'),
   liveTouchHttpsUrl: document.getElementById('liveTouchHttpsUrl'),
   auditModal: document.getElementById('auditModal'),
+  auditModalContent: document.querySelector('#auditModal .audit-modal__content'),
   auditModalOverview: document.getElementById('auditModalOverview'),
   auditSummaryBar: document.getElementById('auditSummaryBar'),
+  btnToggleAuditDevices: document.getElementById('btnToggleAuditDevices'),
+  auditDevicesToggleLabel: document.getElementById('auditDevicesToggleLabel'),
   auditDeviceStrip: document.getElementById('auditDeviceStrip'),
   auditModalBody: document.getElementById('auditModalBody'),
   auditBaselineSelect: document.getElementById('auditBaselineSelect'),
@@ -2884,10 +2887,27 @@ function classifyAuditEntry(entry) {
   };
 }
 
+const COMPACT_AUDIT_MODAL_MEDIA =
+  '(max-width: 720px), (max-height: 540px) and (max-width: 1024px)';
+
+function isCompactAuditViewport() {
+  return Boolean(window.matchMedia?.(COMPACT_AUDIT_MODAL_MEDIA)?.matches);
+}
+
+function setAuditDevicesExpanded(expanded) {
+  if (!els.auditDeviceStrip || !els.btnToggleAuditDevices) return;
+  const isExpanded = Boolean(expanded);
+  els.auditDeviceStrip.hidden = !isExpanded;
+  els.btnToggleAuditDevices.setAttribute('aria-expanded', String(isExpanded));
+}
+
 function renderAuditOverview(bundle) {
   if (!els.auditSummaryBar || !els.auditDeviceStrip) return;
   const auditJson = bundle?.audit_json || {};
   const devices = Array.isArray(auditJson.devices) ? auditJson.devices : [];
+  if (els.auditDevicesToggleLabel) {
+    els.auditDevicesToggleLabel.textContent = `端末一覧 (${devices.length}台)`;
+  }
   const targetUrl = auditJson.targetUrl || els.targetUrlInput?.value.trim() || '—';
   const timestamp = formatAuditTimestamp(auditJson.generatedAt);
 
@@ -3309,6 +3329,10 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
     }
     if (!els.auditModal.open) {
       stopLiveMonitor();
+      setAuditDevicesExpanded(!isCompactAuditViewport());
+      if (els.auditModalContent) {
+        els.auditModalContent.scrollTop = 0;
+      }
       state.auditModalReturnFocus = pendingReturnFocus || captureFocusTarget();
       els.auditModal.showModal();
       if (!els.auditModal.contains(document.activeElement)) {
@@ -4104,6 +4128,21 @@ function bindEvents() {
 
   document.getElementById('btnCloseAuditModal').addEventListener('click', () => {
     els.auditModal.close();
+  });
+
+  els.btnToggleAuditDevices?.addEventListener('click', () => {
+    const isExpanded =
+      els.btnToggleAuditDevices.getAttribute('aria-expanded') === 'true';
+    setAuditDevicesExpanded(!isExpanded);
+  });
+
+  const compactAuditMq = window.matchMedia?.(COMPACT_AUDIT_MODAL_MEDIA);
+  compactAuditMq?.addEventListener?.('change', (e) => {
+    if (!e.matches) {
+      setAuditDevicesExpanded(true);
+    } else if (els.auditModal?.open) {
+      setAuditDevicesExpanded(false);
+    }
   });
 
   els.auditModal?.addEventListener('close', () => {

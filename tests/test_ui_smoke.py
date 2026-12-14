@@ -2406,7 +2406,21 @@ def test_wcag_320px_reflow_grid_toolbar_and_audit_modal(
 
         page.click("#btnAuditBundle")
         page.wait_for_selector("#auditModal[open]", timeout=10_000)
-        page.wait_for_selector("#auditDeviceStrip .audit-device-chip", timeout=10_000)
+        page.wait_for_selector("#btnToggleAuditDevices", state="visible", timeout=10_000)
+        assert (
+            page.locator("#btnToggleAuditDevices").get_attribute("aria-expanded")
+            == "false"
+        )
+        assert page.locator("#auditDeviceStrip").is_hidden()
+
+        page.click("#btnToggleAuditDevices")
+        assert (
+            page.locator("#btnToggleAuditDevices").get_attribute("aria-expanded")
+            == "true"
+        )
+        page.wait_for_selector(
+            "#auditDeviceStrip .audit-device-chip", state="visible", timeout=10_000
+        )
 
         modal_metrics = page.evaluate(
             """() => {
@@ -2496,6 +2510,159 @@ def test_wcag_320px_reflow_grid_toolbar_and_audit_modal(
         assert desktop_metrics["toolbarSingleRow"], desktop_metrics
         assert desktop_metrics["chipCount"] == 4, desktop_metrics
         assert desktop_metrics["uniqueChipRows"] == 1, desktop_metrics
+
+
+def test_mobile_audit_modal_scroll_collapsible_overview_and_footer(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Verify unified scroll, collapsible overview, and pinned footer on mobile viewports."""
+    measure_modal_js = """() => {
+        const modal = document.getElementById('auditModal');
+        const content = modal.querySelector('.audit-modal__content');
+        const body = document.getElementById('auditModalBody');
+        const footer = modal.querySelector('.audit-modal__footer');
+        const strip = document.getElementById('auditDeviceStrip');
+        const toggle = document.getElementById('btnToggleAuditDevices');
+        const zipBtn = document.getElementById('btnDownloadZip');
+        const closeBtn = footer.querySelector('form button[type="submit"]');
+        const mRect = modal.getBoundingClientRect();
+        const bRect = body.getBoundingClientRect();
+        const fRect = footer.getBoundingClientRect();
+        const zRect = zipBtn.getBoundingClientRect();
+        const cRect = closeBtn.getBoundingClientRect();
+        return {
+            innerWidth: window.innerWidth,
+            innerHeight: window.innerHeight,
+            docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+            modalOverflow: modal.scrollWidth - modal.clientWidth,
+            footerOverflow: footer.scrollWidth - footer.clientWidth,
+            bodyHeight: bRect.height,
+            contentScrollable: content.scrollHeight > content.clientHeight,
+            contentOverflowY: getComputedStyle(content).overflowY,
+            toggleDisplay: getComputedStyle(toggle).display,
+            toggleText: toggle.innerText.trim(),
+            toggleExpanded: toggle.getAttribute('aria-expanded'),
+            stripHidden: strip.hidden,
+            footerHeight: fRect.height,
+            footerInModal: (
+                fRect.height > 0
+                && fRect.top >= mRect.top - 1
+                && fRect.bottom <= mRect.bottom + 1
+            ),
+            footerInViewport: (
+                fRect.top >= 0 && fRect.bottom <= window.innerHeight + 1
+            ),
+            zipVisible: zRect.width > 0 && zRect.height > 0,
+            closeVisible: (
+                cRect.width > 0
+                && cRect.height > 0
+                && cRect.right <= fRect.right + 1
+            ),
+        };
+    }"""
+
+    # 1. Mobile portrait (390x844) + orientation change to landscape (844x390)
+    with browser_page(390, 844) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
+        page.click("#btnAuditBundle")
+        page.wait_for_selector("#auditModal[open]", timeout=10_000)
+        page.wait_for_selector("#auditModalBody .audit-sheet-img", timeout=10_000)
+
+        portrait = page.evaluate(measure_modal_js)
+        assert portrait["docOverflow"] <= 0, portrait
+        assert portrait["modalOverflow"] <= 0, portrait
+        assert portrait["footerOverflow"] <= 0, portrait
+        assert portrait["toggleDisplay"] in ("flex", "inline-flex"), portrait
+        assert "端末一覧 (4台)" in portrait["toggleText"], portrait
+        assert portrait["toggleExpanded"] == "false", portrait
+        assert portrait["stripHidden"] is True, portrait
+        assert portrait["bodyHeight"] >= 200, portrait
+        assert portrait["contentOverflowY"] == "auto", portrait
+        assert portrait["footerInModal"], portrait
+        assert portrait["footerInViewport"], portrait
+        assert portrait["zipVisible"], portrait
+        assert portrait["closeVisible"], portrait
+
+        # Tab switching keeps body readable and footer visible
+        for tab_id, expected_selector in (
+            ("#auditTabMd", "#auditModalBody pre"),
+            ("#auditTabJson", "#auditModalBody pre"),
+            ("#auditTabSheet", "#auditModalBody .audit-sheet-img"),
+        ):
+            page.click(tab_id)
+            page.wait_for_selector(expected_selector, timeout=5_000)
+            tab_metrics = page.evaluate(measure_modal_js)
+            assert tab_metrics["bodyHeight"] >= 200, (tab_id, tab_metrics)
+            assert tab_metrics["footerInViewport"], (tab_id, tab_metrics)
+            assert tab_metrics["modalOverflow"] <= 0, (tab_id, tab_metrics)
+
+        # Expand device list, verify unified scroll & pinned footer
+        page.click("#btnToggleAuditDevices")
+        page.wait_for_selector(
+            "#auditDeviceStrip .audit-device-chip", state="visible", timeout=5_000
+        )
+        expanded = page.evaluate(measure_modal_js)
+        assert expanded["toggleExpanded"] == "true", expanded
+        assert expanded["stripHidden"] is False, expanded
+        assert expanded["bodyHeight"] >= 200, expanded
+        assert expanded["contentScrollable"] is True, expanded
+        assert expanded["footerInModal"], expanded
+        assert expanded["footerInViewport"], expanded
+
+        # Rotate to landscape (844x390) while expanded
+        page.set_viewport_size({"width": 844, "height": 390})
+        rotated = page.evaluate(measure_modal_js)
+        assert rotated["docOverflow"] <= 0, rotated
+        assert rotated["modalOverflow"] <= 0, rotated
+        assert rotated["footerOverflow"] <= 0, rotated
+        assert rotated["toggleExpanded"] == "true", rotated
+        assert rotated["stripHidden"] is False, rotated
+        assert rotated["bodyHeight"] >= 200, rotated
+        assert rotated["contentScrollable"] is True, rotated
+        assert rotated["footerInModal"], rotated
+        assert rotated["footerInViewport"], rotated
+
+    # 2. Fresh open on mobile landscape (844x390), then resize to desktop (1280x800)
+    with browser_page(844, 390) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
+        page.click("#btnAuditBundle")
+        page.wait_for_selector("#auditModal[open]", timeout=10_000)
+        page.wait_for_selector("#auditModalBody .audit-sheet-img", timeout=10_000)
+
+        landscape = page.evaluate(measure_modal_js)
+        assert landscape["docOverflow"] <= 0, landscape
+        assert landscape["modalOverflow"] <= 0, landscape
+        assert landscape["footerOverflow"] <= 0, landscape
+        assert landscape["toggleDisplay"] in ("flex", "inline-flex"), landscape
+        assert landscape["toggleExpanded"] == "false", landscape
+        assert landscape["stripHidden"] is True, landscape
+        assert landscape["bodyHeight"] >= 200, landscape
+        assert landscape["footerInModal"], landscape
+        assert landscape["footerInViewport"], landscape
+        assert landscape["zipVisible"], landscape
+        assert landscape["closeVisible"], landscape
+
+        page.click("#auditTabMd")
+        page.wait_for_selector("#auditModalBody pre", timeout=5_000)
+        landscape_md = page.evaluate(measure_modal_js)
+        assert landscape_md["bodyHeight"] >= 200, landscape_md
+        assert landscape_md["footerInViewport"], landscape_md
+
+        # Resize from compact collapsed state to desktop reveals device strip
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.wait_for_selector(
+            "#auditDeviceStrip .audit-device-chip", state="visible", timeout=5_000
+        )
+        desktop = page.evaluate(measure_modal_js)
+        assert desktop["toggleDisplay"] == "none", desktop
+        assert desktop["stripHidden"] is False, desktop
+        assert desktop["docOverflow"] <= 0, desktop
+        assert desktop["modalOverflow"] <= 0, desktop
 
 
 def test_wcag_focus_not_obscured_and_sticky_scroll_padding(
