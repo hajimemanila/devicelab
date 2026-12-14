@@ -1361,9 +1361,14 @@ async def test_android_adb_get_device_tablet_rotation_and_sw600dp(
 def test_static_repo_hygiene() -> None:
     forbidden_serial = "".join(["b279", "5d00"])
     forbidden_port = "".join(["87", "99"])
+    binary_suffixes = {".png", ".jpg", ".jpeg", ".webp", ".ico"}
     for folder in ("backend", "frontend", "tests"):
         for file_path in (REPO_ROOT / folder).rglob("*"):
-            if not file_path.is_file() or "__pycache__" in file_path.parts:
+            if (
+                not file_path.is_file()
+                or "__pycache__" in file_path.parts
+                or file_path.suffix.lower() in binary_suffixes
+            ):
                 continue
             content = file_path.read_text(encoding="utf-8")
             assert forbidden_serial not in content, f"Real serial leaked in {file_path}"

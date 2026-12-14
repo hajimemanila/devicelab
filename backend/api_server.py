@@ -343,6 +343,9 @@ def create_app(
 
     if FRONTEND_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+        icons_dir = FRONTEND_DIR / "icons"
+        if icons_dir.is_dir():
+            app.mount("/icons", StaticFiles(directory=str(icons_dir)), name="icons")
 
     def require_auth(authorization: str | None = Header(default=None)) -> None:
         if not verify_bearer_token(authorization, token):
@@ -359,6 +362,24 @@ def create_app(
             return validate_url(url)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/manifest.webmanifest")
+    async def pwa_manifest() -> FileResponse:
+        manifest_path = FRONTEND_DIR / "manifest.webmanifest"
+        if not manifest_path.is_file():
+            raise HTTPException(status_code=404, detail="Manifest not found")
+        return FileResponse(manifest_path, media_type="application/manifest+json")
+
+    @app.get("/sw.js")
+    async def pwa_service_worker() -> FileResponse:
+        sw_path = FRONTEND_DIR / "sw.js"
+        if not sw_path.is_file():
+            raise HTTPException(status_code=404, detail="Service worker not found")
+        return FileResponse(
+            sw_path,
+            media_type="application/javascript",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:

@@ -4419,3 +4419,16 @@ setupWebSocket();
 Promise.all([loadHealth(), refreshAll({ refreshShots: true })]).then(() => {
   scheduleLiveMonitor();
 });
+
+if ('serviceWorker' in navigator) {
+  const registerSw = () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {
+      // Safely ignore registration errors so UI is never blocked.
+    });
+  };
+  if (document.readyState === 'complete') {
+    registerSw();
+  } else {
+    window.addEventListener('load', registerSw, { once: true });
+  }
+}
