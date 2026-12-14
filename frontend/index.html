@@ -23,6 +23,18 @@
       <span class="port-pill mono" id="portStatus">:8801 · MCP :8802</span>
     </div>
 
+    <button
+      type="button"
+      class="btn btn-mobile-chrome-toggle"
+      id="btnToggleMobileChrome"
+      aria-expanded="false"
+      aria-controls="topBarSecondary qaBar gridToolbar compareDiffStrip"
+    >
+      <span class="mobile-chrome-badge mono is-pass" id="mobileChromeBadge">PASS 0</span>
+      <span class="mobile-chrome-toggle__label">詳細操作</span>
+      <span class="mobile-chrome-toggle__caret" aria-hidden="true">▾</span>
+    </button>
+
     <form class="top-bar__center" id="urlForm">
       <label for="routePreset" class="visually-hidden">URL history and bookmarks</label>
       <select id="routePreset" class="control-select mono" aria-label="URL履歴・ピン留め">
@@ -52,7 +64,7 @@
       <button type="submit" class="btn btn-primary" id="btnReloadAll">全端末で開く</button>
     </form>
 
-    <div class="top-bar__right">
+    <div class="top-bar__right" id="topBarSecondary">
       <div class="live-controls" role="group" aria-label="Live auto monitor">
         <button type="button" class="btn btn-live is-on mono" id="btnLiveMonitor" aria-pressed="true">Live: ON</button>
         <label for="liveIntervalSelect" class="visually-hidden">Live monitor interval</label>

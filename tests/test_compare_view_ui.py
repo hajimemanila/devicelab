@@ -15,6 +15,9 @@ pytestmark = pytest.mark.ui
 def _open_compare_view(page: Any, url: str) -> None:
     page.goto(url, wait_until="networkidle")
     page.wait_for_selector(".device-card", timeout=10_000)
+    toggle = page.locator("#btnToggleMobileChrome")
+    if toggle.is_visible() and toggle.get_attribute("aria-expanded") != "true":
+        toggle.click()
     page.click('[data-view="compare"]')
     page.wait_for_selector("#compareSlots .compare-slot", timeout=10_000)
 
