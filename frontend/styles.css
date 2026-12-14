@@ -3324,6 +3324,179 @@ dialog.live-touch-modal::backdrop {
 .toast.is-fail { border-left-color: var(--fail); }
 .toast.is-pass { border-left-color: var(--pass); }
 
+/* Handheld & Coarse-Pointer Touch-Target Uplift */
+@media (max-width: 1024px), (pointer: coarse) {
+  :root {
+    --touch-target-primary: 44px;
+    --touch-target-compact: 36px;
+    --touch-checkbox-size: 20px;
+  }
+
+  .btn,
+  .btn-pin,
+  .btn-live,
+  .control-input,
+  .control-select,
+  .top-bar .seg-btn,
+  .qa-bar__toggle,
+  .accordion-header,
+  .lt-tool-btn {
+    min-height: var(--touch-target-primary);
+    touch-action: manipulation;
+  }
+
+  .top-bar .seg-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 8px 10px;
+  }
+
+  .top-bar .control-input,
+  .top-bar .control-select {
+    padding: 8px 10px;
+  }
+
+  .top-bar .btn {
+    padding: 8px 11px;
+  }
+
+  .top-bar .btn-live {
+    padding: 8px 10px;
+  }
+
+  .btn-pin,
+  .top-bar .btn-pin {
+    min-width: var(--touch-target-primary);
+    min-height: var(--touch-target-primary);
+    padding: 0;
+  }
+
+  .btn-mobile-chrome-toggle {
+    padding: 6px 8px;
+  }
+
+  .mode-bar,
+  .qa-bar,
+  .fleet-bar {
+    padding: 4px calc(12px + var(--sar)) 4px calc(12px + var(--sal));
+  }
+
+  .qa-bar__label {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--touch-target-primary);
+  }
+
+  .qa-bar__toggle {
+    padding: 0 8px;
+    gap: 8px;
+  }
+
+  .qa-bar__toggle input[type="checkbox"],
+  #qaClearCache {
+    width: var(--touch-checkbox-size);
+    height: var(--touch-checkbox-size);
+    flex-shrink: 0;
+  }
+
+  #gridLayoutSwitcher .seg-btn,
+  .compare-scroll-presets .seg-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: var(--touch-target-compact);
+    padding: 6px 10px;
+    font-size: 12px;
+    touch-action: manipulation;
+  }
+
+  .device-card__footer .btn-open-fullscreen {
+    min-height: var(--touch-target-compact);
+    padding: 6px 12px;
+    font-size: 12px;
+    flex-shrink: 0;
+    touch-action: manipulation;
+  }
+
+  .inspector-tabs {
+    padding: 6px 6px;
+    overflow-x: auto;
+    scroll-padding-inline: 12px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .inspector-tabs__group {
+    flex-wrap: nowrap;
+    width: max-content;
+    min-width: 100%;
+    max-width: none;
+    gap: 1px;
+  }
+
+  .inspector-tabs__group .seg-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 1 0 auto;
+    flex-shrink: 0;
+    min-height: var(--touch-target-compact);
+    padding: 6px 6px;
+    font-size: 12px;
+    letter-spacing: -0.015em;
+    touch-action: manipulation;
+  }
+
+  .live-touch-toolbar {
+    width: 56px;
+    flex: 0 0 56px;
+  }
+
+  .lt-tool-btn {
+    width: var(--touch-target-primary);
+    height: var(--touch-target-primary);
+    min-width: var(--touch-target-primary);
+    min-height: var(--touch-target-primary);
+    flex: 0 0 var(--touch-target-primary);
+  }
+}
+
+@media (max-width: 720px) {
+  .top-bar .seg-btn {
+    padding: 6px 7px;
+    font-size: 11px;
+  }
+
+  .top-bar .btn-mobile-chrome-toggle {
+    padding: 6px 8px;
+  }
+}
+
+@media (max-width: 1024px) and (max-height: 500px) {
+  body:not(.is-mobile-chrome-expanded) .top-bar {
+    padding: calc(2px + var(--sat)) calc(10px + var(--sar)) 2px calc(10px + var(--sal));
+  }
+
+  .top-bar .seg-btn {
+    padding: 6px 8px;
+    font-size: 11px;
+  }
+
+  .top-bar .control-input,
+  .top-bar .btn {
+    padding: 6px 8px;
+    font-size: 11.5px;
+  }
+}
+
+@media (max-width: 360px) {
+  .inspector-tabs__group {
+    flex-wrap: wrap;
+    width: 100%;
+    max-width: 100%;
+  }
+}
+
 @media (display-mode: standalone) {
   html,
   body {
