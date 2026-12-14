@@ -2567,6 +2567,7 @@ def test_mobile_audit_modal_scroll_collapsible_overview_and_footer(
     with browser_page(390, 844) as page:
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnToggleMobileChrome")
         page.click("#btnLiveMonitor")
         page.click("#btnAuditBundle")
         page.wait_for_selector("#auditModal[open]", timeout=10_000)
@@ -2630,6 +2631,7 @@ def test_mobile_audit_modal_scroll_collapsible_overview_and_footer(
     with browser_page(844, 390) as page:
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnToggleMobileChrome")
         page.click("#btnLiveMonitor")
         page.click("#btnAuditBundle")
         page.wait_for_selector("#auditModal[open]", timeout=10_000)
