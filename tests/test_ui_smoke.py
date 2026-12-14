@@ -1497,6 +1497,116 @@ def test_live_touch_modal_stream_dimensions_sync_and_validation(
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
 
 
+def test_live_touch_iframe_load_requests_dimensions(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Verify iframe load requests dimensions, syncs on response, and ignores close/about:blank."""
+    mock_embed_html = """<!doctype html>
+<html>
+  <body>
+    <script>
+      window.__dimRequests = [];
+      window.addEventListener('message', (event) => {
+        if (event.data && event.data.type === 'devicelab:request-dimensions') {
+          window.__dimRequests.push(event.data);
+          window.parent.postMessage(
+            { type: 'devicelab:scrcpy-dimensions', width: 1920, height: 1080 },
+            '*'
+          );
+        }
+      });
+    </script>
+    mock scrcpy embed
+  </body>
+</html>"""
+
+    with browser_page(1440, 900) as page:
+        page.route(
+            "**/embed.html*",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="text/html",
+                body=mock_embed_html,
+            ),
+        )
+
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
+
+        # Track any postMessage attempts to about:blank when the iframe resets on modal close
+        page.evaluate(
+            """() => {
+                window.__blankLoadCount = 0;
+                window.__blankDimRequests = [];
+                window.__blankPostMessageCalls = 0;
+                const iframe = document.getElementById('liveTouchIframe');
+                iframe.addEventListener(
+                    'load',
+                    () => {
+                        const rawSrc = (iframe.getAttribute('src') || '').trim().toLowerCase();
+                        const resolvedSrc = (iframe.src || '').trim().toLowerCase();
+                        if (
+                            rawSrc.startsWith('about:blank') ||
+                            resolvedSrc.startsWith('about:blank')
+                        ) {
+                            window.__blankLoadCount += 1;
+                            const win = iframe.contentWindow;
+                            if (win) {
+                                win.addEventListener('message', (ev) => {
+                                    if (ev.data?.type === 'devicelab:request-dimensions') {
+                                        window.__blankDimRequests.push(ev.data);
+                                    }
+                                });
+                                const origPost = win.postMessage.bind(win);
+                                win.postMessage = (msg, ...rest) => {
+                                    if (msg?.type === 'devicelab:request-dimensions') {
+                                        window.__blankPostMessageCalls += 1;
+                                    }
+                                    return origPost(msg, ...rest);
+                                };
+                            }
+                        }
+                    },
+                    true
+                );
+            }"""
+        )
+
+        # 1. Open Live Touch modal on portrait device (mock-android-01: 412x915)
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        # 2. Iframe load triggers devicelab:request-dimensions and response syncs to landscape
+        page.wait_for_function(
+            "() => document.getElementById('liveTouchModal').dataset.orientation === 'landscape'",
+            timeout=5_000,
+        )
+        iframe_frame = page.locator("#liveTouchIframe").element_handle().content_frame()
+        assert iframe_frame is not None
+        received_requests = iframe_frame.evaluate("() => window.__dimRequests")
+        assert received_requests == [{"type": "devicelab:request-dimensions"}], received_requests
+
+        landscape_css_var = page.evaluate(
+            "document.getElementById('liveTouchModal')"
+            ".style.getPropertyValue('--live-touch-modal-width').trim()"
+        )
+        assert landscape_css_var
+        page.wait_for_function(
+            "() => document.getElementById('liveTouchModal').getBoundingClientRect().width >= 900",
+            timeout=5_000,
+        )
+
+        # 3. Closing modal resets iframe to about:blank without sending request-dimensions
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+        page.wait_for_function("() => window.__blankLoadCount >= 1", timeout=5_000)
+        page.evaluate("() => new Promise((r) => setTimeout(r, 50))")
+        assert page.evaluate("() => window.__blankDimRequests") == []
+        assert page.evaluate("() => window.__blankPostMessageCalls") == 0
+
+
 def test_url_history_bookmarks_and_two_tier_mode_bars(
     fresh_server_url: str,
     browser_page: BrowserPageFactory,

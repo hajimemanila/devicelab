@@ -1190,6 +1190,39 @@ function handleLiveTouchDimensionsMessage(event) {
   updateLiveTouchModalWidth(activeDev);
 }
 
+function requestLiveTouchDimensions() {
+  if (!isLiveModalOpen()) return;
+  const iframe = els.liveTouchIframe;
+  const iframeWindow = iframe?.contentWindow;
+  if (!iframeWindow) return;
+
+  const rawSrc = (iframe.getAttribute('src') || '').trim();
+  const resolvedSrc = (iframe.src || '').trim();
+  if (
+    !rawSrc ||
+    !resolvedSrc ||
+    rawSrc.toLowerCase().startsWith('about:blank') ||
+    resolvedSrc.toLowerCase().startsWith('about:blank')
+  ) {
+    return;
+  }
+
+  try {
+    let targetOrigin = '*';
+    try {
+      const parsedOrigin = new URL(resolvedSrc, location.href).origin;
+      if (parsedOrigin && parsedOrigin !== 'null') {
+        targetOrigin = parsedOrigin;
+      }
+    } catch {
+      targetOrigin = '*';
+    }
+    iframeWindow.postMessage({ type: 'devicelab:request-dimensions' }, targetOrigin);
+  } catch {
+    // ignore cross-origin or detached iframe errors
+  }
+}
+
 function renderLiveTouchNativeBarToggle() {
   if (!els.btnLiveTouchNativeBar) return;
   const isOn = Boolean(state.liveTouchNativeBar);
@@ -4389,6 +4422,10 @@ function bindEvents() {
         updateLiveTouchModalWidth(activeDev);
       }
     });
+  });
+
+  els.liveTouchIframe?.addEventListener('load', () => {
+    requestLiveTouchDimensions();
   });
 
   window.addEventListener('message', (event) => {
