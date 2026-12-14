@@ -362,6 +362,52 @@ def _parse_screen_size(output: str) -> tuple[int, int]:
     return 1080, 2400
 
 
+def parse_display_info(
+    dumpsys_output: str, wm_size_output: str = ""
+) -> tuple[int, int, int, bool]:
+    """Parse current display size, density, and landscape rotation from dumpsys/wm size."""
+    cur_match = re.search(r"\bcur=(\d+)x(\d+)", dumpsys_output)
+    init_match = re.search(r"\binit=(\d+)x(\d+)\s+(\d+)dpi", dumpsys_output)
+
+    if init_match:
+        density = int(init_match.group(3))
+    else:
+        dpi_match = re.search(r"(\d+)dpi", dumpsys_output)
+        density = int(dpi_match.group(1)) if dpi_match else 420
+
+    rot_match = re.search(
+        r"\bmRotation=(?:ROTATION_)?(0|90|180|270|1|2|3)\b", dumpsys_output
+    )
+    if not rot_match:
+        rot_match = re.search(r"\bmCurrentRotation=ROTATION_(0|90|180|270)\b", dumpsys_output)
+    rot_val = rot_match.group(1) if rot_match else "0"
+    is_landscape = rot_val in {"1", "3", "90", "270"}
+
+    if cur_match:
+        width, height = int(cur_match.group(1)), int(cur_match.group(2))
+    else:
+        if re.search(r"(\d+)x(\d+)", wm_size_output):
+            base_w, base_h = _parse_screen_size(wm_size_output)
+        elif init_match:
+            base_w, base_h = int(init_match.group(1)), int(init_match.group(2))
+        else:
+            base_w, base_h = 1080, 2400
+        width, height = (base_h, base_w) if is_landscape else (base_w, base_h)
+
+    return width, height, density, is_landscape
+
+
+def classify_form_factor(
+    width: int, height: int, density: int = 420, characteristics: str = ""
+) -> DeviceFormFactor:
+    """Classify device form factor using ro.build.characteristics or sw600dp threshold."""
+    if "tablet" in characteristics.lower():
+        return DeviceFormFactor.TABLET
+    effective_density = density if density > 0 else 420
+    smallest_width_dp = min(width, height) / (effective_density / 160.0)
+    return DeviceFormFactor.TABLET if smallest_width_dp >= 600.0 else DeviceFormFactor.PHONE
+
+
 def _parse_battery_pct(output: str) -> int:
     match = re.search(r"^\s*level:\s*(\d+)", output, flags=re.MULTILINE)
     return int(match.group(1)) if match else 75
@@ -417,10 +463,11 @@ class AndroidAdbDriver:
         client = adbutils.AdbClient(host="127.0.0.1", port=5037)
         return list(client.device_list())
 
-    def _read_device_props(self, dev: Any, serial: str) -> tuple[str, str]:
+    def _read_device_props(self, dev: Any, serial: str) -> tuple[str, str, str]:
         model = dev.prop.model or serial
         sdk = dev.prop.get("ro.build.version.sdk") or "35"
-        return model, sdk
+        characteristics = dev.prop.get("ro.build.characteristics") or ""
+        return model, sdk, characteristics
 
     def _read_battery_pct(self, serial: str) -> int:
         res = self._run_adb(serial, "shell", "dumpsys", "battery")
@@ -443,15 +490,27 @@ class AndroidAdbDriver:
 
     async def _inspect_device(self, dev: Any) -> DeviceInfo:
         serial = validate_serial(dev.serial)
-        (model, sdk), size_res, battery_res, thermal_res, shizuku_res = await asyncio.gather(
+        (
+            (model, sdk, characteristics),
+            size_res,
+            display_res,
+            battery_res,
+            thermal_res,
+            shizuku_res,
+        ) = await asyncio.gather(
             asyncio.to_thread(self._read_device_props, dev, serial),
             self._adb(serial, "shell", "wm", "size"),
+            self._adb(serial, "shell", "dumpsys", "window", "displays"),
             self._adb(serial, "shell", "dumpsys", "battery"),
             self._adb(serial, "shell", "cmd", "thermalservice", "headroom", "10"),
             self._adb(serial, "shell", "pm", "list", "packages", "moe.shizuku.privileged.api"),
         )
-        width, height = _parse_screen_size(size_res.stdout)
-        form = DeviceFormFactor.TABLET if width > height else DeviceFormFactor.PHONE
+        width, height, density, _ = parse_display_info(
+            display_res.stdout, wm_size_output=size_res.stdout
+        )
+        form = classify_form_factor(
+            width, height, density=density, characteristics=characteristics
+        )
         return DeviceInfo(
             serial=serial,
             name=model,

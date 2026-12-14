@@ -26,6 +26,8 @@ from backend.core.drivers.android_adb import (
     _build_qa_issues,
     build_cdp_forward_cmd,
     build_cdp_remove_cmd,
+    classify_form_factor,
+    parse_display_info,
     parse_thermal_headroom,
     resolve_adb_bin,
 )
@@ -165,10 +167,13 @@ def test_android_cdp_forward_commands() -> None:
 class _MockAdbProp:
     model: str
     sdk: str = "35"
+    characteristics: str = ""
 
     def get(self, key: str) -> str | None:
         if key == "ro.build.version.sdk":
             return self.sdk
+        if key == "ro.build.characteristics":
+            return self.characteristics
         return None
 
 
@@ -261,7 +266,7 @@ async def test_android_adb_list_devices_parallel_bounded_and_preserves_order(
     elapsed = time.perf_counter() - t0
 
     assert [d.serial for d in devices] == [f"mock-android-{i:02d}" for i in range(1, 11)]
-    assert len(calls) == 40
+    assert len(calls) == 50
     assert 2 <= peak_active <= 6
     # Sequential 40 * 30ms = 1.2s; bounded parallel should complete well below half that.
     assert elapsed < 0.6
@@ -333,7 +338,7 @@ async def test_android_adb_get_device_targets_single_serial_and_raises_when_miss
     assert dev.height == 2670
     assert dev.battery_pct == 91
     assert dev.thermal_headroom == 0.25
-    assert len(calls) == 4
+    assert len(calls) == 5
     assert {serial for serial, _ in calls} == {"mock-android-07"}
 
     calls.clear()
@@ -1256,6 +1261,101 @@ def test_http_security_headers_middleware(tmp_path: Path) -> None:
     # WebSocket upgrade on /ws/events remains unaffected
     with client.websocket_connect("/ws/events?token=headers-test-token") as ws:
         assert ws is not None
+
+
+def test_parse_display_info_and_classify_form_factor() -> None:
+    # 1. Phone profile (1200x2670, 520dpi, nosdcard) -> PHONE, portrait kept
+    phone_dumpsys = (
+        "    init=1200x2670 520dpi cur=1200x2670 app=1200x2670\n"
+        "    mRotation=0\n"
+        "      mCurrentRotation=ROTATION_0\n"
+    )
+    w, h, density, landscape = parse_display_info(phone_dumpsys, "Physical size: 1200x2670\n")
+    assert (w, h, density, landscape) == (1200, 2670, 520, False)
+    assert classify_form_factor(w, h, density=density, characteristics="nosdcard") == (
+        DeviceFormFactor.PHONE
+    )
+
+    # Emulator profile (1080x2400, 420dpi, emulator) -> PHONE
+    emu_dumpsys = "init=1080x2400 420dpi cur=1080x2400 mRotation=0\n"
+    ew, eh, edensity, eland = parse_display_info(emu_dumpsys, "Physical size: 1080x2400\n")
+    assert (ew, eh, edensity, eland) == (1080, 2400, 420, False)
+    assert classify_form_factor(ew, eh, density=edensity, characteristics="emulator") == (
+        DeviceFormFactor.PHONE
+    )
+
+    # 2. Compact tablet portrait (1880x3008, 403dpi, mRotation=0) -> TABLET, (1880, 3008)
+    tab_port_dumpsys = (
+        "    init=1880x3008 403dpi cur=1880x3008 app=1880x3008\n"
+        "    mRotation=0\n"
+    )
+    tw, th, tdpi, tland = parse_display_info(tab_port_dumpsys, "Physical size: 1880x3008\n")
+    assert (tw, th, tdpi, tland) == (1880, 3008, 403, False)
+    assert classify_form_factor(tw, th, density=tdpi, characteristics="nosdcard") == (
+        DeviceFormFactor.TABLET
+    )
+
+    # 3. Compact tablet landscape (cur=3008x1880, init=1880x3008 403dpi, mRotation=1) -> TABLET
+    tab_land_dumpsys = (
+        "    init=1880x3008 403dpi cur=3008x1880 app=3008x1880\n"
+        "    mRotation=1\n"
+    )
+    lw, lh, ldpi, lland = parse_display_info(tab_land_dumpsys, "Physical size: 1880x3008\n")
+    assert (lw, lh, ldpi, lland) == (3008, 1880, 403, True)
+    assert classify_form_factor(lw, lh, density=ldpi, characteristics="nosdcard") == (
+        DeviceFormFactor.TABLET
+    )
+
+    # 4. Fallback when cur= is absent (wm size 1880x3008 + mRotation=ROTATION_270 -> 3008x1880)
+    fallback_dumpsys = "mRotation=ROTATION_270\n"
+    fw, fh, fdpi, fland = parse_display_info(fallback_dumpsys, "Physical size: 1880x3008\n")
+    assert (fw, fh, fdpi, fland) == (3008, 1880, 420, True)
+    assert classify_form_factor(fw, fh, density=fdpi, characteristics="") == (
+        DeviceFormFactor.TABLET
+    )
+
+    # 5. characteristics="tablet" always yields TABLET
+    assert classify_form_factor(800, 1280, density=320, characteristics="tablet,nosdcard") == (
+        DeviceFormFactor.TABLET
+    )
+
+
+async def test_android_adb_get_device_tablet_rotation_and_sw600dp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_devices = [
+        _MockAdbDevice(
+            serial="mock-tablet-01",
+            prop=_MockAdbProp(model="Mock Compact Tablet", sdk="37", characteristics="nosdcard"),
+        )
+    ]
+    _install_mock_adbutils(monkeypatch, mock_devices)
+
+    driver = AndroidAdbDriver(adb_bin="adb")
+
+    def fake_run_adb(
+        serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(args)
+        if "wm size" in joined:
+            stdout = "Physical size: 1880x3008\n"
+        elif "dumpsys window displays" in joined:
+            stdout = "init=1880x3008 403dpi cur=3008x1880 mRotation=1\n"
+        elif "dumpsys battery" in joined:
+            stdout = "  level: 85\n"
+        else:
+            stdout = ""
+        return subprocess.CompletedProcess(
+            args=["adb", "-s", serial, *args], returncode=0, stdout=stdout, stderr=""
+        )
+
+    monkeypatch.setattr(driver, "_run_adb", fake_run_adb)
+
+    dev = await driver.get_device("mock-tablet-01")
+    assert dev.width == 3008
+    assert dev.height == 1880
+    assert dev.viewport == "3008x1880"
+    assert dev.form_factor == DeviceFormFactor.TABLET
 
 
 def test_static_repo_hygiene() -> None:
