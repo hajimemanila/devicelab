@@ -8,7 +8,12 @@ import socket
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
+from contextlib import (
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+    suppress,
+)
 from pathlib import Path
 from typing import Any
 
@@ -127,17 +132,96 @@ async def run_asgi_server(
                 await asyncio.wait_for(task, timeout=2.0)
 
 
+_STANDALONE_INIT_SCRIPT = """
+(() => {
+  const standaloneRe = /\\(\\s*display-mode\\s*:\\s*standalone\\s*\\)/i;
+  const origMatchMedia = window.matchMedia ? window.matchMedia.bind(window) : null;
+  window.matchMedia = (query) => {
+    const q = String(query);
+    if (standaloneRe.test(q)) {
+      return {
+        matches: true,
+        media: q,
+        onchange: null,
+        addListener() {},
+        removeListener() {},
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() { return false; },
+      };
+    }
+    if (origMatchMedia) {
+      return origMatchMedia(q);
+    }
+    return {
+      matches: false,
+      media: q,
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() { return false; },
+    };
+  };
+  try {
+    Object.defineProperty(window.navigator, 'standalone', {
+      get: () => true,
+      configurable: true,
+    });
+  } catch (_err) {
+    // Ignore if navigator.standalone cannot be redefined
+  }
+})();
+"""
+
+
 @contextmanager
-def open_browser_page(width: int = 1280, height: int = 800) -> Iterator[Any]:
+def open_browser_page(
+    width: int = 1280,
+    height: int = 800,
+    *,
+    has_touch: bool = False,
+    standalone: bool = False,
+    safe_area_insets: Mapping[str, int] | None = None,
+) -> Iterator[Any]:
     """Lazily launch headless Chromium, open a page, and close page before browser."""
     sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         page = None
+        cdp_session = None
         try:
-            page = browser.new_page(viewport={"width": width, "height": height})
+            page = browser.new_page(
+                viewport={"width": width, "height": height},
+                has_touch=has_touch,
+            )
+            if standalone:
+                page.add_init_script(_STANDALONE_INIT_SCRIPT)
+            if safe_area_insets is not None:
+                try:
+                    cdp_session = page.context.new_cdp_session(page)
+                    cdp_session.send(
+                        "Emulation.setSafeAreaInsetsOverride",
+                        {
+                            "insets": {
+                                "top": int(safe_area_insets.get("top", 0)),
+                                "right": int(safe_area_insets.get("right", 0)),
+                                "bottom": int(safe_area_insets.get("bottom", 0)),
+                                "left": int(safe_area_insets.get("left", 0)),
+                            }
+                        },
+                    )
+                except Exception:
+                    if cdp_session is not None:
+                        with suppress(Exception):
+                            cdp_session.detach()
+                        cdp_session = None
             yield page
         finally:
+            if cdp_session is not None:
+                with suppress(Exception):
+                    cdp_session.detach()
             if page is not None:
                 page.close()
             browser.close()
