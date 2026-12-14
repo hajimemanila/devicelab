@@ -438,6 +438,9 @@ def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(
         )
 
         # Switch to row-scroll so the 4th card (mock-ipad-01) overflows offscreen
+        toggle = page.locator("#btnToggleMobileChrome")
+        if toggle.is_visible() and toggle.get_attribute("aria-expanded") != "true":
+            toggle.click()
         page.click('[data-grid-layout="row-scroll"]')
         assert page.get_attribute("#gridView", "data-layout") == "row-scroll"
         page.wait_for_timeout(300)

@@ -2384,6 +2384,7 @@ def test_wcag_320px_reflow_grid_toolbar_and_audit_modal(
     with browser_page(320, 640) as page:
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnToggleMobileChrome")
         page.click("#btnLiveMonitor")
 
         grid_metrics = page.evaluate(
@@ -2592,6 +2593,7 @@ def test_wcag_focus_not_obscured_and_sticky_scroll_padding(
         # 1. 320x640 mobile viewport: static .top-bar, 0px overflow, zero obscured controls
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnToggleMobileChrome")
         page.click("#btnLiveMonitor")
 
         mobile_state = page.evaluate(

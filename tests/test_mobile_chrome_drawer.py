@@ -1,0 +1,247 @@
+"""Multi-viewport Playwright smoke tests for collapsible mobile chrome and landscape rules."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from tests.conftest import BrowserPageFactory
+
+pytestmark = pytest.mark.ui
+
+
+def _measure_layout(page: Any) -> dict[str, Any]:
+    return page.evaluate(
+        """() => {
+            const topBar = document.querySelector('.top-bar');
+            const left = document.querySelector('.top-bar__left');
+            const center = document.querySelector('.top-bar__center');
+            const right = document.querySelector('.top-bar__right');
+            const toggle = document.getElementById('btnToggleMobileChrome');
+            const badge = document.getElementById('mobileChromeBadge');
+            const qaBar = document.getElementById('qaBar');
+            const fleetBar = document.getElementById('fleetBar');
+            const fleetPreset = document.getElementById('fleetPreset');
+            const gridToolbar = document.getElementById('gridToolbar');
+            const routePreset = document.getElementById('routePreset');
+            const pinBtn = document.getElementById('btnPinUrl');
+            const firstCard = document.querySelector('#gridView .device-card');
+            const firstFullscreenBtn = firstCard?.querySelector('.btn-open-fullscreen');
+            const firstCompareSlot = document.querySelector('#compareSlots .compare-slot');
+            const comparePresets = document.querySelector('.compare-scroll-presets');
+            const compareActions = document.querySelector('.compare-toolbar__actions');
+            const compareDiffStrip = document.getElementById('compareDiffStrip');
+
+            const isVisible = (el) => {
+                if (!el) return false;
+                const style = getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden') return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+
+            const rectOf = (el) => {
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                return {
+                    left: r.left,
+                    right: r.right,
+                    top: r.top,
+                    bottom: r.bottom,
+                    width: r.width,
+                    height: r.height,
+                };
+            };
+
+            return {
+                viewportWidth: window.innerWidth,
+                viewportHeight: window.innerHeight,
+                docScrollWidth: document.documentElement.scrollWidth,
+                toggleVisible: isVisible(toggle),
+                toggleExpanded: toggle?.getAttribute('aria-expanded'),
+                toggleControls: toggle?.getAttribute('aria-controls') || '',
+                badgeText: badge?.textContent?.trim() || '',
+                topBarRect: rectOf(topBar),
+                leftRect: rectOf(left),
+                centerRect: rectOf(center),
+                toggleRect: rectOf(toggle),
+                rightVisible: isVisible(right),
+                routePresetVisible: isVisible(routePreset),
+                pinBtnVisible: isVisible(pinBtn),
+                qaBarVisible: isVisible(qaBar),
+                fleetBarVisible: isVisible(fleetBar),
+                fleetPresetVisible: isVisible(fleetPreset),
+                gridToolbarVisible: isVisible(gridToolbar),
+                firstCardRect: rectOf(firstCard),
+                firstFullscreenRect: rectOf(firstFullscreenBtn),
+                firstCompareSlotRect: rectOf(firstCompareSlot),
+                comparePresetsVisible: isVisible(comparePresets),
+                compareActionsVisible: isVisible(compareActions),
+                compareDiffStripVisible: isVisible(compareDiffStrip),
+            };
+        }"""
+    )
+
+
+@pytest.mark.parametrize("viewport", [(390, 844), (375, 667)])
+def test_mobile_portrait_default_collapsed_and_toggle(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+    viewport: tuple[int, int],
+) -> None:
+    width, height = viewport
+    with browser_page(width, height) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+
+        collapsed = _measure_layout(page)
+        assert collapsed["docScrollWidth"] <= collapsed["viewportWidth"], collapsed
+        assert collapsed["toggleVisible"] is True, collapsed
+        assert collapsed["toggleExpanded"] == "false", collapsed
+        assert "topBarSecondary" in collapsed["toggleControls"], collapsed
+        assert collapsed["badgeText"], collapsed
+
+        # Secondary controls are collapsed by default
+        assert collapsed["rightVisible"] is False, collapsed
+        assert collapsed["routePresetVisible"] is False, collapsed
+        assert collapsed["pinBtnVisible"] is False, collapsed
+        assert collapsed["qaBarVisible"] is False, collapsed
+        assert collapsed["gridToolbarVisible"] is False, collapsed
+
+        # First device card starts well above 190px (< 23% viewport height)
+        assert collapsed["firstCardRect"] is not None, collapsed
+        assert collapsed["firstCardRect"]["top"] < 190, collapsed
+
+        # Fleet Dispatch mode stays compact and keeps first card top < 190px
+        page.click('[data-mode="fleet"]')
+        page.wait_for_selector("#fleetBar:not([hidden])", timeout=5_000)
+        fleet_collapsed = _measure_layout(page)
+        assert fleet_collapsed["docScrollWidth"] <= fleet_collapsed["viewportWidth"], (
+            fleet_collapsed
+        )
+        assert fleet_collapsed["toggleExpanded"] == "false", fleet_collapsed
+        assert fleet_collapsed["fleetBarVisible"] is True, fleet_collapsed
+        assert fleet_collapsed["fleetPresetVisible"] is False, fleet_collapsed
+        assert fleet_collapsed["firstCardRect"]["top"] < 190, fleet_collapsed
+
+        # Switch back to Web QA and expand the mobile chrome drawer
+        page.click('[data-mode="qa"]')
+        page.click("#btnToggleMobileChrome")
+        expanded = _measure_layout(page)
+        assert expanded["toggleExpanded"] == "true", expanded
+        assert expanded["docScrollWidth"] <= expanded["viewportWidth"], expanded
+        assert expanded["rightVisible"] is True, expanded
+        assert expanded["routePresetVisible"] is True, expanded
+        assert expanded["pinBtnVisible"] is True, expanded
+        assert expanded["qaBarVisible"] is True, expanded
+        assert expanded["gridToolbarVisible"] is True, expanded
+
+        # Expanded state is preserved across mode switch
+        page.click('[data-mode="fleet"]')
+        fleet_expanded = _measure_layout(page)
+        assert fleet_expanded["toggleExpanded"] == "true", fleet_expanded
+        assert fleet_expanded["fleetPresetVisible"] is True, fleet_expanded
+        assert fleet_expanded["docScrollWidth"] <= fleet_expanded["viewportWidth"], fleet_expanded
+
+        # Second tap collapses cleanly
+        page.click("#btnToggleMobileChrome")
+        recollapsed = _measure_layout(page)
+        assert recollapsed["toggleExpanded"] == "false", recollapsed
+        assert recollapsed["rightVisible"] is False, recollapsed
+        assert recollapsed["fleetPresetVisible"] is False, recollapsed
+        assert recollapsed["docScrollWidth"] <= recollapsed["viewportWidth"], recollapsed
+
+
+def test_mobile_landscape_single_row_and_full_first_card_above_fold(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    with browser_page(844, 390) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+
+        m = _measure_layout(page)
+        assert m["docScrollWidth"] <= m["viewportWidth"], m
+        assert m["toggleVisible"] is True, m
+        assert m["toggleExpanded"] == "false", m
+
+        # Primary bar fits on a single compact row
+        assert abs(m["leftRect"]["top"] - m["centerRect"]["top"]) <= 8, m
+        assert abs(m["leftRect"]["top"] - m["toggleRect"]["top"]) <= 8, m
+        assert m["topBarRect"]["height"] <= 56, m
+
+        # First row of device cards displays 100% height above the fold including 全画面で操作
+        assert m["firstCardRect"] is not None, m
+        assert m["firstCardRect"]["bottom"] <= 390.5, m
+        assert m["firstFullscreenRect"] is not None, m
+        assert m["firstFullscreenRect"]["bottom"] <= 390.5, m
+
+
+@pytest.mark.parametrize("viewport", [(390, 844), (844, 390)])
+def test_mobile_compare_view_slot_position_and_drawer_reveal(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+    viewport: tuple[int, int],
+) -> None:
+    width, height = viewport
+    with browser_page(width, height) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+
+        # Expand drawer to switch to Compare View, then collapse to verify compact Compare View
+        page.click("#btnToggleMobileChrome")
+        page.click('[data-view="compare"]')
+        page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
+
+        # Expanded state is preserved after view switch and reveals Compare secondary controls
+        expanded = _measure_layout(page)
+        assert expanded["toggleExpanded"] == "true", expanded
+        assert expanded["comparePresetsVisible"] is True, expanded
+        assert expanded["compareActionsVisible"] is True, expanded
+        assert expanded["compareDiffStripVisible"] is True, expanded
+        assert expanded["docScrollWidth"] <= expanded["viewportWidth"], expanded
+
+        # Collapse drawer -> first .compare-slot starts in upper 35% of viewport
+        page.click("#btnToggleMobileChrome")
+        collapsed = _measure_layout(page)
+        assert collapsed["toggleExpanded"] == "false", collapsed
+        assert collapsed["comparePresetsVisible"] is False, collapsed
+        assert collapsed["compareActionsVisible"] is False, collapsed
+        assert collapsed["compareDiffStripVisible"] is False, collapsed
+        assert collapsed["docScrollWidth"] <= collapsed["viewportWidth"], collapsed
+        assert collapsed["firstCompareSlotRect"] is not None, collapsed
+        assert collapsed["firstCompareSlotRect"]["top"] <= height * 0.35, collapsed
+
+
+def test_tablet_and_desktop_breakpoints_behavior(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    # Tablet 768x1024: compact drawer enabled, defaults collapsed, zero overflow
+    with browser_page(768, 1024) as tablet_page:
+        tablet_page.goto(live_server_url, wait_until="networkidle")
+        tablet_page.wait_for_selector(".device-card", timeout=10_000)
+        tm = _measure_layout(tablet_page)
+        assert tm["toggleVisible"] is True, tm
+        assert tm["toggleExpanded"] == "false", tm
+        assert tm["qaBarVisible"] is False, tm
+        assert tm["docScrollWidth"] <= 768, tm
+
+        tablet_page.click("#btnToggleMobileChrome")
+        tm_open = _measure_layout(tablet_page)
+        assert tm_open["toggleExpanded"] == "true", tm_open
+        assert tm_open["qaBarVisible"] is True, tm_open
+        assert tm_open["gridToolbarVisible"] is True, tm_open
+        assert tm_open["docScrollWidth"] <= 768, tm_open
+
+    # Desktop 1280x800: disclosure toggle hidden, full desktop chrome visible
+    with browser_page(1280, 800) as desktop_page:
+        desktop_page.goto(live_server_url, wait_until="networkidle")
+        desktop_page.wait_for_selector(".device-card", timeout=10_000)
+        dm = _measure_layout(desktop_page)
+        assert dm["toggleVisible"] is False, dm
+        assert dm["rightVisible"] is True, dm
+        assert dm["qaBarVisible"] is True, dm
+        assert dm["gridToolbarVisible"] is True, dm
+        assert dm["docScrollWidth"] <= 1280, dm

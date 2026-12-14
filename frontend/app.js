@@ -7,6 +7,7 @@ const PINNED_URLS_STORAGE_KEY = 'devicelab.pinnedUrls';
 const DEFAULT_TARGET_URL = 'http://localhost:3000';
 const MAX_URL_HISTORY = 12;
 const VALID_GRID_LAYOUTS = new Set(['row-scroll', 'grid-2x2', 'fit-all']);
+const COMPACT_CHROME_MEDIA_QUERY = '(max-width: 1024px), (max-height: 500px)';
 
 function normalizeUrlEntry(raw) {
   if (typeof raw !== 'string') return '';
@@ -99,6 +100,7 @@ const state = {
     hardware: false,
   },
   drawerCollapsed: false,
+  mobileChromeExpanded: false,
   selectedSerial: null,
   compareSerials: [],
   compareSyncScroll: true,
@@ -130,6 +132,7 @@ const state = {
   previewSeq: {},
   renderCache: {
     summaryHtml: '',
+    mobileChromeBadgeKey: '',
     gridLayoutKey: '',
     gridCardSigs: {},
     gridCardBboxSigs: {},
@@ -188,6 +191,8 @@ function restoreFocusTarget(target) {
 
 const els = {
   topBar: document.querySelector('.top-bar'),
+  btnToggleMobileChrome: document.getElementById('btnToggleMobileChrome'),
+  mobileChromeBadge: document.getElementById('mobileChromeBadge'),
   workspaceShell: document.getElementById('workspaceShell'),
   gridToolbar: document.getElementById('gridToolbar'),
   gridLayoutMeta: document.getElementById('gridLayoutMeta'),
@@ -310,12 +315,52 @@ function statusMeta(dev) {
   return { cls: 'status-pass', label: 'PASS' };
 }
 
+function renderMobileChromeBadge({ pass = 0, qa = 0, err = 0, running = 0, vlm = 0 } = {}) {
+  if (!els.mobileChromeBadge) return;
+  let text;
+  let tone;
+  if (err > 0) {
+    text = `ERR ${err}`;
+    tone = 'is-fail';
+  } else if (state.mode === 'fleet') {
+    if (running > 0) {
+      text = `RUN ${running}`;
+      tone = 'is-info';
+    } else if (vlm > 0) {
+      text = `VLM ${vlm}`;
+      tone = 'is-warn';
+    } else if (state.view === 'compare') {
+      text = 'Compare';
+      tone = 'is-info';
+    } else {
+      text = `RUN ${running}`;
+      tone = 'is-info';
+    }
+  } else if (qa > 0) {
+    text = `QA ${qa}`;
+    tone = 'is-warn';
+  } else if (state.view === 'compare') {
+    text = 'Compare';
+    tone = 'is-info';
+  } else {
+    text = `PASS ${pass}`;
+    tone = 'is-pass';
+  }
+  const badgeKey = `${tone}:${text}`;
+  if (state.renderCache.mobileChromeBadgeKey === badgeKey) return;
+  state.renderCache.mobileChromeBadgeKey = badgeKey;
+  els.mobileChromeBadge.textContent = text;
+  els.mobileChromeBadge.className = `mobile-chrome-badge mono ${tone}`;
+}
+
 function renderSummary() {
   let nextHtml;
+  let counts;
   if (state.mode === 'fleet') {
     const running = state.jobs.filter((j) => j.status === 'running' || j.status === 'queued').length;
     const vlm = state.jobs.filter((j) => j.layer === 'vlm').length;
     const err = state.jobs.filter((j) => j.status === 'failed' || j.status === 'hitl_required').length;
+    counts = { running, vlm, err };
     nextHtml =
       `<span class="sum-info">RUN ${running}</span>` +
       `<span class="sum-warn">VLM ${vlm}</span>` +
@@ -331,11 +376,13 @@ function renderSummary() {
       else if (meta.label === 'QA') qa += 1;
       else err += 1;
     }
+    counts = { pass, qa, err };
     nextHtml =
       `<span class="sum-pass">PASS ${pass}</span>` +
       `<span class="sum-warn">QA ${qa}</span>` +
       `<span class="sum-fail">ERR ${err}</span>`;
   }
+  renderMobileChromeBadge(counts);
   if (state.renderCache.summaryHtml === nextHtml) return;
   state.renderCache.summaryHtml = nextHtml;
   els.summaryStrip.innerHTML = nextHtml;
@@ -2093,6 +2140,16 @@ function setDrawerCollapsed(collapsed) {
   }
 }
 
+function setMobileChromeExpanded(expanded) {
+  state.mobileChromeExpanded = Boolean(expanded);
+  document.body.classList.toggle('is-mobile-chrome-expanded', state.mobileChromeExpanded);
+  if (els.btnToggleMobileChrome) {
+    els.btnToggleMobileChrome.setAttribute('aria-expanded', String(state.mobileChromeExpanded));
+    els.btnToggleMobileChrome.classList.toggle('is-expanded', state.mobileChromeExpanded);
+  }
+  syncStickyTopOffset();
+}
+
 function focusAccordionSection(tabKey) {
   const section = els.inspectorBody?.querySelector(
     `[data-accordion-section="${CSS.escape(tabKey)}"]`
@@ -3321,6 +3378,11 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
 }
 
 function renderAll() {
+  document.body.classList.toggle('is-mobile-chrome-expanded', state.mobileChromeExpanded);
+  if (els.btnToggleMobileChrome) {
+    els.btnToggleMobileChrome.setAttribute('aria-expanded', String(state.mobileChromeExpanded));
+    els.btnToggleMobileChrome.classList.toggle('is-expanded', state.mobileChromeExpanded);
+  }
   if (els.qaBar) {
     els.qaBar.hidden = state.mode !== 'qa';
   }
@@ -3876,6 +3938,24 @@ function bindEvents() {
         tabs[nextIdx].click();
       }
     });
+  }
+
+  els.btnToggleMobileChrome?.addEventListener('click', () => {
+    setMobileChromeExpanded(!state.mobileChromeExpanded);
+  });
+
+  if (typeof window.matchMedia === 'function') {
+    const compactMedia = window.matchMedia(COMPACT_CHROME_MEDIA_QUERY);
+    const onCompactMediaChange = (event) => {
+      if (event.matches) {
+        setMobileChromeExpanded(false);
+      }
+    };
+    if (typeof compactMedia.addEventListener === 'function') {
+      compactMedia.addEventListener('change', onCompactMediaChange);
+    } else if (typeof compactMedia.addListener === 'function') {
+      compactMedia.addListener(onCompactMediaChange);
+    }
   }
 
   for (const btn of document.querySelectorAll('[data-mode]')) {
@@ -4449,6 +4529,7 @@ function bindEvents() {
 installDialogFallback();
 initUrlControls();
 bindEvents();
+setMobileChromeExpanded(false);
 ensureStickyTopOffsetObserver();
 renderLiveControls();
 applyGridLayout();
