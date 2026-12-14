@@ -13,6 +13,7 @@ from backend.core.audit_bundle import (
 )
 from backend.core.drivers.android_adb import AndroidAdbDriver
 from backend.core.drivers.base import DeviceDriver, PowerDriver
+from backend.core.drivers.composite import CompositeDeviceDriver
 from backend.core.drivers.ios_webkit import IosWebKitDriver
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.drivers.uhubctl_power import UhubctlPowerDriver
@@ -60,6 +61,9 @@ def create_fleet_runtime(
         power_driver = UhubctlPowerDriver()
     elif mode == "ios":
         driver = IosWebKitDriver()
+        power_driver = UhubctlPowerDriver()
+    elif mode == "hybrid":
+        driver = CompositeDeviceDriver([AndroidAdbDriver(), IosWebKitDriver()])
         power_driver = UhubctlPowerDriver()
     else:
         mock = MockFleetDriver()
