@@ -1027,9 +1027,26 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
     from urllib.parse import parse_qs, urlparse
 
     with browser_page(1440, 900) as page:
+        page.route(
+            "**/embed.html*",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="text/html",
+                body="<!doctype html><html><body>mock scrcpy</body></html>",
+            ),
+        )
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnLiveMonitor")
+
+        def post_stream_dimensions(width: int, height: int) -> None:
+            iframe_frame = page.locator("#liveTouchIframe").element_handle().content_frame()
+            assert iframe_frame is not None
+            iframe_frame.evaluate(
+                "([w, h]) => window.parent.postMessage("
+                "{ type: 'devicelab:scrcpy-dimensions', width: w, height: h }, '*')",
+                [width, height],
+            )
 
         # 1. Open Live Touch modal for Mock Android device (mock-android-01)
         page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
@@ -1090,7 +1107,8 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
             timeout=5_000,
         )
 
-        # Rotate toggle (toolbar click) dynamically expands portrait phone to landscape width
+        # Rotate toggle (toolbar click) dispatches backend action without optimistic flip;
+        # real stream dimensions from ws-scrcpy-web drive modal orientation & width.
         assert page.get_attribute("#liveTouchModal", "data-orientation") == "portrait"
         iframe_src_before_rotate = page.get_attribute("#liveTouchIframe", "src") or ""
         with page.expect_response(
@@ -1101,12 +1119,16 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
             page.click('[data-lt-action="rotate_toggle"]')
         assert rotate_land_resp.value.status == 200
         assert rotate_land_resp.value.request.post_data_json["action"] == "rotate_toggle"
+        assert page.get_attribute("#liveTouchModal", "data-orientation") == "portrait"
+        assert (page.get_attribute("#liveTouchIframe", "src") or "") == iframe_src_before_rotate
+
+        # Stream reports landscape dimensions -> modal expands to landscape width
+        post_stream_dimensions(915, 412)
         page.wait_for_function(
             "() => document.getElementById('liveTouchModal')"
             ".dataset.orientation === 'landscape'",
             timeout=5_000,
         )
-        assert (page.get_attribute("#liveTouchIframe", "src") or "") == iframe_src_before_rotate
         min_landscape_width = max(900, width_off + 400)
         page.wait_for_function(
             f"() => {{"
@@ -1124,7 +1146,7 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
         )
         assert width_landscape >= 900, (width_off, width_landscape)
 
-        # Second rotate_toggle via Alt+O hotkey shrinks back to portrait width
+        # Second rotate_toggle via Alt+O dispatches action; stream portrait dimensions shrink width
         with page.expect_response(
             lambda r: r.request.method == "POST"
             and r.url.endswith("/api/devices/mock-android-01/action"),
@@ -1133,6 +1155,8 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
             page.keyboard.press("Alt+o")
         assert rotate_port_resp.value.status == 200
         assert rotate_port_resp.value.request.post_data_json["action"] == "rotate_toggle"
+        assert page.get_attribute("#liveTouchModal", "data-orientation") == "landscape"
+        post_stream_dimensions(412, 915)
         page.wait_for_function(
             "() => document.getElementById('liveTouchModal')"
             ".dataset.orientation === 'portrait'",
@@ -1274,6 +1298,197 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
 
         # Visual QA remains enabled on iOS mock device
         assert not page.locator('[data-lt-action="visual_qa"]').is_disabled()
+
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+
+def test_live_touch_modal_stream_dimensions_sync_and_validation(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Verify initial orientation, postMessage security/validation, cache reset, and rotation."""
+    import json
+
+    with browser_page(1440, 900) as page:
+        page.route(
+            "**/embed.html*",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="text/html",
+                body="<!doctype html><html><body>mock scrcpy</body></html>",
+            ),
+        )
+
+        # Make mock-android-02 report landscape device dimensions (915x412) via /api/devices
+        def _patch_devices_route(route) -> None:
+            resp = route.fetch()
+            devices = json.loads(resp.text())
+            for dev in devices:
+                if dev.get("serial") == "mock-android-02":
+                    dev["width"] = 915
+                    dev["height"] = 412
+                    dev["viewport"] = "915x412 · 2.6x"
+            route.fulfill(
+                response=resp,
+                body=json.dumps(devices),
+                content_type="application/json",
+            )
+
+        page.route("**/api/devices", _patch_devices_route)
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.click("#btnLiveMonitor")
+
+        def post_from_live_iframe(payload: dict) -> None:
+            iframe_frame = page.locator("#liveTouchIframe").element_handle().content_frame()
+            assert iframe_frame is not None
+            iframe_frame.evaluate(
+                "(data) => window.parent.postMessage(data, '*')",
+                payload,
+            )
+
+        # 1. Device already in landscape (mock-android-02: 915x412) opens as landscape immediately
+        page.click('.device-card[data-serial="mock-android-02"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        assert page.get_attribute("#liveTouchModal", "data-orientation") == "landscape"
+        landscape_initial_width = page.evaluate(
+            "document.getElementById('liveTouchModal').getBoundingClientRect().width"
+        )
+        assert landscape_initial_width >= 900, landscape_initial_width
+
+        # Pressing rotate_toggle on a screen that does NOT rotate must not flip out of phase
+        with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith("/api/devices/mock-android-02/action"),
+            timeout=5_000,
+        ) as noop_rot_resp:
+            page.click('[data-lt-action="rotate_toggle"]')
+        assert noop_rot_resp.value.status == 200
+        assert page.get_attribute("#liveTouchModal", "data-orientation") == "landscape"
+
+        # Close landscape device
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        # 2. Portrait phone (mock-android-01: 412x915) opens as portrait
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        assert page.get_attribute("#liveTouchModal", "data-orientation") == "portrait"
+        initial_portrait_css_var = page.evaluate(
+            "document.getElementById('liveTouchModal')"
+            ".style.getPropertyValue('--live-touch-modal-width').trim()"
+        )
+
+        # 3. Invalid messages (wrong source, wrong type, non-positive/non-finite/string dims)
+        # must be strictly ignored
+        page.evaluate(
+            """() => {
+                // Wrong source: parent window
+                window.postMessage(
+                    { type: 'devicelab:scrcpy-dimensions', width: 1920, height: 1080 },
+                    '*'
+                );
+                // Wrong source: null
+                window.dispatchEvent(
+                    new MessageEvent('message', {
+                        source: null,
+                        data: { type: 'devicelab:scrcpy-dimensions', width: 1920, height: 1080 },
+                    })
+                );
+                // Wrong source: separate decoy iframe
+                const decoy = document.createElement('iframe');
+                decoy.id = 'decoyTestIframe';
+                document.body.appendChild(decoy);
+                window.dispatchEvent(
+                    new MessageEvent('message', {
+                        source: decoy.contentWindow,
+                        data: { type: 'devicelab:scrcpy-dimensions', width: 1920, height: 1080 },
+                    })
+                );
+                decoy.remove();
+            }"""
+        )
+        for bad_payload in (
+            {"type": "other:dimensions", "width": 1920, "height": 1080},
+            {"type": "devicelab:scrcpy-dimensions", "width": 0, "height": 1080},
+            {"type": "devicelab:scrcpy-dimensions", "width": -1920, "height": 1080},
+            {"type": "devicelab:scrcpy-dimensions", "width": 1920, "height": 0},
+            {"type": "devicelab:scrcpy-dimensions", "width": "1920", "height": "1080"},
+            {"type": "devicelab:scrcpy-dimensions", "width": None, "height": 1080},
+        ):
+            post_from_live_iframe(bad_payload)
+        # Also test NaN and Infinity directly from the iframe
+        iframe_frame = page.locator("#liveTouchIframe").element_handle().content_frame()
+        assert iframe_frame is not None
+        iframe_frame.evaluate(
+            """() => {
+                window.parent.postMessage(
+                    { type: 'devicelab:scrcpy-dimensions', width: NaN, height: 1080 }, '*'
+                );
+                window.parent.postMessage(
+                    { type: 'devicelab:scrcpy-dimensions', width: Infinity, height: 1080 }, '*'
+                );
+                window.parent.postMessage(
+                    { type: 'devicelab:scrcpy-dimensions', width: 1920, height: -Infinity }, '*'
+                );
+            }"""
+        )
+        # Wait a tick for all postMessage tasks to drain and confirm state is unchanged
+        page.evaluate("() => new Promise((r) => setTimeout(r, 50))")
+        assert page.get_attribute("#liveTouchModal", "data-orientation") == "portrait"
+        assert (
+            page.evaluate(
+                "document.getElementById('liveTouchModal')"
+                ".style.getPropertyValue('--live-touch-modal-width').trim()"
+            )
+            == initial_portrait_css_var
+        )
+
+        # 4. Valid landscape postMessage from iframe updates orientation & exact aspect width
+        post_from_live_iframe(
+            {"type": "devicelab:scrcpy-dimensions", "width": 1920, "height": 1080}
+        )
+        page.wait_for_function(
+            "() => document.getElementById('liveTouchModal').dataset.orientation === 'landscape'",
+            timeout=5_000,
+        )
+        landscape_css_var = page.evaluate(
+            "document.getElementById('liveTouchModal')"
+            ".style.getPropertyValue('--live-touch-modal-width').trim()"
+        )
+        assert landscape_css_var != initial_portrait_css_var
+
+        # Valid portrait postMessage with distinct aspect (1080x2400) updates back to portrait
+        post_from_live_iframe(
+            {"type": "devicelab:scrcpy-dimensions", "width": 1080, "height": 2400}
+        )
+        page.wait_for_function(
+            "() => document.getElementById('liveTouchModal').dataset.orientation === 'portrait'",
+            timeout=5_000,
+        )
+
+        # Set landscape again before closing to verify reset on close
+        post_from_live_iframe(
+            {"type": "devicelab:scrcpy-dimensions", "width": 1920, "height": 1080}
+        )
+        page.wait_for_function(
+            "() => document.getElementById('liveTouchModal').dataset.orientation === 'landscape'",
+            timeout=5_000,
+        )
+
+        # 5. Closing modal resets cached stream dimensions so reopening does not leak landscape
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        assert page.get_attribute("#liveTouchModal", "data-orientation") == "portrait"
+        reopened_css_var = page.evaluate(
+            "document.getElementById('liveTouchModal')"
+            ".style.getPropertyValue('--live-touch-modal-width').trim()"
+        )
+        assert reopened_css_var == initial_portrait_css_var
 
         page.click("#btnCloseLiveTouch")
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)

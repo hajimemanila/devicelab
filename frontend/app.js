@@ -146,8 +146,7 @@ const state = {
   liveTouchSerial: null,
   liveTouchNativeBar: false,
   liveTouchOrientation: null, // 'portrait' | 'landscape' | null
-  liveTouchReportedOrientation: null, // 'portrait' | 'landscape' | null
-  liveTouchManualOrientationOverride: false,
+  liveTouchStreamDimensions: null, // { width: number, height: number } | null
   liveTouchOpenPopover: null, // 'text' | 'shortcuts' | 'hotkeys' | null
   liveTouchReturnFocus: null,
   auditModalReturnFocus: null,
@@ -1045,9 +1044,14 @@ function buildLiveTouchEmbedUrl(dev, { nativeBar = false } = {}) {
   return `${base}/embed.html?${params.toString()}`;
 }
 
+function parsePositiveDimension(value) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
 function getDeviceDefaultOrientation(dev) {
-  const rawW = Number(dev?.viewport_width ?? dev?.width) || 0;
-  const rawH = Number(dev?.viewport_height ?? dev?.height) || 0;
+  const rawW = parsePositiveDimension(dev?.viewport_width) || parsePositiveDimension(dev?.width);
+  const rawH = parsePositiveDimension(dev?.viewport_height) || parsePositiveDimension(dev?.height);
   if (rawW > 0 && rawH > 0) {
     return rawW > rawH ? 'landscape' : 'portrait';
   }
@@ -1056,11 +1060,20 @@ function getDeviceDefaultOrientation(dev) {
   return deviceKind === 'tablet' ? 'landscape' : 'portrait';
 }
 
-function getDeviceAspectRatio(dev, orientation = null) {
+function getDeviceAspectRatio(dev, orientation = null, streamDimensions = null) {
+  if (
+    streamDimensions &&
+    Number.isFinite(streamDimensions.width) &&
+    Number.isFinite(streamDimensions.height) &&
+    streamDimensions.width > 0 &&
+    streamDimensions.height > 0
+  ) {
+    return streamDimensions.width / streamDimensions.height;
+  }
   const deviceKind =
     dev?.device_kind === 'tablet' || dev?.form_factor === 'tablet' ? 'tablet' : 'phone';
-  const rawW = Number(dev?.viewport_width ?? dev?.width) || 0;
-  const rawH = Number(dev?.viewport_height ?? dev?.height) || 0;
+  const rawW = parsePositiveDimension(dev?.viewport_width) || parsePositiveDimension(dev?.width);
+  const rawH = parsePositiveDimension(dev?.viewport_height) || parsePositiveDimension(dev?.height);
   const baseRatio =
     rawW > 0 && rawH > 0 ? rawW / rawH : deviceKind === 'tablet' ? 4 / 3 : 9 / 19.5;
   const targetOrientation = orientation || getDeviceDefaultOrientation(dev);
@@ -1072,7 +1085,7 @@ function getDeviceAspectRatio(dev, orientation = null) {
 
 function computeLiveTouchModalWidth(
   dev,
-  { nativeBar = false, orientation = null } = {}
+  { nativeBar = false, orientation = null, streamDimensions = null } = {}
 ) {
   const FALLBACK_HEADER_HEIGHT = 52;
   const DEFAULT_TOOLBAR_WIDTH = 48;
@@ -1080,7 +1093,7 @@ function computeLiveTouchModalWidth(
   // 2px modal border (1px left + 1px right) + 8px stage flex gap
   const BORDER_AND_GAP_SLACK = 10;
 
-  const aspectRatio = getDeviceAspectRatio(dev, orientation);
+  const aspectRatio = getDeviceAspectRatio(dev, orientation, streamDimensions);
 
   let stageHeight = 0;
   if (els.liveTouchModal?.open && els.liveTouchStage) {
@@ -1119,46 +1132,62 @@ function computeLiveTouchModalWidth(
 
 function updateLiveTouchModalWidth(dev) {
   if (!dev || !els.liveTouchModal) return;
-  const orientation = state.liveTouchOrientation || getDeviceDefaultOrientation(dev);
+  const streamDims = state.liveTouchStreamDimensions;
+  const orientation = streamDims
+    ? streamDims.width > streamDims.height
+      ? 'landscape'
+      : 'portrait'
+    : state.liveTouchOrientation || getDeviceDefaultOrientation(dev);
+  state.liveTouchOrientation = orientation;
   els.liveTouchModal.dataset.orientation = orientation;
   els.liveTouchModal.style.setProperty(
     '--live-touch-modal-width',
     computeLiveTouchModalWidth(dev, {
       nativeBar: state.liveTouchNativeBar,
       orientation,
+      streamDimensions: streamDims,
     })
   );
 }
 
 function syncLiveTouchOrientationFromDevice(dev) {
   if (!dev || !isLiveModalOpen()) return;
+  if (state.liveTouchStreamDimensions) {
+    // Real stream dimensions from ws-scrcpy-web are the single source of truth.
+    return;
+  }
   const nextReported = getDeviceDefaultOrientation(dev);
-  const prevReported = state.liveTouchReportedOrientation;
-  state.liveTouchReportedOrientation = nextReported;
+  if (nextReported !== state.liveTouchOrientation) {
+    state.liveTouchOrientation = nextReported;
+    updateLiveTouchModalWidth(dev);
+  }
+}
 
-  if (prevReported === null) {
-    if (!state.liveTouchOrientation) {
-      state.liveTouchOrientation = nextReported;
-      updateLiveTouchModalWidth(dev);
-    }
+function handleLiveTouchDimensionsMessage(event) {
+  if (!isLiveModalOpen()) return;
+  const iframeWindow = els.liveTouchIframe?.contentWindow;
+  if (!iframeWindow || event.source !== iframeWindow) return;
+  const data = event.data;
+  if (!data || typeof data !== 'object' || data.type !== 'devicelab:scrcpy-dimensions') {
     return;
   }
-
-  if (nextReported === prevReported) {
-    // Device polling has not reported an orientation change; preserve any manual rotate_toggle.
+  const { width, height } = data;
+  if (
+    typeof width !== 'number' ||
+    typeof height !== 'number' ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
     return;
   }
+  const activeDev = getLiveTouchDevice();
+  if (!activeDev) return;
 
-  if (state.liveTouchManualOrientationOverride) {
-    state.liveTouchManualOrientationOverride = false;
-    if (nextReported === state.liveTouchOrientation) {
-      updateLiveTouchModalWidth(dev);
-      return;
-    }
-  }
-
-  state.liveTouchOrientation = nextReported;
-  updateLiveTouchModalWidth(dev);
+  state.liveTouchStreamDimensions = { width, height };
+  state.liveTouchOrientation = width > height ? 'landscape' : 'portrait';
+  updateLiveTouchModalWidth(activeDev);
 }
 
 function renderLiveTouchNativeBarToggle() {
@@ -1323,18 +1352,6 @@ async function dispatchLiveTouchAction(action, extraParams = {}) {
       action,
       params,
     });
-    if (
-      action === 'rotate_toggle' &&
-      isLiveModalOpen() &&
-      state.liveTouchSerial === dev.serial
-    ) {
-      const current = state.liveTouchOrientation || getDeviceDefaultOrientation(dev);
-      const nextOrientation = current === 'landscape' ? 'portrait' : 'landscape';
-      state.liveTouchOrientation = nextOrientation;
-      state.liveTouchManualOrientationOverride =
-        nextOrientation !== state.liveTouchReportedOrientation;
-      updateLiveTouchModalWidth(dev);
-    }
     if (action === 'open_url' || action === 'open_settings' || action === 'close_statusbar') {
       closeLiveTouchPopovers({ restoreFocus: true });
     }
@@ -1375,8 +1392,7 @@ function resetLiveTouchModalState() {
   state.liveTouchSerial = null;
   state.liveTouchNativeBar = false;
   state.liveTouchOrientation = null;
-  state.liveTouchReportedOrientation = null;
-  state.liveTouchManualOrientationOverride = false;
+  state.liveTouchStreamDimensions = null;
   closeLiveTouchPopovers();
   renderLiveTouchNativeBarToggle();
   if (els.liveTouchModal) {
@@ -1402,10 +1418,8 @@ function openLiveTouchModal(dev) {
   stopLiveMonitor();
   state.liveTouchSerial = dev.serial;
   state.liveTouchNativeBar = false;
-  const initialOrientation = getDeviceDefaultOrientation(dev);
-  state.liveTouchOrientation = initialOrientation;
-  state.liveTouchReportedOrientation = initialOrientation;
-  state.liveTouchManualOrientationOverride = false;
+  state.liveTouchStreamDimensions = null;
+  state.liveTouchOrientation = getDeviceDefaultOrientation(dev);
   closeLiveTouchPopovers();
   if (els.liveTouchTitle) {
     els.liveTouchTitle.textContent = `${dev.name} (${dev.viewport}) — Live Touch`;
@@ -4388,7 +4402,10 @@ function bindEvents() {
       } catch {
         // ignore invalid origin
       }
+      return;
     }
+
+    handleLiveTouchDimensionsMessage(event);
   });
 }
 
