@@ -38,6 +38,15 @@ from backend.core.security import (
 logger = logging.getLogger("devicelab.api")
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 PREVIEW_CACHE_TTL_SEC = 0.8
+
+
+class NoCacheStaticFiles(StaticFiles):
+    """StaticFiles subclass that enforces Cache-Control: no-cache while preserving ETag."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 PREVIEW_CACHE_MAX_ENTRIES = 64
 PREVIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
@@ -342,7 +351,7 @@ def create_app(
                 preview_locks.pop(serial, None)
 
     if FRONTEND_DIR.exists():
-        app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+        app.mount("/static", NoCacheStaticFiles(directory=str(FRONTEND_DIR)), name="static")
         icons_dir = FRONTEND_DIR / "icons"
         if icons_dir.is_dir():
             app.mount("/icons", StaticFiles(directory=str(icons_dir)), name="icons")

@@ -156,3 +156,20 @@ def test_styles_css_safe_area_tokens_dvh_fallbacks_and_standalone_mode(tmp_path:
     assert "-webkit-tap-highlight-color: transparent;" in standalone_section
     assert ".top-bar" in standalone_section
 
+
+def test_static_assets_return_cache_control_no_cache(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+
+    for path in (
+        "/static/styles.css",
+        "/static/app.js",
+        "/static/styles.css?v=test",
+        "/static/app.js?v=test",
+    ):
+        resp = client.get(path)
+        assert resp.status_code == 200, f"Unexpected status for {path}: {resp.status_code}"
+        cache_control = resp.headers.get("cache-control", "")
+        assert "no-cache" in cache_control, f"Missing no-cache on {path}: {cache_control!r}"
+        assert resp.headers.get("etag"), f"Missing ETag on {path}"
+
+
