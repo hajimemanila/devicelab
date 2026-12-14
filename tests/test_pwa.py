@@ -89,6 +89,10 @@ def test_index_html_contains_pwa_meta_and_link_tags(tmp_path: Path) -> None:
     assert resp.status_code == 200
     html = resp.text
 
+    assert (
+        '<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"'
+        in html
+    )
     assert '<link rel="manifest" href="/manifest.webmanifest"' in html
     assert '<meta name="theme-color" content="#0b0e14"' in html
     assert '<meta name="apple-mobile-web-app-capable" content="yes"' in html
@@ -97,3 +101,58 @@ def test_index_html_contains_pwa_meta_and_link_tags(tmp_path: Path) -> None:
         in html
     )
     assert '<link rel="apple-touch-icon" href="/icons/icon-192.png"' in html
+
+
+def test_styles_css_safe_area_tokens_dvh_fallbacks_and_standalone_mode(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    resp = client.get("/static/styles.css")
+    assert resp.status_code == 200
+    css = resp.text
+
+    # Safe-area custom properties in :root
+    for token in (
+        "--sat: env(safe-area-inset-top, 0px);",
+        "--sar: env(safe-area-inset-right, 0px);",
+        "--sab: env(safe-area-inset-bottom, 0px);",
+        "--sal: env(safe-area-inset-left, 0px);",
+    ):
+        assert token in css
+
+    # Safe-area inset application across bars, workspace, drawer, toasts, and modals
+    for expected_rule in (
+        "padding: calc(8px + var(--sat)) calc(16px + var(--sar)) 8px calc(16px + var(--sal));",
+        "padding: 6px calc(16px + var(--sar)) 6px calc(16px + var(--sal));",
+        "padding: 10px calc(14px + var(--sar)) calc(12px + var(--sab)) calc(14px + var(--sal));",
+        "padding: 0 var(--sar) var(--sab) var(--sal);",
+        "top: calc(104px + var(--sat));",
+        "right: calc(16px + var(--sar));",
+        "padding: calc(12px + var(--sat)) calc(16px + var(--sar)) 12px calc(16px + var(--sal));",
+        "padding: 12px calc(16px + var(--sar)) calc(12px + var(--sab)) calc(16px + var(--sal));",
+        "padding: calc(10px + var(--sat)) calc(14px + var(--sar)) 10px calc(14px + var(--sal));",
+        "padding: 10px calc(14px + var(--sar)) calc(10px + var(--sab)) calc(14px + var(--sal));",
+    ):
+        assert expected_rule in css
+
+    # Progressive dvh fallback declarations immediately following vh rules
+    for vh_decl, dvh_decl in (
+        ("min-height: 100vh;", "min-height: 100dvh;"),
+        ("min-height: calc(100vh - 96px);", "min-height: calc(100dvh - 96px);"),
+        ("height: 100vh;", "height: 100dvh;"),
+        (
+            "height: clamp(220px, calc(100vh - 355px), 420px);",
+            "height: clamp(220px, calc(100dvh - 355px), 420px);",
+        ),
+        ("height: calc(100vh - 96px);", "height: calc(100dvh - 96px);"),
+        ("max-height: 88vh;", "max-height: 88dvh;"),
+        ("height: 90vh;", "height: 90dvh;"),
+        ("max-height: 90vh;", "max-height: 90dvh;"),
+    ):
+        assert f"{vh_decl}\n  {dvh_decl}" in css or f"{vh_decl}\n    {dvh_decl}" in css
+
+    # Standalone PWA display-mode media query
+    assert "@media (display-mode: standalone)" in css
+    standalone_section = css.split("@media (display-mode: standalone)", 1)[1]
+    assert "overscroll-behavior-y: none;" in standalone_section
+    assert "-webkit-tap-highlight-color: transparent;" in standalone_section
+    assert ".top-bar" in standalone_section
+
