@@ -24,6 +24,10 @@
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --sticky-top-offset: 0px;
+  --sat: env(safe-area-inset-top, 0px);
+  --sar: env(safe-area-inset-right, 0px);
+  --sab: env(safe-area-inset-bottom, 0px);
+  --sal: env(safe-area-inset-left, 0px);
 }
 
 *,
@@ -50,6 +54,7 @@ body {
   font-size: 13px;
   line-height: 1.45;
   min-height: 100vh;
+  min-height: 100dvh;
 }
 
 .mono {
@@ -107,7 +112,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 8px 16px;
+  padding: calc(8px + var(--sat)) calc(16px + var(--sar)) 8px calc(16px + var(--sal));
   background: var(--surface-elevated);
   border-bottom: 1px solid var(--border);
   min-height: 52px;
@@ -370,7 +375,7 @@ body {
   min-height: 44px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  padding: 6px 16px;
+  padding: 6px calc(16px + var(--sar)) 6px calc(16px + var(--sal));
 }
 
 .qa-bar__content {
@@ -439,12 +444,13 @@ body {
   display: flex;
   align-items: stretch;
   min-height: calc(100vh - 96px);
+  min-height: calc(100dvh - 96px);
 }
 
 .workspace {
   flex: 1 1 auto;
   min-width: 0;
-  padding: 10px 14px 12px;
+  padding: 10px calc(14px + var(--sar)) calc(12px + var(--sab)) calc(14px + var(--sal));
   display: flex;
   flex-direction: column;
 }
@@ -526,6 +532,7 @@ body {
     display: flex;
     flex-direction: column;
     height: 100vh;
+    height: 100dvh;
     overflow: hidden;
   }
 
@@ -559,7 +566,7 @@ body {
 @media (max-width: 1560px) {
   .top-bar {
     gap: 8px;
-    padding: 8px 12px;
+    padding: calc(8px + var(--sat)) calc(12px + var(--sar)) 8px calc(12px + var(--sal));
   }
 
   .top-bar__left,
@@ -590,7 +597,7 @@ body {
   }
 
   .mode-bar {
-    padding: 6px 12px;
+    padding: 6px calc(12px + var(--sar)) 6px calc(12px + var(--sal));
   }
 
   .top-bar .btn-live {
@@ -710,7 +717,7 @@ body {
 
   .top-bar {
     flex-wrap: wrap;
-    padding: 8px 10px;
+    padding: calc(8px + var(--sat)) calc(10px + var(--sar)) 8px calc(10px + var(--sal));
     gap: 8px 6px;
     min-height: 0;
   }
@@ -769,7 +776,7 @@ body {
 
   body:not(.is-mobile-chrome-expanded) .fleet-bar {
     min-height: 0;
-    padding: 6px 10px;
+    padding: 6px calc(10px + var(--sar)) 6px calc(10px + var(--sal));
   }
 
   body:not(.is-mobile-chrome-expanded) .fleet-bar__form {
@@ -861,14 +868,14 @@ body {
   }
 
   .workspace {
-    padding: 8px 10px 12px;
+    padding: 8px calc(10px + var(--sar)) calc(12px + var(--sab)) calc(10px + var(--sal));
   }
 }
 
 @media (max-width: 1024px) and (max-height: 500px) {
   body:not(.is-mobile-chrome-expanded) .top-bar {
     flex-wrap: nowrap;
-    padding: 4px 10px;
+    padding: calc(4px + var(--sat)) calc(10px + var(--sar)) 4px calc(10px + var(--sal));
     gap: 6px;
     min-height: 40px;
   }
@@ -909,7 +916,7 @@ body {
   }
 
   .workspace {
-    padding: 6px 10px 8px;
+    padding: 6px calc(10px + var(--sar)) calc(8px + var(--sab)) calc(10px + var(--sal));
   }
 
   .device-grid[data-layout="fit-all"],
@@ -1458,6 +1465,7 @@ body {
   border: 1px solid var(--border);
   border-radius: 8px;
   height: clamp(220px, calc(100vh - 355px), 420px);
+  height: clamp(220px, calc(100dvh - 355px), 420px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1496,6 +1504,7 @@ body {
   position: sticky;
   top: 96px;
   height: calc(100vh - 96px);
+  height: calc(100dvh - 96px);
   flex: 0 0 clamp(360px, 30vw, 420px);
   width: clamp(360px, 30vw, 420px);
   z-index: 20;
@@ -1774,6 +1783,7 @@ body {
     height: auto;
     flex: none;
     width: 100%;
+    padding: 0 var(--sar) var(--sab) var(--sal);
     border-left: 0;
     border-top: 1px solid var(--border-strong);
   }
@@ -2027,6 +2037,7 @@ dialog.audit-modal {
   padding: 0;
   width: min(920px, 94vw);
   max-height: 88vh;
+  max-height: 88dvh;
 }
 
 dialog.audit-modal[open] {
@@ -2066,11 +2077,13 @@ dialog.audit-modal::backdrop {
 .audit-modal__header {
   flex-wrap: nowrap;
   max-width: 100%;
+  padding: calc(12px + var(--sat)) calc(16px + var(--sar)) 12px calc(16px + var(--sal));
 }
 
 .audit-modal__footer {
   border-bottom: 0;
   border-top: 1px solid var(--border);
+  padding: 12px calc(16px + var(--sar)) calc(12px + var(--sab)) calc(16px + var(--sal));
 }
 
 .audit-modal__header h2 {
@@ -2710,12 +2723,13 @@ dialog.audit-modal::backdrop {
 
 @media (max-width: 720px), (max-height: 540px) and (max-width: 1024px) {
   dialog.audit-modal {
+    max-height: 92vh;
     max-height: min(92dvh, 92vh);
     overflow: hidden;
   }
 
   .audit-modal__header {
-    padding: 8px 12px;
+    padding: calc(8px + var(--sat)) calc(12px + var(--sar)) 8px calc(12px + var(--sal));
     gap: 6px 8px;
     flex-shrink: 0;
   }
@@ -2804,7 +2818,7 @@ dialog.audit-modal::backdrop {
     flex-shrink: 0;
     flex-wrap: nowrap;
     gap: 8px;
-    padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px));
+    padding: 8px calc(12px + var(--sar)) calc(8px + var(--sab)) calc(12px + var(--sal));
   }
 
   .audit-modal__footer form {
@@ -2924,7 +2938,9 @@ dialog.live-touch-modal {
   width: var(--live-touch-modal-width, min(520px, 94vw));
   max-width: 94vw;
   height: 90vh;
+  height: 90dvh;
   max-height: 90vh;
+  max-height: 90dvh;
   overflow: hidden;
   transition: width 180ms ease;
 }
@@ -2957,9 +2973,14 @@ dialog.live-touch-modal::backdrop {
   flex-shrink: 0;
 }
 
+.live-touch-modal__header {
+  padding: calc(10px + var(--sat)) calc(14px + var(--sar)) 10px calc(14px + var(--sal));
+}
+
 .live-touch-modal__footer {
   border-bottom: 0;
   border-top: 1px solid var(--border);
+  padding: 10px calc(14px + var(--sar)) calc(10px + var(--sab)) calc(14px + var(--sal));
 }
 
 .live-touch-modal__title-wrap,
@@ -3275,8 +3296,8 @@ dialog.live-touch-modal::backdrop {
 /* Non-blocking Toast Stack */
 .toast-stack {
   position: fixed;
-  top: 104px;
-  right: 16px;
+  top: calc(104px + var(--sat));
+  right: calc(16px + var(--sar));
   z-index: 50;
   display: flex;
   flex-direction: column;
@@ -3298,6 +3319,19 @@ dialog.live-touch-modal::backdrop {
 .toast.is-warn { border-left-color: var(--warn); }
 .toast.is-fail { border-left-color: var(--fail); }
 .toast.is-pass { border-left-color: var(--pass); }
+
+@media (display-mode: standalone) {
+  html,
+  body {
+    overscroll-behavior-y: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .top-bar {
+    background: var(--surface-elevated);
+    padding-top: calc(8px + var(--sat));
+  }
+}
 
 @media (prefers-reduced-motion: reduce) {
   *,
