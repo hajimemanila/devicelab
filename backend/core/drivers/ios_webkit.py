@@ -1,14 +1,21 @@
-"""Tier-2 iOS/iPadOS Safari WebKit Inspector driver stub for local Mac hardware."""
+"""Tier-2 iOS/iPadOS Safari WebKit Inspector driver for local Mac hardware."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import subprocess
+import time
+import urllib.request
+from contextlib import suppress
 from typing import Any
+
+import websockets
 
 from backend.core.drivers.base import is_black_screen
 from backend.core.models import (
+    BBox,
     DeviceFormFactor,
     DeviceInfo,
     QaIssue,
@@ -17,25 +24,191 @@ from backend.core.models import (
 )
 from backend.core.security import validate_keycode, validate_serial, validate_url
 
+_DEFAULT_PHONE_VIEWPORT = (390, 844)
+_DEFAULT_TABLET_VIEWPORT = (820, 1180)
+
+_IOS_LOGICAL_VIEWPORTS: dict[str, tuple[int, int]] = {
+    # iPhone models
+    "iPhone13,2": (390, 844),
+    "iPhone13,3": (390, 844),
+    "iPhone13,4": (428, 926),
+    "iPhone14,2": (390, 844),
+    "iPhone14,3": (428, 926),
+    "iPhone14,7": (390, 844),
+    "iPhone15,2": (393, 852),
+    "iPhone15,3": (430, 932),
+    "iPhone16,1": (393, 852),
+    "iPhone16,2": (430, 932),
+    "iPhone17,1": (402, 874),
+    "iPhone17,2": (440, 956),
+    "iPhone17,3": (393, 852),
+    "iPhone17,4": (430, 932),
+    # iPad models
+    "iPad13,16": (820, 1180),
+    "iPad13,17": (820, 1180),
+    "iPad14,1": (744, 1133),
+    "iPad14,2": (744, 1133),
+    "iPad14,8": (820, 1180),
+    "iPad14,9": (820, 1180),
+    "iPad16,3": (834, 1210),
+    "iPad16,5": (1032, 1376),
+}
+
+_IOS_INSPECT_JS = r"""
+(() => {
+  const doc = document.documentElement;
+  const vw = Math.max(1, window.innerWidth || (doc ? doc.clientWidth : 1) || 1);
+  const vh = Math.max(1, window.innerHeight || (doc ? doc.clientHeight : 1) || 1);
+  const sw = doc ? doc.scrollWidth : vw;
+  let overflowSelector = "document.documentElement";
+  let overflowBbox = { left: 0, top: 0, width: 100, height: 12 };
+  if (sw > vw + 1 && document.body) {
+    const els = document.querySelectorAll("body *");
+    for (let i = 0; i < Math.min(els.length, 400); i++) {
+      const el = els[i];
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && (r.right > vw + 1 || r.left < -1)) {
+        overflowSelector = el.id
+          ? "#" + el.id
+          : el.tagName.toLowerCase() + (el.classList[0] ? "." + el.classList[0] : "");
+        const left = Math.max(0, Math.min(98, (r.left / vw) * 100));
+        const top = Math.max(0, Math.min(98, (r.top / vh) * 100));
+        const right = Math.max(left + 1, Math.min(100, (r.right / vw) * 100));
+        const bottom = Math.max(top + 1, Math.min(100, (r.bottom / vh) * 100));
+        overflowBbox = {
+          left: Number(left.toFixed(2)),
+          top: Number(top.toFixed(2)),
+          width: Number(Math.max(1, right - left).toFixed(2)),
+          height: Number(Math.max(1, bottom - top).toFixed(2)),
+        };
+        break;
+      }
+    }
+  }
+  const nav = performance.getEntriesByType ? performance.getEntriesByType("navigation")[0] : null;
+  const lcpSec = nav && nav.domInteractive > 0 ? Number((nav.domInteractive / 1000).toFixed(2)) : 0;
+  return {
+    readyState: document.readyState || "complete",
+    lcpSec: lcpSec,
+    scrollWidth: sw,
+    innerWidth: vw,
+    innerHeight: vh,
+    overflowSelector: overflowSelector,
+    overflowBbox: overflowBbox,
+  };
+})()
+"""
+
+
+def _resolve_logical_viewport(product_type: str, is_ipad: bool) -> tuple[int, int]:
+    if product_type in _IOS_LOGICAL_VIEWPORTS:
+        return _IOS_LOGICAL_VIEWPORTS[product_type]
+    return _DEFAULT_TABLET_VIEWPORT if is_ipad else _DEFAULT_PHONE_VIEWPORT
+
+
+def parse_usbmux_devices(
+    raw_json: str, current_urls: dict[str, str] | None = None
+) -> list[DeviceInfo]:
+    """Parse `pymobiledevice3 usbmux list --no-color` JSON stdout into DeviceInfo items."""
+    if not raw_json or not raw_json.strip():
+        return []
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return []
+
+    if isinstance(parsed, dict) and isinstance(parsed.get("devices"), list):
+        entries = parsed["devices"]
+    elif isinstance(parsed, list):
+        entries = parsed
+    else:
+        return []
+
+    devices: list[DeviceInfo] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_serial = entry.get("UniqueDeviceID") or entry.get("Identifier")
+        if not isinstance(raw_serial, str) or not raw_serial.strip():
+            continue
+        try:
+            serial = validate_serial(raw_serial.strip())
+        except ValueError:
+            continue
+        if serial in seen:
+            continue
+        seen.add(serial)
+
+        product_type = str(entry.get("ProductType") or "")
+        device_class = str(entry.get("DeviceClass") or "")
+        version = str(entry.get("ProductVersion") or "").strip()
+        device_name = str(entry.get("DeviceName") or "").strip()
+
+        is_ipad = "ipad" in product_type.lower() or "ipad" in device_class.lower()
+        form_factor = DeviceFormFactor.TABLET if is_ipad else DeviceFormFactor.PHONE
+        os_prefix = "iPadOS" if is_ipad else "iOS"
+        os_label = f"{os_prefix} {version}" if version else os_prefix
+        name = device_name or product_type or ("iPad" if is_ipad else "iPhone")
+        width, height = _resolve_logical_viewport(product_type, is_ipad)
+
+        devices.append(
+            DeviceInfo(
+                serial=serial,
+                name=name,
+                os=os_label,
+                browser="Safari",
+                viewport=f"{width}x{height}",
+                width=width,
+                height=height,
+                form_factor=form_factor,
+                protocol="WebKit Inspector",
+                shizuku_status=f"N/A ({os_prefix} Tier 2)",
+                adb_reverse=f"proxy :{9221}",
+                current_url=(current_urls or {}).get(serial, "http://localhost:3000/checkout"),
+                capabilities=["visual_qa"],
+            )
+        )
+    return devices
+
+
+def _clamp_bbox(raw_box: Any) -> BBox:
+    if not isinstance(raw_box, dict):
+        return BBox(left=0.0, top=0.0, width=100.0, height=12.0)
+    left = max(0.0, min(98.0, float(raw_box.get("left", 0.0))))
+    top = max(0.0, min(98.0, float(raw_box.get("top", 0.0))))
+    width = max(1.0, min(100.0 - left, float(raw_box.get("width", 10.0))))
+    height = max(1.0, min(100.0 - top, float(raw_box.get("height", 10.0))))
+    return BBox(
+        left=round(left, 2),
+        top=round(top, 2),
+        width=round(width, 2),
+        height=round(height, 2),
+    )
+
 
 class IosWebKitDriver:
     """pymobiledevice3 + ios-webkit-debug-proxy wrapper isolated in drivers/."""
 
     def __init__(self, proxy_port: int = 9221) -> None:
         self.proxy_port = int(proxy_port)
+        self._current_urls: dict[str, str] = {}
 
     async def list_devices(self) -> list[DeviceInfo]:
         def _query() -> list[DeviceInfo]:
-            proc = subprocess.run(
-                ["pymobiledevice3", "usbmux", "list", "--no-color"],
-                capture_output=True,
-                text=True,
-                timeout=10.0,
-                shell=False,
-            )
+            try:
+                proc = subprocess.run(
+                    ["pymobiledevice3", "usbmux", "list", "--no-color"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    shell=False,
+                )
+            except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+                return []
             if proc.returncode != 0:
                 return []
-            return []
+            return parse_usbmux_devices(proc.stdout, self._current_urls)
 
         return await asyncio.to_thread(_query)
 
@@ -54,6 +227,7 @@ class IosWebKitDriver:
             height=852,
             form_factor=DeviceFormFactor.PHONE,
             protocol="WebKit Inspector",
+            current_url=self._current_urls.get(clean, "http://localhost:3000/checkout"),
             capabilities=["visual_qa"],
         )
 
@@ -61,15 +235,64 @@ class IosWebKitDriver:
         clean = validate_serial(serial)
 
         def _grab() -> bytes:
-            proc = subprocess.run(
-                ["pymobiledevice3", "developer", "dvt", "screenshot", "--udid", clean, "-"],
-                capture_output=True,
-                timeout=15.0,
-                shell=False,
-            )
-            return proc.stdout
+            try:
+                proc = subprocess.run(
+                    ["pymobiledevice3", "developer", "dvt", "screenshot", "--udid", clean, "-"],
+                    capture_output=True,
+                    timeout=15.0,
+                    shell=False,
+                )
+            except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+                return b""
+            return proc.stdout if proc.returncode == 0 else b""
 
         return await asyncio.to_thread(_grab)
+
+    async def _fetch_proxy_targets(self) -> list[dict[str, Any]]:
+        endpoint = f"http://127.0.0.1:{self.proxy_port}/json"
+
+        def _get() -> list[dict[str, Any]]:
+            try:
+                with urllib.request.urlopen(endpoint, timeout=3.0) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw)
+                if not isinstance(data, list):
+                    return []
+                return [item for item in data if isinstance(item, dict)]
+            except Exception:
+                return []
+
+        return await asyncio.to_thread(_get)
+
+    async def _resolve_debugger_ws_url(self, serial: str) -> str | None:
+        clean = validate_serial(serial)
+        targets = await self._fetch_proxy_targets()
+        fallback_ws: str | None = None
+        for target in targets:
+            ws_url = target.get("webSocketDebuggerUrl")
+            if not isinstance(ws_url, str) or not ws_url.startswith(("ws://", "wss://")):
+                continue
+            target_udid = target.get("deviceId") or target.get("udid") or ""
+            if target_udid == clean:
+                return ws_url
+            if fallback_ws is None and target.get("type", "page") == "page":
+                fallback_ws = ws_url
+        return fallback_ws
+
+    async def _send_inspector_commands(
+        self, ws_url: str, commands: list[tuple[str, dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        responses: list[dict[str, Any]] = []
+        async with websockets.connect(ws_url, open_timeout=3.0, close_timeout=2.0) as ws:
+            for msg_id, (method, params) in enumerate(commands, start=1):
+                await ws.send(json.dumps({"id": msg_id, "method": method, "params": params}))
+                while True:
+                    raw_reply = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                    reply = json.loads(raw_reply)
+                    if isinstance(reply, dict) and reply.get("id") == msg_id:
+                        responses.append(reply)
+                        break
+        return responses
 
     async def get_ui_tree(self, serial: str, xpath: str | None = None) -> list[UiNode]:
         validate_serial(serial)
@@ -119,25 +342,111 @@ class IosWebKitDriver:
         return {"status": "unsupported_tier2_keyevent"}
 
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
-        validate_serial(serial)
-        return {"status": "ok", "serial": serial, "scroll_percent": max(0, min(100, percent))}
+        clean = validate_serial(serial)
+        clamped = max(0, min(100, int(percent)))
+        ws_url = await self._resolve_debugger_ws_url(clean)
+        if ws_url:
+            scroll_expr = (
+                "(() => { const h = Math.max(0, document.documentElement.scrollHeight - "
+                f"window.innerHeight); window.scrollTo(0, Math.round(h * ({clamped} / 100))); "
+                f"return {clamped}; }})()"
+            )
+            with suppress(Exception):
+                await self._send_inspector_commands(
+                    ws_url,
+                    [("Runtime.evaluate", {"expression": scroll_expr, "returnByValue": True})],
+                )
+        return {"status": "ok", "serial": clean, "scroll_percent": clamped}
 
     async def web_open_and_inspect(
         self, serial: str, url: str, clear_cache: bool = False
     ) -> WebInspectResult:
         clean = validate_serial(serial)
         clean_url = validate_url(url)
+        self._current_urls[clean] = clean_url
+
+        t0 = time.monotonic()
+        eval_metrics: dict[str, Any] | None = None
+        ws_url = await self._resolve_debugger_ws_url(clean)
+        if ws_url:
+            cmds: list[tuple[str, dict[str, Any]]] = []
+            if clear_cache:
+                cmds.append(("Network.clearBrowserCache", {}))
+            cmds.append(("Page.navigate", {"url": clean_url}))
+            cmds.append(
+                ("Runtime.evaluate", {"expression": _IOS_INSPECT_JS, "returnByValue": True})
+            )
+            with suppress(Exception):
+                replies = await self._send_inspector_commands(ws_url, cmds)
+                last_reply = replies[-1] if replies else {}
+                val = last_reply.get("result", {}).get("result", {}).get("value")
+                if isinstance(val, dict):
+                    eval_metrics = val
+
         png = await self.take_screenshot(clean)
+        black = is_black_screen(png)
+        elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
+
+        qa_issues: list[QaIssue] = []
+        if eval_metrics is not None and not black:
+            sw = int(eval_metrics.get("scrollWidth") or 0)
+            vw = int(eval_metrics.get("innerWidth") or 0)
+            if vw > 0 and sw > vw + 1:
+                overflow_px = sw - vw
+                selector = str(eval_metrics.get("overflowSelector") or "document.documentElement")
+                qa_issues.append(
+                    QaIssue(
+                        id="ios-horizontal-overflow-1",
+                        label="QA-01",
+                        severity="error",
+                        title="横スクロール溢れ (Horizontal Overflow)",
+                        selector=selector,
+                        bbox=_clamp_bbox(eval_metrics.get("overflowBbox")),
+                        confidence=0.95,
+                        suggestion=(
+                            f"要素がビューポート({vw}px)を{overflow_px}px超過しています。"
+                            "max-width: 100% や overflow-x の制約を確認してください。"
+                        ),
+                    )
+                )
+
+        if eval_metrics is not None:
+            raw_lcp = float(eval_metrics.get("lcpSec") or 0.0)
+            lcp_sec = raw_lcp if raw_lcp > 0 else round(elapsed_ms / 1000.0, 2)
+            latency_ms = elapsed_ms
+        else:
+            lcp_sec = 1.1
+            latency_ms = 80
+
         return WebInspectResult(
             serial=clean,
             url=clean_url,
-            latency_ms=80,
-            lcp_sec=1.1,
+            latency_ms=latency_ms,
+            lcp_sec=lcp_sec,
             screenshot_b64=base64.b64encode(png).decode("ascii"),
-            black_screen_detected=is_black_screen(png),
+            black_screen_detected=black,
+            qa_issues=qa_issues,
         )
 
     async def run_visual_qa(self, serial: str, url: str) -> list[QaIssue]:
-        validate_serial(serial)
-        validate_url(url)
-        return []
+        clean = validate_serial(serial)
+        clean_url = validate_url(url)
+        res = await self.web_open_and_inspect(clean, clean_url)
+        issues = list(res.qa_issues)
+        if res.black_screen_detected:
+            issues.append(
+                QaIssue(
+                    id="ios-black-screen",
+                    label=f"QA-{len(issues) + 1:02d}",
+                    severity="error",
+                    title="黒画面検知 (Protected / Blank Screen)",
+                    selector="body",
+                    bbox=BBox(left=0.0, top=0.0, width=100.0, height=100.0),
+                    confidence=0.95,
+                    suggestion=(
+                        "保護画面または画面消灯の可能性があります。"
+                        "端末ロック解除および HITL 確認を行ってください。"
+                    ),
+                )
+            )
+        return issues
