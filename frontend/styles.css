@@ -618,6 +618,7 @@ body {
   font-size: 11px;
   gap: 5px;
   flex-shrink: 0;
+  touch-action: manipulation;
 }
 
 .btn-mobile-chrome-toggle:hover {

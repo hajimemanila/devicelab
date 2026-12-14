@@ -2143,13 +2143,20 @@ function setDrawerCollapsed(collapsed) {
   }
 }
 
+function syncMobileChromeUi() {
+  document.body.classList.toggle('is-mobile-chrome-expanded', state.mobileChromeExpanded);
+  const toggleBtn =
+    els.btnToggleMobileChrome || document.getElementById('btnToggleMobileChrome');
+  if (toggleBtn) {
+    els.btnToggleMobileChrome = toggleBtn;
+    toggleBtn.setAttribute('aria-expanded', String(state.mobileChromeExpanded));
+    toggleBtn.classList.toggle('is-expanded', state.mobileChromeExpanded);
+  }
+}
+
 function setMobileChromeExpanded(expanded) {
   state.mobileChromeExpanded = Boolean(expanded);
-  document.body.classList.toggle('is-mobile-chrome-expanded', state.mobileChromeExpanded);
-  if (els.btnToggleMobileChrome) {
-    els.btnToggleMobileChrome.setAttribute('aria-expanded', String(state.mobileChromeExpanded));
-    els.btnToggleMobileChrome.classList.toggle('is-expanded', state.mobileChromeExpanded);
-  }
+  syncMobileChromeUi();
   syncStickyTopOffset();
 }
 
@@ -3402,11 +3409,7 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
 }
 
 function renderAll() {
-  document.body.classList.toggle('is-mobile-chrome-expanded', state.mobileChromeExpanded);
-  if (els.btnToggleMobileChrome) {
-    els.btnToggleMobileChrome.setAttribute('aria-expanded', String(state.mobileChromeExpanded));
-    els.btnToggleMobileChrome.classList.toggle('is-expanded', state.mobileChromeExpanded);
-  }
+  syncMobileChromeUi();
   if (els.qaBar) {
     els.qaBar.hidden = state.mode !== 'qa';
   }
@@ -3964,9 +3967,14 @@ function bindEvents() {
     });
   }
 
-  els.btnToggleMobileChrome?.addEventListener('click', () => {
-    setMobileChromeExpanded(!state.mobileChromeExpanded);
-  });
+  const mobileChromeToggle =
+    els.btnToggleMobileChrome || document.getElementById('btnToggleMobileChrome');
+  if (mobileChromeToggle) {
+    els.btnToggleMobileChrome = mobileChromeToggle;
+    mobileChromeToggle.addEventListener('click', () => {
+      setMobileChromeExpanded(!state.mobileChromeExpanded);
+    });
+  }
 
   if (typeof window.matchMedia === 'function') {
     const compactMedia = window.matchMedia(COMPACT_CHROME_MEDIA_QUERY);
