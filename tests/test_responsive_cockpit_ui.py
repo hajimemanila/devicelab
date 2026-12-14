@@ -514,3 +514,68 @@ def test_standalone_pwa_display_mode_and_safe_area_bounds(
             "() => window.matchMedia('(display-mode: standalone)').matches"
         )
         assert default_standalone is False
+
+
+def test_live_touch_modal_guards_ios_from_scrcpy(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """iOS devices show a fallback notice in Live Touch instead of loading ws-scrcpy-web."""
+    with browser_page(1280, 800) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-ios-01"]', timeout=10_000)
+
+        page.locator(
+            '.device-card[data-serial="mock-ios-01"] .btn-open-fullscreen'
+        ).click()
+        page.wait_for_selector("#liveTouchModal[open]", timeout=10_000)
+
+        ios_state = page.evaluate(
+            """() => {
+                const iframe = document.getElementById('liveTouchIframe');
+                const notice = document.getElementById('liveTouchUnsupportedNotice');
+                const pill = document.getElementById('liveTouchStatusPill');
+                const ext = document.getElementById('liveTouchExternalLink');
+                return {
+                    iframeSrc: iframe?.getAttribute('src') || '',
+                    iframeHidden: Boolean(iframe?.hidden),
+                    noticeHidden: notice ? Boolean(notice.hidden) : true,
+                    noticeText: notice?.textContent || '',
+                    pillText: pill?.textContent || '',
+                    extHidden: Boolean(ext?.hidden),
+                };
+            }"""
+        )
+        assert "embed.html" not in ios_state["iframeSrc"], ios_state
+        assert ios_state["iframeHidden"] is True, ios_state
+        assert ios_state["noticeHidden"] is False, ios_state
+        assert "ws-scrcpy-web" in ios_state["noticeText"], ios_state
+        assert "iOS" in ios_state["pillText"], ios_state
+        assert ios_state["extHidden"] is True, ios_state
+
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        # Android device still loads ws-scrcpy-web embed.html and hides the notice
+        page.locator(
+            '.device-card[data-serial="mock-android-01"] .btn-open-fullscreen'
+        ).click()
+        page.wait_for_selector("#liveTouchModal[open]", timeout=10_000)
+
+        android_state = page.evaluate(
+            """() => {
+                const iframe = document.getElementById('liveTouchIframe');
+                const notice = document.getElementById('liveTouchUnsupportedNotice');
+                return {
+                    iframeSrc: iframe?.getAttribute('src') || '',
+                    iframeHidden: Boolean(iframe?.hidden),
+                    noticeHidden: notice ? Boolean(notice.hidden) : true,
+                };
+            }"""
+        )
+        assert "embed.html" in android_state["iframeSrc"], android_state
+        assert android_state["iframeHidden"] is False, android_state
+        assert android_state["noticeHidden"] is True, android_state
+
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)

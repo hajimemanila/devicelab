@@ -121,6 +121,38 @@ async def test_ios_driver_list_devices_handles_missing_binary_and_errors(
 
 
 @pytest.mark.asyncio
+async def test_ios_driver_list_devices_omits_no_color_flag_and_strips_ansi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = IosWebKitDriver()
+    captured: dict[str, Any] = {}
+    ansi_stdout = (
+        "\x1b[32m[\x1b[0m\n"
+        '  {"UniqueDeviceID": "mock-ios-udid-99", '
+        '"DeviceName": "ANSI iPhone", '
+        '"ProductType": "iPhone16,1", '
+        '"DeviceClass": "iPhone", '
+        '"ProductVersion": "18.4"}\n'
+        "\x1b[32m]\x1b[0m\n"
+    )
+
+    def _ok(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env") or {}
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=ansi_stdout, stderr="")
+
+    monkeypatch.setattr(ios_mod.subprocess, "run", _ok)
+    listed = await driver.list_devices()
+    assert "--no-color" not in captured["cmd"]
+    assert captured["cmd"][-2:] == ["usbmux", "list"]
+    assert captured["env"].get("NO_COLOR") == "1"
+    assert len(listed) == 1
+    assert listed[0].serial == "mock-ios-udid-99"
+    assert listed[0].name == "ANSI iPhone"
+    assert listed[0].os == "iOS 18.4"
+
+
+@pytest.mark.asyncio
 async def test_ios_driver_webkit_proxy_inspect_scroll_and_visual_qa(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

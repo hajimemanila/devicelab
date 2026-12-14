@@ -5,10 +5,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
+import re
+import shutil
 import subprocess
+import sys
 import time
 import urllib.request
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 import websockets
@@ -26,6 +31,15 @@ from backend.core.security import validate_keycode, validate_serial, validate_ur
 
 _DEFAULT_PHONE_VIEWPORT = (390, 844)
 _DEFAULT_TABLET_VIEWPORT = (820, 1180)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def resolve_pymobiledevice3_bin() -> str:
+    """Prefer pymobiledevice3 alongside sys.executable (.venv/bin), else PATH."""
+    sibling = Path(sys.executable).resolve().parent / "pymobiledevice3"
+    if sibling.is_file():
+        return str(sibling)
+    return shutil.which("pymobiledevice3") or "pymobiledevice3"
 
 _IOS_LOGICAL_VIEWPORTS: dict[str, tuple[int, int]] = {
     # iPhone models
@@ -109,11 +123,12 @@ def _resolve_logical_viewport(product_type: str, is_ipad: bool) -> tuple[int, in
 def parse_usbmux_devices(
     raw_json: str, current_urls: dict[str, str] | None = None
 ) -> list[DeviceInfo]:
-    """Parse `pymobiledevice3 usbmux list --no-color` JSON stdout into DeviceInfo items."""
-    if not raw_json or not raw_json.strip():
+    """Parse `pymobiledevice3 usbmux list` JSON stdout into DeviceInfo items."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", raw_json or "").strip()
+    if not cleaned:
         return []
     try:
-        parsed = json.loads(raw_json)
+        parsed = json.loads(cleaned)
     except json.JSONDecodeError:
         return []
 
@@ -196,13 +211,15 @@ class IosWebKitDriver:
 
     async def list_devices(self) -> list[DeviceInfo]:
         def _query() -> list[DeviceInfo]:
+            env = {**os.environ, "NO_COLOR": "1"}
             try:
                 proc = subprocess.run(
-                    ["pymobiledevice3", "usbmux", "list", "--no-color"],
+                    [resolve_pymobiledevice3_bin(), "usbmux", "list"],
                     capture_output=True,
                     text=True,
                     timeout=10.0,
                     shell=False,
+                    env=env,
                 )
             except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
                 return []
@@ -235,12 +252,22 @@ class IosWebKitDriver:
         clean = validate_serial(serial)
 
         def _grab() -> bytes:
+            env = {**os.environ, "NO_COLOR": "1"}
             try:
                 proc = subprocess.run(
-                    ["pymobiledevice3", "developer", "dvt", "screenshot", "--udid", clean, "-"],
+                    [
+                        resolve_pymobiledevice3_bin(),
+                        "developer",
+                        "dvt",
+                        "screenshot",
+                        "--udid",
+                        clean,
+                        "-",
+                    ],
                     capture_output=True,
                     timeout=15.0,
                     shell=False,
+                    env=env,
                 )
             except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
                 return b""

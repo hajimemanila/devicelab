@@ -1393,17 +1393,101 @@ function toggleLiveTouchPopover(name) {
   });
 }
 
+function isIosDevice(dev) {
+  if (!dev) return false;
+  if (String(dev.platform || '').toLowerCase() === 'ios') return true;
+  if (/\b(ios|ipados)\b/i.test(String(dev.os || ''))) return true;
+  return false;
+}
+
+function isLiveTouchSupported(dev) {
+  if (!dev || isIosDevice(dev)) return false;
+  if (Array.isArray(dev.capabilities)) {
+    return dev.capabilities.includes('live_touch');
+  }
+  return true;
+}
+
+function ensureLiveTouchUnsupportedNotice() {
+  if (!els.liveTouchStage) return null;
+  let notice = document.getElementById('liveTouchUnsupportedNotice');
+  if (!notice) {
+    notice = document.createElement('div');
+    notice.id = 'liveTouchUnsupportedNotice';
+    notice.className = 'live-touch-unsupported';
+    notice.setAttribute('role', 'status');
+    notice.hidden = true;
+    notice.style.cssText = [
+      'display:flex',
+      'flex-direction:column',
+      'align-items:center',
+      'justify-content:center',
+      'gap:10px',
+      'width:100%',
+      'height:100%',
+      'min-height:240px',
+      'padding:24px',
+      'box-sizing:border-box',
+      'text-align:center',
+      'color:#e5e7eb',
+      'background:#0b0e14',
+      'border-radius:10px',
+    ].join(';');
+    const title = document.createElement('strong');
+    title.textContent = 'iOS 実機は Live Touch 非対応です';
+    title.style.fontSize = '15px';
+    const desc = document.createElement('p');
+    desc.textContent =
+      'ws-scrcpy-web は Android 専用のため、iOS / iPadOS 端末では画面ミラーリングおよび Live Touch 操作を利用できません。Web QA・スクリーンショット確認・監査バンドルをご利用ください。';
+    desc.style.cssText = 'margin:0;max-width:340px;font-size:13px;line-height:1.55;color:#9ca3af;';
+    notice.append(title, desc);
+    els.liveTouchStage.appendChild(notice);
+  }
+  return notice;
+}
+
 function applyLiveTouchEmbed(dev) {
   if (!dev) return;
-  const embedUrl = buildLiveTouchEmbedUrl(dev, { nativeBar: state.liveTouchNativeBar });
+  const notice = ensureLiveTouchUnsupportedNotice();
   updateLiveTouchModalWidth(dev);
+  if (!isLiveTouchSupported(dev)) {
+    if (els.liveTouchStatusPill) {
+      els.liveTouchStatusPill.textContent = 'iOS / WebKit · Live Touch 非対応';
+    }
+    if (els.liveTouchExternalLink) {
+      els.liveTouchExternalLink.hidden = true;
+      els.liveTouchExternalLink.removeAttribute('href');
+    }
+    if (els.btnLiveTouchNativeBar) {
+      els.btnLiveTouchNativeBar.hidden = true;
+    }
+    if (els.liveTouchIframe) {
+      els.liveTouchIframe.hidden = true;
+      els.liveTouchIframe.src = 'about:blank';
+    }
+    if (notice) {
+      notice.hidden = false;
+      notice.style.display = 'flex';
+    }
+    return;
+  }
+  if (notice) {
+    notice.hidden = true;
+    notice.style.display = 'none';
+  }
+  const embedUrl = buildLiveTouchEmbedUrl(dev, { nativeBar: state.liveTouchNativeBar });
   if (els.liveTouchStatusPill) {
     els.liveTouchStatusPill.textContent = `ws-scrcpy-web · ${new URL(embedUrl).host}`;
   }
   if (els.liveTouchExternalLink) {
+    els.liveTouchExternalLink.hidden = false;
     els.liveTouchExternalLink.href = embedUrl;
   }
+  if (els.btnLiveTouchNativeBar) {
+    els.btnLiveTouchNativeBar.hidden = false;
+  }
   if (els.liveTouchIframe) {
+    els.liveTouchIframe.hidden = false;
     els.liveTouchIframe.src = embedUrl;
   }
   renderLiveTouchNativeBarToggle();
@@ -1411,7 +1495,7 @@ function applyLiveTouchEmbed(dev) {
 
 function toggleLiveTouchNativeBar() {
   const dev = getLiveTouchDevice();
-  if (!dev) return;
+  if (!dev || !isLiveTouchSupported(dev)) return;
   state.liveTouchNativeBar = !state.liveTouchNativeBar;
   applyLiveTouchEmbed(dev);
 }
@@ -1514,7 +1598,19 @@ function resetLiveTouchModalState() {
     delete els.liveTouchModal.dataset.orientation;
   }
   if (els.liveTouchIframe) {
+    els.liveTouchIframe.hidden = false;
     els.liveTouchIframe.src = 'about:blank';
+  }
+  if (els.liveTouchExternalLink) {
+    els.liveTouchExternalLink.hidden = false;
+  }
+  if (els.btnLiveTouchNativeBar) {
+    els.btnLiveTouchNativeBar.hidden = false;
+  }
+  const notice = document.getElementById('liveTouchUnsupportedNotice');
+  if (notice) {
+    notice.hidden = true;
+    notice.style.display = 'none';
   }
 }
 
