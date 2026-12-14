@@ -334,7 +334,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8802)
-    parser.add_argument("--driver", default=None, choices=["mock", "android", "ios"])
+    parser.add_argument("--driver", default=None, choices=["mock", "android", "ios", "hybrid"])
     args = parser.parse_args(argv)
 
     tags = {t.strip() for t in args.include_tags.split(",") if t.strip()} or None
