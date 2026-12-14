@@ -691,6 +691,10 @@ body {
     top: auto;
   }
 
+  .qa-bar__hint {
+    display: none;
+  }
+
   .workspace-shell {
     flex-direction: column;
     min-height: auto;
@@ -833,10 +837,6 @@ body {
 
   body:not(.is-mobile-chrome-expanded) .top-bar__center {
     flex-wrap: nowrap;
-  }
-
-  .qa-bar__hint {
-    display: none;
   }
 
   .fleet-bar__form {
@@ -1812,6 +1812,10 @@ body {
 
   .inspector-drawer.is-collapsed #btnToggleDrawer {
     writing-mode: horizontal-tb;
+    width: auto;
+    white-space: nowrap;
+    word-break: normal;
+    flex-shrink: 0;
     padding: 3px 8px;
     min-height: 0;
   }
