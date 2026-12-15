@@ -1644,5 +1644,421 @@ def test_live_touch_open_aborts_queued_and_active_12_device_grid_screenshots(
         )
 
 
+@pytest.mark.ui
+def test_paused_grid_observer_skips_cached_reentry_and_compare_switch_but_loads_uncached(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    with _run_mock_server(tmp_path, device_count=4) as base_url, browser_page(800, 600) as page:
+        page.add_init_script("localStorage.setItem('devicelab.gridLayout', 'row-scroll');")
+        page.goto(base_url, wait_until="networkidle")
+        page.wait_for_function(
+            """() => {
+                const imgs = [...document.querySelectorAll('#gridView img[data-preview-serial]')];
+                const loaded = imgs.filter((img) => img.src.startsWith('blob:'));
+                return imgs.length === 4 && loaded.length >= 2;
+            }""",
+            timeout=10_000,
+        )
+        assert page.get_attribute("#gridView", "data-layout") == "row-scroll"
+
+        # Confirm mock-ipad-01 starts offscreen and uncached
+        initial_ipad_src = page.evaluate(
+            """() => {
+                const img = document.querySelector(
+                    '#gridView img[data-preview-serial="mock-ipad-01"]'
+                );
+                return img ? img.getAttribute('src') || '' : '';
+            }"""
+        )
+        assert not initial_ipad_src.startswith("blob:"), (
+            f"Expected offscreen mock-ipad-01 to start uncached, got {initial_ipad_src!r}"
+        )
+
+        # Pause Live Monitor (expand mobile chrome bar at 800x600 if collapsed)
+        toggle = page.locator("#btnToggleMobileChrome")
+        if toggle.is_visible() and toggle.get_attribute("aria-expanded") != "true":
+            toggle.click()
+        page.click("#btnLiveMonitor")
+        page.wait_for_function(
+            """() => document.getElementById('btnLiveMonitor')
+                ?.getAttribute('aria-pressed') === 'false'""",
+            timeout=5_000,
+        )
+        page.wait_for_timeout(250)
+
+        polled_serials: list[str] = []
+
+        def on_request(req: Any) -> None:
+            path = urlparse(req.url).path
+            if path.startswith("/api/devices/") and path.endswith("/screenshot"):
+                polled_serials.append(path.split("/")[3])
+
+        page.on("request", on_request)
+
+        # 1) Scrolling an uncached card into view while paused must still lazy-load it once
+        page.evaluate(
+            """() => {
+                const grid = document.getElementById('gridView');
+                grid.scrollLeft = grid.scrollWidth;
+            }"""
+        )
+        page.wait_for_function(
+            """() => {
+                const img = document.querySelector(
+                    '#gridView img[data-preview-serial="mock-ipad-01"]'
+                );
+                return Boolean(img && img.src.startsWith('blob:'));
+            }""",
+            timeout=5_000,
+        )
+        assert polled_serials.count("mock-ipad-01") == 1, (
+            f"Expected uncached mock-ipad-01 to lazy-load once while paused, got {polled_serials}"
+        )
+
+        # 2) Re-entering already-cached cards via horizontal scroll must emit zero fetches
+        polled_serials.clear()
+        page.evaluate("() => { document.getElementById('gridView').scrollLeft = 0; }")
+        page.wait_for_timeout(350)
+        page.evaluate(
+            """() => {
+                const grid = document.getElementById('gridView');
+                grid.scrollLeft = grid.scrollWidth;
+            }"""
+        )
+        page.wait_for_timeout(350)
+        assert polled_serials == [], (
+            f"Expected zero screenshot fetches on cached card scroll re-entry while paused, "
+            f"got {polled_serials}"
+        )
+
+        # 3) Switching Grid -> Compare -> Grid while paused must emit zero fetches for cached cards
+        page.evaluate("() => { document.getElementById('gridView').scrollLeft = 0; }")
+        page.wait_for_timeout(200)
+        polled_serials.clear()
+        page.click('[data-view="compare"]')
+        page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
+        page.wait_for_timeout(250)
+        page.click('[data-view="grid"]')
+        page.wait_for_selector("#gridView .device-card", timeout=5_000)
+        page.wait_for_timeout(600)
+        assert polled_serials == [], (
+            f"Expected zero screenshot fetches on Compare-to-Grid switch while paused, "
+            f"got {polled_serials}"
+        )
+
+
+@pytest.mark.ui
+def test_zero_dimension_grid_fallback_returns_empty_and_avoids_full_fleet_fetch(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    with _run_mock_server(tmp_path, device_count=6) as base_url, browser_page(1280, 800) as page:
+        # Keep gridVisibilityObserverReady false and force #gridView to 0x0 before layout settles
+        page.add_init_script(
+            """(() => {
+                window.IntersectionObserver = class NoopIntersectionObserver {
+                    observe() {}
+                    unobserve() {}
+                    disconnect() {}
+                };
+                const style = document.createElement('style');
+                style.id = 'zero-dim-grid-test-style';
+                style.textContent =
+                    '#gridView { width: 0 !important; height: 0 !important; ' +
+                    'min-height: 0 !important; overflow: hidden !important; ' +
+                    'padding: 0 !important; }';
+                document.addEventListener('DOMContentLoaded', () => {
+                    document.head.appendChild(style);
+                });
+            })();"""
+        )
+
+        polled_serials: list[str] = []
+
+        def on_request(req: Any) -> None:
+            path = urlparse(req.url).path
+            if path.startswith("/api/devices/") and path.endswith("/screenshot"):
+                polled_serials.append(path.split("/")[3])
+
+        page.on("request", on_request)
+        page.goto(base_url, wait_until="networkidle")
+        page.wait_for_function(
+            "() => document.querySelectorAll('#gridView .device-card').length === 6",
+            timeout=10_000,
+        )
+
+        # Wait across a full Live Monitor interval while #gridView has 0x0 dimensions
+        page.wait_for_timeout(2200)
+        assert polled_serials == [], (
+            f"Expected zero screenshot fetches while #gridView has 0x0 dimensions, "
+            f"got {polled_serials}"
+        )
+
+        # Once #gridView regains real dimensions, fallback detects visible cards and fetches them
+        page.evaluate("() => document.getElementById('zero-dim-grid-test-style')?.remove()")
+        deadline = time.monotonic() + 5.0
+        while len(set(polled_serials)) < 6 and time.monotonic() < deadline:
+            page.wait_for_timeout(150)
+
+        assert len(set(polled_serials)) == 6, (
+            f"Expected visible cards to fetch once #gridView has non-zero dimensions, "
+            f"got {polled_serials}"
+        )
+
+
+@pytest.mark.ui
+def test_clear_preview_etags_invalidates_in_flight_pre_mutation_screenshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    browser_page: BrowserPageFactory,
+) -> None:
+    import io
+
+    from PIL import Image
+
+    def _solid_png(rgb: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), rgb).save(buf, format="PNG")
+        return buf.getvalue()
+
+    red_png = _solid_png((220, 20, 20))
+    green_png = _solid_png((20, 200, 40))
+
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.0)
+    app = create_app(driver_mode="mock", output_dir=tmp_path)
+    fleet = app.state.runtime.fleet
+    real_take_screenshot = fleet.take_screenshot
+
+    phase: dict[str, Any] = {
+        "mode": "normal",
+        "release_pre": None,
+        "pre_count": 0,
+        "post_count": 0,
+    }
+
+    async def controlled_take_screenshot(serial: str, *args: Any, **kwargs: Any) -> bytes:
+        if serial == "mock-android-01":
+            if phase["mode"] == "gate_pre":
+                return red_png
+            if phase["mode"] == "post":
+                phase["post_count"] += 1
+                return green_png
+        return await real_take_screenshot(serial, *args, **kwargs)
+
+    fleet.take_screenshot = controlled_take_screenshot
+
+    @app.middleware("http")
+    async def _hold_pre_mutation_screenshot(request: Any, call_next: Any) -> Any:
+        is_target = request.url.path == "/api/devices/mock-android-01/screenshot"
+        if is_target and phase["mode"] == "gate_pre" and phase["pre_count"] == 0:
+            # Capture red_png first so Fleet.session lock is released before holding the response
+            response = await call_next(request)
+            phase["pre_count"] += 1
+            if phase["release_pre"] is None:
+                phase["release_pre"] = asyncio.Event()
+            await phase["release_pre"].wait()
+            return response
+        return await call_next(request)
+
+    @app.post("/_test/set-phase/{mode}")
+    async def _set_phase(mode: str) -> dict[str, Any]:
+        phase["mode"] = mode
+        if mode == "release_pre":
+            phase["mode"] = "post"
+            if phase["release_pre"] is not None:
+                phase["release_pre"].set()
+        return {
+            "mode": phase["mode"],
+            "pre_count": phase["pre_count"],
+            "post_count": phase["post_count"],
+        }
+
+    with (
+        run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
+        browser_page(1280, 800) as page,
+    ):
+        try:
+            page.goto(base_url, wait_until="networkidle")
+            page.wait_for_function(
+                """() => {
+                    const sel = '#gridView img[data-preview-serial]';
+                    const imgs = [...document.querySelectorAll(sel)];
+                    return imgs.length === 4 && imgs.every((img) => img.src.startsWith('blob:'));
+                }""",
+                timeout=10_000,
+            )
+
+            # Gate the next Live Monitor screenshot for mock-android-01 so it stays in flight
+            page.evaluate("() => fetch('/_test/set-phase/gate_pre', { method: 'POST' })")
+            start_deadline = time.monotonic() + 5.0
+            while phase["pre_count"] < 1 and time.monotonic() < start_deadline:
+                page.wait_for_timeout(50)
+            assert phase["pre_count"] == 1, "Expected pre-mutation screenshot to be in flight"
+
+            # Pause Live Monitor so no extra ticks interfere, then switch backend to post-mutation
+            page.click("#btnLiveMonitor")
+            page.wait_for_function(
+                """() => document.getElementById('btnLiveMonitor')
+                    ?.getAttribute('aria-pressed') === 'false'""",
+                timeout=5_000,
+            )
+            page.evaluate("() => fetch('/_test/set-phase/post', { method: 'POST' })")
+
+            # Trigger explicit URL sync mutation (calls clearPreviewEtags + scheduleRefresh)
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/qa/sync"),
+                timeout=5_000,
+            ):
+                page.click('#urlForm button[type="submit"]')
+
+            # Post-mutation refresh must NOT coalesce onto the hung pre-mutation promise;
+            # it must issue a fresh request and render the green post-mutation frame
+            page.wait_for_function(
+                """() => {
+                    const img = document.querySelector(
+                        '#gridView img[data-preview-serial="mock-android-01"]'
+                    );
+                    if (!img || !img.complete || !img.naturalWidth) return false;
+                    const canvas = document.createElement('canvas');
+                    canvas.width = 4;
+                    canvas.height = 4;
+                    const ctx = canvas.getContext('2d');
+                    ctx.drawImage(img, 0, 0, 4, 4);
+                    const [r, g, b] = ctx.getImageData(2, 2, 1, 1).data;
+                    return g > 150 && r < 80 && b < 80;
+                }""",
+                timeout=5_000,
+            )
+            assert phase["post_count"] >= 1, "Expected post-mutation screenshot request to run"
+
+            post_src = page.evaluate(
+                """() => document.querySelector(
+                    '#gridView img[data-preview-serial="mock-android-01"]'
+                )?.src || ''"""
+            )
+
+            # Release the stale pre-mutation (red) response and confirm it is discarded
+            page.evaluate("() => fetch('/_test/set-phase/release_pre', { method: 'POST' })")
+            page.wait_for_timeout(500)
+
+            after_state = page.evaluate(
+                """() => {
+                    const img = document.querySelector(
+                        '#gridView img[data-preview-serial="mock-android-01"]'
+                    );
+                    const canvas = document.createElement('canvas');
+                    canvas.width = 4;
+                    canvas.height = 4;
+                    const ctx = canvas.getContext('2d');
+                    ctx.drawImage(img, 0, 0, 4, 4);
+                    const [r, g, b] = ctx.getImageData(2, 2, 1, 1).data;
+                    return { src: img.src, r, g, b };
+                }"""
+            )
+            assert after_state["src"] == post_src, (
+                f"Stale pre-mutation response overwrote post-mutation blob URL: {after_state}"
+            )
+            assert after_state["g"] > 150 and after_state["r"] < 80, (
+                f"Stale red pre-mutation frame overwrote green post-mutation frame: {after_state}"
+            )
+        finally:
+            if phase["release_pre"] is not None:
+                page.evaluate("() => fetch('/_test/set-phase/release_pre', { method: 'POST' })")
+
+
+@pytest.mark.ui
+def test_corrupt_screenshot_blob_decode_failure_preserves_valid_preview_and_etag(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    with _run_mock_server(tmp_path, device_count=4) as base_url, browser_page(1280, 800) as page:
+        initial_etags: list[str] = []
+
+        def on_response(resp: Any) -> None:
+            path = urlparse(resp.url).path
+            if path == "/api/devices/mock-android-01/screenshot" and resp.status == 200:
+                etag = resp.headers.get("etag")
+                if etag:
+                    initial_etags.append(etag)
+
+        page.on("response", on_response)
+        page.goto(base_url, wait_until="networkidle")
+        page.wait_for_function(
+            """() => {
+                const imgs = [...document.querySelectorAll('#gridView img[data-preview-serial]')];
+                return imgs.length === 4 && imgs.every((img) => img.src.startsWith('blob:'));
+            }""",
+            timeout=10_000,
+        )
+        assert initial_etags, "Expected initial 200 screenshot ETag for mock-android-01"
+        original_etag = initial_etags[0]
+        original_src = page.evaluate(
+            """() => document.querySelector(
+                '#gridView img[data-preview-serial="mock-android-01"]'
+            )?.src || ''"""
+        )
+        assert original_src.startswith("blob:")
+
+        route_state: dict[str, Any] = {"corrupt_sent": False, "after_if_none_match": []}
+
+        def intercept_screenshot(route: Any) -> None:
+            if not route_state["corrupt_sent"]:
+                route_state["corrupt_sent"] = True
+                route.fulfill(
+                    status=200,
+                    content_type="image/webp",
+                    headers={"ETag": '"corrupt-etag-999"', "Cache-Control": "no-store"},
+                    body=b"corrupt-undecodable-webp-bytes",
+                )
+                return
+            inm = route.request.headers.get("if-none-match", "")
+            route_state["after_if_none_match"].append(inm)
+            route.fulfill(
+                status=304,
+                headers={"ETag": original_etag, "Cache-Control": "no-store"},
+                body=b"",
+            )
+
+        page.route("**/api/devices/mock-android-01/screenshot*", intercept_screenshot)
+
+        # Wait for the corrupt 200 response AND one subsequent poll carrying If-None-Match
+        deadline = time.monotonic() + 6.0
+        while (
+            not route_state["corrupt_sent"] or not route_state["after_if_none_match"]
+        ) and time.monotonic() < deadline:
+            page.wait_for_timeout(150)
+
+        assert route_state["corrupt_sent"] is True
+        assert route_state["after_if_none_match"], (
+            "Expected a follow-up screenshot poll after corrupt decode rejection"
+        )
+        assert route_state["after_if_none_match"][0] == original_etag, (
+            f"Expected original ETag {original_etag!r} to be preserved after decode failure, "
+            f"got {route_state['after_if_none_match']!r}"
+        )
+
+        dom_state = page.evaluate(
+            """() => {
+                const img = document.querySelector(
+                    '#gridView img[data-preview-serial="mock-android-01"]'
+                );
+                return {
+                    src: img?.src || '',
+                    complete: Boolean(img?.complete),
+                    naturalWidth: img?.naturalWidth || 0,
+                };
+            }"""
+        )
+        assert dom_state["src"] == original_src, (
+            f"Expected valid preview blob URL to remain intact after decode failure, "
+            f"got {dom_state}"
+        )
+        assert dom_state["complete"] is True and dom_state["naturalWidth"] > 0, (
+            f"Expected valid decoded image to remain rendered, got {dom_state}"
+        )
+
+
+
 
 

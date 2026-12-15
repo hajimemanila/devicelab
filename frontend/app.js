@@ -907,14 +907,23 @@ function getPreviewSrc(serial) {
 }
 
 function clearPreviewEtags(serials = null) {
+  const targets = serials
+    ? [...new Set(serials.filter(Boolean))]
+    : [
+        ...new Set([
+          ...Object.keys(state.previewEtags),
+          ...Object.keys(state.previewInFlight),
+          ...Object.keys(state.previewSeq),
+          ...state.devices.map((d) => d.serial).filter(Boolean),
+        ]),
+      ];
   if (!serials) {
     state.previewEtags = {};
-    return;
   }
-  for (const serial of serials) {
-    if (serial) {
-      delete state.previewEtags[serial];
-    }
+  for (const serial of targets) {
+    delete state.previewEtags[serial];
+    state.previewSeq[serial] = (state.previewSeq[serial] || 0) + 1;
+    delete state.previewInFlight[serial];
   }
 }
 
@@ -939,6 +948,7 @@ function ensureGridVisibilityObserver() {
           visibleGridSerials.add(serial);
           if (
             !wasVisible &&
+            (state.liveMonitorEnabled || !state.previewObjectUrls[serial]) &&
             state.view === 'grid' &&
             !isBlockingModalOpen() &&
             !document.hidden &&
@@ -1011,7 +1021,7 @@ function getGridVisibleSerialsFallback() {
   }
   const gridRect = grid.getBoundingClientRect();
   if (gridRect.width <= 0 || gridRect.height <= 0) {
-    return allSerials;
+    return [];
   }
   const viewportW = window.innerWidth || document.documentElement.clientWidth || 0;
   const viewportH = window.innerHeight || document.documentElement.clientHeight || 0;
@@ -1025,7 +1035,7 @@ function getGridVisibleSerialsFallback() {
 
   const cards = grid.querySelectorAll('.device-card[data-serial]');
   if (!cards.length) {
-    return allSerials;
+    return [];
   }
   const visibleSet = new Set();
   for (const card of cards) {
@@ -1276,6 +1286,7 @@ const previewRequestPool = (() => {
         crossViewCoordinator.isGridSuspended() ||
         (entry.scheduled && (isBlockingModalOpen() || document.hidden)) ||
         !isActiveDeviceSerial(entry.serial) ||
+        state.previewSeq[entry.serial] !== entry.seq ||
         (entry.scheduled && !entry.fresh && isPreviewBackedOff(entry.serial))
       ) {
         entry.resolve(null);
@@ -1329,16 +1340,20 @@ const previewRequestPool = (() => {
 
     const existing = queuedBySerial.get(serial);
     if (existing) {
-      if (fresh) {
-        existing.fresh = true;
-        existing.scheduled = false;
-        existing.maxEdge = maxEdge;
-        existing.timeoutMs = timeoutMs;
-        const seq = (state.previewSeq[serial] || 0) + 1;
-        state.previewSeq[serial] = seq;
-        existing.seq = seq;
+      if (existing.seq !== state.previewSeq[serial]) {
+        queuedBySerial.delete(serial);
+      } else {
+        if (fresh) {
+          existing.fresh = true;
+          existing.scheduled = false;
+          existing.maxEdge = maxEdge;
+          existing.timeoutMs = timeoutMs;
+          const seq = (state.previewSeq[serial] || 0) + 1;
+          state.previewSeq[serial] = seq;
+          existing.seq = seq;
+        }
+        return existing.promise;
       }
-      return existing.promise;
     }
 
     const seq = (state.previewSeq[serial] || 0) + 1;
@@ -1466,7 +1481,12 @@ async function executePreviewFrame(
         `/api/devices/${encodeURIComponent(serial)}/screenshot?${qs.toString()}`,
         { headers, signal: requestController.signal }
       );
-      if (requestController.signal.aborted || gridSignal?.aborted || !isActiveDeviceSerial(serial)) {
+      if (
+        requestController.signal.aborted ||
+        gridSignal?.aborted ||
+        state.previewSeq[serial] !== effectiveSeq ||
+        !isActiveDeviceSerial(serial)
+      ) {
         return null;
       }
       if (res.status === 304) {
@@ -1478,7 +1498,12 @@ async function executePreviewFrame(
       }
       const nextEtag = res.headers.get('ETag') || '';
       const blob = await res.blob();
-      if (requestController.signal.aborted || gridSignal?.aborted || !isActiveDeviceSerial(serial)) {
+      if (
+        requestController.signal.aborted ||
+        gridSignal?.aborted ||
+        state.previewSeq[serial] !== effectiveSeq ||
+        !isActiveDeviceSerial(serial)
+      ) {
         return null;
       }
       const nextUrl = URL.createObjectURL(blob);
@@ -1487,7 +1512,12 @@ async function executePreviewFrame(
       const probe = new Image();
       probe.src = nextUrl;
       if (typeof probe.decode === 'function') {
-        await probe.decode().catch(() => {});
+        try {
+          await probe.decode();
+        } catch {
+          URL.revokeObjectURL(nextUrl);
+          return null;
+        }
       }
 
       if (
@@ -1522,7 +1552,8 @@ async function executePreviewFrame(
       if (
         crossViewCoordinator.isAbortError(err) ||
         gridSignal?.aborted ||
-        requestController.signal.aborted
+        requestController.signal.aborted ||
+        state.previewSeq[serial] !== effectiveSeq
       ) {
         return null;
       }
