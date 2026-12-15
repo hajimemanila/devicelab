@@ -2884,6 +2884,23 @@ function openLiveTouchModal(dev) {
   }
 }
 
+function switchLiveTouchDevice(dev) {
+  if (!dev) return;
+  if (els.liveTouchModal?.open && state.liveTouchSerial === dev.serial) {
+    if (!els.liveTouchModal.contains(document.activeElement)) {
+      document.getElementById('btnCloseLiveTouch')?.focus();
+    }
+    return;
+  }
+  if (els.liveTouchModal?.open && !isIosDevice(dev)) {
+    const prevDev = getLiveTouchDevice();
+    if (prevDev && !isIosDevice(prevDev) && els.liveTouchIframe) {
+      els.liveTouchIframe.src = 'about:blank';
+    }
+  }
+  openLiveTouchModal(dev);
+}
+
 function selectGridDevice(nextSerial) {
   if (!nextSerial) return;
   if (state.selectedSerial !== nextSerial) {
@@ -2945,11 +2962,72 @@ function applyGridLayout() {
   requestAnimationFrame(() => syncPreviewOverlayBounds(els.gridView));
 }
 
+const GRID_LAYOUT_CYCLE = ['fit-all', 'grid-2x2', 'row-scroll'];
+
 function setGridLayout(mode) {
   if (!VALID_GRID_LAYOUTS.has(mode)) return;
   state.gridLayout = mode;
   saveGridLayout(mode);
   applyGridLayout();
+}
+
+function setViewMode(nextView) {
+  if (nextView !== 'grid' && nextView !== 'compare') return;
+  state.view = nextView;
+  const targetBtn = document.querySelector(`[data-view="${nextView}"]`);
+  if (targetBtn) {
+    syncToggleGroupButtons('[data-view]', targetBtn);
+  }
+  renderAll();
+}
+
+function handleGlobalStreamDeckShortcut(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  const { code, ctrlKey, altKey, shiftKey, metaKey } = payload;
+  if (!ctrlKey || !altKey || !shiftKey || metaKey) return false;
+  if (typeof code !== 'string' || !code) return false;
+
+  if (code.startsWith('Digit')) {
+    const digit = Number(code.slice(5));
+    if (Number.isInteger(digit) && digit >= 1 && digit <= 9) {
+      const dev = state.devices[digit - 1];
+      if (dev) {
+        switchLiveTouchDevice(dev);
+      }
+      return true;
+    }
+    if (digit === 0) {
+      if (els.liveTouchModal?.open) {
+        closeLiveTouchModal();
+      }
+      return true;
+    }
+  }
+
+  if (code === 'KeyL') {
+    const current = VALID_GRID_LAYOUTS.has(state.gridLayout) ? state.gridLayout : 'fit-all';
+    const nextIdx = (GRID_LAYOUT_CYCLE.indexOf(current) + 1) % GRID_LAYOUT_CYCLE.length;
+    setGridLayout(GRID_LAYOUT_CYCLE[nextIdx]);
+    return true;
+  }
+  if (code === 'KeyF') {
+    setGridLayout('fit-all');
+    return true;
+  }
+  if (code === 'KeyG') {
+    setGridLayout('grid-2x2');
+    return true;
+  }
+  if (code === 'KeyR') {
+    setGridLayout('row-scroll');
+    return true;
+  }
+  if (code === 'KeyM') {
+    setViewMode(state.view === 'compare' ? 'grid' : 'compare');
+    return true;
+  }
+
+  return false;
 }
 
 function buildGridCardViewModel(dev) {
@@ -5476,9 +5554,7 @@ function bindEvents() {
 
   for (const btn of document.querySelectorAll('[data-view]')) {
     btn.addEventListener('click', () => {
-      state.view = btn.getAttribute('data-view');
-      syncToggleGroupButtons('[data-view]', btn);
-      renderAll();
+      setViewMode(btn.getAttribute('data-view'));
     });
   }
 
@@ -6001,6 +6077,16 @@ function bindEvents() {
     dispatchLiveTouchAction(matched.action);
   });
 
+  document.addEventListener('keydown', (e) => {
+    if (e.repeat || e.isComposing) return;
+    if (e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey) {
+      if (handleGlobalStreamDeckShortcut(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }
+  });
+
   els.liveTouchModal?.addEventListener('close', () => {
     crossViewCoordinator.exitLiveTouch();
   });
@@ -6054,6 +6140,14 @@ function bindEvents() {
   });
 
   window.addEventListener('message', (event) => {
+    if (event.data?.type === 'devicelab:hotkey') {
+      if (!isTrustedLiveTouchMessage(event)) {
+        return;
+      }
+      handleGlobalStreamDeckShortcut(event.data);
+      return;
+    }
+
     if (event.data?.type === 'ws-scrcpy-web:theme-ready') {
       if (!isTrustedLiveTouchMessage(event)) {
         return;
