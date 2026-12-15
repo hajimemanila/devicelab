@@ -1700,36 +1700,50 @@ function teardownLiveTouchWdaView() {
   container.remove();
 }
 
-function getContainedImagePoint(img, clientX, clientY) {
+function getContainedImagePoint(img, clientX, clientY, { clamp = false } = {}) {
   const rect = img.getBoundingClientRect();
   if (!rect || rect.width <= 0 || rect.height <= 0) {
     return null;
   }
+
+  const natW = Number(img.naturalWidth) || 0;
+  const natH = Number(img.naturalHeight) || 0;
+  if (natW <= 0 || natH <= 0) {
+    return null;
+  }
+
   let drawLeft = rect.left;
   let drawTop = rect.top;
   let drawWidth = rect.width;
   let drawHeight = rect.height;
 
-  const natW = Number(img.naturalWidth) || 0;
-  const natH = Number(img.naturalHeight) || 0;
-  if (natW > 0 && natH > 0) {
-    const imgAspect = natW / natH;
-    const boxAspect = rect.width / rect.height;
-    if (boxAspect > imgAspect) {
-      drawHeight = rect.height;
-      drawWidth = drawHeight * imgAspect;
-      drawLeft = rect.left + (rect.width - drawWidth) / 2;
-    } else {
-      drawWidth = rect.width;
-      drawHeight = drawWidth / imgAspect;
-      drawTop = rect.top + (rect.height - drawHeight) / 2;
-    }
+  const imgAspect = natW / natH;
+  const boxAspect = rect.width / rect.height;
+  if (boxAspect > imgAspect) {
+    drawHeight = rect.height;
+    drawWidth = drawHeight * imgAspect;
+    drawLeft = rect.left + (rect.width - drawWidth) / 2;
+  } else {
+    drawWidth = rect.width;
+    drawHeight = drawWidth / imgAspect;
+    drawTop = rect.top + (rect.height - drawHeight) / 2;
   }
 
-  const rawX = (clientX - drawLeft) / (drawWidth || 1);
-  const rawY = (clientY - drawTop) / (drawHeight || 1);
-  const x = Math.min(1, Math.max(0, rawX));
-  const y = Math.min(1, Math.max(0, rawY));
+  if (drawWidth <= 0 || drawHeight <= 0) {
+    return null;
+  }
+
+  const rawX = (clientX - drawLeft) / drawWidth;
+  const rawY = (clientY - drawTop) / drawHeight;
+  if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
+    return null;
+  }
+  if (!clamp && (rawX < 0 || rawX > 1 || rawY < 0 || rawY > 1)) {
+    return null;
+  }
+
+  const x = clamp ? Math.min(1, Math.max(0, rawX)) : rawX;
+  const y = clamp ? Math.min(1, Math.max(0, rawY)) : rawY;
   return { x: Number(x.toFixed(4)), y: Number(y.toFixed(4)) };
 }
 
@@ -1835,7 +1849,9 @@ function renderIosWdaLiveView(container, dev, status) {
   banner.append(bannerText, retryBtn);
 
   let activePointer = null;
-  img.addEventListener('pointerdown', (e) => {
+  const onPointerDown = (e) => {
+    if (state.liveTouchOpenPopover) return;
+    if (activePointer || !e.isPrimary) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     const startNorm = getContainedImagePoint(img, e.clientX, e.clientY);
     if (!startNorm) return;
@@ -1845,16 +1861,28 @@ function renderIosWdaLiveView(container, dev, status) {
       startClientY: e.clientY,
       startNorm,
     };
-    img.setPointerCapture?.(e.pointerId);
-  });
+    try {
+      img.setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore synthetic pointer events without an active browser pointer
+    }
+  };
 
-  img.addEventListener('pointerup', (e) => {
+  const onPointerUp = (e) => {
     if (!activePointer || activePointer.pointerId !== e.pointerId) return;
     const gesture = activePointer;
     activePointer = null;
+    try {
+      if (typeof img.hasPointerCapture !== 'function' || img.hasPointerCapture(e.pointerId)) {
+        img.releasePointerCapture?.(e.pointerId);
+      }
+    } catch {
+      // ignore if pointer capture was already released
+    }
     const signal = crossViewCoordinator.getLiveTouchSignal();
     if (!signal || signal.aborted) return;
-    const endNorm = getContainedImagePoint(img, e.clientX, e.clientY) || gesture.startNorm;
+    const endNorm =
+      getContainedImagePoint(img, e.clientX, e.clientY, { clamp: true }) || gesture.startNorm;
     const dist = Math.hypot(e.clientX - gesture.startClientX, e.clientY - gesture.startClientY);
     if (dist < 10) {
       apiPost(
@@ -1884,13 +1912,18 @@ function renderIosWdaLiveView(container, dev, status) {
         showToast(`WDA スワイプ失敗: ${err.message}`, 'fail');
       });
     }
-  });
+  };
 
-  img.addEventListener('pointercancel', (e) => {
+  const onPointerClear = (e) => {
     if (activePointer && activePointer.pointerId === e.pointerId) {
       activePointer = null;
     }
-  });
+  };
+
+  img.addEventListener('pointerdown', onPointerDown);
+  img.addEventListener('pointerup', onPointerUp);
+  img.addEventListener('pointercancel', onPointerClear);
+  img.addEventListener('lostpointercapture', onPointerClear);
 
   const clampNum = (val, min, max) => Number(Math.min(max, Math.max(min, val)).toFixed(4));
   let disposed = false;
@@ -1979,20 +2012,31 @@ function renderIosWdaLiveView(container, dev, status) {
     const sumY = accY;
     accX = 0;
     accY = 0;
+    if (state.liveTouchOpenPopover) return;
     if (sumX === 0 && sumY === 0) return;
 
     const absX = Math.abs(sumX);
     const absY = Math.abs(sumY);
     const magnitude = Math.max(absX, absY);
     const dist = Math.min(0.55, Math.max(0.18, 0.18 + (magnitude / 600) * (0.55 - 0.18)));
-    const fromX = clampNum(lastOrigin.x, 0.15, 0.85);
-    const fromY = clampNum(lastOrigin.y, 0.15, 0.85);
+    let fromX = clampNum(lastOrigin.x, 0.15, 0.85);
+    let fromY = clampNum(lastOrigin.y, 0.15, 0.85);
     let toX = fromX;
     let toY = fromY;
     if (absY >= absX) {
-      toY = clampNum(sumY > 0 ? fromY - dist : fromY + dist, 0.08, 0.92);
+      if (sumY > 0) {
+        fromY = clampNum(lastOrigin.y, 0.08 + dist, 0.92);
+        toY = clampNum(fromY - dist, 0.08, 0.92);
+      } else {
+        fromY = clampNum(lastOrigin.y, 0.08, 0.92 - dist);
+        toY = clampNum(fromY + dist, 0.08, 0.92);
+      }
+    } else if (sumX > 0) {
+      fromX = clampNum(lastOrigin.x, 0.08 + dist, 0.92);
+      toX = clampNum(fromX - dist, 0.08, 0.92);
     } else {
-      toX = clampNum(sumX > 0 ? fromX - dist : fromX + dist, 0.08, 0.92);
+      fromX = clampNum(lastOrigin.x, 0.08, 0.92 - dist);
+      toX = clampNum(fromX + dist, 0.08, 0.92);
     }
 
     const signal = crossViewCoordinator.getLiveTouchSignal();
@@ -2029,19 +2073,16 @@ function renderIosWdaLiveView(container, dev, status) {
   };
 
   const onWheel = (e) => {
+    if (state.liveTouchOpenPopover) return;
+    const pt = getContainedImagePoint(img, e.clientX, e.clientY);
+    if (!pt) return;
     e.preventDefault();
     const scale = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? 240 : 1;
     const dx = (Number(e.deltaX) || 0) * scale;
     const dy = (Number(e.deltaY) || 0) * scale;
     if (dx === 0 && dy === 0) return;
 
-    const pt = getContainedImagePoint(img, e.clientX, e.clientY);
-    if (pt) {
-      lastOrigin = {
-        x: clampNum(pt.x, 0.15, 0.85),
-        y: clampNum(pt.y, 0.15, 0.85),
-      };
-    }
+    lastOrigin = { x: pt.x, y: pt.y };
     accX += dx;
     accY += dy;
 
@@ -2056,6 +2097,7 @@ function renderIosWdaLiveView(container, dev, status) {
   img.addEventListener('wheel', onWheel, { passive: false });
   state.liveTouchWdaCleanup = () => {
     disposed = true;
+    activePointer = null;
     clearReconnectTimer();
     if (wheelTimer !== null) {
       clearTimeout(wheelTimer);
@@ -2064,6 +2106,10 @@ function renderIosWdaLiveView(container, dev, status) {
     accX = 0;
     accY = 0;
     wheelInFlight = false;
+    img.removeEventListener('pointerdown', onPointerDown);
+    img.removeEventListener('pointerup', onPointerUp);
+    img.removeEventListener('pointercancel', onPointerClear);
+    img.removeEventListener('lostpointercapture', onPointerClear);
     img.removeEventListener('load', onImgLoad);
     img.removeEventListener('error', onImgError);
     img.removeEventListener('wheel', onWheel);
