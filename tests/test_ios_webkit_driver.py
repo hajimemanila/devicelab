@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import subprocess
+import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -13,7 +16,12 @@ import pytest
 from PIL import Image
 
 from backend.core.drivers import ios_webkit as ios_mod
-from backend.core.drivers.ios_webkit import IosWebKitDriver, parse_usbmux_devices
+from backend.core.drivers.android_adb import AndroidAdbDriver
+from backend.core.drivers.ios_webkit import (
+    IosWebKitDriver,
+    get_ios_screenshot_concurrency,
+    parse_usbmux_devices,
+)
 from backend.core.models import DeviceFormFactor
 
 
@@ -312,3 +320,101 @@ async def test_take_screenshot_writes_and_reads_temp_file(
     assert captured["cmd"][-1].endswith(".png")
     assert captured["env"].get("NO_COLOR") == "1"
     assert not Path(captured["cmd"][-1]).exists()
+
+
+def test_ios_screenshot_concurrency_env_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", raising=False)
+    assert get_ios_screenshot_concurrency() == 2
+
+    monkeypatch.setenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", "invalid")
+    assert get_ios_screenshot_concurrency() == 2
+
+    monkeypatch.setenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", "0")
+    assert get_ios_screenshot_concurrency() == 1
+
+    monkeypatch.setenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", "-3")
+    assert get_ios_screenshot_concurrency() == 1
+
+    monkeypatch.setenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", "99")
+    assert get_ios_screenshot_concurrency() == 8
+
+    monkeypatch.setenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", "4")
+    assert get_ios_screenshot_concurrency() == 4
+
+
+@pytest.mark.asyncio
+async def test_ios_screenshot_global_semaphore_limits_peak_concurrency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", raising=False)
+    driver = IosWebKitDriver()
+    expected_png = _png_bytes((20, 40, 80))
+
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0, "total": 0}
+
+    def _slow_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        with lock:
+            state["active"] += 1
+            state["total"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        try:
+            time.sleep(0.08)
+            Path(cmd[-1]).write_bytes(expected_png)
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    monkeypatch.setattr("backend.core.drivers.ios_webkit.subprocess.run", _slow_run)
+
+    results = await asyncio.gather(*(driver.take_screenshot(f"mock-ios-0{i}") for i in range(1, 5)))
+    assert all(res == expected_png for res in results)
+    assert state["total"] == 4
+    assert state["peak"] == 2
+
+
+@pytest.mark.asyncio
+async def test_android_screenshot_not_blocked_by_ios_semaphore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", raising=False)
+    ios_driver = IosWebKitDriver()
+    android_driver = AndroidAdbDriver()
+    ios_png = _png_bytes((10, 20, 30))
+    android_png = _png_bytes((40, 50, 60))
+
+    gate = threading.Event()
+    entered_lock = threading.Lock()
+    entered = {"count": 0}
+    both_held = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        if "screencap" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=android_png, stderr=b"")
+        with entered_lock:
+            entered["count"] += 1
+            if entered["count"] == 2:
+                loop.call_soon_threadsafe(both_held.set)
+        gate.wait(timeout=5.0)
+        Path(cmd[-1]).write_bytes(ios_png)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ios_tasks = [
+        asyncio.create_task(ios_driver.take_screenshot("mock-ios-01")),
+        asyncio.create_task(ios_driver.take_screenshot("mock-ios-02")),
+    ]
+    try:
+        await asyncio.wait_for(both_held.wait(), timeout=2.0)
+        android_result = await asyncio.wait_for(
+            android_driver.take_screenshot("mock-android-01"),
+            timeout=1.0,
+        )
+        assert android_result == android_png
+    finally:
+        gate.set()
+        ios_results = await asyncio.gather(*ios_tasks)
+        assert ios_results == [ios_png, ios_png]

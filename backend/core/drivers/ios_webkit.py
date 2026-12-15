@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import weakref
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,37 @@ from backend.core.security import validate_keycode, validate_serial, validate_ur
 _DEFAULT_PHONE_VIEWPORT = (390, 844)
 _DEFAULT_TABLET_VIEWPORT = (820, 1180)
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+DEFAULT_IOS_SCREENSHOT_CONCURRENCY = 2
+MIN_IOS_SCREENSHOT_CONCURRENCY = 1
+MAX_IOS_SCREENSHOT_CONCURRENCY = 8
+_IOS_SCREENSHOT_SEMAPHORES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
+] = weakref.WeakKeyDictionary()
+
+
+def get_ios_screenshot_concurrency() -> int:
+    """Return global max concurrent iOS screenshot captures (default 2, clamped 1..8)."""
+    raw = os.environ.get("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", "").strip()
+    if not raw:
+        return DEFAULT_IOS_SCREENSHOT_CONCURRENCY
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return DEFAULT_IOS_SCREENSHOT_CONCURRENCY
+    return max(MIN_IOS_SCREENSHOT_CONCURRENCY, min(MAX_IOS_SCREENSHOT_CONCURRENCY, parsed))
+
+
+def get_ios_screenshot_semaphore() -> asyncio.Semaphore:
+    """Return the loop-bound global Semaphore guarding concurrent iOS dvt screenshot calls."""
+    loop = asyncio.get_running_loop()
+    limit = get_ios_screenshot_concurrency()
+    cached = _IOS_SCREENSHOT_SEMAPHORES.get(loop)
+    if cached is None or cached[0] != limit:
+        sem = asyncio.Semaphore(limit)
+        _IOS_SCREENSHOT_SEMAPHORES[loop] = (limit, sem)
+        return sem
+    return cached[1]
 
 
 def resolve_pymobiledevice3_bin() -> str:
@@ -278,7 +310,8 @@ class IosWebKitDriver:
                     return b""
                 return out_path.read_bytes()
 
-        return await asyncio.to_thread(_grab)
+        async with get_ios_screenshot_semaphore():
+            return await asyncio.to_thread(_grab)
 
     async def _fetch_proxy_targets(self) -> list[dict[str, Any]]:
         endpoint = f"http://127.0.0.1:{self.proxy_port}/json"
