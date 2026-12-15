@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -517,4 +518,482 @@ def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(
         assert len(polled_serials) <= 8, (
             f"Unexpected duplicate polling timers after view/layout switches: {polled_serials}"
         )
+
+
+@pytest.mark.ui
+def test_live_touch_open_aborts_in_flight_grid_screenshots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    browser_page: BrowserPageFactory,
+) -> None:
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.0)
+    app = create_app(driver_mode="mock", output_dir=tmp_path)
+    fleet = app.state.runtime.fleet
+    real_take_screenshot = fleet.take_screenshot
+    slow_mode = {"enabled": False}
+
+    async def delayed_take_screenshot(serial: str, *args: Any, **kwargs: Any) -> bytes:
+        if slow_mode["enabled"]:
+            await asyncio.sleep(2.5)
+        return await real_take_screenshot(serial, *args, **kwargs)
+
+    fleet.take_screenshot = delayed_take_screenshot
+
+    with (
+        run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
+        browser_page(1280, 800) as page,
+    ):
+        page.goto(base_url, wait_until="networkidle")
+        page.wait_for_function(
+            """() => {
+                const sel = '#gridView img[data-preview-serial]';
+                const imgs = [...document.querySelectorAll(sel)];
+                return imgs.length === 4 && imgs.every((img) => img.src.startsWith('blob:'));
+            }""",
+            timeout=10_000,
+        )
+
+        # Slow down subsequent Grid screenshot fetches so Live Monitor ticks stay in flight
+        slow_mode["enabled"] = True
+        in_flight_shots: list[Any] = []
+        failed_shots: list[tuple[str, str]] = []
+        post_open_responses: list[tuple[str, int]] = []
+        modal_opened = {"value": False}
+
+        def on_request(req: Any) -> None:
+            path = urlparse(req.url).path
+            if path.endswith("/screenshot") and not modal_opened["value"]:
+                in_flight_shots.append(req)
+
+        def on_request_failed(req: Any) -> None:
+            path = urlparse(req.url).path
+            if path.endswith("/screenshot"):
+                failed_shots.append((path, req.failure or ""))
+
+        def on_response(resp: Any) -> None:
+            path = urlparse(resp.url).path
+            if path.endswith("/screenshot") and modal_opened["value"]:
+                post_open_responses.append((path, resp.status))
+
+        page.on("request", on_request)
+        page.on("requestfailed", on_request_failed)
+        page.on("response", on_response)
+
+        # Wait until Live Monitor starts a sweep with all 4 screenshot requests in flight
+        deadline = time.monotonic() + 5.0
+        while len(in_flight_shots) < 4 and time.monotonic() < deadline:
+            page.wait_for_timeout(50)
+        assert len(in_flight_shots) == 4, (
+            f"Expected 4 in-flight Grid screenshot requests, got {len(in_flight_shots)}"
+        )
+
+        # Open Live Touch while those 4 Grid screenshot requests are still pending
+        modal_opened["value"] = True
+        page.click('.btn-open-fullscreen[data-fullscreen-serial="mock-android-01"]')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        # Every pre-open Grid screenshot request must abort immediately
+        abort_deadline = time.monotonic() + 2.0
+        while len(failed_shots) < 4 and time.monotonic() < abort_deadline:
+            page.wait_for_timeout(50)
+
+        assert len(failed_shots) == 4, (
+            f"Expected all 4 pre-open screenshot requests to abort, got {failed_shots}"
+        )
+        assert all("ERR_ABORTED" in reason for _, reason in failed_shots), (
+            f"Expected net::ERR_ABORTED failures, got {failed_shots}"
+        )
+
+        # Wait briefly and verify zero pre-open or new Grid screenshots complete while open
+        page.wait_for_timeout(600)
+        assert post_open_responses == [], (
+            f"Expected zero Grid screenshot completions after open, got {post_open_responses}"
+        )
+
+
+@pytest.mark.ui
+def test_live_touch_defers_websocket_refreshes_and_replays_coalesced_on_close(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    with _run_mock_server(tmp_path, device_count=4) as base_url, browser_page(1280, 800) as page:
+        ws_holder: dict[str, Any] = {"ws": None}
+
+        def handle_ws(ws: Any) -> None:
+            ws_holder["ws"] = ws
+
+        page.route_web_socket("**/ws/events*", handle_ws)
+        page.goto(base_url, wait_until="networkidle")
+        page.wait_for_function(
+            """() => {
+                const sel = '#gridView img[data-preview-serial]';
+                const imgs = [...document.querySelectorAll(sel)];
+                return imgs.length === 4 && imgs.every((img) => img.src.startsWith('blob:'));
+            }""",
+            timeout=10_000,
+        )
+        assert ws_holder["ws"] is not None, "Expected WebSocket client connection"
+
+        # Open Live Touch modal
+        page.click('.btn-open-fullscreen[data-fullscreen-serial="mock-android-01"]')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        while_open_requests: list[str] = []
+        after_close_requests: list[str] = []
+        modal_closed = {"value": False}
+
+        def on_request(req: Any) -> None:
+            path = urlparse(req.url).path
+            if path in ("/api/devices", "/api/jobs") or path.endswith("/screenshot"):
+                if modal_closed["value"]:
+                    after_close_requests.append(path)
+                else:
+                    while_open_requests.append(path)
+
+        page.on("request", on_request)
+
+        # Emit all 4 WebSocket event types while Live Touch is open
+        ws_events = [
+            {
+                "type": "qa_sync_completed",
+                "payload": {"serials": ["mock-android-01", "mock-android-02"]},
+            },
+            {
+                "type": "visual_qa_completed",
+                "payload": {"issues_by_serial": {"mock-ios-01": []}},
+            },
+            {
+                "type": "job_updated",
+                "payload": {"status": "completed", "serial": "mock-ipad-01"},
+            },
+            {
+                "type": "lock_changed",
+                "payload": {"serial": "mock-android-01", "locked": True},
+            },
+        ]
+        for event in ws_events:
+            ws_holder["ws"].send(json.dumps(event))
+
+        # Wait past debounce and polling windows; zero Grid traffic may fire while open
+        page.wait_for_timeout(800)
+        assert while_open_requests == [], (
+            f"Expected zero Grid requests while Live Touch is open, got {while_open_requests}"
+        )
+
+        # Close Live Touch modal; queued WebSocket updates must replay in one coalesced refresh
+        modal_closed["value"] = True
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        deadline = time.monotonic() + 4.0
+        while (
+            after_close_requests.count("/api/devices") < 1
+            or after_close_requests.count("/api/jobs") < 1
+            or sum(1 for p in after_close_requests if p.endswith("/screenshot")) < 4
+        ) and time.monotonic() < deadline:
+            page.wait_for_timeout(100)
+
+        # Wait past another debounce window to ensure no duplicate replays occurred
+        page.wait_for_timeout(300)
+        assert after_close_requests.count("/api/devices") == 1, (
+            f"Expected 1 coalesced /api/devices refresh after close, got {after_close_requests}"
+        )
+        assert after_close_requests.count("/api/jobs") == 1, (
+            f"Expected 1 coalesced /api/jobs refresh after close, got {after_close_requests}"
+        )
+        shot_replays = [p for p in after_close_requests if p.endswith("/screenshot")]
+        assert len(shot_replays) >= 4, (
+            f"Expected Live Monitor polling to resume after close, got {after_close_requests}"
+        )
+
+
+@pytest.mark.ui
+def test_live_touch_close_aborts_wda_requests_cleanly_with_zero_stale_toasts(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    class SlowMockWdaClient:
+        def __init__(self) -> None:
+            self.delay_status = False
+
+        async def get_status(self) -> dict[str, Any]:
+            if self.delay_status:
+                await asyncio.sleep(2.5)
+            return {"ready": True, "windowSize": {"width": 390, "height": 844}}
+
+        async def tap(self, x: float, y: float) -> dict[str, Any]:
+            await asyncio.sleep(2.5)
+            return {"status": "ok", "x": x, "y": y}
+
+        async def swipe(
+            self,
+            from_x: float,
+            from_y: float,
+            to_x: float,
+            to_y: float,
+            duration: float = 0.25,
+        ) -> dict[str, Any]:
+            await asyncio.sleep(2.5)
+            return {
+                "status": "ok",
+                "from_x": from_x,
+                "from_y": from_y,
+                "to_x": to_x,
+                "to_y": to_y,
+                "duration": duration,
+            }
+
+        async def execute_action(
+            self, action: str, params: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
+            await asyncio.sleep(2.5)
+            return {"status": "ok", "action": action, "params": params or {}}
+
+        async def execute_input_text(
+            self, text: str, *, clear_first: bool = False
+        ) -> dict[str, Any]:
+            await asyncio.sleep(2.5)
+            return {"status": "ok", "text": text, "clear_first": clear_first}
+
+    wda_mock = SlowMockWdaClient()
+    app = create_app(driver_mode="mock", output_dir=tmp_path, wda_client=wda_mock)
+
+    # Tiny valid 1x1 PNG for mocked MJPEG stream image so #liveTouchWdaImg renders cleanly
+    tiny_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    with (
+        run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
+        browser_page(1280, 800) as page,
+    ):
+        # Spy on HTMLImageElement.prototype.src assignments and removeAttribute('src')
+        page.add_init_script(
+            """(() => {
+                window.__wdaImgEmptySrcSets = 0;
+                window.__wdaImgRemoveSrcCalls = 0;
+                window.__wdaContainerRemovals = 0;
+                const srcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+                if (srcDesc && srcDesc.set) {
+                    Object.defineProperty(HTMLImageElement.prototype, 'src', {
+                        configurable: true,
+                        enumerable: srcDesc.enumerable,
+                        get: srcDesc.get,
+                        set(val) {
+                            if (this.id === 'liveTouchWdaImg' && val === '') {
+                                window.__wdaImgEmptySrcSets += 1;
+                            }
+                            return srcDesc.set.call(this, val);
+                        },
+                    });
+                }
+                const origRemoveAttr = Element.prototype.removeAttribute;
+                Element.prototype.removeAttribute = function(name) {
+                    if (this.id === 'liveTouchWdaImg' && name === 'src') {
+                        window.__wdaImgRemoveSrcCalls += 1;
+                    }
+                    return origRemoveAttr.call(this, name);
+                };
+                const origRemove = Element.prototype.remove;
+                Element.prototype.remove = function() {
+                    if (this.id === 'liveTouchWdaContainer') {
+                        window.__wdaContainerRemovals += 1;
+                    }
+                    return origRemove.call(this);
+                };
+            })();"""
+        )
+
+        page.route(
+            "**/wda/mjpeg*",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="image/png",
+                body=tiny_png,
+            ),
+        )
+
+        failed_paths: list[tuple[str, str]] = []
+        started_paths: list[str] = []
+
+        def on_request(req: Any) -> None:
+            path = urlparse(req.url).path
+            if (
+                path.endswith("/wda/tap")
+                or path.endswith("/wda/swipe")
+                or path.endswith("/wda/status")
+                or path.endswith("/action")
+                or path.endswith("/input-text")
+            ):
+                started_paths.append(path)
+
+        def on_request_failed(req: Any) -> None:
+            path = urlparse(req.url).path
+            if (
+                path.endswith("/wda/tap")
+                or path.endswith("/wda/swipe")
+                or path.endswith("/wda/status")
+                or path.endswith("/action")
+                or path.endswith("/input-text")
+            ):
+                failed_paths.append((path, req.failure or ""))
+
+        page.on("request", on_request)
+        page.on("requestfailed", on_request_failed)
+
+        page.goto(base_url, wait_until="networkidle")
+        page.wait_for_function(
+            """() => {
+                const sel = '#gridView img[data-preview-serial]';
+                const imgs = [...document.querySelectorAll(sel)];
+                return imgs.length === 4 && imgs.every((img) => img.src.startsWith('blob:'));
+            }""",
+            timeout=10_000,
+        )
+
+        def open_ios_live_touch() -> None:
+            page.click('.btn-open-fullscreen[data-fullscreen-serial="mock-ios-01"]')
+            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        # 1) Close via #btnCloseLiveTouch while /wda/tap, /wda/swipe, /action, and /input-text
+        #    are all in flight; verify teardown runs once and img.src = '' is never set.
+        open_ios_live_touch()
+        page.wait_for_selector("#liveTouchWdaImg", timeout=5_000)
+        box = page.locator("#liveTouchWdaImg").bounding_box()
+        assert box is not None and box["width"] > 0 and box["height"] > 0
+
+        cx = box["x"] + box["width"] / 2
+        cy = box["y"] + box["height"] / 2
+
+        started_paths.clear()
+        failed_paths.clear()
+
+        # Trigger /wda/tap
+        page.mouse.move(cx, cy)
+        page.mouse.down()
+        page.mouse.up()
+
+        # Trigger /wda/swipe
+        page.mouse.move(cx, cy)
+        page.mouse.down()
+        page.mouse.move(cx, cy - 60, steps=4)
+        page.mouse.up()
+
+        # Trigger /action (Home button)
+        page.click('#liveTouchToolbar [data-lt-action="nav_home"]')
+
+        # Trigger /input-text
+        page.click('#liveTouchToolbar [data-lt-popover="text"]')
+        page.fill("#liveTouchTextInput", "hello")
+        page.click('#liveTouchTextForm button[type="submit"]')
+
+        deadline = time.monotonic() + 3.0
+        while len(started_paths) < 4 and time.monotonic() < deadline:
+            page.wait_for_timeout(50)
+        assert any(p.endswith("/wda/tap") for p in started_paths)
+        assert any(p.endswith("/wda/swipe") for p in started_paths)
+        assert any(p.endswith("/action") for p in started_paths)
+        assert any(p.endswith("/input-text") for p in started_paths)
+
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        abort_deadline = time.monotonic() + 2.0
+        while len(failed_paths) < 4 and time.monotonic() < abort_deadline:
+            page.wait_for_timeout(50)
+
+        assert len(failed_paths) == 4, f"Expected 4 aborted Live Touch requests, got {failed_paths}"
+        assert all("ERR_ABORTED" in reason for _, reason in failed_paths), (
+            f"Expected net::ERR_ABORTED on close, got {failed_paths}"
+        )
+
+        # Verify img.src = '' was never set and teardown ran exactly once
+        teardown_stats = page.evaluate(
+            """() => ({
+                emptySrcSets: window.__wdaImgEmptySrcSets,
+                removeSrcCalls: window.__wdaImgRemoveSrcCalls,
+                containerRemovals: window.__wdaContainerRemovals,
+                toastCount: document.querySelectorAll('#toastStack .toast').length,
+            })"""
+        )
+        assert teardown_stats["emptySrcSets"] == 0, (
+            f"teardownLiveTouchWdaView must not assign img.src = '', got {teardown_stats}"
+        )
+        assert teardown_stats["removeSrcCalls"] == 1, (
+            f"Expected img.removeAttribute('src') once on close, got {teardown_stats}"
+        )
+        assert teardown_stats["containerRemovals"] == 1, (
+            f"Expected single teardown on #btnCloseLiveTouch, got {teardown_stats}"
+        )
+        assert teardown_stats["toastCount"] == 0, (
+            f"Expected zero stale toasts on #toastStack after close, got {teardown_stats}"
+        )
+
+        # 2) Dismiss via Escape while /wda/status is in flight
+        wda_mock.delay_status = True
+        started_paths.clear()
+        failed_paths.clear()
+        open_ios_live_touch()
+
+        deadline = time.monotonic() + 3.0
+        while (
+            not any(p.endswith("/wda/status") for p in started_paths)
+            and time.monotonic() < deadline
+        ):
+            page.wait_for_timeout(50)
+        assert any(p.endswith("/wda/status") for p in started_paths)
+
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        abort_deadline = time.monotonic() + 2.0
+        while (
+            not any(p.endswith("/wda/status") for p, _ in failed_paths)
+            and time.monotonic() < abort_deadline
+        ):
+            page.wait_for_timeout(50)
+        assert any(
+            p.endswith("/wda/status") and "ERR_ABORTED" in reason for p, reason in failed_paths
+        ), f"Expected /wda/status abort on Escape, got {failed_paths}"
+        assert page.locator("#toastStack .toast").count() == 0
+
+        # 3) Dismiss via backdrop click while /wda/tap is in flight
+        wda_mock.delay_status = False
+        started_paths.clear()
+        failed_paths.clear()
+        open_ios_live_touch()
+        page.wait_for_selector("#liveTouchWdaImg", timeout=5_000)
+        box = page.locator("#liveTouchWdaImg").bounding_box()
+        assert box is not None
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.down()
+        page.mouse.up()
+
+        deadline = time.monotonic() + 3.0
+        while (
+            not any(p.endswith("/wda/tap") for p in started_paths)
+            and time.monotonic() < deadline
+        ):
+            page.wait_for_timeout(50)
+        assert any(p.endswith("/wda/tap") for p in started_paths)
+
+        # Click backdrop outside the dialog bounds (top-left corner of viewport)
+        page.mouse.click(4, 4)
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        abort_deadline = time.monotonic() + 2.0
+        while (
+            not any(p.endswith("/wda/tap") for p, _ in failed_paths)
+            and time.monotonic() < abort_deadline
+        ):
+            page.wait_for_timeout(50)
+        assert any(
+            p.endswith("/wda/tap") and "ERR_ABORTED" in reason for p, reason in failed_paths
+        ), f"Expected /wda/tap abort on backdrop click, got {failed_paths}"
+
+        page.wait_for_timeout(300)
+        assert page.locator("#toastStack .toast").count() == 0
+
 

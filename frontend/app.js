@@ -299,29 +299,233 @@ function showToast(message, tone = 'info') {
   setTimeout(() => node.remove(), 3400);
 }
 
-async function apiGet(path) {
-  const res = await fetch(path);
+async function apiGet(path, { signal } = {}) {
+  const res = await fetch(path, signal ? { signal } : undefined);
   if (!res.ok) {
     throw new Error(`${res.status} ${res.statusText}`);
   }
   return res.json();
 }
 
-async function apiPost(path, body = {}) {
-  const res = await fetch(path, {
+async function apiPost(path, body = {}, { signal } = {}) {
+  const init = {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiToken}`,
     },
     body: JSON.stringify(body),
-  });
+  };
+  if (signal) {
+    init.signal = signal;
+  }
+  const res = await fetch(path, init);
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail || `${res.status}`);
   }
   return res.json();
 }
+
+const crossViewCoordinator = (() => {
+  const scopes = {
+    grid: new AbortController(),
+    liveTouch: null,
+  };
+  let gridSuspended = false;
+  let liveTouchActive = false;
+
+  const deferredRefresh = {
+    pending: false,
+    refreshShots: false,
+    shotSerials: new Set(),
+    forceInspectSelected: false,
+    needsRender: false,
+  };
+
+  function isAbortError(err) {
+    return Boolean(err && (err.name === 'AbortError' || err.code === 20));
+  }
+
+  function isGridSuspended() {
+    return gridSuspended;
+  }
+
+  function getGridSignal() {
+    if (gridSuspended) {
+      if (!scopes.grid) {
+        scopes.grid = new AbortController();
+        scopes.grid.abort();
+      } else if (!scopes.grid.signal.aborted) {
+        scopes.grid.abort();
+      }
+      return scopes.grid.signal;
+    }
+    if (!scopes.grid || scopes.grid.signal.aborted) {
+      scopes.grid = new AbortController();
+    }
+    return scopes.grid.signal;
+  }
+
+  function isLiveTouchActive() {
+    return Boolean(liveTouchActive && scopes.liveTouch && !scopes.liveTouch.signal.aborted);
+  }
+
+  function getLiveTouchSignal() {
+    if (!isLiveTouchActive()) {
+      return null;
+    }
+    return scopes.liveTouch.signal;
+  }
+
+  function shouldSuppressLiveTouchError(err, signal = null) {
+    return Boolean(
+      isAbortError(err) ||
+        signal?.aborted ||
+        !isLiveTouchActive() ||
+        !els.liveTouchModal?.open
+    );
+  }
+
+  function mergeDeferredRefresh(options = {}) {
+    deferredRefresh.pending = true;
+    if (options.refreshShots) {
+      deferredRefresh.refreshShots = true;
+    }
+    if (Array.isArray(options.shotSerials)) {
+      for (const serial of options.shotSerials) {
+        if (typeof serial === 'string' && serial) {
+          deferredRefresh.shotSerials.add(serial);
+        }
+      }
+    }
+    if (options.forceInspectSelected) {
+      deferredRefresh.forceInspectSelected = true;
+    }
+  }
+
+  function requestRefresh(options = {}) {
+    if (gridSuspended || isBlockingModalOpen()) {
+      mergeDeferredRefresh(options);
+      return Promise.resolve();
+    }
+    return scheduleRefresh(options).catch(() => {});
+  }
+
+  function requestRenderOrDefer() {
+    if (gridSuspended || isBlockingModalOpen()) {
+      deferredRefresh.needsRender = true;
+      return;
+    }
+    renderAll();
+  }
+
+  function flushDeferredRefresh() {
+    if (gridSuspended || isBlockingModalOpen()) {
+      return false;
+    }
+    if (deferredRefresh.pending) {
+      const options = {
+        refreshShots: deferredRefresh.refreshShots,
+        shotSerials: deferredRefresh.refreshShots ? [] : [...deferredRefresh.shotSerials],
+        forceInspectSelected: deferredRefresh.forceInspectSelected,
+        immediate: true,
+      };
+      deferredRefresh.pending = false;
+      deferredRefresh.refreshShots = false;
+      deferredRefresh.shotSerials.clear();
+      deferredRefresh.forceInspectSelected = false;
+      deferredRefresh.needsRender = false;
+      scheduleRefresh(options).catch(() => {});
+      return true;
+    }
+    if (deferredRefresh.needsRender) {
+      deferredRefresh.needsRender = false;
+      renderAll();
+      return true;
+    }
+    return false;
+  }
+
+  function enterLiveTouch() {
+    stopLiveMonitor();
+    if (refreshScheduler.timer !== null) {
+      clearTimeout(refreshScheduler.timer);
+      refreshScheduler.timer = null;
+    }
+    if (refreshScheduler.pending) {
+      mergeDeferredRefresh({
+        refreshShots: refreshScheduler.refreshAllShots,
+        shotSerials: refreshScheduler.refreshAllShots ? [] : [...refreshScheduler.shotSerials],
+        forceInspectSelected: refreshScheduler.forceInspectSelected,
+      });
+      refreshScheduler.pending = false;
+      refreshScheduler.pendingImmediate = false;
+      refreshScheduler.refreshAllShots = false;
+      refreshScheduler.shotSerials.clear();
+      refreshScheduler.forceInspectSelected = false;
+      const waiters = refreshScheduler.queuedWaiters;
+      refreshScheduler.queuedWaiters = [];
+      for (const waiter of waiters) {
+        waiter.resolve();
+      }
+    }
+    if (refreshAllFollowupOptions) {
+      mergeDeferredRefresh(refreshAllFollowupOptions);
+      refreshAllFollowupOptions = null;
+    }
+
+    gridSuspended = true;
+    if (scopes.grid && !scopes.grid.signal.aborted) {
+      scopes.grid.abort();
+    }
+
+    if (scopes.liveTouch && !scopes.liveTouch.signal.aborted) {
+      scopes.liveTouch.abort();
+    }
+    scopes.liveTouch = new AbortController();
+    liveTouchActive = true;
+    return scopes.liveTouch.signal;
+  }
+
+  function exitLiveTouch() {
+    if (!liveTouchActive && !gridSuspended && !state.liveTouchSerial) {
+      return;
+    }
+    liveTouchActive = false;
+    if (scopes.liveTouch && !scopes.liveTouch.signal.aborted) {
+      scopes.liveTouch.abort();
+    }
+    scopes.liveTouch = null;
+
+    const returnFocus = state.liveTouchReturnFocus;
+    state.liveTouchReturnFocus = null;
+    resetLiveTouchModalState();
+    restoreFocusTarget(returnFocus);
+
+    gridSuspended = false;
+    scopes.grid = new AbortController();
+
+    flushDeferredRefresh();
+    if (state.liveMonitorEnabled && !document.hidden && !isBlockingModalOpen()) {
+      scheduleLiveMonitor({ immediate: true });
+    }
+  }
+
+  return {
+    isAbortError,
+    isGridSuspended,
+    getGridSignal,
+    isLiveTouchActive,
+    getLiveTouchSignal,
+    shouldSuppressLiveTouchError,
+    requestRefresh,
+    requestRenderOrDefer,
+    flushDeferredRefresh,
+    enterLiveTouch,
+    exitLiveTouch,
+  };
+})();
 
 function escapeHtml(text) {
   return String(text ?? '')
@@ -1015,6 +1219,9 @@ function ensureStickyTopOffsetObserver() {
 
 async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
   if (!serial) return null;
+  if (crossViewCoordinator.isGridSuspended()) return null;
+  const signal = crossViewCoordinator.getGridSignal();
+  if (signal?.aborted) return null;
   if (!fresh && state.previewInFlight[serial]) {
     return state.previewInFlight[serial];
   }
@@ -1044,8 +1251,11 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
 
       const res = await fetch(
         `/api/devices/${encodeURIComponent(serial)}/screenshot?${qs.toString()}`,
-        { headers }
+        { headers, signal }
       );
+      if (signal?.aborted) {
+        return null;
+      }
       if (res.status === 304) {
         return state.previewObjectUrls[serial] || null;
       }
@@ -1054,6 +1264,9 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
       }
       const nextEtag = res.headers.get('ETag') || '';
       const blob = await res.blob();
+      if (signal?.aborted) {
+        return null;
+      }
       const nextUrl = URL.createObjectURL(blob);
 
       // Decode off-screen before swapping so visible frames never flash black
@@ -1063,7 +1276,7 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
         await probe.decode().catch(() => {});
       }
 
-      if (state.previewSeq[serial] !== seq) {
+      if (signal?.aborted || state.previewSeq[serial] !== seq) {
         URL.revokeObjectURL(nextUrl);
         return null;
       }
@@ -1081,7 +1294,10 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
         setTimeout(() => URL.revokeObjectURL(prevUrl), 250);
       }
       return nextUrl;
-    } catch {
+    } catch (err) {
+      if (crossViewCoordinator.isAbortError(err) || signal?.aborted) {
+        return null;
+      }
       return null;
     } finally {
       if (state.previewInFlight[serial] === task) {
@@ -1473,7 +1689,6 @@ function teardownLiveTouchWdaView() {
   if (!container) return;
   for (const img of container.querySelectorAll('img')) {
     img.removeAttribute('src');
-    img.src = '';
   }
   container.remove();
 }
@@ -1601,23 +1816,35 @@ function renderIosWdaLiveView(container, dev, status) {
     if (!activePointer || activePointer.pointerId !== e.pointerId) return;
     const gesture = activePointer;
     activePointer = null;
+    const signal = crossViewCoordinator.getLiveTouchSignal();
+    if (!signal || signal.aborted) return;
     const endNorm = getContainedImagePoint(img, e.clientX, e.clientY) || gesture.startNorm;
     const dist = Math.hypot(e.clientX - gesture.startClientX, e.clientY - gesture.startClientY);
     if (dist < 10) {
-      apiPost(`/api/devices/${encodedSerial}/wda/tap`, {
-        x: gesture.startNorm.x,
-        y: gesture.startNorm.y,
-      }).catch((err) => {
+      apiPost(
+        `/api/devices/${encodedSerial}/wda/tap`,
+        {
+          x: gesture.startNorm.x,
+          y: gesture.startNorm.y,
+        },
+        { signal }
+      ).catch((err) => {
+        if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
         showToast(`WDA タップ失敗: ${err.message}`, 'fail');
       });
     } else {
-      apiPost(`/api/devices/${encodedSerial}/wda/swipe`, {
-        from_x: gesture.startNorm.x,
-        from_y: gesture.startNorm.y,
-        to_x: endNorm.x,
-        to_y: endNorm.y,
-        duration: 0.25,
-      }).catch((err) => {
+      apiPost(
+        `/api/devices/${encodedSerial}/wda/swipe`,
+        {
+          from_x: gesture.startNorm.x,
+          from_y: gesture.startNorm.y,
+          to_x: endNorm.x,
+          to_y: endNorm.y,
+          duration: 0.25,
+        },
+        { signal }
+      ).catch((err) => {
+        if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
         showToast(`WDA スワイプ失敗: ${err.message}`, 'fail');
       });
     }
@@ -1660,22 +1887,34 @@ function renderIosWdaLiveView(container, dev, status) {
       toX = clampNum(sumX > 0 ? fromX - dist : fromX + dist, 0.08, 0.92);
     }
 
+    const signal = crossViewCoordinator.getLiveTouchSignal();
+    if (!signal || signal.aborted) return;
+
     wheelInFlight = true;
-    apiPost(`/api/devices/${encodedSerial}/wda/swipe`, {
-      from_x: fromX,
-      from_y: fromY,
-      to_x: toX,
-      to_y: toY,
-      duration: 0.15,
-    })
+    apiPost(
+      `/api/devices/${encodedSerial}/wda/swipe`,
+      {
+        from_x: fromX,
+        from_y: fromY,
+        to_x: toX,
+        to_y: toY,
+        duration: 0.15,
+      },
+      { signal }
+    )
       .catch((err) => {
-        if (!disposed) {
+        if (!disposed && !crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) {
           showToast(`WDA スクロール失敗: ${err.message}`, 'fail');
         }
       })
       .finally(() => {
         wheelInFlight = false;
-        if (!disposed && (accX !== 0 || accY !== 0)) {
+        if (
+          !disposed &&
+          !signal.aborted &&
+          crossViewCoordinator.isLiveTouchActive() &&
+          (accX !== 0 || accY !== 0)
+        ) {
           wheelTimer = setTimeout(flushWheelSwipe, 120);
         }
       });
@@ -1765,9 +2004,16 @@ async function mountIosWdaView(dev) {
     els.liveTouchStage.appendChild(container);
   }
 
+  const signal = crossViewCoordinator.getLiveTouchSignal();
+  if (!signal || signal.aborted) return;
+
   try {
-    const status = await apiGet(`/api/devices/${encodeURIComponent(dev.serial)}/wda/status`);
+    const status = await apiGet(`/api/devices/${encodeURIComponent(dev.serial)}/wda/status`, {
+      signal,
+    });
     if (
+      signal.aborted ||
+      !crossViewCoordinator.isLiveTouchActive() ||
       reqId !== state.liveTouchWdaRequestId ||
       state.liveTouchSerial !== dev.serial ||
       !els.liveTouchModal?.open ||
@@ -1782,6 +2028,7 @@ async function mountIosWdaView(dev) {
     }
   } catch (err) {
     if (
+      crossViewCoordinator.shouldSuppressLiveTouchError(err, signal) ||
       reqId !== state.liveTouchWdaRequestId ||
       state.liveTouchSerial !== dev.serial ||
       !els.liveTouchModal?.open ||
@@ -1859,13 +2106,20 @@ async function runLiveTouchVisualQa(dev) {
     showToast('この端末では Visual QA は非対応です', 'warn');
     return;
   }
+  const signal = crossViewCoordinator.getLiveTouchSignal();
+  if (!signal || signal.aborted) return;
   const url = getActiveTargetUrl(dev.serial);
   showToast(`${dev.name} の Visual QA を実行中...`, 'info');
   try {
-    const visualMap = await apiPost('/api/qa/visual', {
-      url,
-      serials: [dev.serial],
-    });
+    const visualMap = await apiPost(
+      '/api/qa/visual',
+      {
+        url,
+        serials: [dev.serial],
+      },
+      { signal }
+    );
+    if (signal.aborted || !crossViewCoordinator.isLiveTouchActive()) return;
     const issues = Array.isArray(visualMap?.[dev.serial]) ? visualMap[dev.serial] : [];
     dev.qa_issues = issues;
     dev.current_url = url || dev.current_url;
@@ -1879,10 +2133,12 @@ async function runLiveTouchVisualQa(dev) {
     }
     renderAll();
     clearPreviewEtags([dev.serial]);
-    await scheduleRefresh({ shotSerials: [dev.serial] });
+    await crossViewCoordinator.requestRefresh({ shotSerials: [dev.serial] });
+    if (signal.aborted || !crossViewCoordinator.isLiveTouchActive()) return;
     const summary = issues.length === 0 ? '崩れなし' : `${issues.length}件検知`;
     showToast(`${dev.name}: Visual QA 完了 (${summary})`, issues.length === 0 ? 'pass' : 'warn');
   } catch (err) {
+    if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
     showToast(`Visual QA 失敗: ${err.message}`, 'fail');
   }
 }
@@ -1894,19 +2150,27 @@ async function dispatchLiveTouchAction(action, extraParams = {}) {
     await runLiveTouchVisualQa(dev);
     return;
   }
+  const signal = crossViewCoordinator.getLiveTouchSignal();
+  if (!signal || signal.aborted) return;
   const params = { ...extraParams };
   if (action === 'open_url' && !params.url) {
     params.url = getActiveTargetUrl(dev.serial);
   }
   try {
-    await apiPost(`/api/devices/${encodeURIComponent(dev.serial)}/action`, {
-      action,
-      params,
-    });
+    await apiPost(
+      `/api/devices/${encodeURIComponent(dev.serial)}/action`,
+      {
+        action,
+        params,
+      },
+      { signal }
+    );
+    if (signal.aborted || !crossViewCoordinator.isLiveTouchActive()) return;
     if (action === 'open_url' || action === 'open_settings' || action === 'close_statusbar') {
       closeLiveTouchPopovers({ restoreFocus: true });
     }
   } catch (err) {
+    if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
     showToast(`操作失敗 (${action}): ${err.message}`, 'fail');
   }
 }
@@ -1924,17 +2188,25 @@ async function sendLiveTouchText() {
     showToast('送信するテキストを入力してください', 'warn');
     return;
   }
+  const signal = crossViewCoordinator.getLiveTouchSignal();
+  if (!signal || signal.aborted) return;
   try {
-    await apiPost(`/api/devices/${encodeURIComponent(dev.serial)}/input-text`, {
-      text,
-      clear_first: clearFirst,
-    });
+    await apiPost(
+      `/api/devices/${encodeURIComponent(dev.serial)}/input-text`,
+      {
+        text,
+        clear_first: clearFirst,
+      },
+      { signal }
+    );
+    if (signal.aborted || !crossViewCoordinator.isLiveTouchActive()) return;
     if (els.liveTouchTextInput) {
       els.liveTouchTextInput.value = '';
     }
     showToast('テキストを送信しました', 'pass');
     closeLiveTouchPopovers({ restoreFocus: true });
   } catch (err) {
+    if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
     showToast(`テキスト送信失敗: ${err.message}`, 'fail');
   }
 }
@@ -1972,14 +2244,14 @@ function closeLiveTouchModal() {
   if (els.liveTouchModal?.open) {
     els.liveTouchModal.close();
   }
-  resetLiveTouchModalState();
+  crossViewCoordinator.exitLiveTouch();
 }
 
 function openLiveTouchModal(dev) {
   if (!els.liveTouchModal?.open) {
     state.liveTouchReturnFocus = captureFocusTarget();
   }
-  stopLiveMonitor();
+  crossViewCoordinator.enterLiveTouch();
   state.liveTouchSerial = dev.serial;
   state.liveTouchNativeBar = false;
   state.liveTouchStreamDimensions = null;
@@ -2199,9 +2471,11 @@ function renderGrid() {
     }
 
     syncGridCardVisibilityObserver({ reset: false });
-    for (const serial of getVisiblePreviewSerials()) {
-      if (!state.previewObjectUrls[serial]) {
-        loadPreviewFrame(serial);
+    if (!crossViewCoordinator.isGridSuspended()) {
+      for (const serial of getVisiblePreviewSerials()) {
+        if (!state.previewObjectUrls[serial]) {
+          loadPreviewFrame(serial);
+        }
       }
     }
     return;
@@ -2256,9 +2530,11 @@ function renderGrid() {
 
   syncGridCardVisibilityObserver({ reset: true });
 
-  for (const serial of getVisiblePreviewSerials()) {
-    if (!state.previewObjectUrls[serial]) {
-      loadPreviewFrame(serial);
+  if (!crossViewCoordinator.isGridSuspended()) {
+    for (const serial of getVisiblePreviewSerials()) {
+      if (!state.previewObjectUrls[serial]) {
+        loadPreviewFrame(serial);
+      }
     }
   }
 
@@ -2528,9 +2804,11 @@ function renderCompare() {
       state.renderCache.compareSlotSigs[slotIdx] = vm.slotSig;
     }
 
-    for (const serial of state.compareSerials) {
-      if (serial && !state.previewObjectUrls[serial]) {
-        loadPreviewFrame(serial);
+    if (!crossViewCoordinator.isGridSuspended()) {
+      for (const serial of state.compareSerials) {
+        if (serial && !state.previewObjectUrls[serial]) {
+          loadPreviewFrame(serial);
+        }
       }
     }
     return;
@@ -2595,9 +2873,11 @@ function renderCompare() {
     }
   }
 
-  for (const serial of state.compareSerials) {
-    if (serial && !state.previewObjectUrls[serial]) {
-      loadPreviewFrame(serial);
+  if (!crossViewCoordinator.isGridSuspended()) {
+    for (const serial of state.compareSerials) {
+      if (serial && !state.previewObjectUrls[serial]) {
+        loadPreviewFrame(serial);
+      }
     }
   }
 
@@ -3938,7 +4218,8 @@ function scheduleLiveMonitor({ immediate = false } = {}) {
     !state.liveMonitorEnabled ||
     document.hidden ||
     state.liveMonitorSweepInFlight ||
-    isBlockingModalOpen()
+    isBlockingModalOpen() ||
+    crossViewCoordinator.isGridSuspended()
   ) {
     return;
   }
@@ -3952,7 +4233,8 @@ async function runLiveMonitorTick() {
     !state.liveMonitorEnabled ||
     document.hidden ||
     state.liveMonitorSweepInFlight ||
-    isBlockingModalOpen()
+    isBlockingModalOpen() ||
+    crossViewCoordinator.isGridSuspended()
   ) {
     return;
   }
@@ -3969,7 +4251,12 @@ async function runLiveMonitorTick() {
     }
   } finally {
     state.liveMonitorSweepInFlight = false;
-    if (state.liveMonitorEnabled && !document.hidden && !isBlockingModalOpen()) {
+    if (
+      state.liveMonitorEnabled &&
+      !document.hidden &&
+      !isBlockingModalOpen() &&
+      !crossViewCoordinator.isGridSuspended()
+    ) {
       scheduleLiveMonitor();
     }
   }
@@ -4008,6 +4295,14 @@ async function runRefreshAllOnce({
   shotSerials = null,
   forceInspectSelected = false,
 } = {}) {
+  if (crossViewCoordinator.isGridSuspended()) {
+    return;
+  }
+  const signal = crossViewCoordinator.getGridSignal();
+  if (signal?.aborted) {
+    return;
+  }
+
   const eagerShotSerials = refreshShots
     ? getVisiblePreviewSerials()
     : Array.isArray(shotSerials) && shotSerials.length > 0
@@ -4016,36 +4311,46 @@ async function runRefreshAllOnce({
   const startedShotSerials = new Set(eagerShotSerials);
   const shotPromises = eagerShotSerials.map((serial) => loadPreviewFrame(serial));
 
-  const [devices, jobs] = await Promise.all([
-    apiGet('/api/devices'),
-    apiGet('/api/jobs'),
-  ]);
-  state.devices = devices;
-  state.jobs = jobs;
-  if (!state.selectedSerial && devices.length) {
-    state.selectedSerial = devices[0].serial;
-  }
-  renderAll();
-  if (isLiveModalOpen()) {
-    const activeDev = getLiveTouchDevice();
-    if (activeDev) {
-      syncLiveTouchToolbarCapabilities(activeDev);
-      syncLiveTouchOrientationFromDevice(activeDev);
+  try {
+    const [devices, jobs] = await Promise.all([
+      apiGet('/api/devices', { signal }),
+      apiGet('/api/jobs', { signal }),
+    ]);
+    if (signal?.aborted || crossViewCoordinator.isGridSuspended()) {
+      return;
     }
-  }
-  if (state.selectedSerial) {
-    ensureInspection(state.selectedSerial, { force: forceInspectSelected });
-  }
-  if (refreshShots) {
-    const remainingSerials = getVisiblePreviewSerials().filter(
-      (serial) => !startedShotSerials.has(serial)
-    );
-    for (const serial of remainingSerials) {
-      shotPromises.push(loadPreviewFrame(serial));
+    state.devices = devices;
+    state.jobs = jobs;
+    if (!state.selectedSerial && devices.length) {
+      state.selectedSerial = devices[0].serial;
     }
-  }
-  if (shotPromises.length > 0) {
-    await Promise.all(shotPromises);
+    renderAll();
+    if (isLiveModalOpen()) {
+      const activeDev = getLiveTouchDevice();
+      if (activeDev) {
+        syncLiveTouchToolbarCapabilities(activeDev);
+        syncLiveTouchOrientationFromDevice(activeDev);
+      }
+    }
+    if (state.selectedSerial) {
+      ensureInspection(state.selectedSerial, { force: forceInspectSelected });
+    }
+    if (refreshShots && !signal?.aborted && !crossViewCoordinator.isGridSuspended()) {
+      const remainingSerials = getVisiblePreviewSerials().filter(
+        (serial) => !startedShotSerials.has(serial)
+      );
+      for (const serial of remainingSerials) {
+        shotPromises.push(loadPreviewFrame(serial));
+      }
+    }
+    if (shotPromises.length > 0) {
+      await Promise.all(shotPromises);
+    }
+  } catch (err) {
+    if (crossViewCoordinator.isAbortError(err) || signal?.aborted) {
+      return;
+    }
+    throw err;
   }
 }
 
@@ -4109,7 +4414,11 @@ async function flushScheduledRefresh() {
     }
   } finally {
     refreshScheduler.inFlight = false;
-    if (refreshScheduler.pending && refreshScheduler.timer === null) {
+    if (
+      refreshScheduler.pending &&
+      refreshScheduler.timer === null &&
+      !crossViewCoordinator.isGridSuspended()
+    ) {
       if (refreshScheduler.pendingImmediate) {
         refreshScheduler.pendingImmediate = false;
         flushScheduledRefresh();
@@ -4264,7 +4573,7 @@ function setupWebSocket() {
         if (dev) {
           dev.lock_state = lock;
           if (state.mode === 'fleet') {
-            renderAll();
+            crossViewCoordinator.requestRenderOrDefer();
           }
         }
         return;
@@ -4273,9 +4582,9 @@ function setupWebSocket() {
         const status = msg.payload?.status;
         const serial = msg.payload?.serial;
         if ((status === 'completed' || status === 'hitl_required') && serial) {
-          scheduleRefresh({ shotSerials: [serial] }).catch(() => {});
+          crossViewCoordinator.requestRefresh({ shotSerials: [serial] });
         } else {
-          scheduleRefresh().catch(() => {});
+          crossViewCoordinator.requestRefresh();
         }
         return;
       }
@@ -4303,7 +4612,7 @@ function setupWebSocket() {
         } else {
           options.refreshShots = true;
         }
-        scheduleRefresh(options).catch(() => {});
+        crossViewCoordinator.requestRefresh(options);
         return;
       }
       if (msg.type === 'visual_qa_completed') {
@@ -4317,13 +4626,13 @@ function setupWebSocket() {
         const serials =
           issuesBySerial && typeof issuesBySerial === 'object' ? Object.keys(issuesBySerial) : [];
         if (serials.length > 0) {
-          scheduleRefresh({ shotSerials: serials }).catch(() => {});
+          crossViewCoordinator.requestRefresh({ shotSerials: serials });
         } else {
-          scheduleRefresh({ refreshShots: true }).catch(() => {});
+          crossViewCoordinator.requestRefresh({ refreshShots: true });
         }
         return;
       }
-      scheduleRefresh().catch(() => {});
+      crossViewCoordinator.requestRefresh();
     } catch {
       // Ignore malformed websocket messages
     }
@@ -4722,6 +5031,9 @@ function bindEvents() {
     const returnFocus = state.auditModalReturnFocus;
     state.auditModalReturnFocus = null;
     restoreFocusTarget(returnFocus);
+    if (!isBlockingModalOpen()) {
+      crossViewCoordinator.flushDeferredRefresh();
+    }
     if (state.liveMonitorEnabled && !document.hidden && !isBlockingModalOpen()) {
       scheduleLiveMonitor({ immediate: true });
     }
@@ -5011,13 +5323,7 @@ function bindEvents() {
   });
 
   els.liveTouchModal?.addEventListener('close', () => {
-    const returnFocus = state.liveTouchReturnFocus;
-    state.liveTouchReturnFocus = null;
-    resetLiveTouchModalState();
-    restoreFocusTarget(returnFocus);
-    if (state.liveMonitorEnabled && !document.hidden && !isBlockingModalOpen()) {
-      scheduleLiveMonitor({ immediate: true });
-    }
+    crossViewCoordinator.exitLiveTouch();
   });
 
   let liveTouchResizeRaf = null;
