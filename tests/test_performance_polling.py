@@ -997,3 +997,186 @@ def test_live_touch_close_aborts_wda_requests_cleanly_with_zero_stale_toasts(
         assert page.locator("#toastStack .toast").count() == 0
 
 
+@pytest.mark.ui
+def test_disconnected_device_prunes_blob_urls_state_and_stops_404_polling(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    app = create_app(driver_mode="mock", output_dir=tmp_path)
+    fleet = app.state.runtime.fleet
+
+    @app.post("/_test/emit-refresh")
+    async def _emit_refresh() -> dict[str, bool]:
+        await fleet.broadcast("devices_changed", {})
+        return {"ok": True}
+
+    def trigger_refresh(page: Any) -> None:
+        page.evaluate("() => fetch('/_test/emit-refresh', { method: 'POST' })")
+
+    with (
+        run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
+        browser_page(1280, 800) as page,
+    ):
+        page_errors: list[str] = []
+        page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+        page.add_init_script(
+            """(() => {
+                window.__createdBlobUrls = [];
+                window.__revokedBlobUrls = [];
+                const origCreate = URL.createObjectURL.bind(URL);
+                const origRevoke = URL.revokeObjectURL.bind(URL);
+                URL.createObjectURL = (obj) => {
+                    const url = origCreate(obj);
+                    window.__createdBlobUrls.push(url);
+                    return url;
+                };
+                URL.revokeObjectURL = (url) => {
+                    window.__revokedBlobUrls.push(url);
+                    return origRevoke(url);
+                };
+            })();"""
+        )
+
+        page.goto(base_url, wait_until="networkidle")
+        page.wait_for_function(
+            """() => {
+                const imgs = [...document.querySelectorAll('#gridView img[data-preview-serial]')];
+                return imgs.length === 4 && imgs.every((img) => img.src.startsWith('blob:'));
+            }""",
+            timeout=10_000,
+        )
+
+        # Ensure mock-android-01 is selected and capture its active blob URL
+        page.wait_for_selector(
+            '#gridView .device-card.is-selected[data-serial="mock-android-01"]',
+            timeout=5_000,
+        )
+        dropped_blob_url = page.evaluate(
+            """() => {
+                const img = document.querySelector(
+                    '#gridView img[data-preview-serial="mock-android-01"]'
+                );
+                return img ? img.src : '';
+            }"""
+        )
+        assert dropped_blob_url.startswith("blob:")
+
+        # Switch to Compare View where mock-android-01 occupies slot 0
+        page.click('[data-view="compare"]')
+        page.wait_for_function(
+            """() => {
+                const slots = [...document.querySelectorAll('#compareSlots .compare-slot')];
+                return slots.some((s) => s.getAttribute('data-serial') === 'mock-android-01');
+            }""",
+            timeout=10_000,
+        )
+
+        # Disconnect mock-android-01 from the mock fleet and trigger refresh
+        dropped_device = fleet.driver._devices.pop("mock-android-01")
+        trigger_refresh(page)
+
+        page.wait_for_function(
+            """(revokedTarget) => {
+                const slots = [...document.querySelectorAll('#compareSlots .compare-slot')];
+                const serials = slots.map((s) => s.getAttribute('data-serial')).filter(Boolean);
+                const selected = document.querySelector('#compareSlots .compare-slot.is-selected');
+                return (
+                    !serials.includes('mock-android-01') &&
+                    serials.length === 3 &&
+                    selected !== null &&
+                    selected.getAttribute('data-serial') !== 'mock-android-01' &&
+                    window.__revokedBlobUrls.includes(revokedTarget)
+                );
+            }""",
+            arg=dropped_blob_url,
+            timeout=10_000,
+        )
+
+        # Confirm zero follow-up screenshot requests or 404 responses for disconnected serial
+        screenshot_requests: list[tuple[str, dict[str, str]]] = []
+        screenshot_404s: list[str] = []
+
+        def on_request(req: Any) -> None:
+            path = urlparse(req.url).path
+            if path.startswith("/api/devices/") and path.endswith("/screenshot"):
+                screenshot_requests.append((path.split("/")[3], dict(req.headers)))
+
+        def on_response(resp: Any) -> None:
+            path = urlparse(resp.url).path
+            if (
+                path.startswith("/api/devices/")
+                and path.endswith("/screenshot")
+                and resp.status == 404
+            ):
+                screenshot_404s.append(path.split("/")[3])
+
+        page.on("request", on_request)
+        page.on("response", on_response)
+
+        page.wait_for_timeout(3500)
+        assert not any(serial == "mock-android-01" for serial, _ in screenshot_requests), (
+            f"Disconnected device was still polled: {screenshot_requests}"
+        )
+        assert screenshot_404s == [], f"Unexpected 404 screenshot polls: {screenshot_404s}"
+        assert len(screenshot_requests) >= 3, (
+            f"Expected active devices to continue polling, got {screenshot_requests}"
+        )
+
+        # Reconnect mock-android-01 and verify pruned ETag cache (no stale If-None-Match)
+        screenshot_requests.clear()
+        fleet.driver._devices["mock-android-01"] = dropped_device
+        page.click('[data-view="grid"]')
+        trigger_refresh(page)
+        page.wait_for_function(
+            """() => {
+                const img = document.querySelector(
+                    '#gridView img[data-preview-serial="mock-android-01"]'
+                );
+                return Boolean(img && img.src.startsWith('blob:'));
+            }""",
+            timeout=10_000,
+        )
+        reconnected_reqs = [
+            headers for serial, headers in screenshot_requests if serial == "mock-android-01"
+        ]
+        assert reconnected_reqs, "Expected screenshot fetch after mock-android-01 reconnected"
+        assert "if-none-match" not in reconnected_reqs[0], (
+            f"Expected pruned previewEtags after disconnect, got headers={reconnected_reqs[0]}"
+        )
+
+        # Disconnect all devices at once and verify clean empty state without errors or 404s
+        active_blob_urls = page.evaluate(
+            """() => [...document.querySelectorAll('#gridView img[data-preview-serial]')]
+                .map((img) => img.src)
+                .filter((src) => src.startsWith('blob:'))"""
+        )
+        assert len(active_blob_urls) == 4
+        fleet.driver._devices.clear()
+        screenshot_requests.clear()
+        screenshot_404s.clear()
+        trigger_refresh(page)
+
+        page.wait_for_function(
+            """(expectedRevoked) => {
+                const cards = document.querySelectorAll('#gridView .device-card').length;
+                const title = document.getElementById('inspectorDeviceTitle')?.textContent || '';
+                return (
+                    cards === 0 &&
+                    title === 'No devices' &&
+                    expectedRevoked.every((url) => window.__revokedBlobUrls.includes(url))
+                );
+            }""",
+            arg=active_blob_urls,
+            timeout=10_000,
+        )
+
+        # Compare View with zero devices must render cleanly and emit zero screenshot polls
+        page.click('[data-view="compare"]')
+        page.wait_for_timeout(2000)
+        assert screenshot_404s == [], (
+            f"Unexpected 404 screenshot polls with zero devices: {screenshot_404s}"
+        )
+        assert page_errors == [], f"Unexpected page errors during disconnect flow: {page_errors}"
+
+
+

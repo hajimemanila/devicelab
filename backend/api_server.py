@@ -343,6 +343,16 @@ def create_app(
         for key in [k for k in preview_cache if k[0] == serial]:
             _evict_preview_key(key)
 
+    def _evict_disconnected_preview_state(serial: str) -> None:
+        _invalidate_preview_cache(serial)
+        lock = preview_locks.get(serial)
+        if (
+            lock is not None
+            and not lock.locked()
+            and preview_lock_waiters.get(serial, 0) == 0
+        ):
+            preview_locks.pop(serial, None)
+
     @asynccontextmanager
     async def _preview_lock(serial: str) -> AsyncIterator[None]:
         lock = preview_locks.setdefault(serial, asyncio.Lock())
@@ -440,6 +450,12 @@ def create_app(
     @app.get("/api/devices")
     async def list_devices() -> list[dict[str, Any]]:
         devices = await runtime.fleet.list_devices()
+        active_serials = {dev.serial for dev in devices}
+        stale_serials = (
+            set(preview_locks) | {cache_key[0] for cache_key in preview_cache}
+        ) - active_serials
+        for serial in stale_serials:
+            _evict_disconnected_preview_state(serial)
         out = []
         for dev in devices:
             item = dev.model_dump()
@@ -502,6 +518,7 @@ def create_app(
         try:
             await runtime.fleet.get_device(clean)
         except KeyError as exc:
+            _evict_disconnected_preview_state(clean)
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         try:
