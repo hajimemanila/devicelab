@@ -1843,7 +1843,7 @@ const IOS_WDA_CAPABILITIES = [
 function hasDeviceCapability(dev, cap) {
   if (!cap) return true;
   if (!dev) return false;
-  if (state.liveTouchSerial === dev.serial && isIosDevice(dev)) {
+  if (state.liveTouchSerial === dev.serial && isIosDevice(dev) && cap !== 'visual_qa') {
     return Boolean(state.liveTouchWdaReady) && IOS_WDA_CAPABILITIES.includes(cap);
   }
   if (!Array.isArray(dev.capabilities)) return false;
@@ -6039,7 +6039,6 @@ function bindEvents() {
     ) {
       return;
     }
-    markLiveTouchEmbedReady();
     requestLiveTouchDimensions();
   });
 

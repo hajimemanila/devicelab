@@ -212,7 +212,12 @@ def test_android_scrcpy_embed_timeout_fallback_retry_and_cleanup(
                 route.fulfill(
                     status=200,
                     content_type="text/html",
-                    body="<!doctype html><html><body>recovered scrcpy</body></html>",
+                    body=(
+                        "<!doctype html><html><body>recovered scrcpy"
+                        "<script>"
+                        "window.parent.postMessage({type:'ws-scrcpy-web:theme-ready'},'*');"
+                        "</script></body></html>"
+                    ),
                 )
 
         page.route("**/embed.html*", _handle_embed)
@@ -314,10 +319,11 @@ def test_live_touch_postmessage_origin_validation_and_malformed_embed_url(
         page.click("#btnLiveMonitor")
         page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
         page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
-        page.wait_for_function(
-            "() => !document.getElementById('liveTouchEmbedOverlay')",
-            timeout=5_000,
-        )
+        # Wait for iframe document load (loading overlay must stay visible until trusted message).
+        iframe_frame = page.locator("#liveTouchIframe").element_handle().content_frame()
+        assert iframe_frame is not None
+        iframe_frame.wait_for_load_state("domcontentloaded")
+        assert page.locator("#liveTouchEmbedOverlay.is-loading").is_visible()
 
         # Synthetic events with right source but untrusted origin must be ignored.
         page.evaluate(
@@ -336,18 +342,17 @@ def test_live_touch_postmessage_origin_validation_and_malformed_embed_url(
             }"""
         )
         page.wait_for_timeout(80)
-        iframe_frame = page.locator("#liveTouchIframe").element_handle().content_frame()
-        assert iframe_frame is not None
+        assert page.locator("#liveTouchEmbedOverlay.is-loading").is_visible()
         assert iframe_frame.evaluate("() => window.__receivedThemeMessages") == []
         assert page.get_attribute("#liveTouchModal", "data-orientation") == "portrait"
 
-        # Real message from trusted embed origin receives theme reply.
+        # Real message from trusted embed origin clears loading overlay and receives theme reply.
         iframe_frame.evaluate(
             "() => window.parent.postMessage({ type: 'ws-scrcpy-web:theme-ready' }, '*')"
         )
         page.wait_for_function(
-            "() => true",
-            timeout=2_000,
+            "() => !document.getElementById('liveTouchEmbedOverlay')",
+            timeout=5_000,
         )
         iframe_frame.wait_for_function(
             "() => window.__receivedThemeMessages.length === 1",
@@ -483,3 +488,85 @@ def test_ios_https_notice_suppressed_and_popover_copy_adapted(
         )
         page.click('#liveTouchModal [data-lt-popover="hotkeys"]')
         assert page.locator('#liveTouchHotkeysPopover [data-lt-platform="android"]').is_visible()
+
+
+def test_android_scrcpy_iframe_load_without_trusted_message_times_out_to_fallback(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """iframe.load on an error page (no trusted postMessage) still triggers fallback timeout."""
+    attempt = {"count": 0}
+
+    with browser_page(1440, 900) as page:
+        page.add_init_script(
+            """
+            (() => {
+              const origSetTimeout = window.setTimeout.bind(window);
+              window.setTimeout = (fn, delay, ...args) => {
+                if (delay === 10000) {
+                  return origSetTimeout(fn, 140, ...args);
+                }
+                return origSetTimeout(fn, delay, ...args);
+              };
+            })();
+            """
+        )
+
+        def _handle_embed(route: Any) -> None:
+            attempt["count"] += 1
+            if attempt["count"] == 1:
+                # Simulate browser error page (connection refused / TLS error) firing iframe.load
+                # without ever posting a trusted ws-scrcpy-web / devicelab message.
+                route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body="<!doctype html><html><body>ERR_CONNECTION_REFUSED</body></html>",
+                )
+            else:
+                route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body=(
+                        "<!doctype html><html><body>ok"
+                        "<script>"
+                        "window.addEventListener('message', (ev) => {"
+                        "  if (ev.data && ev.data.type === 'devicelab:request-dimensions') {"
+                        "    window.parent.postMessage({"
+                        "      type: 'devicelab:scrcpy-dimensions', width: 412, height: 915"
+                        "    }, '*');"
+                        "  }"
+                        "});"
+                        "</script></body></html>"
+                    ),
+                )
+
+        page.route("**/embed.html*", _handle_embed)
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+        page.click("#btnLiveMonitor")
+
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        # Even after iframe.load completes, loading overlay remains and transitions to fallback.
+        iframe_frame = page.locator("#liveTouchIframe").element_handle().content_frame()
+        assert iframe_frame is not None
+        iframe_frame.wait_for_load_state("domcontentloaded")
+        overlay_err = page.locator("#liveTouchEmbedOverlay.is-error")
+        overlay_err.wait_for(state="visible", timeout=5_000)
+        assert "ws-scrcpy-web に接続できません" in overlay_err.inner_text()
+        assert page.locator("#btnLiveTouchEmbedRetry").is_visible()
+
+        # Retrying with trusted dimensions postMessage clears overlay and cancels timeout timer.
+        page.click("#btnLiveTouchEmbedRetry")
+        page.wait_for_function(
+            "() => !document.getElementById('liveTouchEmbedOverlay')"
+            " && !document.getElementById('liveTouchStatusPill')?.classList.contains('is-error')",
+            timeout=5_000,
+        )
+        page.wait_for_timeout(240)
+        assert page.locator("#liveTouchEmbedOverlay").count() == 0
+        assert (
+            "is-error"
+            not in (page.locator("#liveTouchStatusPill").get_attribute("class") or "").split()
+        )

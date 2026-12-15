@@ -179,11 +179,11 @@ def test_wda_mjpeg_backoff_exhaustion_and_manual_retry(
         assert len(mjpeg_urls) == 7
 
 
-def test_wda_offline_503_parses_json_detail_sets_error_pill_and_disables_all_17_buttons(
+def test_wda_offline_503_parses_json_detail_sets_error_pill_and_keeps_visual_qa_enabled(
     live_server_url: str,
     browser_page: BrowserPageFactory,
 ) -> None:
-    """WDA 503 parses FastAPI detail, applies .is-error, and disables all 17 sidebar buttons."""
+    """WDA 503 disables WDA-dependent buttons while keeping visual_qa enabled per capabilities."""
     with browser_page(1440, 900) as page:
         page.route(
             "**/api/devices/mock-ios-01/wda/status",
@@ -207,12 +207,42 @@ def test_wda_offline_503_parses_json_detail_sets_error_pill_and_disables_all_17_
         assert pill.inner_text().strip() == "iOS WDA · 未接続"
 
         assert page.locator("#liveTouchModal [data-lt-cap]").count() == 17
-        assert page.locator("#liveTouchModal [data-lt-cap]:disabled").count() == 17
+        assert not page.locator('#liveTouchModal [data-lt-action="visual_qa"]').is_disabled()
+        assert page.locator("#liveTouchModal [data-lt-cap]:disabled").count() == 16
 
         # Closing modal clears .is-error on status pill.
         page.click("#btnCloseLiveTouch")
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
         assert "is-error" not in (pill.get_attribute("class") or "").split()
+
+    # If dev.capabilities omits visual_qa, visual_qa button falls back to disabled.
+    with browser_page(1440, 900) as page:
+        def _strip_visual_qa(route: Any) -> None:
+            resp = route.fetch()
+            devices = json.loads(resp.text())
+            for dev in devices:
+                if dev.get("serial") == "mock-ios-01":
+                    dev["capabilities"] = []
+            route.fulfill(
+                response=resp,
+                body=json.dumps(devices),
+                content_type="application/json",
+            )
+
+        page.route("**/api/devices", _strip_visual_qa)
+        page.route(
+            "**/api/devices/mock-ios-01/wda/status",
+            lambda route: route.fulfill(
+                status=503,
+                content_type="application/json",
+                body=json.dumps({"detail": "WDA unreachable"}),
+            ),
+        )
+
+        _open_ios_live_touch(page, live_server_url)
+        page.wait_for_selector("#liveTouchWdaUnavailable", state="visible", timeout=5_000)
+        assert page.locator('#liveTouchModal [data-lt-action="visual_qa"]').is_disabled()
+        assert page.locator("#liveTouchModal [data-lt-cap]:disabled").count() == 17
 
 
 def test_wda_modal_close_during_backoff_cancels_timers_and_stops_requests(
