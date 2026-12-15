@@ -1069,15 +1069,15 @@ def _render_diff_markdown(diff: dict[str, Any]) -> str:
         dev_label = _sanitize_md_text(dev.get("device"), fallback="(unknown)")
         for item in dev["regressed"]:
             detail_lines.append(
-                f"- **[REGRESSED] {dev_label}**: {_sanitize_md_text(item.get('summary'))}"
+                f"- **[REGRESSED] {dev_label}**: {_md_inline_code(item.get('summary'))}"
             )
         for item in dev["resolved"]:
             detail_lines.append(
-                f"- **[RESOLVED] {dev_label}**: {_sanitize_md_text(item.get('summary'))}"
+                f"- **[RESOLVED] {dev_label}**: {_md_inline_code(item.get('summary'))}"
             )
         for item in dev["persisting"]:
             detail_lines.append(
-                f"- **[PERSISTING] {dev_label}**: {_sanitize_md_text(item.get('summary'))}"
+                f"- **[PERSISTING] {dev_label}**: {_md_inline_code(item.get('summary'))}"
             )
 
     if diff["addedDevices"]:

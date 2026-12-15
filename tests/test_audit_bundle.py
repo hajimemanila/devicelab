@@ -24,6 +24,7 @@ from backend.core.audit_bundle import (
     _directory_size_bytes,
     _format_tile_meta_lines,
     _load_font,
+    compute_bundle_diff,
 )
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
@@ -1329,5 +1330,138 @@ def test_audit_bundle_skips_entries_when_resolve_raises_oserror(
         gen.load_bundle("bundle-oserror")
     assert gen._prune_old_bundles() == []
     assert failing_dir.is_dir()
+
+
+async def test_audit_bundle_diff_md_wraps_untrusted_summaries_in_inline_code(
+    tmp_path: Path,
+) -> None:
+    console_msg = "Load failed: [marker](https://example.invalid) and <b>marker</b>"
+    failed_url = "https://example.invalid/![img](https://example.invalid/px)"
+    qa_title_resolved = "Resolved [link](https://example.invalid/r) `code` <i>tag</i>"
+    qa_title_persisting = "``persisting`` ![badge](https://example.invalid/b) <u>u</u>`"
+    qa_title_regressed = "`leading` [qa](https://example.invalid/q) <b>bold</b>"
+
+    base_devices = [
+        {
+            "device": "iPhone 15 Pro",
+            "serial": "mock-ios-01",
+            "status": "QA",
+            "lcpSec": 1.2,
+            "latencyMs": 100,
+            "qaIssues": [
+                {"id": "qa-resolved", "label": "QA-01", "title": qa_title_resolved},
+                {"id": "qa-persisting", "label": "QA-02", "title": qa_title_persisting},
+            ],
+            "consoleErrors": [],
+            "failedRequests": [],
+        }
+    ]
+    target_devices = [
+        {
+            "device": "iPhone 15 Pro",
+            "serial": "mock-ios-01",
+            "status": "ERR",
+            "lcpSec": 1.5,
+            "latencyMs": 140,
+            "qaIssues": [
+                {"id": "qa-persisting", "label": "QA-02", "title": qa_title_persisting},
+                {"id": "qa-regressed", "label": "QA-03", "title": qa_title_regressed},
+            ],
+            "consoleErrors": [{"level": "error", "message": console_msg, "source": "app.js:1"}],
+            "failedRequests": [{"method": "GET", "url": failed_url, "status": 500}],
+        }
+    ]
+
+    # 1. Verify pure compute_bundle_diff directly
+    direct_diff = compute_bundle_diff(
+        baseline_id="bundle-base",
+        baseline_data={
+            "generatedAt": "2026-12-11T10:00:00+00:00",
+            "route": "/checkout",
+            "devices": base_devices,
+        },
+        target_id="bundle-target",
+        target_data={
+            "generatedAt": "2026-12-11T10:05:00+00:00",
+            "route": "/checkout",
+            "devices": target_devices,
+        },
+    )
+
+    inline_code_re = re.compile(r"(`+)(?:(?!\1).)+\1")
+    untrusted_markers = (
+        "[marker](https://example.invalid)",
+        "<b>marker</b>",
+        "![img](https://example.invalid/px)",
+        "[link](https://example.invalid/r)",
+        "<i>tag</i>",
+        "![badge](https://example.invalid/b)",
+        "<u>u</u>",
+        "[qa](https://example.invalid/q)",
+        "<b>bold</b>",
+    )
+
+    def _assert_sanitized_diff(diff_payload: dict[str, Any]) -> None:
+        diff_md = diff_payload["diff_md"]
+        issue_lines = [
+            line
+            for line in diff_md.splitlines()
+            if any(tag in line for tag in ("[REGRESSED]", "[RESOLVED]", "[PERSISTING]"))
+        ]
+        assert len(issue_lines) == 5  # 3 regressed + 1 resolved + 1 persisting
+        for line in issue_lines:
+            outside_code = inline_code_re.sub("", line)
+            for marker in untrusted_markers:
+                assert marker not in outside_code
+
+        # Leading/trailing and multi-backtick summaries use padded multi-backtick fences
+        assert f"``` [QA-02] {qa_title_persisting} ```" in diff_md
+
+        # Structured diff fields keep raw strings intact
+        dev = diff_payload["devices"][0]
+        regressed_summaries = [item["summary"] for item in dev["regressed"]]
+        resolved_summaries = [item["summary"] for item in dev["resolved"]]
+        persisting_summaries = [item["summary"] for item in dev["persisting"]]
+        assert f"Console Error: {console_msg}" in regressed_summaries
+        assert f"HTTP 500 GET {failed_url}" in regressed_summaries
+        assert f"[QA-03] {qa_title_regressed}" in regressed_summaries
+        assert resolved_summaries == [f"[QA-01] {qa_title_resolved}"]
+        assert persisting_summaries == [f"[QA-02] {qa_title_persisting}"]
+
+    _assert_sanitized_diff(direct_diff)
+
+    # 2. Verify GET /api/audit-bundles/diff endpoint and audit-bundle.json preservation
+    base_dir = _write_synthetic_bundle(
+        tmp_path,
+        "bundle-base",
+        generated_at="2026-12-11T10:00:00+00:00",
+        devices=base_devices,
+    )
+    target_dir = _write_synthetic_bundle(
+        tmp_path,
+        "bundle-target",
+        generated_at="2026-12-11T10:05:00+00:00",
+        devices=target_devices,
+    )
+
+    app = create_app(driver_mode="mock", api_token="diff-sanitize-token", output_dir=tmp_path)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get(
+            "/api/audit-bundles/diff",
+            params={"baseline": "bundle-base", "target": "bundle-target"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+
+    _assert_sanitized_diff(body)
+
+    # Verify audit-bundle.json files keep raw untrusted strings intact
+    base_json = json.loads((base_dir / "audit-bundle.json").read_text(encoding="utf-8"))
+    target_json = json.loads((target_dir / "audit-bundle.json").read_text(encoding="utf-8"))
+    assert base_json["devices"][0]["qaIssues"][0]["title"] == qa_title_resolved
+    assert target_json["devices"][0]["consoleErrors"][0]["message"] == console_msg
+    assert target_json["devices"][0]["failedRequests"][0]["url"] == failed_url
+
 
 
