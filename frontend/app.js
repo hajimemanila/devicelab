@@ -1217,6 +1217,10 @@ function ensureStickyTopOffsetObserver() {
   stickyTopOffsetResizeObserver.observe(topBar);
 }
 
+function isActiveDeviceSerial(serial) {
+  return Boolean(serial) && state.devices.some((d) => d.serial === serial);
+}
+
 async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
   if (!serial) return null;
   if (crossViewCoordinator.isGridSuspended()) return null;
@@ -1253,7 +1257,7 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
         `/api/devices/${encodeURIComponent(serial)}/screenshot?${qs.toString()}`,
         { headers, signal }
       );
-      if (signal?.aborted) {
+      if (signal?.aborted || !isActiveDeviceSerial(serial)) {
         return null;
       }
       if (res.status === 304) {
@@ -1264,7 +1268,7 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
       }
       const nextEtag = res.headers.get('ETag') || '';
       const blob = await res.blob();
-      if (signal?.aborted) {
+      if (signal?.aborted || !isActiveDeviceSerial(serial)) {
         return null;
       }
       const nextUrl = URL.createObjectURL(blob);
@@ -1276,7 +1280,7 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
         await probe.decode().catch(() => {});
       }
 
-      if (signal?.aborted || state.previewSeq[serial] !== seq) {
+      if (signal?.aborted || state.previewSeq[serial] !== seq || !isActiveDeviceSerial(serial)) {
         URL.revokeObjectURL(nextUrl);
         return null;
       }
@@ -2743,13 +2747,26 @@ function buildCompareSlotViewModel(slotIdx, serial) {
 }
 
 function renderCompare() {
+  const activeSerials = new Set(state.devices.map((d) => d.serial));
+  state.compareSerials = state.compareSerials.filter(
+    (serial) => Boolean(serial) && activeSerials.has(serial)
+  );
   if (!state.compareSerials.length && state.devices.length) {
     state.compareSerials = state.devices.slice(0, 3).map((d) => d.serial);
   }
-  const slotSerials = [0, 1, 2].map(
-    (slotIdx) => state.compareSerials[slotIdx] || state.devices[slotIdx]?.serial || ''
-  );
-  state.compareSerials = [...slotSerials];
+  const usedSerials = new Set(state.compareSerials);
+  const slotSerials = [0, 1, 2].map((slotIdx) => {
+    const existing = state.compareSerials[slotIdx];
+    if (existing) {
+      return existing;
+    }
+    const fallback = state.devices.find((d) => !usedSerials.has(d.serial))?.serial || '';
+    if (fallback) {
+      usedSerials.add(fallback);
+    }
+    return fallback;
+  });
+  state.compareSerials = state.devices.length ? [...slotSerials] : [];
 
   renderCompareSyncScrollButton();
   const slotDevices = slotSerials.map(
@@ -4290,6 +4307,56 @@ async function loadHealth() {
   return health;
 }
 
+function pruneDisconnectedDeviceState(devices) {
+  const activeList = Array.isArray(devices) ? devices : [];
+  const activeSerials = new Set(activeList.map((d) => d?.serial).filter(Boolean));
+
+  for (const serial of Object.keys(state.previewObjectUrls)) {
+    if (!activeSerials.has(serial)) {
+      const url = state.previewObjectUrls[serial];
+      delete state.previewObjectUrls[serial];
+      if (url) {
+        URL.revokeObjectURL(url);
+      }
+    }
+  }
+
+  const perSerialMaps = [
+    state.previewEtags,
+    state.previewSeq,
+    state.inspections,
+    state.inspectHydratedUrl,
+    state.inspectSeq,
+    state.scrollPercents,
+    state.renderCache.gridCardSigs,
+    state.renderCache.gridCardBboxSigs,
+    refreshScheduler.lastLocalInspectHydrateAt,
+  ];
+  for (const map of perSerialMaps) {
+    for (const serial of Object.keys(map)) {
+      if (!activeSerials.has(serial)) {
+        delete map[serial];
+      }
+    }
+  }
+
+  for (const serial of Array.from(visibleGridSerials)) {
+    if (!activeSerials.has(serial)) {
+      visibleGridSerials.delete(serial);
+    }
+  }
+
+  if (state.selectedSerial && !activeSerials.has(state.selectedSerial)) {
+    state.selectedSerial = activeList[0]?.serial || null;
+  } else if (!state.selectedSerial && activeList.length) {
+    state.selectedSerial = activeList[0].serial;
+  }
+
+  state.compareSerials = state.compareSerials.filter(
+    (serial) => Boolean(serial) && activeSerials.has(serial)
+  );
+}
+
 async function runRefreshAllOnce({
   refreshShots = false,
   shotSerials = null,
@@ -4321,9 +4388,7 @@ async function runRefreshAllOnce({
     }
     state.devices = devices;
     state.jobs = jobs;
-    if (!state.selectedSerial && devices.length) {
-      state.selectedSerial = devices[0].serial;
-    }
+    pruneDisconnectedDeviceState(devices);
     renderAll();
     if (isLiveModalOpen()) {
       const activeDev = getLiveTouchDevice();

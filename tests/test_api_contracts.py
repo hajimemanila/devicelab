@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -360,6 +361,82 @@ def test_screenshot_disconnect_evicts_preview_and_fleet_locks(
     assert serial not in preview_locks
     assert serial not in fleet._locks
     assert serial not in fleet._lock_states
+
+
+def test_real_disconnect_evicts_preview_locks_and_cache_on_404_and_list_devices(
+    tmp_path: Path,
+) -> None:
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    client = TestClient(app)
+    fleet = app.state.runtime.fleet
+    preview_locks = app.state.preview_locks
+    preview_cache = app.state.preview_cache
+
+    serial_a = "mock-android-01"
+    serial_b = "mock-android-02"
+
+    assert client.get(f"/api/devices/{serial_a}/screenshot").status_code == 200
+    assert client.get(f"/api/devices/{serial_b}/screenshot").status_code == 200
+    assert serial_a in preview_locks
+    assert serial_b in preview_locks
+    assert any(k[0] == serial_a for k in preview_cache)
+    assert any(k[0] == serial_b for k in preview_cache)
+
+    # Real disconnect: get_device raises KeyError before entering _preview_lock
+    fleet.driver._devices.pop(serial_a)
+    resp_404 = client.get(f"/api/devices/{serial_a}/screenshot?fresh=true")
+    assert resp_404.status_code == 404
+    assert serial_a not in preview_locks
+    assert not any(k[0] == serial_a for k in preview_cache)
+    assert serial_b in preview_locks
+    assert any(k[0] == serial_b for k in preview_cache)
+
+    # Disconnect second device and verify /api/devices prunes its lock and cached frame
+    fleet.driver._devices.pop(serial_b)
+    devices_resp = client.get("/api/devices")
+    assert devices_resp.status_code == 200
+    returned_serials = {d["serial"] for d in devices_resp.json()}
+    assert serial_a not in returned_serials
+    assert serial_b not in returned_serials
+    assert serial_b not in preview_locks
+    assert not any(k[0] == serial_b for k in preview_cache)
+
+
+@pytest.mark.asyncio
+async def test_list_devices_preserves_locked_preview_lock_until_released(
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    fleet = app.state.runtime.fleet
+    preview_locks = app.state.preview_locks
+    preview_cache = app.state.preview_cache
+    serial = "mock-android-01"
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        shot = await client.get(f"/api/devices/{serial}/screenshot")
+        assert shot.status_code == 200
+        assert serial in preview_locks
+        assert any(k[0] == serial for k in preview_cache)
+
+        fleet.driver._devices.pop(serial)
+        lock = preview_locks[serial]
+        await lock.acquire()
+        try:
+            resp_locked = await client.get("/api/devices")
+            assert resp_locked.status_code == 200
+            # Cache is invalidated immediately, but active lock is kept until released
+            assert not any(k[0] == serial for k in preview_cache)
+            assert preview_locks.get(serial) is lock
+        finally:
+            lock.release()
+
+        resp_unlocked = await client.get("/api/devices")
+        assert resp_unlocked.status_code == 200
+        assert serial not in preview_locks
+        await asyncio.sleep(0)
 
 
 def test_device_inspect_cache_only_does_not_navigate_when_uncached(
