@@ -13,8 +13,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 from PIL import Image
 
+from backend.api_server import create_app
 from backend.core.drivers import ios_webkit as ios_mod
 from backend.core.drivers.android_adb import AndroidAdbDriver
 from backend.core.drivers.ios_webkit import (
@@ -418,3 +420,70 @@ async def test_android_screenshot_not_blocked_by_ios_semaphore(
         gate.set()
         ios_results = await asyncio.gather(*ios_tasks)
         assert ios_results == [ios_png, ios_png]
+
+
+@pytest.mark.asyncio
+async def test_ios_driver_get_device_raises_keyerror_for_unknown_serial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = IosWebKitDriver()
+
+    # Empty device list -> KeyError
+    async def _empty_devices() -> list[Any]:
+        return []
+
+    monkeypatch.setattr(driver, "list_devices", _empty_devices)
+    with pytest.raises(KeyError, match="iOS device not connected: nonexistent-ios-01"):
+        await driver.get_device("nonexistent-ios-01")
+
+    # Connected device resolves, while unknown serial raises KeyError
+    sample = json.dumps(
+        [
+            {
+                "UniqueDeviceID": "mock-ios-udid-01",
+                "DeviceName": "Lab iPhone",
+                "ProductType": "iPhone16,1",
+                "DeviceClass": "iPhone",
+                "ProductVersion": "18.4",
+            }
+        ]
+    )
+
+    def _ok(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout=sample, stderr="")
+
+    monkeypatch.undo()
+    monkeypatch.setattr(ios_mod.subprocess, "run", _ok)
+    found = await driver.get_device("mock-ios-udid-01")
+    assert found.serial == "mock-ios-udid-01"
+    assert found.name == "Lab iPhone"
+
+    with pytest.raises(KeyError, match="iOS device not connected: nonexistent-ios-02"):
+        await driver.get_device("nonexistent-ios-02")
+
+
+def test_ios_api_unknown_serial_returns_404_without_state_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned_cmds: list[list[str]] = []
+
+    def _no_devices(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        spawned_cmds.append(cmd)
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="[]", stderr="")
+
+    monkeypatch.setattr(ios_mod.subprocess, "run", _no_devices)
+
+    app = create_app(driver_mode="ios", output_dir=tmp_path / "audit_output")
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert client.get("/api/devices/nonexistent-ios-01/screenshot").status_code == 404
+        assert client.get("/api/devices/nonexistent-ios-02/inspect").status_code == 404
+        assert client.get("/api/devices/nonexistent-ios-03/ui-tree").status_code == 404
+        assert client.get("/api/devices/bad;serial/screenshot").status_code == 400
+
+    assert len(app.state.runtime.fleet._locks) == 0
+    assert len(app.state.preview_locks) == 0
+    assert len(app.state.runtime.fleet._inspect_cache) == 0
+    assert len(app.state.runtime.fleet.driver._current_urls) == 0
+    assert all("screenshot" not in cmd for cmd in spawned_cmds)
+
