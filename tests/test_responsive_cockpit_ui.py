@@ -527,7 +527,7 @@ def test_live_touch_modal_guards_ios_from_scrcpy(
         b"\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82"
     )
     wda_mode = {"ready": False}
-    wda_posts: list[tuple[str, dict]] = []
+    action_posts: list[tuple[str, dict]] = []
 
     with browser_page(1280, 800) as page:
 
@@ -551,9 +551,9 @@ def test_live_touch_modal_guards_ios_from_scrcpy(
             if "/wda/mjpeg" in url:
                 route.fulfill(status=200, content_type="image/png", body=tiny_png)
                 return
-            if "/wda/home" in url or "/wda/keys" in url or "/wda/tap" in url:
+            if url.endswith("/action") or url.endswith("/input-text"):
                 payload = req.post_data_json or {}
-                wda_posts.append((url, payload))
+                action_posts.append((url, payload))
                 route.fulfill(
                     status=200,
                     content_type="application/json",
@@ -562,11 +562,11 @@ def test_live_touch_modal_guards_ios_from_scrcpy(
                 return
             route.continue_()
 
-        page.route("**/api/devices/mock-ios-01/wda/**", _handle_wda)
+        page.route("**/api/devices/mock-ios-01/**", _handle_wda)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-ios-01"]', timeout=10_000)
 
-        # 1. WDA unavailable (503) -> shows start_wda.sh notice and retry button
+        # 1. WDA unavailable (503) -> shows notice, retry button, sidebar disabled
         page.locator(
             '.device-card[data-serial="mock-ios-01"] .btn-open-fullscreen'
         ).click()
@@ -579,12 +579,14 @@ def test_live_touch_modal_guards_ios_from_scrcpy(
                 const unavail = document.getElementById('liveTouchWdaUnavailable');
                 const pill = document.getElementById('liveTouchStatusPill');
                 const retryBtn = document.getElementById('btnLiveTouchWdaRetry');
+                const navHome = document.querySelector('[data-lt-action="nav_home"]');
                 return {
                     iframeSrc: iframe?.getAttribute('src') || '',
                     iframeHidden: Boolean(iframe?.hidden),
                     unavailText: unavail?.textContent || '',
                     pillText: pill?.textContent || '',
                     hasRetry: Boolean(retryBtn),
+                    navHomeDisabled: Boolean(navHome?.disabled),
                 };
             }"""
         )
@@ -593,8 +595,9 @@ def test_live_touch_modal_guards_ios_from_scrcpy(
         assert "start_wda.sh" in offline_state["unavailText"], offline_state
         assert "iOS WDA" in offline_state["pillText"], offline_state
         assert offline_state["hasRetry"] is True, offline_state
+        assert offline_state["navHomeDisabled"] is True, offline_state
 
-        # 2. Switch WDA mock to ready and click Retry -> mounts MJPEG img + Home + Keys
+        # 2. Switch WDA mock to ready and click Retry -> mounts MJPEG img & unlocks full sidebar
         wda_mode["ready"] = True
         page.click("#btnLiveTouchWdaRetry")
         page.wait_for_selector("#liveTouchWdaImg", timeout=10_000)
@@ -604,11 +607,32 @@ def test_live_touch_modal_guards_ios_from_scrcpy(
                 const iframe = document.getElementById('liveTouchIframe');
                 const img = document.getElementById('liveTouchWdaImg');
                 const pill = document.getElementById('liveTouchStatusPill');
+                const dupHome = document.getElementById('btnLiveTouchWdaHome');
+                const dupInput = document.getElementById('liveTouchWdaKeysInput');
+                const sidebarSelectors = [
+                    '[data-lt-action="nav_back"]',
+                    '[data-lt-action="nav_home"]',
+                    '[data-lt-action="nav_recents"]',
+                    '[data-lt-action="open_notifications"]',
+                    '[data-lt-action="open_quick_settings"]',
+                    '#liveTouchToolbar [data-lt-action="close_statusbar"]',
+                    '[data-lt-action="swipe_prev"]',
+                    '[data-lt-action="swipe_next"]',
+                    '[data-lt-action="wake_or_power"]',
+                    '[data-lt-action="rotate_toggle"]',
+                    '[data-lt-popover="text"]',
+                    '[data-lt-action="visual_qa"]',
+                ];
+                const disabledButtons = sidebarSelectors.filter(
+                    (sel) => Boolean(document.querySelector(sel)?.disabled)
+                );
                 return {
                     iframeSrc: iframe?.getAttribute('src') || '',
                     iframeHidden: Boolean(iframe?.hidden),
                     imgSrc: img?.getAttribute('src') || '',
                     pillText: pill?.textContent || '',
+                    hasDupControls: Boolean(dupHome || dupInput),
+                    disabledButtons,
                 };
             }"""
         )
@@ -616,17 +640,25 @@ def test_live_touch_modal_guards_ios_from_scrcpy(
         assert ready_state["iframeHidden"] is True, ready_state
         assert "/api/devices/mock-ios-01/wda/mjpeg" in ready_state["imgSrc"], ready_state
         assert "390×844" in ready_state["pillText"], ready_state
+        assert ready_state["hasDupControls"] is False, ready_state
+        assert ready_state["disabledButtons"] == [], ready_state
 
-        page.click("#btnLiveTouchWdaHome")
-        page.fill("#liveTouchWdaKeysInput", "hello")
-        page.click("#btnLiveTouchWdaKeysSend")
+        # Unified sidebar triggers /action and /input-text for iOS
+        page.click('[data-lt-action="nav_home"]')
+        page.click('[data-lt-popover="text"]')
+        page.wait_for_selector("#liveTouchTextInput", state="visible", timeout=5_000)
+        page.fill("#liveTouchTextInput", "hello")
+        page.click("#btnLiveTouchSendText")
         page.wait_for_timeout(150)
 
-        assert any(url.endswith("/wda/home") for url, _ in wda_posts), wda_posts
         assert any(
-            url.endswith("/wda/keys") and body.get("text") == "hello"
-            for url, body in wda_posts
-        ), wda_posts
+            url.endswith("/mock-ios-01/action") and body.get("action") == "nav_home"
+            for url, body in action_posts
+        ), action_posts
+        assert any(
+            url.endswith("/mock-ios-01/input-text") and body.get("text") == "hello"
+            for url, body in action_posts
+        ), action_posts
 
         # Closing modal removes WDA container & MJPEG img cleanly
         page.click("#btnCloseLiveTouch")

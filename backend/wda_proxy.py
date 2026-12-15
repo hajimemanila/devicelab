@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
@@ -13,7 +14,29 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from backend.core.security import validate_serial
+from backend.core.security import validate_serial, validate_url
+
+logger = logging.getLogger("devicelab.wda")
+
+WDA_LOW_LATENCY_SETTINGS: dict[str, Any] = {
+    "waitForIdleTimeout": 0,
+    "animationCoolOffTimeout": 0,
+    "shouldUseCompactResponses": True,
+    "mjpegServerFramerate": 20,
+    "mjpegScalingFactor": 50,
+    "mjpegServerScreenshotQuality": 40,
+}
+
+WDA_IOS_CAPABILITIES: tuple[str, ...] = (
+    "live_touch",
+    "swipe",
+    "keyevent",
+    "input_text",
+    "statusbar",
+    "rotation",
+    "wake",
+    "visual_qa",
+)
 
 
 class WdaUnavailableError(RuntimeError):
@@ -78,6 +101,9 @@ class WdaProxyClient:
         self._lock = asyncio.Lock()
         self._session_id: str | None = None
         self._window_size: dict[str, int] | None = None
+        self._settings_applied: bool = False
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_client_loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def wda_url(self) -> str:
@@ -97,11 +123,46 @@ class WdaProxyClient:
             transport=self._transport,
         )
 
+    def _get_http_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if (
+            self._http_client is None
+            or self._http_client.is_closed
+            or self._http_client_loop is not loop
+        ):
+            self._http_client = httpx.AsyncClient(
+                timeout=self.timeout,
+                transport=self._transport,
+                limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+            )
+            self._http_client_loop = loop
+        return self._http_client
+
+    async def _apply_low_latency_settings(self, client: httpx.AsyncClient, sid: str) -> None:
+        try:
+            resp = await client.post(
+                f"{self.wda_url}/session/{sid}/appium/settings",
+                json={"settings": WDA_LOW_LATENCY_SETTINGS},
+            )
+            if resp.status_code < 400:
+                self._settings_applied = True
+            else:
+                self._settings_applied = False
+                logger.warning("WDA /appium/settings returned HTTP %s", resp.status_code)
+        except (httpx.HTTPError, OSError) as exc:
+            self._settings_applied = False
+            logger.warning("Failed to apply WDA low-latency settings: %s", exc)
+
     async def _create_session(self, client: httpx.AsyncClient) -> str:
         try:
             resp = await client.post(
                 f"{self.wda_url}/session",
-                json={"capabilities": {"alwaysMatch": {}, "firstMatch": [{}]}},
+                json={
+                    "capabilities": {
+                        "alwaysMatch": {"shouldWaitForQuiescence": False},
+                        "firstMatch": [{}],
+                    }
+                },
             )
         except (httpx.HTTPError, OSError) as exc:
             raise WdaUnavailableError(f"WDA connection failed: {exc}") from exc
@@ -116,6 +177,8 @@ class WdaProxyClient:
         if not isinstance(sid, str) or not sid:
             raise WdaUnavailableError("WDA did not return a sessionId")
         self._session_id = sid
+        self._window_size = None
+        await self._apply_low_latency_settings(client, sid)
         return sid
 
     async def _ensure_session(self, client: httpx.AsyncClient, *, force_new: bool = False) -> str:
@@ -131,31 +194,35 @@ class WdaProxyClient:
         *,
         json_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        async with self._make_client() as client:
-            for attempt in range(2):
-                sid = await self._ensure_session(client, force_new=attempt > 0)
-                url = f"{self.wda_url}{path_template.format(sid=sid)}"
-                try:
-                    resp = await client.request(method, url, json=json_body)
-                except (httpx.HTTPError, OSError) as exc:
-                    raise WdaUnavailableError(f"WDA request failed: {exc}") from exc
+        client = self._get_http_client()
+        for attempt in range(2):
+            sid = await self._ensure_session(client, force_new=attempt > 0)
+            url = f"{self.wda_url}{path_template.format(sid=sid)}"
+            try:
+                resp = await client.request(method, url, json=json_body)
+            except (httpx.HTTPError, OSError) as exc:
+                raise WdaUnavailableError(f"WDA request failed: {exc}") from exc
 
-                payload = _safe_json(resp)
-                if attempt == 0 and _is_invalid_session(resp, payload):
-                    async with self._lock:
-                        if self._session_id == sid:
-                            self._session_id = None
-                    continue
+            payload = _safe_json(resp)
+            if attempt == 0 and _is_invalid_session(resp, payload):
+                async with self._lock:
+                    if self._session_id == sid:
+                        self._session_id = None
+                        self._window_size = None
+                        self._settings_applied = False
+                continue
 
-                if resp.status_code >= 400:
-                    raise WdaUnavailableError(
-                        f"WDA command failed (HTTP {resp.status_code})"
-                    )
-                return payload
+            if resp.status_code >= 400:
+                raise WdaUnavailableError(
+                    f"WDA command failed (HTTP {resp.status_code})"
+                )
+            return payload
 
         raise WdaUnavailableError("WDA session retry exhausted")
 
-    async def get_window_size(self) -> dict[str, int] | None:
+    async def get_window_size(self, *, force: bool = False) -> dict[str, int] | None:
+        if not force and self._window_size is not None:
+            return self._window_size
         payload = await self._request_with_session("GET", "/session/{sid}/window/size")
         value = payload.get("value")
         if isinstance(value, dict):
@@ -179,11 +246,11 @@ class WdaProxyClient:
         return round(x, 1), round(y, 1)
 
     async def get_status(self) -> dict[str, Any]:
-        async with self._make_client() as client:
-            try:
-                resp = await client.get(f"{self.wda_url}/status")
-            except (httpx.HTTPError, OSError) as exc:
-                raise WdaUnavailableError(f"WDA unreachable: {exc}") from exc
+        client = self._get_http_client()
+        try:
+            resp = await client.get(f"{self.wda_url}/status")
+        except (httpx.HTTPError, OSError) as exc:
+            raise WdaUnavailableError(f"WDA unreachable: {exc}") from exc
 
         if resp.status_code >= 400:
             raise WdaUnavailableError(f"WDA /status returned HTTP {resp.status_code}")
@@ -203,6 +270,7 @@ class WdaProxyClient:
             "ready": ready,
             "has_session": bool(self._session_id or sid),
             "session_id": self._session_id or sid,
+            "settings_applied": self._settings_applied,
             "windowSize": window_size,
             "wda": value,
         }
@@ -211,8 +279,27 @@ class WdaProxyClient:
         px, py = await self.resolve_coords(x, y)
         await self._request_with_session(
             "POST",
-            "/session/{sid}/wda/tap",
-            json_body={"x": px, "y": py},
+            "/session/{sid}/actions",
+            json_body={
+                "actions": [
+                    {
+                        "type": "pointer",
+                        "id": "finger1",
+                        "parameters": {"pointerType": "touch"},
+                        "actions": [
+                            {
+                                "type": "pointerMove",
+                                "duration": 0,
+                                "x": int(round(px)),
+                                "y": int(round(py)),
+                            },
+                            {"type": "pointerDown", "button": 0},
+                            {"type": "pause", "duration": 20},
+                            {"type": "pointerUp", "button": 0},
+                        ],
+                    }
+                ]
+            },
         )
         return {"status": "ok", "x": px, "y": py}
 
@@ -253,13 +340,31 @@ class WdaProxyClient:
 
         await self._request_with_session(
             "POST",
-            "/session/{sid}/wda/dragfromtoforduration",
+            "/session/{sid}/actions",
             json_body={
-                "fromX": fx,
-                "fromY": fy,
-                "toX": tx,
-                "toY": ty,
-                "duration": duration,
+                "actions": [
+                    {
+                        "type": "pointer",
+                        "id": "finger1",
+                        "parameters": {"pointerType": "touch"},
+                        "actions": [
+                            {
+                                "type": "pointerMove",
+                                "duration": 0,
+                                "x": int(round(fx)),
+                                "y": int(round(fy)),
+                            },
+                            {"type": "pointerDown", "button": 0},
+                            {
+                                "type": "pointerMove",
+                                "duration": max(1, int(round(duration * 1000))),
+                                "x": int(round(tx)),
+                                "y": int(round(ty)),
+                            },
+                            {"type": "pointerUp", "button": 0},
+                        ],
+                    }
+                ]
             },
         )
         return {
@@ -272,22 +377,177 @@ class WdaProxyClient:
         }
 
     async def home(self) -> dict[str, Any]:
-        async with self._make_client() as client:
-            try:
-                resp = await client.post(f"{self.wda_url}/wda/homescreen", json={})
-            except (httpx.HTTPError, OSError) as exc:
-                raise WdaUnavailableError(f"WDA homescreen request failed: {exc}") from exc
+        client = self._get_http_client()
+        try:
+            resp = await client.post(f"{self.wda_url}/wda/homescreen", json={})
+        except (httpx.HTTPError, OSError) as exc:
+            raise WdaUnavailableError(f"WDA homescreen request failed: {exc}") from exc
         if resp.status_code >= 400:
             raise WdaUnavailableError(f"WDA homescreen returned HTTP {resp.status_code}")
         return {"status": "ok", "action": "home"}
 
     async def keys(self, text: str) -> dict[str, Any]:
+        await self.execute_input_text(text, clear_first=False)
+        return {"status": "ok", "length": len(text)}
+
+    async def _request_no_session(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        client = self._get_http_client()
+        try:
+            resp = await client.request(method, f"{self.wda_url}{path}", json=json_body)
+        except (httpx.HTTPError, OSError) as exc:
+            raise WdaUnavailableError(f"WDA request failed: {exc}") from exc
+        if resp.status_code >= 400:
+            raise WdaUnavailableError(f"WDA returned HTTP {resp.status_code}")
+        return _safe_json(resp)
+
+    async def wake_or_power(self) -> dict[str, Any]:
+        locked_payload = await self._request_no_session("GET", "/wda/locked")
+        is_locked = bool(locked_payload.get("value"))
+        if is_locked:
+            await self._request_no_session("POST", "/wda/unlock", json_body={})
+            return {"status": "ok", "action": "wake_or_power", "unlocked": True}
+        await self._request_no_session("POST", "/wda/lock", json_body={})
+        return {"status": "ok", "action": "wake_or_power", "locked": True}
+
+    async def rotate_toggle(self) -> dict[str, Any]:
+        payload = await self._request_with_session("GET", "/session/{sid}/orientation")
+        current = str(payload.get("value") or "PORTRAIT").upper()
+        target = "LANDSCAPE" if current == "PORTRAIT" else "PORTRAIT"
         await self._request_with_session(
             "POST",
-            "/session/{sid}/wda/keys",
-            json_body={"value": list(text)},
+            "/session/{sid}/orientation",
+            json_body={"orientation": target},
         )
-        return {"status": "ok", "length": len(text)}
+        self._window_size = None
+        return {"status": "ok", "action": "rotate_toggle", "orientation": target}
+
+    async def press_button(self, name: str) -> dict[str, Any]:
+        await self._request_with_session(
+            "POST",
+            "/session/{sid}/wda/pressButton",
+            json_body={"name": name},
+        )
+        return {"status": "ok", "button": name}
+
+    async def launch_app(self, bundle_id: str) -> dict[str, Any]:
+        await self._request_with_session(
+            "POST",
+            "/session/{sid}/wda/apps/launch",
+            json_body={"bundleId": bundle_id},
+        )
+        return {"status": "ok", "bundle_id": bundle_id}
+
+    async def open_url(self, url: str) -> dict[str, Any]:
+        clean_url = validate_url(url)
+        await self._request_with_session(
+            "POST",
+            "/session/{sid}/url",
+            json_body={"url": clean_url},
+        )
+        return {"status": "ok", "action": "open_url", "url": clean_url}
+
+    async def nav_recents(self) -> dict[str, Any]:
+        start_x, start_y = await self.resolve_coords(0.50, 0.99)
+        end_x, end_y = await self.resolve_coords(0.50, 0.55)
+        await self._request_with_session(
+            "POST",
+            "/session/{sid}/actions",
+            json_body={
+                "actions": [
+                    {
+                        "type": "pointer",
+                        "id": "finger1",
+                        "parameters": {"pointerType": "touch"},
+                        "actions": [
+                            {
+                                "type": "pointerMove",
+                                "duration": 0,
+                                "x": int(round(start_x)),
+                                "y": int(round(start_y)),
+                            },
+                            {"type": "pointerDown", "button": 0},
+                            {
+                                "type": "pointerMove",
+                                "duration": 250,
+                                "x": int(round(end_x)),
+                                "y": int(round(end_y)),
+                            },
+                            {"type": "pause", "duration": 350},
+                            {"type": "pointerUp", "button": 0},
+                        ],
+                    }
+                ]
+            },
+        )
+        return {"status": "ok", "action": "nav_recents"}
+
+    async def execute_input_text(self, text: str, *, clear_first: bool = False) -> dict[str, Any]:
+        if clear_first:
+            await self._request_with_session(
+                "POST",
+                "/session/{sid}/wda/keys",
+                json_body={"value": ["\b"] * 32},
+            )
+        if text:
+            await self._request_with_session(
+                "POST",
+                "/session/{sid}/wda/keys",
+                json_body={"value": list(text)},
+            )
+        return {"status": "ok", "length": len(text), "clear_first": clear_first}
+
+    async def execute_action(
+        self, action: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        p = params or {}
+        if action == "nav_home":
+            await self.home()
+            return {"status": "ok", "action": "nav_home"}
+        if action == "wake_or_power":
+            return await self.wake_or_power()
+        if action == "rotate_toggle":
+            return await self.rotate_toggle()
+        if action == "volume_up":
+            await self.press_button("volumeUp")
+            return {"status": "ok", "action": "volume_up"}
+        if action == "volume_down":
+            await self.press_button("volumeDown")
+            return {"status": "ok", "action": "volume_down"}
+        if action == "open_settings":
+            await self.launch_app("com.apple.Preferences")
+            return {"status": "ok", "action": "open_settings"}
+        if action == "open_url":
+            raw_url = p.get("url")
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                raise ValueError("Missing required param: url")
+            return await self.open_url(raw_url)
+        if action == "nav_back":
+            await self.swipe(0.01, 0.50, 0.60, 0.50, duration=0.18)
+            return {"status": "ok", "action": "nav_back"}
+        if action == "nav_recents":
+            return await self.nav_recents()
+        if action == "open_notifications":
+            await self.swipe(0.35, 0.01, 0.35, 0.70, duration=0.2)
+            return {"status": "ok", "action": "open_notifications"}
+        if action == "open_quick_settings":
+            await self.swipe(0.90, 0.01, 0.90, 0.60, duration=0.2)
+            return {"status": "ok", "action": "open_quick_settings"}
+        if action == "close_statusbar":
+            await self.swipe(0.50, 0.95, 0.50, 0.20, duration=0.15)
+            return {"status": "ok", "action": "close_statusbar"}
+        if action == "swipe_prev":
+            await self.swipe(0.20, 0.50, 0.80, 0.50, duration=0.18)
+            return {"status": "ok", "action": "swipe_prev"}
+        if action == "swipe_next":
+            await self.swipe(0.80, 0.50, 0.20, 0.50, duration=0.18)
+            return {"status": "ok", "action": "swipe_next"}
+        raise ValueError(f"Unsupported action: {action}")
 
 
 def _safe_serial(serial: str) -> str:

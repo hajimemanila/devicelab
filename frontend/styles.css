@@ -3078,18 +3078,6 @@ dialog.live-touch-modal::backdrop {
   cursor: pointer;
 }
 
-.live-touch-wda__controls {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  background: var(--surface);
-  border-top: 1px solid var(--border);
-}
-
-.live-touch-wda__home-btn,
-.live-touch-wda__keys-btn,
 .live-touch-wda__retry-btn {
   height: 32px;
   padding: 0 10px;
@@ -3107,39 +3095,14 @@ dialog.live-touch-modal::backdrop {
   transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease);
 }
 
-.live-touch-wda__home-btn:hover,
-.live-touch-wda__keys-btn:hover,
 .live-touch-wda__retry-btn:hover {
   border-color: var(--info);
   color: var(--info);
 }
 
-.live-touch-wda__home-btn:focus-visible,
-.live-touch-wda__keys-btn:focus-visible,
-.live-touch-wda__retry-btn:focus-visible,
-.live-touch-wda__keys-input:focus-visible {
+.live-touch-wda__retry-btn:focus-visible {
   outline: 2px solid var(--info);
   outline-offset: 2px;
-}
-
-.live-touch-wda__keys-form {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.live-touch-wda__keys-input {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--text);
-  font-size: 13px;
 }
 
 .live-touch-wda__unavailable {

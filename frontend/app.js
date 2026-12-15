@@ -1311,9 +1311,24 @@ function renderLiveTouchNativeBarToggle() {
   els.btnLiveTouchNativeBar.setAttribute('aria-pressed', String(isOn));
 }
 
+const IOS_WDA_CAPABILITIES = [
+  'live_touch',
+  'swipe',
+  'keyevent',
+  'input_text',
+  'statusbar',
+  'rotation',
+  'wake',
+  'visual_qa',
+];
+
 function hasDeviceCapability(dev, cap) {
   if (!cap) return true;
-  if (!dev || !Array.isArray(dev.capabilities)) return false;
+  if (!dev) return false;
+  if (state.liveTouchWdaReady && state.liveTouchSerial === dev.serial && isIosDevice(dev)) {
+    return IOS_WDA_CAPABILITIES.includes(cap);
+  }
+  if (!Array.isArray(dev.capabilities)) return false;
   return dev.capabilities.includes(cap);
 }
 
@@ -1447,6 +1462,7 @@ function ensureLiveTouchUnsupportedNotice() {
 }
 
 function teardownLiveTouchWdaView() {
+  state.liveTouchWdaReady = false;
   state.liveTouchWdaRequestId = (state.liveTouchWdaRequestId || 0) + 1;
   const container = document.getElementById('liveTouchWdaContainer');
   if (!container) return;
@@ -1491,6 +1507,8 @@ function getContainedImagePoint(img, clientX, clientY) {
 }
 
 function renderIosWdaUnavailable(container, dev, detailText = '') {
+  state.liveTouchWdaReady = false;
+  syncLiveTouchToolbarCapabilities(dev);
   container.replaceChildren();
   if (els.liveTouchStatusPill) {
     els.liveTouchStatusPill.textContent = 'iOS WDA · 未接続';
@@ -1535,6 +1553,8 @@ function renderIosWdaUnavailable(container, dev, detailText = '') {
 }
 
 function renderIosWdaLiveView(container, dev, status) {
+  state.liveTouchWdaReady = true;
+  syncLiveTouchToolbarCapabilities(dev);
   container.replaceChildren();
   const winW = Number(status?.windowSize?.width) || 0;
   const winH = Number(status?.windowSize?.height) || 0;
@@ -1605,55 +1625,7 @@ function renderIosWdaLiveView(container, dev, status) {
   });
 
   viewport.appendChild(img);
-
-  const controls = document.createElement('div');
-  controls.className = 'live-touch-wda__controls';
-
-  const homeBtn = document.createElement('button');
-  homeBtn.id = 'btnLiveTouchWdaHome';
-  homeBtn.type = 'button';
-  homeBtn.className = 'live-touch-wda__home-btn';
-  homeBtn.textContent = 'Home';
-  homeBtn.setAttribute('aria-label', 'iOS ホーム画面へ戻る');
-  homeBtn.addEventListener('click', () => {
-    apiPost(`/api/devices/${encodedSerial}/wda/home`, {}).catch((err) => {
-      showToast(`WDA Home 失敗: ${err.message}`, 'fail');
-    });
-  });
-
-  const keysForm = document.createElement('form');
-  keysForm.className = 'live-touch-wda__keys-form';
-
-  const keysInput = document.createElement('input');
-  keysInput.id = 'liveTouchWdaKeysInput';
-  keysInput.type = 'text';
-  keysInput.className = 'live-touch-wda__keys-input';
-  keysInput.placeholder = 'iOS へテキスト送信...';
-  keysInput.setAttribute('aria-label', 'iOS テキスト入力');
-
-  const keysBtn = document.createElement('button');
-  keysBtn.id = 'btnLiveTouchWdaKeysSend';
-  keysBtn.type = 'submit';
-  keysBtn.className = 'live-touch-wda__keys-btn';
-  keysBtn.textContent = '送信';
-
-  keysForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const text = keysInput.value;
-    if (!text) return;
-    apiPost(`/api/devices/${encodedSerial}/wda/keys`, { text })
-      .then(() => {
-        keysInput.value = '';
-        showToast('iOS へテキストを送信しました', 'pass');
-      })
-      .catch((err) => {
-        showToast(`WDA テキスト送信失敗: ${err.message}`, 'fail');
-      });
-  });
-
-  keysForm.append(keysInput, keysBtn);
-  controls.append(homeBtn, keysForm);
-  container.append(viewport, controls);
+  container.appendChild(viewport);
 }
 
 async function mountIosWdaView(dev) {

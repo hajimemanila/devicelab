@@ -11,7 +11,12 @@ from fastapi.testclient import TestClient
 
 from backend.api_server import create_app
 from backend.core.security import verify_bearer_token
-from backend.wda_proxy import WdaProxyClient, create_wda_router
+from backend.wda_proxy import (
+    WDA_IOS_CAPABILITIES,
+    WDA_LOW_LATENCY_SETTINGS,
+    WdaProxyClient,
+    create_wda_router,
+)
 
 
 class FakeWdaBackend:
@@ -22,6 +27,8 @@ class FakeWdaBackend:
         self.session_counter = 0
         self.active_sessions: set[str] = set()
         self.expire_next_session = False
+        self.locked = False
+        self.orientation = "PORTRAIT"
         self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -67,6 +74,17 @@ class FakeWdaBackend:
         if request.method == "POST" and path == "/wda/homescreen":
             return httpx.Response(200, json={"value": None, "sessionId": None})
 
+        if request.method == "GET" and path == "/wda/locked":
+            return httpx.Response(200, json={"value": self.locked, "sessionId": None})
+
+        if request.method == "POST" and path == "/wda/lock":
+            self.locked = True
+            return httpx.Response(200, json={"value": None, "sessionId": None})
+
+        if request.method == "POST" and path == "/wda/unlock":
+            self.locked = False
+            return httpx.Response(200, json={"value": None, "sessionId": None})
+
         # Session-scoped paths
         parts = path.strip("/").split("/")
         if len(parts) >= 2 and parts[0] == "session":
@@ -92,10 +110,23 @@ class FakeWdaBackend:
                     200,
                     json={"value": {"width": 390, "height": 844}, "sessionId": sid},
                 )
+            if request.method == "GET" and subpath == "/orientation":
+                return httpx.Response(
+                    200,
+                    json={"value": self.orientation, "sessionId": sid},
+                )
+            if request.method == "POST" and subpath == "/orientation":
+                self.orientation = str((body or {}).get("orientation") or "PORTRAIT")
+                return httpx.Response(200, json={"value": None, "sessionId": sid})
             if request.method == "POST" and subpath in (
                 "/wda/tap",
                 "/wda/dragfromtoforduration",
                 "/wda/keys",
+                "/wda/pressButton",
+                "/wda/apps/launch",
+                "/url",
+                "/actions",
+                "/appium/settings",
             ):
                 return httpx.Response(200, json={"value": None, "sessionId": sid})
 
@@ -198,15 +229,13 @@ def test_wda_swipe_home_and_keys() -> None:
         "to_y": 168.8,
         "duration": 0.3,
     }
-    drag_calls = [r for r in fake.requests if r[1].endswith("/wda/dragfromtoforduration")]
-    assert len(drag_calls) == 1
-    assert drag_calls[0][2] == {
-        "fromX": 195.0,
-        "fromY": 675.2,
-        "toX": 195.0,
-        "toY": 168.8,
-        "duration": 0.3,
-    }
+    action_calls = [r for r in fake.requests if r[1].endswith("/actions")]
+    assert len(action_calls) == 1
+    steps = action_calls[0][2]["actions"][0]["actions"]
+    assert [s["type"] for s in steps] == ["pointerMove", "pointerDown", "pointerMove", "pointerUp"]
+    assert steps[0]["x"] == 195 and steps[0]["y"] == 675
+    assert steps[2]["x"] == 195 and steps[2]["y"] == 169
+    assert steps[2]["duration"] == 300
 
     home_resp = tc.post("/api/devices/mock-ios-01/wda/home", headers=headers)
     assert home_resp.status_code == 200
@@ -285,3 +314,234 @@ def test_wda_router_mounted_on_main_app_enforces_auth_and_serial() -> None:
     # Invalid serial is rejected with 400
     assert tc.get("/api/devices/bad;serial/wda/status").status_code == 400
     assert tc.get("/api/devices/bad;serial/wda/mjpeg").status_code == 400
+
+
+def test_ios_action_and_input_text_route_to_wda() -> None:
+    fake = FakeWdaBackend()
+    wda_client = WdaProxyClient(
+        wda_url="http://127.0.0.1:8100",
+        mjpeg_url="http://127.0.0.1:9100",
+        transport=httpx.MockTransport(fake.handler),
+    )
+    app = create_app(driver_mode="mock", api_token="secret-tok", wda_client=wda_client)
+    tc = TestClient(app)
+    headers = {"Authorization": "Bearer secret-tok"}
+
+    # iOS capabilities enriched for sidebar parity when WDA routing is active
+    devices = {d["serial"]: d for d in tc.get("/api/devices").json()}
+    assert set(devices["mock-ios-01"]["capabilities"]) == set(WDA_IOS_CAPABILITIES)
+
+    # All 14 sidebar/shortcut actions dispatch to WDA on iOS
+    for action_name in (
+        "nav_home",
+        "nav_back",
+        "nav_recents",
+        "open_notifications",
+        "open_quick_settings",
+        "close_statusbar",
+        "swipe_prev",
+        "swipe_next",
+        "volume_up",
+        "volume_down",
+        "open_settings",
+    ):
+        resp = tc.post(
+            "/api/devices/mock-ios-01/action",
+            headers=headers,
+            json={"action": action_name},
+        )
+        assert resp.status_code == 200, f"{action_name}: {resp.text}"
+        assert resp.json()["status"] == "ok"
+
+    # wake_or_power toggles lock -> unlock
+    lock_resp = tc.post(
+        "/api/devices/mock-ios-01/action",
+        headers=headers,
+        json={"action": "wake_or_power"},
+    )
+    assert lock_resp.status_code == 200
+    assert lock_resp.json()["locked"] is True
+    unlock_resp = tc.post(
+        "/api/devices/mock-ios-01/action",
+        headers=headers,
+        json={"action": "wake_or_power"},
+    )
+    assert unlock_resp.status_code == 200
+    assert unlock_resp.json()["unlocked"] is True
+
+    # rotate_toggle flips PORTRAIT -> LANDSCAPE -> PORTRAIT
+    rot1 = tc.post(
+        "/api/devices/mock-ios-01/action",
+        headers=headers,
+        json={"action": "rotate_toggle"},
+    )
+    assert rot1.status_code == 200
+    assert rot1.json()["orientation"] == "LANDSCAPE"
+    rot2 = tc.post(
+        "/api/devices/mock-ios-01/action",
+        headers=headers,
+        json={"action": "rotate_toggle"},
+    )
+    assert rot2.status_code == 200
+    assert rot2.json()["orientation"] == "PORTRAIT"
+
+    # open_url validates URL and forwards to /session/{sid}/url
+    url_ok = tc.post(
+        "/api/devices/mock-ios-01/action",
+        headers=headers,
+        json={"action": "open_url", "params": {"url": "http://localhost:3000/checkout"}},
+    )
+    assert url_ok.status_code == 200
+    assert url_ok.json()["url"] == "http://localhost:3000/checkout"
+    assert (
+        tc.post(
+            "/api/devices/mock-ios-01/action",
+            headers=headers,
+            json={"action": "open_url", "params": {"url": "javascript:alert(1)"}},
+        ).status_code
+        == 400
+    )
+    assert (
+        tc.post(
+            "/api/devices/mock-ios-01/action",
+            headers=headers,
+            json={"action": "unknown_action"},
+        ).status_code
+        == 400
+    )
+
+    # Verify W3C Actions payload for nav_recents includes touch move + 350ms pause + pointerUp
+    action_calls = [r for r in fake.requests if r[1].endswith("/actions")]
+    assert len(action_calls) == 7
+    recents_calls = [
+        c for c in action_calls if len(c[2]["actions"][0]["actions"]) == 5
+    ]
+    assert len(recents_calls) == 1
+    pointer_steps = recents_calls[0][2]["actions"][0]["actions"]
+    assert [step["type"] for step in pointer_steps] == [
+        "pointerMove",
+        "pointerDown",
+        "pointerMove",
+        "pause",
+        "pointerUp",
+    ]
+    assert pointer_steps[2]["duration"] == 250
+    assert pointer_steps[3]["duration"] == 350
+
+    # Verify pressButton and apps/launch payloads
+    press_calls = [r for r in fake.requests if r[1].endswith("/wda/pressButton")]
+    assert [c[2] for c in press_calls] == [{"name": "volumeUp"}, {"name": "volumeDown"}]
+    launch_calls = [r for r in fake.requests if r[1].endswith("/wda/apps/launch")]
+    assert launch_calls[-1][2] == {"bundleId": "com.apple.Preferences"}
+
+    # input-text with clear_first sends backspaces then keystrokes
+    text_resp = tc.post(
+        "/api/devices/mock-ios-01/input-text",
+        headers=headers,
+        json={"text": "hi!", "clear_first": True},
+    )
+    assert text_resp.status_code == 200
+    key_calls = [r for r in fake.requests if r[1].endswith("/wda/keys")]
+    assert key_calls[-2][2] == {"value": ["\b"] * 32}
+    assert key_calls[-1][2] == {"value": ["h", "i", "!"]}
+
+    # Android device still routes to fleet driver, not WDA
+    prev_count = len(fake.requests)
+    and_resp = tc.post(
+        "/api/devices/mock-android-01/action",
+        headers=headers,
+        json={"action": "nav_home"},
+    )
+    assert and_resp.status_code == 200
+    assert len(fake.requests) == prev_count
+
+    # WDA unreachable -> 503 on iOS /action and /input-text
+    fake.fail_connect = True
+    assert (
+        tc.post(
+            "/api/devices/mock-ios-01/action",
+            headers=headers,
+            json={"action": "nav_home"},
+        ).status_code
+        == 503
+    )
+    assert (
+        tc.post(
+            "/api/devices/mock-ios-01/input-text",
+            headers=headers,
+            json={"text": "abc"},
+        ).status_code
+        == 503
+    )
+
+
+def test_wda_low_latency_settings_and_caching() -> None:
+    fake = FakeWdaBackend()
+    wda_client = WdaProxyClient(
+        wda_url="http://127.0.0.1:8100",
+        mjpeg_url="http://127.0.0.1:9100",
+        transport=httpx.MockTransport(fake.handler),
+    )
+    app = create_app(driver_mode="mock", api_token="secret-tok", wda_client=wda_client)
+    tc = TestClient(app)
+    headers = {"Authorization": "Bearer secret-tok"}
+
+    # Initial status creates session once, applies low-latency settings, and caches windowSize
+    status_resp = tc.get("/api/devices/mock-ios-01/wda/status")
+    assert status_resp.status_code == 200
+    assert status_resp.json()["settings_applied"] is True
+
+    session_calls = [r for r in fake.requests if r[1].endswith("/session")]
+    assert len(session_calls) == 1
+    assert session_calls[0][2]["capabilities"]["alwaysMatch"] == {
+        "shouldWaitForQuiescence": False
+    }
+
+    settings_calls = [r for r in fake.requests if r[1].endswith("/appium/settings")]
+    assert len(settings_calls) == 1
+    assert settings_calls[0][2] == {"settings": WDA_LOW_LATENCY_SETTINGS}
+
+    # Three consecutive taps reuse cached session_id and windowSize with zero extra GETs
+    before_count = len(fake.requests)
+    for _ in range(3):
+        resp = tc.post(
+            "/api/devices/mock-ios-01/wda/tap",
+            headers=headers,
+            json={"x": 0.5, "y": 0.5},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["x"] == 195.0
+        assert resp.json()["y"] == 422.0
+
+    tap_slice = fake.requests[before_count:]
+    assert [r[0] for r in tap_slice] == ["POST", "POST", "POST"]
+    assert all(r[1].endswith("/actions") for r in tap_slice)
+    tap_steps = tap_slice[0][2]["actions"][0]["actions"]
+    assert [s["type"] for s in tap_steps] == [
+        "pointerMove",
+        "pointerDown",
+        "pause",
+        "pointerUp",
+    ]
+    assert tap_steps[2]["duration"] == 20
+
+    # Close statusbar uses fast 150ms W3C swipe duration
+    close_resp = tc.post(
+        "/api/devices/mock-ios-01/action",
+        headers=headers,
+        json={"action": "close_statusbar"},
+    )
+    assert close_resp.status_code == 200
+    action_calls = [r for r in fake.requests if r[1].endswith("/actions")]
+    assert action_calls[-1][2]["actions"][0]["actions"][2]["duration"] == 150
+
+    # Expired session transparently recreates session and re-applies low-latency settings
+    fake.expire_next_session = True
+    renewed_tap = tc.post(
+        "/api/devices/mock-ios-01/wda/tap",
+        headers=headers,
+        json={"x": 0.25, "y": 0.5},
+    )
+    assert renewed_tap.status_code == 200
+    assert fake.session_counter == 2
+    assert len([r for r in fake.requests if r[1].endswith("/appium/settings")]) == 2

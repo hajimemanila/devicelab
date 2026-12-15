@@ -34,7 +34,12 @@ from backend.core.security import (
     validate_url,
     verify_bearer_token,
 )
-from backend.wda_proxy import create_wda_router
+from backend.wda_proxy import (
+    WDA_IOS_CAPABILITIES,
+    WdaProxyClient,
+    WdaUnavailableError,
+    create_wda_router,
+)
 
 logger = logging.getLogger("devicelab.api")
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -257,14 +262,27 @@ async def _execute_device_route(
     return res
 
 
+def _is_ios_device(dev: Any) -> bool:
+    platform = str(getattr(dev, "platform", "") or "").lower()
+    if platform == "ios":
+        return True
+    os_name = str(getattr(dev, "os", "") or "").lower()
+    if "ios" in os_name or "ipados" in os_name:
+        return True
+    return str(getattr(dev, "protocol", "") or "").lower() == "webkit inspector"
+
+
 def create_app(
     *,
     driver_mode: str | None = None,
     api_token: str | None = None,
     output_dir: Path | str = "audit_output",
+    wda_client: WdaProxyClient | None = None,
 ) -> FastAPI:
     """Create configured DeviceLab FastAPI application."""
     runtime = create_fleet_runtime(driver_mode=driver_mode, output_dir=output_dir)
+    wda_ios_routing = runtime.driver_mode != "mock" or wda_client is not None
+    wda = wda_client or WdaProxyClient()
     token = api_token or generate_api_token()
     logger.info("DeviceLab API ready (driver=%s, token=%s...)", runtime.driver_mode, token[:6])
 
@@ -272,6 +290,7 @@ def create_app(
     app.add_middleware(SecurityHeadersMiddleware)
     app.state.runtime = runtime
     app.state.api_token = token
+    app.state.wda_client = wda
     preview_cache: OrderedDict[tuple[str, int, str], tuple[float, bytes, str, str]] = OrderedDict()
     preview_cache_bytes = 0
     preview_locks: dict[str, asyncio.Lock] = {}
@@ -424,6 +443,10 @@ def create_app(
         out = []
         for dev in devices:
             item = dev.model_dump()
+            if wda_ios_routing and _is_ios_device(dev):
+                item["capabilities"] = list(
+                    dict.fromkeys([*item.get("capabilities", []), *WDA_IOS_CAPABILITIES])
+                )
             item["lock_state"] = runtime.fleet.get_lock_state(dev.serial)
             cached = runtime.fleet.get_cached_inspect(dev.serial)
             cached_matches = cached is not None and cached.url == dev.current_url
@@ -781,21 +804,42 @@ def create_app(
 
     @app.post("/api/devices/{serial}/action", dependencies=[Depends(require_auth)])
     async def action_device(serial: str, body: DeviceActionRequest) -> dict[str, Any]:
+        async def _run_action(clean: str) -> dict[str, Any]:
+            if wda_ios_routing:
+                dev = await runtime.fleet.get_device(clean)
+                if _is_ios_device(dev):
+                    res = await wda.execute_action(body.action, params=body.params)
+                    return {"serial": clean, **res}
+            return await runtime.fleet.perform_action(clean, body.action, params=body.params)
+
         return await _execute_device_route(
             serial,
-            lambda clean: runtime.fleet.perform_action(clean, body.action, params=body.params),
-            error_status_map={ValueError: 400, NotImplementedError: 501, KeyError: 404},
+            _run_action,
+            error_status_map={
+                ValueError: 400,
+                NotImplementedError: 501,
+                KeyError: 404,
+                WdaUnavailableError: 503,
+            },
             invalidate_cache=_invalidate_preview_cache,
         )
 
     @app.post("/api/devices/{serial}/input-text", dependencies=[Depends(require_auth)])
     async def input_text_device(serial: str, body: InputTextRequest) -> dict[str, Any]:
+        async def _run_input_text(clean: str) -> dict[str, Any]:
+            if wda_ios_routing:
+                dev = await runtime.fleet.get_device(clean)
+                if _is_ios_device(dev):
+                    res = await wda.execute_input_text(body.text, clear_first=body.clear_first)
+                    return {"serial": clean, **res}
+            return await runtime.fleet.input_text_safe(
+                clean, body.text, clear_first=body.clear_first
+            )
+
         return await _execute_device_route(
             serial,
-            lambda clean: runtime.fleet.input_text_safe(
-                clean, body.text, clear_first=body.clear_first
-            ),
-            error_status_map={KeyError: 404},
+            _run_input_text,
+            error_status_map={KeyError: 404, WdaUnavailableError: 503},
             invalidate_cache=_invalidate_preview_cache,
         )
 
@@ -848,6 +892,7 @@ def create_app(
     app.include_router(
         create_wda_router(
             require_auth=require_auth,
+            client=wda,
             invalidate_cache=_invalidate_preview_cache,
         )
     )
