@@ -190,6 +190,20 @@ def _read_index_html(index_path: Path) -> str | None:
     return index_path.read_text(encoding="utf-8")
 
 
+_AUDIT_BUNDLE_SERVER_PATH_KEYS: frozenset[str] = frozenset(
+    {"bundle_dir", "json_path", "markdown_path", "archive_path"}
+)
+
+
+def _sanitize_bundle_for_http(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of an audit bundle dict with server filesystem paths removed."""
+    return {
+        key: value
+        for key, value in bundle.items()
+        if key not in _AUDIT_BUNDLE_SERVER_PATH_KEYS
+    }
+
+
 def _resolve_existing_bundle_path(output_root: Path, *parts: str) -> Path | None:
     root = output_root.resolve()
     target = root.joinpath(*parts).resolve()
@@ -741,13 +755,14 @@ def create_app(
             sheet_mode=body.sheet_mode,
             serials=clean_serials,
         )
-        return bundle
+        return _sanitize_bundle_for_http(bundle)
 
     @app.get("/api/audit-bundles")
     async def list_audit_bundles(
         limit: int = Query(default=20, ge=1, le=100),
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(runtime.bundle_gen.list_bundles, limit=limit)
+        bundles = await asyncio.to_thread(runtime.bundle_gen.list_bundles, limit=limit)
+        return [_sanitize_bundle_for_http(item) for item in bundles]
 
     @app.get("/api/audit-bundles/diff")
     async def diff_audit_bundles(
