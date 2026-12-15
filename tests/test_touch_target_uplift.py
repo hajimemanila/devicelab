@@ -195,18 +195,35 @@ def test_handheld_touch_targets_and_zero_overflow(
         page.click(".device-card__footer .btn-open-fullscreen")
         page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
         lt_metrics = page.evaluate(
-            """() => Array.from(document.querySelectorAll('#liveTouchToolbar .lt-tool-btn'))
-                .map((el) => {
-                    const r = el.getBoundingClientRect();
-                    return {
-                        label: el.getAttribute('aria-label'),
-                        width: r.width,
-                        height: r.height,
-                    };
-                })"""
+            """() => {
+                const title = document.getElementById('liveTouchTitle');
+                const closeBtn = document.getElementById('btnCloseLiveTouch');
+                const closeRect = closeBtn ? closeBtn.getBoundingClientRect() : null;
+                return {
+                    titleClientWidth: title ? title.clientWidth : 0,
+                    closeBtn: closeRect
+                        ? { width: closeRect.width, height: closeRect.height }
+                        : null,
+                    toolbar: Array.from(document.querySelectorAll('#liveTouchToolbar .lt-tool-btn'))
+                        .map((el) => {
+                            const r = el.getBoundingClientRect();
+                            return {
+                                label: el.getAttribute('aria-label'),
+                                width: r.width,
+                                height: r.height,
+                            };
+                        }),
+                };
+            }"""
         )
-        assert len(lt_metrics) >= 10
-        for btn in lt_metrics:
+        assert lt_metrics["titleClientWidth"] >= 100, (width, height, lt_metrics)
+        assert lt_metrics["closeBtn"] is not None, (width, height, lt_metrics)
+        assert (
+            lt_metrics["closeBtn"]["width"] >= 44
+            and lt_metrics["closeBtn"]["height"] >= 44
+        ), (width, height, lt_metrics["closeBtn"])
+        assert len(lt_metrics["toolbar"]) >= 10
+        for btn in lt_metrics["toolbar"]:
             assert btn["width"] >= 44 and btn["height"] >= 44, (width, height, btn)
         page.click("#btnCloseLiveTouch")
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
@@ -264,3 +281,25 @@ def test_desktop_fine_pointer_preserves_compact_top_bar(
         assert metrics["reloadBtnHeight"] < 40, metrics
         assert metrics["visualBtnHeight"] < 40, metrics
         assert metrics["clearCacheWidth"] < 20, metrics
+
+        # Desktop Live Touch modal keeps compact single-row header and compact close button
+        page.click(".device-card__footer .btn-open-fullscreen")
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        lt_desktop = page.evaluate(
+            """() => {
+                const header = document.querySelector('.live-touch-modal__header');
+                const title = document.getElementById('liveTouchTitle');
+                const closeBtn = document.getElementById('btnCloseLiveTouch');
+                return {
+                    headerHeight: header ? header.getBoundingClientRect().height : 0,
+                    titleClientWidth: title ? title.clientWidth : 0,
+                    closeWidth: closeBtn ? closeBtn.getBoundingClientRect().width : 0,
+                    closeHeight: closeBtn ? closeBtn.getBoundingClientRect().height : 0,
+                };
+            }"""
+        )
+        assert lt_desktop["headerHeight"] <= 64, lt_desktop
+        assert lt_desktop["titleClientWidth"] >= 70, lt_desktop
+        assert lt_desktop["closeWidth"] < 40 and lt_desktop["closeHeight"] < 40, lt_desktop
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)

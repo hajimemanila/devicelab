@@ -3647,6 +3647,68 @@ dialog.live-touch-modal::backdrop {
     min-height: var(--touch-target-primary);
     flex: 0 0 var(--touch-target-primary);
   }
+
+  dialog.live-touch-modal {
+    width: var(--live-touch-modal-width, min(520px, calc(100vw - var(--sal) - var(--sar) - 16px)));
+    max-width: min(94vw, calc(100vw - var(--sal) - var(--sar) - 16px));
+    height: min(90vh, calc(100vh - var(--sat) - var(--sab) - 16px));
+    height: min(90dvh, calc(100dvh - var(--sat) - var(--sab) - 16px));
+    max-height: min(90vh, calc(100vh - var(--sat) - var(--sab) - 16px));
+    max-height: min(90dvh, calc(100dvh - var(--sat) - var(--sab) - 16px));
+    margin: calc(var(--sat) + 8px) auto calc(var(--sab) + 8px);
+  }
+
+  .live-touch-modal__header {
+    padding: 10px 14px;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .live-touch-modal__footer {
+    padding: 10px 14px;
+  }
+
+  .live-touch-modal__title-wrap {
+    flex: 1 0 100%;
+    max-width: 100%;
+  }
+
+  .live-touch-modal__header h2 {
+    flex: 1 1 auto;
+  }
+
+  .live-touch-modal__title-wrap .port-pill {
+    flex-shrink: 0;
+    max-width: 45%;
+  }
+
+  .live-touch-modal__nav {
+    flex: 1 0 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  #btnCloseLiveTouch {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: var(--touch-target-primary);
+    min-height: var(--touch-target-primary);
+    padding: 0;
+    margin-left: auto;
+    flex-shrink: 0;
+  }
+
+  .toast-stack.live-touch-toast-stack {
+    top: 112px;
+    right: 64px;
+  }
+
+  .toast-stack.live-touch-toast-stack .toast {
+    max-width: calc(100% - 80px);
+  }
 }
 
 @media (max-width: 720px) {
@@ -3674,6 +3736,35 @@ dialog.live-touch-modal::backdrop {
   .top-bar .btn {
     padding: 6px 8px;
     font-size: 11.5px;
+  }
+
+  dialog.live-touch-modal {
+    width: var(--live-touch-modal-width, min(520px, calc(100vw - var(--sal) - var(--sar) - 16px)));
+    max-width: min(94vw, calc(100vw - var(--sal) - var(--sar) - 16px));
+    height: min(90vh, calc(100vh - var(--sat) - var(--sab) - 16px));
+    height: min(90dvh, calc(100dvh - var(--sat) - var(--sab) - 16px));
+    max-height: min(90vh, calc(100vh - var(--sat) - var(--sab) - 16px));
+    max-height: min(90dvh, calc(100dvh - var(--sat) - var(--sab) - 16px));
+    margin: calc(var(--sat) + 8px) auto calc(var(--sab) + 8px);
+  }
+
+  .live-touch-modal__header {
+    padding: 6px 12px;
+    gap: 6px;
+  }
+
+  .live-touch-modal__nav .btn-sm:not(#btnCloseLiveTouch) {
+    min-height: var(--touch-target-compact);
+    padding: 4px 10px;
+  }
+
+  #btnCloseLiveTouch {
+    min-width: var(--touch-target-primary);
+    min-height: var(--touch-target-primary);
+  }
+
+  .toast-stack.live-touch-toast-stack {
+    top: 96px;
   }
 }
 

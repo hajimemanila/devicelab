@@ -392,6 +392,7 @@ def test_grid_modals_usability_and_dismissal_across_viewports(
                 };
                 const modal = document.getElementById('liveTouchModal');
                 const header = modal?.querySelector('.live-touch-modal__header');
+                const title = document.getElementById('liveTouchTitle');
                 const stage = document.getElementById('liveTouchStage');
                 const closeBtn = document.getElementById('btnCloseLiveTouch');
                 return {
@@ -403,6 +404,7 @@ def test_grid_modals_usability_and_dismissal_across_viewports(
                     modalScrollWidth: modal ? modal.scrollWidth : 0,
                     modalClientWidth: modal ? modal.clientWidth : 0,
                     headerRect: rectOf(header),
+                    titleClientWidth: title ? title.clientWidth : 0,
                     stageRect: rectOf(stage),
                     closeBtnRect: rectOf(closeBtn),
                 };
@@ -436,6 +438,11 @@ def test_grid_modals_usability_and_dismissal_across_viewports(
             "btnCloseLiveTouch",
             lt_metrics,
         )
+        assert lt_metrics["titleClientWidth"] >= 100, lt_metrics
+        assert (
+            lt_metrics["closeBtnRect"]["width"] >= 44
+            and lt_metrics["closeBtnRect"]["height"] >= 44
+        ), lt_metrics["closeBtnRect"]
 
         # Close #liveTouchModal cleanly
         page.click("#btnCloseLiveTouch")
@@ -514,6 +521,107 @@ def test_standalone_pwa_display_mode_and_safe_area_bounds(
             "() => window.matchMedia('(display-mode: standalone)').matches"
         )
         assert default_standalone is False
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "safe_area", "max_header_height", "min_stage_height"),
+    [
+        (390, 844, STANDALONE_SAFE_AREA_INSETS, 125, 400),
+        (844, 390, {"top": 0, "right": 47, "bottom": 21, "left": 47}, 105, 200),
+    ],
+)
+def test_live_touch_header_standalone_pwa_and_toast_bounds(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+    width: int,
+    height: int,
+    safe_area: dict[str, int],
+    max_header_height: int,
+    min_stage_height: int,
+) -> None:
+    """Standalone PWA Live Touch header keeps title readable, close 44px, and toast below."""
+    with browser_page(
+        width,
+        height,
+        has_touch=True,
+        standalone=True,
+        safe_area_insets=safe_area,
+    ) as page:
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        page.on(
+            "console",
+            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+        )
+        page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+
+        page.locator(".device-card .btn-open-fullscreen").first.click()
+        page.wait_for_selector("#liveTouchModal[open]", timeout=10_000)
+
+        # Trigger a toast inside Live Touch modal via text send
+        page.click('#liveTouchModal [data-lt-popover="text"]')
+        page.fill("#liveTouchTextInput", "hello")
+        with page.expect_response("**/api/devices/*/input-text"):
+            page.click("#btnLiveTouchSendText")
+        page.wait_for_selector("#liveTouchToastStack .toast", timeout=5_000)
+
+        metrics = page.evaluate(
+            """() => {
+                const rectOf = (el) => {
+                    if (!el) return null;
+                    const r = el.getBoundingClientRect();
+                    return {
+                        left: r.left,
+                        right: r.right,
+                        top: r.top,
+                        bottom: r.bottom,
+                        width: r.width,
+                        height: r.height,
+                    };
+                };
+                const modal = document.getElementById('liveTouchModal');
+                const header = modal?.querySelector('.live-touch-modal__header');
+                const title = document.getElementById('liveTouchTitle');
+                const closeBtn = document.getElementById('btnCloseLiveTouch');
+                const stage = document.getElementById('liveTouchStage');
+                const toast = document.querySelector('#liveTouchToastStack .toast');
+                return {
+                    viewportWidth: window.innerWidth,
+                    viewportHeight: window.innerHeight,
+                    modalRect: rectOf(modal),
+                    headerRect: rectOf(header),
+                    titleClientWidth: title ? title.clientWidth : 0,
+                    closeBtnRect: rectOf(closeBtn),
+                    stageRect: rectOf(stage),
+                    toastRect: rectOf(toast),
+                };
+            }"""
+        )
+
+        assert metrics["titleClientWidth"] >= 100, metrics
+        assert (
+            metrics["closeBtnRect"]["width"] >= 44
+            and metrics["closeBtnRect"]["height"] >= 44
+        ), metrics["closeBtnRect"]
+        assert metrics["headerRect"]["height"] <= max_header_height, metrics
+        assert metrics["stageRect"]["height"] >= min_stage_height, metrics
+        assert metrics["modalRect"]["left"] >= safe_area["left"] - 1, metrics
+        assert (
+            metrics["modalRect"]["right"]
+            <= metrics["viewportWidth"] - safe_area["right"] + 1
+        ), metrics
+        assert metrics["modalRect"]["top"] >= safe_area["top"] - 1, metrics
+        assert (
+            metrics["modalRect"]["bottom"]
+            <= metrics["viewportHeight"] - safe_area["bottom"] + 1
+        ), metrics
+        assert metrics["toastRect"]["top"] >= metrics["headerRect"]["bottom"] - 1, metrics
+        assert metrics["toastRect"]["left"] >= metrics["modalRect"]["left"] - 1, metrics
+        assert console_errors == [], console_errors
+        assert page_errors == [], page_errors
 
 
 def test_live_touch_modal_guards_ios_from_scrcpy(
