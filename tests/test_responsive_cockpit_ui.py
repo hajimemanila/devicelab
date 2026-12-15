@@ -30,7 +30,9 @@ class ViewportCase:
 
 
 VIEWPORT_CASES: tuple[ViewportCase, ...] = (
+    ViewportCase(name="mobile-compact-portrait", width=360, height=740, has_touch=True),
     ViewportCase(name="mobile-portrait", width=390, height=844, has_touch=True),
+    ViewportCase(name="mobile-compact-landscape", width=667, height=375, has_touch=True),
     ViewportCase(name="mobile-landscape", width=844, height=390, has_touch=True),
     ViewportCase(name="tablet-portrait", width=768, height=1024, has_touch=True),
     ViewportCase(name="tablet-landscape", width=1024, height=768, has_touch=True),
@@ -249,6 +251,20 @@ def test_grid_mode_web_qa_and_fleet_dispatch_responsive_layout(
             fleet_metrics,
         )
         _assert_first_card_above_fold(fleet_metrics)
+        if case.width <= 844:
+            url_form_hidden = page.evaluate(
+                "() => getComputedStyle(document.getElementById('urlForm')).display === 'none'"
+            )
+            assert url_form_hidden is True, (case.name, fleet_metrics)
+            assert (
+                fleet_metrics["firstCardRect"]["top"]
+                <= fleet_metrics["viewportHeight"] * 0.25
+            ), (case.name, fleet_metrics)
+        if case.height <= 500:
+            assert (
+                fleet_metrics["firstCardRect"]["bottom"]
+                <= fleet_metrics["viewportHeight"] + 1
+            ), (case.name, fleet_metrics)
 
         # 4. Return to Web QA mode cleanly
         page.click('[data-mode="qa"]')

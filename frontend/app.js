@@ -1223,8 +1223,11 @@ function ensurePreviewOverlayObserver() {
 function syncStickyTopOffset() {
   const topBar = els.topBar || document.querySelector('.top-bar');
   if (!topBar) return;
-  const isSticky = window.getComputedStyle(topBar).position === 'sticky';
-  const offset = isSticky ? `${Math.ceil(topBar.getBoundingClientRect().height) + 8}px` : '0px';
+  const shell = document.getElementById('commandChromeShell');
+  const topBarStyle = window.getComputedStyle(topBar);
+  const anchor = topBarStyle.display === 'contents' && shell ? shell : topBar;
+  const isSticky = window.getComputedStyle(anchor).position === 'sticky';
+  const offset = isSticky ? `${Math.ceil(anchor.getBoundingClientRect().height) + 8}px` : '0px';
   document.documentElement.style.setProperty('--sticky-top-offset', offset);
 }
 
@@ -4867,11 +4870,13 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
 }
 
 function renderAll() {
+  document.body.dataset.mode = state.mode;
   syncMobileChromeUi();
   if (els.qaBar) {
     els.qaBar.hidden = state.mode !== 'qa';
   }
   els.fleetBar.hidden = state.mode !== 'fleet';
+  syncStickyTopOffset();
   if (els.gridToolbar) {
     els.gridToolbar.hidden = state.view !== 'grid';
   }
