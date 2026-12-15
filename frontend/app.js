@@ -4878,7 +4878,7 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
 }
 
 function renderAll() {
-  document.body.dataset.mode = state.mode;
+  document.body.dataset.cockpitMode = state.mode;
   syncMobileChromeUi();
   if (els.qaBar) {
     els.qaBar.hidden = state.mode !== 'qa';
