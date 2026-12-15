@@ -218,22 +218,42 @@ def test_tablet_and_desktop_breakpoints_behavior(
     live_server_url: str,
     browser_page: BrowserPageFactory,
 ) -> None:
-    # Tablet 768x1024: compact drawer enabled, defaults collapsed, zero overflow
-    with browser_page(768, 1024) as tablet_page:
-        tablet_page.goto(live_server_url, wait_until="networkidle")
-        tablet_page.wait_for_selector(".device-card", timeout=10_000)
-        tm = _measure_layout(tablet_page)
-        assert tm["toggleVisible"] is True, tm
-        assert tm["toggleExpanded"] == "false", tm
-        assert tm["qaBarVisible"] is False, tm
-        assert tm["docScrollWidth"] <= 768, tm
+    # Tablet 768x1024 & 1024x768: single-row collapsed top bar, expandable drawer, zero overflow
+    for width, height in ((768, 1024), (1024, 768)):
+        with browser_page(width, height, has_touch=True) as tablet_page:
+            console_errors: list[str] = []
+            page_errors: list[str] = []
+            tablet_page.on(
+                "console",
+                lambda msg, errors=console_errors: (
+                    errors.append(msg.text) if msg.type == "error" else None
+                ),
+            )
+            tablet_page.on(
+                "pageerror",
+                lambda exc, errors=page_errors: errors.append(str(exc)),
+            )
 
-        tablet_page.click("#btnToggleMobileChrome")
-        tm_open = _measure_layout(tablet_page)
-        assert tm_open["toggleExpanded"] == "true", tm_open
-        assert tm_open["qaBarVisible"] is True, tm_open
-        assert tm_open["gridToolbarVisible"] is True, tm_open
-        assert tm_open["docScrollWidth"] <= 768, tm_open
+            tablet_page.goto(live_server_url, wait_until="networkidle")
+            tablet_page.wait_for_selector(".device-card", timeout=10_000)
+            tm = _measure_layout(tablet_page)
+            assert tm["toggleVisible"] is True, (width, height, tm)
+            assert tm["toggleExpanded"] == "false", (width, height, tm)
+            assert tm["qaBarVisible"] is False, (width, height, tm)
+            assert tm["docScrollWidth"] <= width, (width, height, tm)
+            assert tm["topBarRect"]["height"] <= 72, (width, height, tm)
+            assert abs(tm["leftRect"]["top"] - tm["centerRect"]["top"]) <= 8, (width, height, tm)
+            assert abs(tm["leftRect"]["top"] - tm["toggleRect"]["top"]) <= 8, (width, height, tm)
+
+            tablet_page.click("#btnToggleMobileChrome")
+            tm_open = _measure_layout(tablet_page)
+            assert tm_open["toggleExpanded"] == "true", (width, height, tm_open)
+            assert tm_open["qaBarVisible"] is True, (width, height, tm_open)
+            assert tm_open["gridToolbarVisible"] is True, (width, height, tm_open)
+            assert tm_open["rightVisible"] is True, (width, height, tm_open)
+            assert tm_open["docScrollWidth"] <= width, (width, height, tm_open)
+            assert console_errors == [], console_errors
+            assert page_errors == [], page_errors
 
     # Desktop 1280x800: disclosure toggle hidden, full desktop chrome visible
     with browser_page(1280, 800) as desktop_page:

@@ -872,6 +872,39 @@ body {
   }
 }
 
+@media (min-width: 721px) and (max-width: 1024px) {
+  body:not(.is-mobile-chrome-expanded) .top-bar {
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+
+  body:not(.is-mobile-chrome-expanded) .top-bar__left {
+    order: 1;
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+  }
+
+  body:not(.is-mobile-chrome-expanded) .top-bar__center {
+    order: 2;
+    flex: 1 1 auto;
+    flex-wrap: nowrap;
+    max-width: none;
+    min-width: 0;
+  }
+
+  body:not(.is-mobile-chrome-expanded) .top-bar__center .control-input {
+    min-width: 0;
+    width: auto;
+    flex: 1 1 140px;
+  }
+
+  body:not(.is-mobile-chrome-expanded) .btn-mobile-chrome-toggle {
+    order: 3;
+    margin-left: 0;
+    flex: 0 0 auto;
+  }
+}
+
 @media (max-width: 1024px) and (max-height: 500px) {
   body:not(.is-mobile-chrome-expanded) .top-bar {
     flex-wrap: nowrap;
