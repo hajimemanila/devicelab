@@ -1,0 +1,485 @@
+"""Playwright regression tests for Live Touch modal toasts, Safari dismiss,
+scrcpy fallback, postMessage origin validation, and iOS copy/notices.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import json
+from typing import Any
+from urllib.parse import urlsplit
+
+import pytest
+
+from tests.conftest import BrowserPageFactory
+
+pytestmark = pytest.mark.ui
+
+_TINY_PNG_BYTES = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+def _route_mock_embed(page: Any, html: str | None = None) -> None:
+    body = html or "<!doctype html><html><body>mock scrcpy embed</body></html>"
+    page.route(
+        "**/embed.html*",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="text/html",
+            body=body,
+        ),
+    )
+
+
+def _route_ios_wda_ready(page: Any, serial: str = "mock-ios-01") -> None:
+    page.route(
+        f"**/api/devices/{serial}/wda/status",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "serial": serial,
+                    "ready": True,
+                    "windowSize": {"width": 393, "height": 852},
+                }
+            ),
+        ),
+    )
+    page.route(
+        f"**/api/devices/{serial}/wda/mjpeg*",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="image/png",
+            body=_TINY_PNG_BYTES,
+        ),
+    )
+
+
+def test_live_touch_toast_stack_anchored_inside_modal_clear_of_toolbar(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """#liveTouchToastStack uses absolute modal positioning clear of header and right toolbar."""
+    with browser_page(1440, 900) as page:
+        _route_mock_embed(page)
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+        page.click("#btnLiveMonitor")
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        styles = page.evaluate(
+            """() => {
+              const modalStack = document.getElementById('liveTouchToastStack');
+              const globalStack = document.getElementById('toastStack');
+              const ms = getComputedStyle(modalStack);
+              const gs = getComputedStyle(globalStack);
+              return {
+                modal: {
+                  position: ms.position,
+                  top: ms.top,
+                  right: ms.right,
+                  zIndex: ms.zIndex,
+                },
+                global: {
+                  position: gs.position,
+                  zIndex: gs.zIndex,
+                },
+              };
+            }"""
+        )
+        assert styles["modal"] == {
+            "position": "absolute",
+            "top": "56px",
+            "right": "68px",
+            "zIndex": "25",
+        }, styles
+        assert styles["global"]["position"] == "fixed", styles
+        assert styles["global"]["zIndex"] == "50", styles
+
+        # Trigger a modal toast via text send and verify it stays inside modal & left of toolbar.
+        page.click('#liveTouchModal [data-lt-popover="text"]')
+        page.fill("#liveTouchTextInput", "hello")
+        with page.expect_response("**/api/devices/mock-android-01/input-text"):
+            page.click("#btnLiveTouchSendText")
+        page.wait_for_selector("#liveTouchToastStack .toast", timeout=5_000)
+
+        geometry = page.evaluate(
+            """() => {
+              const modal = document.getElementById('liveTouchModal').getBoundingClientRect();
+              const header = document.querySelector('.live-touch-modal__header')
+                .getBoundingClientRect();
+              const toolbar = document.getElementById('liveTouchToolbar').getBoundingClientRect();
+              const toast = document.querySelector('#liveTouchToastStack .toast')
+                .getBoundingClientRect();
+              return { modal, header, toolbar, toast };
+            }"""
+        )
+        assert geometry["toast"]["top"] >= geometry["header"]["bottom"] - 1, geometry
+        assert geometry["toast"]["right"] <= geometry["toolbar"]["left"] + 1, geometry
+        assert geometry["toast"]["left"] >= geometry["modal"]["left"], geometry
+
+
+def test_live_touch_safari_closedby_fallback_dismiss_resets_state_and_resumes_polling(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Without closedBy (Safari), clicking outside #liveTouchModal closes it and resumes polling."""
+    with browser_page(1440, 900) as page:
+        page.add_init_script("delete HTMLDialogElement.prototype.closedBy;")
+        _route_mock_embed(page)
+
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+
+        # Open Live Touch modal while Live Monitor is active.
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        # Clicking inside the modal does not dismiss it.
+        inside_box = page.locator("#liveTouchModal").bounding_box()
+        assert inside_box is not None
+        page.evaluate(
+            """({ x, y }) => {
+              const dialog = document.getElementById('liveTouchModal');
+              dialog.dispatchEvent(new PointerEvent('pointerdown', {
+                bubbles: true, clientX: x, clientY: y,
+              }));
+              dialog.dispatchEvent(new PointerEvent('pointerup', {
+                bubbles: true, clientX: x, clientY: y,
+              }));
+            }""",
+            {"x": inside_box["x"] + 20, "y": inside_box["y"] + 20},
+        )
+        assert page.evaluate("() => Boolean(document.getElementById('liveTouchModal')?.open)")
+
+        # Clicking outside the modal (backdrop) triggers closeLiveTouchModal() and resumes polling.
+        with page.expect_response(
+            lambda r: r.request.method == "GET" and "/api/devices" in r.url,
+            timeout=5_000,
+        ):
+            page.evaluate(
+                """() => {
+                  const dialog = document.getElementById('liveTouchModal');
+                  dialog.dispatchEvent(new PointerEvent('pointerdown', {
+                    bubbles: true, clientX: 4, clientY: 4,
+                  }));
+                  dialog.dispatchEvent(new PointerEvent('pointerup', {
+                    bubbles: true, clientX: 4, clientY: 4,
+                  }));
+                }"""
+            )
+            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        assert page.get_attribute("#liveTouchModal", "data-orientation") is None
+        assert (page.get_attribute("#liveTouchIframe", "src") or "").startswith("about:blank")
+
+
+def test_android_scrcpy_embed_timeout_fallback_retry_and_cleanup(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Android scrcpy embed shows loading overlay, times out to retry card, and cleans up."""
+    attempt = {"count": 0}
+    pending_routes: list[Any] = []
+
+    with browser_page(1440, 900) as page:
+        page.add_init_script(
+            """
+            (() => {
+              window.__recordedEmbedTimeouts = [];
+              const origSetTimeout = window.setTimeout.bind(window);
+              window.setTimeout = (fn, delay, ...args) => {
+                if (delay === 10000) {
+                  window.__recordedEmbedTimeouts.push(delay);
+                  return origSetTimeout(fn, 120, ...args);
+                }
+                return origSetTimeout(fn, delay, ...args);
+              };
+            })();
+            """
+        )
+
+        def _handle_embed(route: Any) -> None:
+            attempt["count"] += 1
+            if attempt["count"] in (1, 3, 4):
+                # Hold request open to trigger loading + timeout (or close/toggle cleanup).
+                pending_routes.append(route)
+            else:
+                route.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body="<!doctype html><html><body>recovered scrcpy</body></html>",
+                )
+
+        page.route("**/embed.html*", _handle_embed)
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+        page.click("#btnLiveMonitor")
+
+        # 1. Initial open hangs -> loading overlay -> 10s timeout -> error fallback card.
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        page.wait_for_selector("#liveTouchStatusPill.is-error", timeout=5_000)
+        assert page.locator("#liveTouchStatusPill").inner_text().strip() == (
+            "ws-scrcpy-web · 接続失敗"
+        )
+        overlay = page.locator("#liveTouchEmbedOverlay.is-error")
+        overlay.wait_for(state="visible", timeout=5_000)
+        assert "ws-scrcpy-web に接続できません" in overlay.inner_text()
+        assert page.locator("#btnLiveTouchEmbedRetry").is_visible()
+        assert page.evaluate("() => window.__recordedEmbedTimeouts") == [10000]
+
+        # 2. Clicking retry reloads embed and clears error state on load.
+        page.click("#btnLiveTouchEmbedRetry")
+        page.wait_for_function(
+            "() => !document.getElementById('liveTouchEmbedOverlay')"
+            " && !document.getElementById('liveTouchStatusPill')?.classList.contains('is-error')",
+            timeout=5_000,
+        )
+        assert "127.0.0.1:8450" in (page.locator("#liveTouchStatusPill").inner_text() or "")
+
+        # 3. Closing modal while a new embed load is pending cancels timer & cleans overlay.
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchEmbedOverlay.is-loading", timeout=5_000)
+        assert (
+            page.evaluate(
+                "() => getComputedStyle(document.getElementById('liveTouchEmbedOverlay'))"
+                ".pointerEvents"
+            )
+            == "none"
+        )
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+        page.wait_for_timeout(220)
+        assert page.locator("#liveTouchEmbedOverlay").count() == 0
+        assert (
+            "is-error"
+            not in (page.locator("#liveTouchStatusPill").get_attribute("class") or "").split()
+        )
+
+        # 4. Toggling native bar cancels stale timer from previous load attempt.
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchEmbedOverlay.is-loading", timeout=5_000)
+        # Attempt 4 hangs; clicking native bar starts attempt 5 which succeeds immediately.
+        page.click("#btnLiveTouchNativeBar")
+        page.wait_for_function(
+            "() => !document.getElementById('liveTouchEmbedOverlay')",
+            timeout=5_000,
+        )
+        page.wait_for_timeout(200)
+        assert page.locator("#liveTouchEmbedOverlay").count() == 0
+        assert (
+            "is-error"
+            not in (page.locator("#liveTouchStatusPill").get_attribute("class") or "").split()
+        )
+
+        # Abort any still-pending mocked routes cleanly before closing page.
+        for route in pending_routes:
+            with contextlib.suppress(Exception):
+                route.abort()
+
+
+def test_live_touch_postmessage_origin_validation_and_malformed_embed_url(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Rejects untrusted postMessage origins and fails closed on malformed embed URLs."""
+    embed_html = """<!doctype html>
+<html>
+  <body>
+    <script>
+      window.__receivedThemeMessages = [];
+      window.addEventListener('message', (event) => {
+        if (event.data && event.data.type === 'ws-scrcpy-web:theme') {
+          window.__receivedThemeMessages.push(event.data);
+        }
+      });
+    </script>
+    mock scrcpy
+  </body>
+</html>"""
+
+    with browser_page(1440, 900) as page:
+        _route_mock_embed(page, embed_html)
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+        page.click("#btnLiveMonitor")
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        page.wait_for_function(
+            "() => !document.getElementById('liveTouchEmbedOverlay')",
+            timeout=5_000,
+        )
+
+        # Synthetic events with right source but untrusted origin must be ignored.
+        page.evaluate(
+            """() => {
+              const iframe = document.getElementById('liveTouchIframe');
+              window.dispatchEvent(new MessageEvent('message', {
+                origin: 'https://untrusted.example',
+                source: iframe.contentWindow,
+                data: { type: 'ws-scrcpy-web:theme-ready' },
+              }));
+              window.dispatchEvent(new MessageEvent('message', {
+                origin: 'https://untrusted.example',
+                source: iframe.contentWindow,
+                data: { type: 'devicelab:scrcpy-dimensions', width: 1920, height: 1080 },
+              }));
+            }"""
+        )
+        page.wait_for_timeout(80)
+        iframe_frame = page.locator("#liveTouchIframe").element_handle().content_frame()
+        assert iframe_frame is not None
+        assert iframe_frame.evaluate("() => window.__receivedThemeMessages") == []
+        assert page.get_attribute("#liveTouchModal", "data-orientation") == "portrait"
+
+        # Real message from trusted embed origin receives theme reply.
+        iframe_frame.evaluate(
+            "() => window.parent.postMessage({ type: 'ws-scrcpy-web:theme-ready' }, '*')"
+        )
+        page.wait_for_function(
+            "() => true",
+            timeout=2_000,
+        )
+        iframe_frame.wait_for_function(
+            "() => window.__receivedThemeMessages.length === 1",
+            timeout=5_000,
+        )
+        assert iframe_frame.evaluate("() => window.__receivedThemeMessages") == [
+            {"type": "ws-scrcpy-web:theme", "theme": "dark"}
+        ]
+
+    # Malformed scrcpy_embed_base_url fails closed without throwing uncaught errors.
+    with browser_page(1440, 900) as page:
+        page_errors: list[str] = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.route(
+            "**/api/health",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "status": "ok",
+                        "driver": "mock",
+                        "scrcpy_embed_base_url": "http://[::1",
+                    }
+                ),
+            ),
+        )
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+        page.click("#btnLiveMonitor")
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        page.evaluate(
+            """() => {
+              const iframe = document.getElementById('liveTouchIframe');
+              window.dispatchEvent(new MessageEvent('message', {
+                origin: 'http://[::1',
+                source: iframe.contentWindow,
+                data: { type: 'devicelab:scrcpy-dimensions', width: 1920, height: 1080 },
+              }));
+            }"""
+        )
+        page.wait_for_timeout(80)
+        assert page.get_attribute("#liveTouchModal", "data-orientation") == "portrait"
+        assert page_errors == []
+
+
+def test_ios_https_notice_suppressed_and_popover_copy_adapted(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """iOS hides #liveTouchHttpsNotice on HTTP hosts and shows iOS-specific popover copy."""
+    parsed = urlsplit(live_server_url)
+    fake_origin = f"http://devicelab.local:{parsed.port}"
+
+    with browser_page(1440, 900) as page:
+        _route_mock_embed(page)
+        _route_ios_wda_ready(page)
+
+        def _proxy_fake_origin(route: Any) -> None:
+            rel = route.request.url.removeprefix(fake_origin)
+            target_url = f"{live_server_url}{rel}"
+            resp = route.fetch(url=target_url)
+            route.fulfill(response=resp)
+
+        page.route(f"{fake_origin}/**", _proxy_fake_origin)
+        page.goto(f"{fake_origin}/", wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-ios-01"]', timeout=10_000)
+        page.click("#btnLiveMonitor")
+
+        # 1. On non-secure HTTP host, Android shows HTTPS notice and Android popover copy.
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        assert page.locator("#liveTouchHttpsNotice").is_visible()
+
+        page.click('#liveTouchModal [data-lt-popover="shortcuts"]')
+        assert (
+            page.locator('#liveTouchShortcutsPopover [data-lt-action="open_url"]')
+            .inner_text()
+            .strip()
+            == "対象 URL を Chrome で開く"
+        )
+        assert (
+            page.locator('#liveTouchShortcutsPopover [data-lt-action="open_settings"]')
+            .inner_text()
+            .strip()
+            == "Android 設定を開く"
+        )
+        page.click('#liveTouchModal [data-lt-popover="hotkeys"]')
+        assert page.locator('#liveTouchHotkeysPopover [data-lt-platform="android"]').is_visible()
+
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        # 2. On iOS, HTTPS notice is hidden, shortcut labels switch to iOS, Android hotkey hides.
+        page.click('.device-card[data-serial="mock-ios-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        assert page.locator("#liveTouchHttpsNotice").is_hidden()
+
+        page.click('#liveTouchModal [data-lt-popover="shortcuts"]')
+        assert (
+            page.locator('#liveTouchShortcutsPopover [data-lt-action="open_url"]')
+            .inner_text()
+            .strip()
+            == "対象 URL を Safari で開く"
+        )
+        assert (
+            page.locator('#liveTouchShortcutsPopover [data-lt-action="open_settings"]')
+            .inner_text()
+            .strip()
+            == "iOS 設定を開く"
+        )
+        page.click('#liveTouchModal [data-lt-popover="hotkeys"]')
+        assert page.locator('#liveTouchHotkeysPopover [data-lt-platform="android"]').is_hidden()
+
+        # 3. Switching back to Android restores Chrome / Android labels and hotkey row.
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        page.click('#liveTouchModal [data-lt-popover="shortcuts"]')
+        assert (
+            page.locator('#liveTouchShortcutsPopover [data-lt-action="open_url"]')
+            .inner_text()
+            .strip()
+            == "対象 URL を Chrome で開く"
+        )
+        assert (
+            page.locator('#liveTouchShortcutsPopover [data-lt-action="open_settings"]')
+            .inner_text()
+            .strip()
+            == "Android 設定を開く"
+        )
+        page.click('#liveTouchModal [data-lt-popover="hotkeys"]')
+        assert page.locator('#liveTouchHotkeysPopover [data-lt-platform="android"]').is_visible()

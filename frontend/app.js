@@ -12,6 +12,7 @@ const PREVIEW_POOL_CONCURRENCY = 4;
 const PREVIEW_REQUEST_TIMEOUT_MS = 5000;
 const PREVIEW_BACKOFF_BASE_MS = 1000;
 const PREVIEW_BACKOFF_MAX_MS = 15000;
+const LIVE_TOUCH_EMBED_TIMEOUT_MS = 10000;
 const COMPACT_CHROME_MEDIA_QUERY = '(max-width: 1024px), (max-height: 500px)';
 const STACKED_INSPECTOR_MEDIA_QUERY = '(max-width: 1024px)';
 
@@ -188,6 +189,9 @@ const state = {
   liveTouchOrientation: null, // 'portrait' | 'landscape' | null
   liveTouchStreamDimensions: null, // { width: number, height: number } | null
   liveTouchOpenPopover: null, // 'text' | 'shortcuts' | 'hotkeys' | null
+  liveTouchEmbedRequestId: 0,
+  liveTouchEmbedTimeoutId: null,
+  liveTouchEmbedHost: '',
   liveTouchReturnFocus: null,
   auditModalReturnFocus: null,
 };
@@ -1594,6 +1598,27 @@ function getEmbedBaseUrl() {
   return `https://${location.hostname}:8450`;
 }
 
+function getEmbedOrigin() {
+  try {
+    const parsed = new URL(getEmbedBaseUrl(), location.href);
+    return parsed.origin && parsed.origin !== 'null' ? parsed.origin : '';
+  } catch {
+    return '';
+  }
+}
+
+function isTrustedLiveTouchMessage(event) {
+  const iframeWindow = els.liveTouchIframe?.contentWindow;
+  if (!iframeWindow || event.source !== iframeWindow) {
+    return false;
+  }
+  const expectedOrigin = getEmbedOrigin();
+  if (!expectedOrigin) {
+    return false;
+  }
+  return event.origin === expectedOrigin;
+}
+
 function getLiveTouchDevice() {
   if (!state.liveTouchSerial) return null;
   return state.devices.find((d) => d.serial === state.liveTouchSerial) || null;
@@ -1739,8 +1764,7 @@ function syncLiveTouchOrientationFromDevice(dev) {
 
 function handleLiveTouchDimensionsMessage(event) {
   if (!isLiveModalOpen()) return;
-  const iframeWindow = els.liveTouchIframe?.contentWindow;
-  if (!iframeWindow || event.source !== iframeWindow) return;
+  if (!isTrustedLiveTouchMessage(event)) return;
   const data = event.data;
   if (!data || typeof data !== 'object' || data.type !== 'devicelab:scrcpy-dimensions') {
     return;
@@ -1759,6 +1783,7 @@ function handleLiveTouchDimensionsMessage(event) {
   const activeDev = getLiveTouchDevice();
   if (!activeDev) return;
 
+  markLiveTouchEmbedReady();
   state.liveTouchStreamDimensions = { width, height };
   state.liveTouchOrientation = width > height ? 'landscape' : 'portrait';
   updateLiveTouchModalWidth(activeDev);
@@ -1827,10 +1852,16 @@ function hasDeviceCapability(dev, cap) {
 
 function syncLiveTouchToolbarCapabilities(dev) {
   if (!els.liveTouchModal) return;
+  const ios = isIosDevice(dev);
   const buttons = els.liveTouchModal.querySelectorAll('[data-lt-cap]');
   for (const btn of buttons) {
     const cap = btn.getAttribute('data-lt-cap');
-    const label = btn.getAttribute('data-lt-label') || btn.getAttribute('aria-label') || '';
+    const defaultLabel = btn.getAttribute('data-lt-label') || btn.getAttribute('aria-label') || '';
+    const iosLabel = btn.getAttribute('data-lt-ios-label') || '';
+    const label = ios && iosLabel ? iosLabel : defaultLabel;
+    if (iosLabel) {
+      btn.textContent = label;
+    }
     const hotkey = btn.getAttribute('data-lt-hotkey') || '';
     const supported = hasDeviceCapability(dev, cap);
     btn.disabled = !supported;
@@ -1841,6 +1872,10 @@ function syncLiveTouchToolbarCapabilities(dev) {
       btn.setAttribute('aria-disabled', 'true');
       btn.title = label ? `${label} — この端末では非対応` : 'この端末では非対応';
     }
+  }
+  for (const row of els.liveTouchModal.querySelectorAll('[data-lt-platform]')) {
+    const platform = row.getAttribute('data-lt-platform');
+    row.hidden = (platform === 'android' && ios) || (platform === 'ios' && !ios);
   }
   if (state.liveTouchOpenPopover === 'text' && !hasDeviceCapability(dev, 'input_text')) {
     closeLiveTouchPopovers();
@@ -2472,8 +2507,115 @@ async function mountIosWdaView(dev) {
   }
 }
 
+function clearLiveTouchEmbedTimer() {
+  if (state.liveTouchEmbedTimeoutId !== null) {
+    clearTimeout(state.liveTouchEmbedTimeoutId);
+    state.liveTouchEmbedTimeoutId = null;
+  }
+}
+
+function removeLiveTouchEmbedOverlay() {
+  const existing = document.getElementById('liveTouchEmbedOverlay');
+  if (existing) {
+    existing.remove();
+  }
+}
+
+function teardownLiveTouchEmbedState() {
+  state.liveTouchEmbedRequestId = (state.liveTouchEmbedRequestId || 0) + 1;
+  clearLiveTouchEmbedTimer();
+  removeLiveTouchEmbedOverlay();
+  state.liveTouchEmbedHost = '';
+}
+
+function renderLiveTouchEmbedOverlay({ mode, title, description, onRetry = null }) {
+  if (!els.liveTouchStage) return null;
+  removeLiveTouchEmbedOverlay();
+  const overlay = document.createElement('div');
+  overlay.id = 'liveTouchEmbedOverlay';
+  overlay.className = `live-touch-embed-overlay is-${mode}`;
+  overlay.setAttribute('role', mode === 'error' ? 'alert' : 'status');
+  overlay.setAttribute('aria-live', mode === 'error' ? 'assertive' : 'polite');
+
+  const card = document.createElement('div');
+  card.className = 'live-touch-embed-overlay__card';
+
+  const heading = document.createElement('h3');
+  heading.className = 'live-touch-embed-overlay__title';
+  heading.textContent = title;
+  card.appendChild(heading);
+
+  if (description) {
+    const desc = document.createElement('p');
+    desc.className = 'live-touch-embed-overlay__desc';
+    desc.textContent = description;
+    card.appendChild(desc);
+  }
+
+  if (mode === 'error' && typeof onRetry === 'function') {
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.id = 'btnLiveTouchEmbedRetry';
+    retryBtn.className = 'btn btn-secondary btn-sm live-touch-embed-overlay__retry';
+    retryBtn.textContent = '再試行';
+    retryBtn.addEventListener('click', () => {
+      onRetry();
+    });
+    card.appendChild(retryBtn);
+  }
+
+  overlay.appendChild(card);
+  els.liveTouchStage.appendChild(overlay);
+  return overlay;
+}
+
+function markLiveTouchEmbedReady() {
+  clearLiveTouchEmbedTimer();
+  removeLiveTouchEmbedOverlay();
+  const activeDev = getLiveTouchDevice();
+  if (!activeDev || isIosDevice(activeDev) || !isLiveTouchSupported(activeDev)) {
+    return;
+  }
+  if (els.liveTouchStatusPill) {
+    const hostLabel = state.liveTouchEmbedHost;
+    els.liveTouchStatusPill.textContent = hostLabel
+      ? `ws-scrcpy-web · ${hostLabel}`
+      : 'ws-scrcpy-web';
+    els.liveTouchStatusPill.classList.remove('is-error');
+  }
+}
+
+function handleLiveTouchEmbedError(reason = 'timeout', requestId = state.liveTouchEmbedRequestId) {
+  if (requestId !== state.liveTouchEmbedRequestId) return;
+  const activeDev = getLiveTouchDevice();
+  if (!isLiveModalOpen() || !activeDev || isIosDevice(activeDev) || !isLiveTouchSupported(activeDev)) {
+    return;
+  }
+  clearLiveTouchEmbedTimer();
+  if (els.liveTouchStatusPill) {
+    els.liveTouchStatusPill.textContent = 'ws-scrcpy-web · 接続失敗';
+    els.liveTouchStatusPill.classList.add('is-error');
+  }
+  const description =
+    reason === 'timeout'
+      ? '接続がタイムアウトしました。別タブで開くか再試行してください。'
+      : 'ストリームの読み込みに失敗しました。別タブで開くか再試行してください。';
+  renderLiveTouchEmbedOverlay({
+    mode: 'error',
+    title: 'ws-scrcpy-web に接続できません',
+    description,
+    onRetry: () => {
+      const currentDev = getLiveTouchDevice();
+      if (currentDev && isLiveModalOpen()) {
+        applyLiveTouchEmbed(currentDev);
+      }
+    },
+  });
+}
+
 function applyLiveTouchEmbed(dev) {
   if (!dev) return;
+  teardownLiveTouchEmbedState();
   if (isIosDevice(dev)) {
     updateLiveTouchModalWidth(dev);
     void mountIosWdaView(dev);
@@ -2508,9 +2650,17 @@ function applyLiveTouchEmbed(dev) {
     notice.hidden = true;
     notice.style.display = 'none';
   }
+  const requestId = state.liveTouchEmbedRequestId;
   const embedUrl = buildLiveTouchEmbedUrl(dev, { nativeBar: state.liveTouchNativeBar });
+  let hostLabel = '';
+  try {
+    hostLabel = new URL(embedUrl, location.href).host;
+  } catch {
+    hostLabel = '';
+  }
+  state.liveTouchEmbedHost = hostLabel;
   if (els.liveTouchStatusPill) {
-    els.liveTouchStatusPill.textContent = `ws-scrcpy-web · ${new URL(embedUrl).host}`;
+    els.liveTouchStatusPill.textContent = 'ws-scrcpy-web · 接続中...';
     els.liveTouchStatusPill.classList.remove('is-error');
   }
   if (els.liveTouchExternalLink) {
@@ -2520,8 +2670,19 @@ function applyLiveTouchEmbed(dev) {
   if (els.btnLiveTouchNativeBar) {
     els.btnLiveTouchNativeBar.hidden = false;
   }
+  renderLiveTouchEmbedOverlay({
+    mode: 'loading',
+    title: 'ws-scrcpy-web に接続中...',
+    description: hostLabel ? `${hostLabel} からの映像ストリームを待機しています。` : '',
+  });
+  state.liveTouchEmbedTimeoutId = setTimeout(() => {
+    handleLiveTouchEmbedError('timeout', requestId);
+  }, LIVE_TOUCH_EMBED_TIMEOUT_MS);
   if (els.liveTouchIframe) {
     els.liveTouchIframe.hidden = false;
+    if (els.liveTouchIframe.getAttribute('src') === embedUrl) {
+      els.liveTouchIframe.src = 'about:blank';
+    }
     els.liveTouchIframe.src = embedUrl;
   }
   renderLiveTouchNativeBarToggle();
@@ -2646,6 +2807,7 @@ async function sendLiveTouchText() {
 }
 
 function resetLiveTouchModalState() {
+  teardownLiveTouchEmbedState();
   teardownLiveTouchWdaView();
   state.liveTouchSerial = null;
   state.liveTouchNativeBar = false;
@@ -2702,7 +2864,7 @@ function openLiveTouchModal(dev) {
     location.hostname === 'localhost' ||
     location.hostname === '127.0.0.1';
   if (els.liveTouchHttpsNotice && els.liveTouchHttpsUrl) {
-    els.liveTouchHttpsNotice.hidden = isSecureHost;
+    els.liveTouchHttpsNotice.hidden = isSecureHost || isIosDevice(dev);
     els.liveTouchHttpsUrl.href = `https://${location.hostname}:8449/`;
   }
   syncLiveTouchToolbarCapabilities(dev);
@@ -5157,15 +5319,25 @@ function installDialogFallback() {
       const r = dialog.getBoundingClientRect();
       return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
     };
-    let pressedOutside = false;
-    els.auditModal.addEventListener('pointerdown', (e) => {
-      pressedOutside = outside(e, els.auditModal);
-    });
-    els.auditModal.addEventListener('pointerup', (e) => {
-      if (pressedOutside && outside(e, els.auditModal)) {
-        els.auditModal.close();
-      }
-    });
+    const bindLightDismiss = (dialog, onDismiss) => {
+      if (!dialog) return;
+      let pressedOutside = false;
+      dialog.addEventListener('pointerdown', (e) => {
+        pressedOutside = dialog.open && outside(e, dialog);
+      });
+      dialog.addEventListener('pointerup', (e) => {
+        const shouldDismiss = pressedOutside && dialog.open && outside(e, dialog);
+        pressedOutside = false;
+        if (shouldDismiss) {
+          onDismiss();
+        }
+      });
+      dialog.addEventListener('pointercancel', () => {
+        pressedOutside = false;
+      });
+    };
+    bindLightDismiss(els.auditModal, () => els.auditModal.close());
+    bindLightDismiss(els.liveTouchModal, () => closeLiveTouchModal());
   }
 }
 
@@ -5854,19 +6026,54 @@ function bindEvents() {
   });
 
   els.liveTouchIframe?.addEventListener('load', () => {
+    const rawSrc = (els.liveTouchIframe.getAttribute('src') || '').trim().toLowerCase();
+    const resolvedSrc = (els.liveTouchIframe.src || '').trim().toLowerCase();
+    const activeDev = getLiveTouchDevice();
+    if (
+      !isLiveModalOpen() ||
+      !activeDev ||
+      isIosDevice(activeDev) ||
+      !rawSrc ||
+      rawSrc.startsWith('about:blank') ||
+      resolvedSrc.startsWith('about:blank')
+    ) {
+      return;
+    }
+    markLiveTouchEmbedReady();
     requestLiveTouchDimensions();
   });
 
+  els.liveTouchIframe?.addEventListener('error', () => {
+    const rawSrc = (els.liveTouchIframe.getAttribute('src') || '').trim().toLowerCase();
+    const activeDev = getLiveTouchDevice();
+    if (
+      !isLiveModalOpen() ||
+      !activeDev ||
+      isIosDevice(activeDev) ||
+      !rawSrc ||
+      rawSrc.startsWith('about:blank')
+    ) {
+      return;
+    }
+    handleLiveTouchEmbedError('error', state.liveTouchEmbedRequestId);
+  });
+
   window.addEventListener('message', (event) => {
-    if (event.data?.type === 'ws-scrcpy-web:theme-ready' && els.liveTouchIframe?.contentWindow) {
-      try {
-        const targetOrigin = new URL(getEmbedBaseUrl()).origin;
-        els.liveTouchIframe.contentWindow.postMessage(
-          { type: 'ws-scrcpy-web:theme', theme: 'dark' },
-          targetOrigin
-        );
-      } catch {
-        // ignore invalid origin
+    if (event.data?.type === 'ws-scrcpy-web:theme-ready') {
+      if (!isTrustedLiveTouchMessage(event)) {
+        return;
+      }
+      markLiveTouchEmbedReady();
+      const targetOrigin = getEmbedOrigin();
+      if (targetOrigin && els.liveTouchIframe?.contentWindow) {
+        try {
+          els.liveTouchIframe.contentWindow.postMessage(
+            { type: 'ws-scrcpy-web:theme', theme: 'dark' },
+            targetOrigin
+          );
+        } catch {
+          // ignore cross-origin or detached iframe errors
+        }
       }
       return;
     }
