@@ -839,6 +839,52 @@ def test_device_post_route_edge_cases_and_cache_invalidation_boundaries(
         )
 
 
+def test_ui_tree_xpath_validation_and_error_mapping(tmp_path: Path) -> None:
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    client = TestClient(app)
+
+    # Default, empty, and whitespace-only xpath return full compressed tree
+    default_resp = client.get("/api/devices/mock-android-01/ui-tree")
+    assert default_resp.status_code == 200
+    full_tree = default_resp.json()
+    assert len(full_tree) >= 4
+
+    for empty_xpath in ("", "   "):
+        resp = client.get("/api/devices/mock-android-01/ui-tree", params={"xpath": empty_xpath})
+        assert resp.status_code == 200
+        assert resp.json() == full_tree
+
+    # Valid relative selectors succeed
+    rel_resp = client.get("/api/devices/mock-android-01/ui-tree", params={"xpath": "node/node"})
+    assert rel_resp.status_code == 200
+    assert len(rel_resp.json()) >= 4
+
+    clickable_resp = client.get(
+        "/api/devices/mock-android-01/ui-tree",
+        params={"xpath": ".//node[@clickable='true']"},
+    )
+    assert clickable_resp.status_code == 200
+    clickable_nodes = clickable_resp.json()
+    assert len(clickable_nodes) >= 1
+    assert all(node["clickable"] is True for node in clickable_nodes)
+
+    # Malformed, overlong/deep, parent traversal, leading '/', and excessive '//' return HTTP 400
+    for bad_xpath in (
+        "[",
+        ("./" * 1000) + "node",
+        "node/node/../node",
+        ".//node//node//node",
+        "/hierarchy/node",
+        "node\nnode",
+    ):
+        bad_resp = client.get("/api/devices/mock-android-01/ui-tree", params={"xpath": bad_xpath})
+        assert bad_resp.status_code == 400
+
+    # Unknown device serial still returns HTTP 404 (not 400)
+    unknown_resp = client.get("/api/devices/mock-unknown-99/ui-tree")
+    assert unknown_resp.status_code == 404
+
+
 
 
 

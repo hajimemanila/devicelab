@@ -376,7 +376,7 @@ class MockFleetDriver:
     async def get_ui_tree(self, serial: str, xpath: str | None = None) -> list[UiNode]:
         await self._maybe_delay()
         self._require_device(serial)
-        return compress_ui_xml(_MOCK_XML, xpath=xpath)
+        return await asyncio.to_thread(compress_ui_xml, _MOCK_XML, xpath)
 
     async def tap_element(
         self,

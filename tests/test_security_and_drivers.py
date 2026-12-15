@@ -34,13 +34,16 @@ from backend.core.drivers.android_adb import (
     resolve_adb_bin,
 )
 from backend.core.drivers.base import compress_ui_xml, is_black_screen
+from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.models import DeviceFormFactor
 from backend.core.security import (
     MAX_SERIALS_PER_REQUEST,
+    MAX_XPATH_LENGTH,
     validate_keycode,
     validate_serial,
     validate_serials,
     validate_url,
+    validate_xpath,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -63,6 +66,108 @@ def test_compress_ui_xml_preserves_empty_interactive_widgets() -> None:
     assert "android.widget.Switch" in classes
     assert "android.widget.RadioButton" in classes
     assert "android.widget.TextView" not in classes
+
+
+def test_validate_xpath_bounds_and_rejections() -> None:
+    assert validate_xpath(None) is None
+    assert validate_xpath("") is None
+    assert validate_xpath("   ") is None
+    assert validate_xpath("node/node") == "node/node"
+    assert validate_xpath("  .//node[@clickable='true']  ") == ".//node[@clickable='true']"
+    assert validate_xpath("/".join(["node"] * 16)) == "/".join(["node"] * 16)
+    assert validate_xpath(".//node//node") == ".//node//node"
+    # Quoted literals containing '..' or '//' do not trip structural checks
+    assert validate_xpath(".//node[@text='Loading...']") == ".//node[@text='Loading...']"
+
+    invalid_xpaths = [
+        "node\nnode",
+        "node\x00node",
+        "node\x7f",
+        "a" * (MAX_XPATH_LENGTH + 1),
+        "/hierarchy/node",
+        "//node",
+        "..",
+        "node/node/../node",
+        ".//node//node//node",
+        "/".join(["node"] * 17),
+        ("./" * 1000) + "node",
+    ]
+    for bad in invalid_xpaths:
+        with pytest.raises(ValueError, match="Invalid XPath expression"):
+            validate_xpath(bad)
+
+
+def test_compress_ui_xml_validates_and_bounds_xpath() -> None:
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <hierarchy>
+      <node class="android.widget.FrameLayout" text="" content-desc="" clickable="false">
+        <node class="android.widget.EditText" text="" content-desc="" clickable="true" />
+        <node class="android.widget.Button" text="Pay Now" content-desc="" clickable="true" />
+        <node class="android.widget.TextView" text="Checkout" content-desc="" clickable="false" />
+      </node>
+    </hierarchy>
+    """
+    full_nodes = compress_ui_xml(xml)
+    assert len(full_nodes) == 3
+    assert compress_ui_xml(xml, xpath="") == full_nodes
+    assert compress_ui_xml(xml, xpath="   ") == full_nodes
+
+    child_nodes = compress_ui_xml(xml, xpath="node/node")
+    assert len(child_nodes) == 3
+
+    clickable_nodes = compress_ui_xml(xml, xpath=".//node[@clickable='true']")
+    assert [n.cls for n in clickable_nodes] == [
+        "android.widget.EditText",
+        "android.widget.Button",
+    ]
+
+    for bad_xpath in (
+        "[",
+        ("./" * 1000) + "node",
+        "node/node/../node",
+        ".//node//node//node",
+        "/hierarchy/node",
+    ):
+        with pytest.raises(ValueError, match="Invalid XPath expression"):
+            compress_ui_xml(xml, xpath=bad_xpath)
+
+
+async def test_get_ui_tree_offloads_compress_ui_xml_to_worker_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop_thread_id = threading.get_ident()
+    observed_threads: list[int] = []
+
+    def tracking_compress(xml_str: str, xpath: str | None = None) -> list[Any]:
+        observed_threads.append(threading.get_ident())
+        return compress_ui_xml(xml_str, xpath=xpath)
+
+    import backend.core.drivers.android_adb as android_adb_mod
+    import backend.core.drivers.mock_driver as mock_driver_mod
+
+    monkeypatch.setattr(mock_driver_mod, "compress_ui_xml", tracking_compress)
+    mock_driver = MockFleetDriver()
+    mock_nodes = await mock_driver.get_ui_tree(
+        "mock-android-01", xpath=".//node[@clickable='true']"
+    )
+    assert len(mock_nodes) >= 1
+    assert observed_threads and observed_threads[-1] != loop_thread_id
+
+    observed_threads.clear()
+    monkeypatch.setattr(android_adb_mod, "compress_ui_xml", tracking_compress)
+    adb_driver = AndroidAdbDriver(adb_bin="adb")
+
+    class _FakeU2:
+        def dump_hierarchy(self) -> str:
+            return (
+                '<hierarchy><node class="android.widget.Button" text="OK" '
+                'clickable="true" /></hierarchy>'
+            )
+
+    monkeypatch.setattr(adb_driver, "_connect_u2", lambda _serial: _FakeU2())
+    adb_nodes = await adb_driver.get_ui_tree("mock-android-01", xpath=".//node[@clickable='true']")
+    assert len(adb_nodes) == 1
+    assert observed_threads and observed_threads[-1] != loop_thread_id
 
 
 def test_is_black_screen_detection() -> None:

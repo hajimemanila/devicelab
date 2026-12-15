@@ -23,6 +23,7 @@ from backend.core.security import (
     validate_safe_filename,
     validate_serials,
     validate_url,
+    validate_xpath,
     verify_bearer_token,
 )
 
@@ -103,7 +104,8 @@ def create_mcp_server(
             meta={"tags": ["fleet"]},
         )
         async def get_ui_tree(serial: str, xpath: str | None = None) -> list[dict[str, Any]]:
-            nodes = await fleet.get_ui_tree(serial, xpath=xpath)
+            clean_xpath = validate_xpath(xpath)
+            nodes = await fleet.get_ui_tree(serial, xpath=clean_xpath)
             return [n.model_dump(by_alias=True) for n in nodes]
 
     if _enabled("tap_element"):

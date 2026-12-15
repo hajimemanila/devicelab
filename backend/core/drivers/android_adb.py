@@ -35,7 +35,7 @@ from backend.core.models import (
     UiNode,
     WebInspectResult,
 )
-from backend.core.security import validate_keycode, validate_serial, validate_url
+from backend.core.security import validate_keycode, validate_serial, validate_url, validate_xpath
 
 
 def resolve_adb_bin(adb_bin: str = "adb") -> str:
@@ -601,12 +601,14 @@ class AndroidAdbDriver:
         return await asyncio.to_thread(_grab)
 
     async def get_ui_tree(self, serial: str, xpath: str | None = None) -> list[UiNode]:
+        clean_xpath = validate_xpath(xpath)
+
         def _dump() -> str:
             d = self._connect_u2(serial)
             return str(d.dump_hierarchy())
 
         xml_str = await asyncio.to_thread(_dump)
-        return compress_ui_xml(xml_str, xpath=xpath)
+        return await asyncio.to_thread(compress_ui_xml, xml_str, clean_xpath)
 
     async def tap_element(
         self,
