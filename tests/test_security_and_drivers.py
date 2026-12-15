@@ -1312,7 +1312,10 @@ def test_api_serials_deduplication_and_bounds(tmp_path: Path) -> None:
     assert list(visual_dup.json().keys()) == ["mock-ios-01", "mock-android-02"]
 
 
-def test_http_security_headers_middleware(tmp_path: Path) -> None:
+def test_http_security_headers_middleware(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DEVICELAB_SCRCPY_EMBED_BASE_URL", raising=False)
     app = create_app(driver_mode="mock", api_token="headers-test-token", output_dir=tmp_path)
 
     @app.get("/api/_test-custom-csp")
@@ -1326,18 +1329,74 @@ def test_http_security_headers_middleware(tmp_path: Path) -> None:
     client = TestClient(app)
     auth_headers = {"Authorization": "Bearer headers-test-token"}
 
+    def _parse_csp(header_value: str) -> dict[str, list[str]]:
+        return {
+            parts[0].lower(): [tok.lower() for tok in parts[1:]]
+            for directive in header_value.split(";")
+            if (parts := directive.strip().split())
+        }
+
     def _assert_security_headers(
-        resp: Any, *, expected_csp: str = "frame-ancestors 'none'"
+        resp: Any,
+        *,
+        expected_csp: str | None = None,
+        expected_frame_src: list[str] | None = None,
     ) -> None:
         assert resp.headers.get("x-frame-options") == "DENY"
-        assert resp.headers.get("content-security-policy") == expected_csp
         assert resp.headers.get("x-content-type-options") == "nosniff"
+        csp = resp.headers.get("content-security-policy") or ""
+        if expected_csp is not None:
+            assert csp == expected_csp
+            return
+        directives = _parse_csp(csp)
+        assert directives["default-src"] == ["'self'"]
+        assert directives["script-src"] == ["'self'"]
+        assert directives["style-src"] == ["'self'", "'unsafe-inline'"]
+        assert directives["img-src"] == ["'self'", "blob:", "data:"]
+        assert directives["connect-src"] == ["'self'", "ws:", "wss:"]
+        assert directives["frame-src"] == (expected_frame_src or ["'self'", "https:"])
+        assert directives["object-src"] == ["'none'"]
+        assert directives["base-uri"] == ["'none'"]
+        assert directives["frame-ancestors"] == ["'none'"]
+        for key in ("default-src", "script-src"):
+            assert "'unsafe-inline'" not in directives[key]
+            assert "'unsafe-eval'" not in directives[key]
 
     # Dashboard HTML, JSON API health, and static JS asset
     for route in ("/", "/api/health", "/static/app.js"):
         resp = client.get(route)
         assert resp.status_code == 200
         _assert_security_headers(resp)
+
+    # Configured DEVICELAB_SCRCPY_EMBED_BASE_URL narrows frame-src to its origin
+    monkeypatch.setenv(
+        "DEVICELAB_SCRCPY_EMBED_BASE_URL", "https://example.local:8450/scrcpy/?toolbar=0"
+    )
+    embed_https_resp = client.get("/")
+    assert embed_https_resp.status_code == 200
+    _assert_security_headers(
+        embed_https_resp, expected_frame_src=["'self'", "https://example.local:8450"]
+    )
+
+    monkeypatch.setenv("DEVICELAB_SCRCPY_EMBED_BASE_URL", "http://127.0.0.1:8450")
+    embed_http_resp = client.get("/api/health")
+    assert embed_http_resp.status_code == 200
+    _assert_security_headers(
+        embed_http_resp, expected_frame_src=["'self'", "http://127.0.0.1:8450"]
+    )
+
+    # Malformed or injection-attempt embed URLs safely fall back to https:
+    for bad_embed in (
+        "javascript:alert(1)",
+        "https://example.local:8450; script-src 'unsafe-inline'",
+        "not-a-valid-url",
+    ):
+        monkeypatch.setenv("DEVICELAB_SCRCPY_EMBED_BASE_URL", bad_embed)
+        fallback_resp = client.get("/")
+        assert fallback_resp.status_code == 200
+        _assert_security_headers(fallback_resp, expected_frame_src=["'self'", "https:"])
+
+    monkeypatch.delenv("DEVICELAB_SCRCPY_EMBED_BASE_URL", raising=False)
 
     # Audit bundle archive and file downloads
     bundle_resp = client.post(
