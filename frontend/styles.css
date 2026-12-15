@@ -3369,6 +3369,10 @@ dialog.live-touch-modal::backdrop {
   font-size: 11.5px;
 }
 
+.lt-hotkey-row[hidden] {
+  display: none;
+}
+
 .lt-hotkey-row dt {
   color: var(--text-muted);
 }
@@ -3388,11 +3392,68 @@ dialog.live-touch-modal::backdrop {
   white-space: nowrap;
 }
 
-.live-touch-toast-stack {
+.live-touch-embed-overlay {
   position: absolute;
-  top: 56px;
-  right: 68px;
-  z-index: 25;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  right: 48px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+}
+
+.live-touch-embed-overlay.is-loading {
+  pointer-events: none;
+  background: rgba(11, 14, 20, 0.72);
+}
+
+.live-touch-embed-overlay.is-error {
+  pointer-events: auto;
+  background: #12151c;
+}
+
+.live-touch-embed-overlay__card {
+  width: 100%;
+  max-width: 290px;
+  padding: 22px 20px;
+  border-radius: 12px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.live-touch-embed-overlay.is-loading .live-touch-embed-overlay__card {
+  max-width: 240px;
+  padding: 14px 18px;
+}
+
+.live-touch-embed-overlay__title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.live-touch-embed-overlay__desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.live-touch-embed-overlay__retry {
+  margin-top: 4px;
+  padding: 6px 16px;
+  font-size: 12px;
 }
 
 .live-touch-notice {
@@ -3427,6 +3488,13 @@ dialog.live-touch-modal::backdrop {
   flex-direction: column;
   gap: 6px;
   pointer-events: none;
+}
+
+.toast-stack.live-touch-toast-stack {
+  position: absolute;
+  top: 56px;
+  right: 68px;
+  z-index: 25;
 }
 
 .toast {

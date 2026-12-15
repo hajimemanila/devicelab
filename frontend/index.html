@@ -588,6 +588,7 @@
             data-lt-action="open_url"
             data-lt-cap="live_touch"
             data-lt-label="対象 URL を Chrome で開く"
+            data-lt-ios-label="対象 URL を Safari で開く"
           >対象 URL を Chrome で開く</button>
           <button
             type="button"
@@ -595,6 +596,7 @@
             data-lt-action="open_settings"
             data-lt-cap="live_touch"
             data-lt-label="Android 設定を開く"
+            data-lt-ios-label="iOS 設定を開く"
           >Android 設定を開く</button>
           <button
             type="button"
@@ -647,7 +649,7 @@
             <div class="lt-hotkey-row"><dt>画面回転</dt><dd><kbd class="lt-kbd mono">Alt+O</kbd></dd></div>
             <div class="lt-hotkey-row"><dt>テキスト送信</dt><dd><kbd class="lt-kbd mono">Alt+I</kbd></dd></div>
             <div class="lt-hotkey-row"><dt>Visual QA</dt><dd><kbd class="lt-kbd mono">Alt+V</kbd></dd></div>
-            <div class="lt-hotkey-row"><dt>詳細バー切替</dt><dd><kbd class="lt-kbd mono">Alt+T</kbd></dd></div>
+            <div class="lt-hotkey-row" data-lt-platform="android"><dt>詳細バー切替</dt><dd><kbd class="lt-kbd mono">Alt+T</kbd></dd></div>
             <div class="lt-hotkey-row"><dt>ポップオーバー / モーダルを閉じる</dt><dd><kbd class="lt-kbd mono">Esc</kbd></dd></div>
           </dl>
         </div>
