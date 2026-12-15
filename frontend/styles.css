@@ -4053,6 +4053,13 @@ dialog.live-touch-modal::backdrop {
     flex: 0 0 56px;
   }
 
+  @media (min-height: 501px) {
+    .live-touch-toolbar {
+      -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent 100%);
+      mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent 100%);
+    }
+  }
+
   .lt-tool-btn {
     width: var(--touch-target-primary);
     height: var(--touch-target-primary);
@@ -4284,17 +4291,31 @@ dialog.live-touch-modal::backdrop {
   }
 
   dialog.live-touch-modal {
-    width: var(--live-touch-modal-width, min(520px, calc(100vw - var(--sal) - var(--sar) - 16px)));
-    max-width: min(94vw, calc(100vw - var(--sal) - var(--sar) - 16px));
-    height: min(90vh, calc(100vh - var(--sat) - var(--sab) - 16px));
-    height: min(90dvh, calc(100dvh - var(--sat) - var(--sab) - 16px));
-    max-height: min(90vh, calc(100vh - var(--sat) - var(--sab) - 16px));
-    max-height: min(90dvh, calc(100dvh - var(--sat) - var(--sab) - 16px));
-    margin: calc(var(--sat) + 8px) auto calc(var(--sab) + 8px);
+    width: calc(100vw - var(--sal) - var(--sar));
+    max-width: calc(100vw - var(--sal) - var(--sar));
+    height: calc(100vh - var(--sat) - var(--sab));
+    height: calc(100dvh - var(--sat) - var(--sab));
+    max-height: calc(100vh - var(--sat) - var(--sab));
+    max-height: calc(100dvh - var(--sat) - var(--sab));
+    margin: var(--sat) var(--sar) var(--sab) var(--sal);
+    border: 0;
+    border-radius: 0;
   }
 
   .live-touch-modal__header {
-    padding: 6px 12px;
+    flex-wrap: nowrap;
+    padding: 4px 10px;
+    gap: 8px;
+  }
+
+  .live-touch-modal__title-wrap {
+    flex: 1 1 auto;
+    min-width: 100px;
+  }
+
+  .live-touch-modal__nav {
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
     gap: 6px;
   }
 
@@ -4308,8 +4329,38 @@ dialog.live-touch-modal::backdrop {
     min-height: var(--touch-target-primary);
   }
 
+  .live-touch-toolbar {
+    width: 148px;
+    flex: 0 0 148px;
+    display: grid;
+    grid-template-columns: repeat(3, 44px);
+    grid-auto-rows: 44px;
+    align-content: start;
+    justify-content: center;
+    gap: 4px;
+    padding: 6px 4px;
+  }
+
+  .live-touch-toolbar .lt-tool-divider {
+    display: none;
+  }
+
+  .lt-popover {
+    right: 156px;
+    width: min(260px, calc(100% - 168px));
+  }
+
+  .lt-popover--hotkeys {
+    width: min(280px, calc(100% - 168px));
+  }
+
   .toast-stack.live-touch-toast-stack {
-    top: 96px;
+    top: 60px;
+    right: 156px;
+  }
+
+  .toast-stack.live-touch-toast-stack .toast {
+    max-width: calc(100% - 168px);
   }
 
   .audit-modal__header {

@@ -553,7 +553,7 @@ def test_standalone_pwa_display_mode_and_safe_area_bounds(
     ("width", "height", "safe_area", "max_header_height", "min_stage_height"),
     [
         (390, 844, STANDALONE_SAFE_AREA_INSETS, 125, 400),
-        (844, 390, {"top": 0, "right": 47, "bottom": 21, "left": 47}, 105, 200),
+        (844, 390, {"top": 0, "right": 47, "bottom": 21, "left": 47}, 64, 250),
     ],
 )
 def test_live_touch_header_standalone_pwa_and_toast_bounds(
@@ -646,6 +646,99 @@ def test_live_touch_header_standalone_pwa_and_toast_bounds(
         ), metrics
         assert metrics["toastRect"]["top"] >= metrics["headerRect"]["bottom"] - 1, metrics
         assert metrics["toastRect"]["left"] >= metrics["modalRect"]["left"] - 1, metrics
+        assert console_errors == [], console_errors
+        assert page_errors == [], page_errors
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "standalone", "safe_area"),
+    [
+        (667, 375, False, None),
+        (844, 390, False, None),
+        (844, 390, True, {"top": 0, "right": 47, "bottom": 21, "left": 47}),
+    ],
+)
+def test_live_touch_landscape_3col_toolbar_and_popover_clearance(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+    width: int,
+    height: int,
+    standalone: bool,
+    safe_area: dict[str, int] | None,
+) -> None:
+    """Landscape Live Touch renders all 14 toolbar buttons in a 3-col grid with no clipping."""
+    with browser_page(
+        width,
+        height,
+        has_touch=True,
+        standalone=standalone,
+        safe_area_insets=safe_area,
+    ) as page:
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        page.on(
+            "console",
+            lambda msg, errs=console_errors: (
+                errs.append(msg.text) if msg.type == "error" else None
+            ),
+        )
+        page.on("pageerror", lambda exc, errs=page_errors: errs.append(str(exc)))
+
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.locator(".device-card .btn-open-fullscreen").first.click()
+        page.wait_for_selector("#liveTouchModal[open]", timeout=10_000)
+
+        m = page.evaluate(
+            """() => {
+                const header = document.querySelector('.live-touch-modal__header');
+                const title = document.getElementById('liveTouchTitle');
+                const closeBtn = document.getElementById('btnCloseLiveTouch');
+                const stage = document.getElementById('liveTouchStage');
+                const toolbar = document.getElementById('liveTouchToolbar');
+                const btns = Array.from(toolbar.querySelectorAll('.lt-tool-btn')).map((el) => {
+                    const r = el.getBoundingClientRect();
+                    return {
+                        left: r.left,
+                        right: r.right,
+                        top: r.top,
+                        bottom: r.bottom,
+                        width: r.width,
+                        height: r.height,
+                    };
+                });
+                return {
+                    headerH: header.getBoundingClientRect().height,
+                    titleW: title.clientWidth,
+                    closeR: closeBtn.getBoundingClientRect(),
+                    stageR: stage.getBoundingClientRect(),
+                    toolbarDisplay: getComputedStyle(toolbar).display,
+                    toolbarW: toolbar.getBoundingClientRect().width,
+                    btns,
+                };
+            }"""
+        )
+
+        assert m["headerH"] <= 64, m
+        assert m["titleW"] >= 100, m
+        assert m["closeR"]["width"] >= 44 and m["closeR"]["height"] >= 44, m["closeR"]
+        assert m["toolbarDisplay"] == "grid", m
+        assert m["toolbarW"] >= 140, m
+        assert len(m["btns"]) >= 14, len(m["btns"])
+        for b in m["btns"]:
+            assert b["width"] >= 44 and b["height"] >= 44, b
+            assert b["top"] >= m["stageR"]["top"] - 1, b
+            assert b["bottom"] <= m["stageR"]["bottom"] + 1, b
+
+        # Popover stays left of the 3-column toolbar
+        page.click('#liveTouchModal [data-lt-popover="text"]')
+        pop = page.evaluate(
+            """() => ({
+                popR: document.getElementById('liveTouchTextPopover').getBoundingClientRect(),
+                tbR: document.getElementById('liveTouchToolbar').getBoundingClientRect(),
+            })"""
+        )
+        assert pop["popR"]["right"] <= pop["tbR"]["left"] + 1, pop
         assert console_errors == [], console_errors
         assert page_errors == [], page_errors
 
