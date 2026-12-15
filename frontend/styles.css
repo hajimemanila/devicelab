@@ -2252,6 +2252,14 @@ dialog.audit-modal::backdrop {
   max-width: 100%;
 }
 
+.audit-header-selects {
+  display: contents;
+}
+
+.audit-options-toggle {
+  display: none;
+}
+
 .audit-baseline-wrap,
 .audit-history-wrap {
   display: flex;
@@ -2867,17 +2875,85 @@ dialog.audit-modal::backdrop {
   max-width: 100%;
 }
 
-@media (max-width: 720px), (max-height: 540px) and (max-width: 1024px) {
+@media (max-width: 1024px) {
   dialog.audit-modal {
-    max-height: 92vh;
-    max-height: min(92dvh, 92vh);
+    width: 100vw;
+    max-width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    max-height: 100vh;
+    max-height: 100dvh;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
     overflow: hidden;
   }
 
   .audit-modal__header {
+    flex-wrap: wrap;
     padding: calc(8px + var(--sat)) calc(12px + var(--sar)) 8px calc(12px + var(--sal));
     gap: 6px 8px;
     flex-shrink: 0;
+  }
+
+  .audit-modal__header h2 {
+    order: 1;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .audit-modal__header-right {
+    display: contents;
+  }
+
+  .audit-options-toggle {
+    order: 2;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  #btnCloseAuditModal {
+    order: 3;
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    flex-shrink: 0;
+  }
+
+  dialog.audit-modal:not(.is-audit-options-expanded) .audit-header-selects,
+  dialog.audit-modal:not(.is-audit-options-expanded) #auditModalControlsOptions {
+    display: none;
+  }
+
+  dialog.audit-modal.is-audit-options-expanded .audit-header-selects {
+    order: 4;
+    display: flex;
+    flex-wrap: wrap;
+    flex: 1 0 100%;
+    width: 100%;
+    min-width: 0;
+    gap: 8px;
+    padding-top: 4px;
+  }
+
+  dialog.audit-modal.is-audit-options-expanded .audit-baseline-wrap,
+  dialog.audit-modal.is-audit-options-expanded .audit-history-wrap {
+    flex: 1 1 180px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  dialog.audit-modal.is-audit-options-expanded .audit-baseline-select,
+  dialog.audit-modal.is-audit-options-expanded .audit-history-select {
+    flex: 1 1 0%;
+    width: 0;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .audit-modal__content {
@@ -2957,7 +3033,7 @@ dialog.audit-modal::backdrop {
     flex: 1 0 auto;
     min-height: 200px;
     overflow-y: visible;
-    padding: 10px 12px;
+    padding: 10px calc(12px + var(--sar)) 10px calc(12px + var(--sal));
   }
 
   .audit-modal__footer {
@@ -2995,50 +3071,6 @@ dialog.audit-modal::backdrop {
 }
 
 @media (max-width: 720px) {
-  .audit-modal__header {
-    flex-wrap: wrap;
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .audit-modal__header h2 {
-    white-space: normal;
-    overflow-wrap: anywhere;
-    flex: 1 1 100%;
-  }
-
-  .audit-modal__header-right {
-    flex-wrap: wrap;
-    width: 100%;
-    min-width: 0;
-    max-width: 100%;
-    justify-content: space-between;
-  }
-
-  .audit-baseline-wrap {
-    flex: 1 1 100%;
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .audit-history-wrap {
-    flex: 1 1 0%;
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .audit-baseline-select,
-  .audit-history-select {
-    flex: 1 1 0%;
-    width: 0;
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .audit-modal__header-right .btn {
-    flex-shrink: 0;
-  }
-
   .audit-diff-row {
     flex-direction: column;
     gap: 8px;
@@ -3907,6 +3939,19 @@ dialog.live-touch-modal::backdrop {
 
   .toast-stack.live-touch-toast-stack {
     top: 96px;
+  }
+
+  .audit-modal__header {
+    padding: calc(4px + var(--sat)) calc(12px + var(--sar)) 4px calc(12px + var(--sal));
+  }
+
+  .audit-modal__controls,
+  .audit-modal__overview {
+    padding: 4px 12px;
+  }
+
+  .audit-modal__footer {
+    padding: 4px calc(12px + var(--sar)) calc(4px + var(--sab)) calc(12px + var(--sal));
   }
 }
 

@@ -194,24 +194,33 @@
     <div class="audit-modal__header">
       <h2 id="auditModalTitle">監査バンドル出力 (devicelab.audit_bundle.v1)</h2>
       <div class="audit-modal__header-right">
-        <div class="audit-baseline-wrap">
-          <label for="auditBaselineSelect" class="control-label">比較基準</label>
-          <select id="auditBaselineSelect" class="control-select mono audit-baseline-select" aria-label="比較基準バンドル">
-            <option value="">比較なし</option>
-          </select>
+        <div class="audit-header-selects" id="auditHeaderSelects">
+          <div class="audit-baseline-wrap">
+            <label for="auditBaselineSelect" class="control-label">比較基準</label>
+            <select id="auditBaselineSelect" class="control-select mono audit-baseline-select" aria-label="比較基準バンドル">
+              <option value="">比較なし</option>
+            </select>
+          </div>
+          <div class="audit-history-wrap">
+            <label for="auditHistorySelect" class="control-label">履歴</label>
+            <select id="auditHistorySelect" class="control-select mono audit-history-select" aria-label="監査バンドル履歴">
+              <option value="">履歴なし</option>
+            </select>
+          </div>
         </div>
-        <div class="audit-history-wrap">
-          <label for="auditHistorySelect" class="control-label">履歴</label>
-          <select id="auditHistorySelect" class="control-select mono audit-history-select" aria-label="監査バンドル履歴">
-            <option value="">履歴なし</option>
-          </select>
-        </div>
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm audit-options-toggle"
+          id="btnToggleAuditOptions"
+          aria-controls="auditHeaderSelects auditModalControlsOptions"
+          aria-expanded="false"
+        >オプション ▾</button>
         <button type="button" class="btn btn-ghost" id="btnCloseAuditModal" aria-label="閉じる"><span aria-hidden="true">✕</span></button>
       </div>
     </div>
     <div class="audit-modal__content">
       <div class="audit-modal__controls">
-        <div class="audit-modal__controls-row">
+        <div class="audit-modal__controls-row" id="auditModalControlsOptions">
           <div class="audit-modal__controls-left">
             <div class="control-group">
               <span class="control-label">対象範囲</span>

@@ -281,6 +281,7 @@ const els = {
   auditModalContent: document.querySelector('#auditModal .audit-modal__content'),
   auditModalOverview: document.getElementById('auditModalOverview'),
   auditSummaryBar: document.getElementById('auditSummaryBar'),
+  btnToggleAuditOptions: document.getElementById('btnToggleAuditOptions'),
   btnToggleAuditDevices: document.getElementById('btnToggleAuditDevices'),
   auditDevicesToggleLabel: document.getElementById('auditDevicesToggleLabel'),
   auditDeviceStrip: document.getElementById('auditDeviceStrip'),
@@ -4412,11 +4413,17 @@ function classifyAuditEntry(entry) {
   };
 }
 
-const COMPACT_AUDIT_MODAL_MEDIA =
-  '(max-width: 720px), (max-height: 540px) and (max-width: 1024px)';
+const COMPACT_AUDIT_MODAL_MEDIA = '(max-width: 1024px)';
 
 function isCompactAuditViewport() {
   return Boolean(window.matchMedia?.(COMPACT_AUDIT_MODAL_MEDIA)?.matches);
+}
+
+function setAuditOptionsExpanded(expanded) {
+  if (!els.auditModal || !els.btnToggleAuditOptions) return;
+  const isExpanded = Boolean(expanded);
+  els.auditModal.classList.toggle('is-audit-options-expanded', isExpanded);
+  els.btnToggleAuditOptions.setAttribute('aria-expanded', String(isExpanded));
 }
 
 function setAuditDevicesExpanded(expanded) {
@@ -4854,6 +4861,7 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
     }
     if (!els.auditModal.open) {
       stopLiveMonitor();
+      setAuditOptionsExpanded(!isCompactAuditViewport());
       setAuditDevicesExpanded(!isCompactAuditViewport());
       if (els.auditModalContent) {
         els.auditModalContent.scrollTop = 0;
@@ -5775,6 +5783,12 @@ function bindEvents() {
     els.auditModal.close();
   });
 
+  els.btnToggleAuditOptions?.addEventListener('click', () => {
+    const isExpanded =
+      els.btnToggleAuditOptions.getAttribute('aria-expanded') === 'true';
+    setAuditOptionsExpanded(!isExpanded);
+  });
+
   els.btnToggleAuditDevices?.addEventListener('click', () => {
     const isExpanded =
       els.btnToggleAuditDevices.getAttribute('aria-expanded') === 'true';
@@ -5784,8 +5798,10 @@ function bindEvents() {
   const compactAuditMq = window.matchMedia?.(COMPACT_AUDIT_MODAL_MEDIA);
   compactAuditMq?.addEventListener?.('change', (e) => {
     if (!e.matches) {
+      setAuditOptionsExpanded(true);
       setAuditDevicesExpanded(true);
     } else if (els.auditModal?.open) {
+      setAuditOptionsExpanded(false);
       setAuditDevicesExpanded(false);
     }
   });

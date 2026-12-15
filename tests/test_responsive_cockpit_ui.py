@@ -335,6 +335,8 @@ def test_grid_modals_usability_and_dismissal_across_viewports(
                 const header = modal?.querySelector('.audit-modal__header');
                 const body = document.getElementById('auditModalBody');
                 const closeBtn = document.getElementById('btnCloseAuditModal');
+                const optToggle = document.getElementById('btnToggleAuditOptions');
+                const footer = modal?.querySelector('.audit-modal__footer');
                 return {
                     viewportWidth: window.innerWidth,
                     viewportHeight: window.innerHeight,
@@ -346,6 +348,8 @@ def test_grid_modals_usability_and_dismissal_across_viewports(
                     headerRect: rectOf(header),
                     bodyRect: rectOf(body),
                     closeBtnRect: rectOf(closeBtn),
+                    optToggleExpanded: optToggle?.getAttribute('aria-expanded'),
+                    footerRect: rectOf(footer),
                 };
             }"""
         )
@@ -379,6 +383,12 @@ def test_grid_modals_usability_and_dismissal_across_viewports(
             "btnCloseAuditModal",
             audit_metrics,
         )
+        if case.width <= 1024:
+            bottom_inset = case.safe_area_insets["bottom"] if case.safe_area_insets else 0
+            assert audit_metrics["optToggleExpanded"] == "false", audit_metrics
+            assert audit_metrics["modalRect"]["width"] >= case.width - 2, audit_metrics
+            assert audit_metrics["bodyRect"]["height"] >= 140, audit_metrics
+            assert audit_metrics["footerRect"]["height"] <= 72 + bottom_inset, audit_metrics
 
         # Close #auditModal cleanly
         page.click("#btnCloseAuditModal")
@@ -638,6 +648,138 @@ def test_live_touch_header_standalone_pwa_and_toast_bounds(
         assert metrics["toastRect"]["left"] >= metrics["modalRect"]["left"] - 1, metrics
         assert console_errors == [], console_errors
         assert page_errors == [], page_errors
+
+
+def test_audit_modal_handheld_sheet_and_desktop_regression(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Audit modal converts to full-bleed sheet <= 1024px and stays centered on desktop."""
+    cases = [
+        (667, 375, False, None, 140),
+        (844, 390, True, {"top": 0, "right": 47, "bottom": 21, "left": 47}, 160),
+        (768, 1024, False, None, 300),
+    ]
+    for width, height, standalone, safe_area, min_body_h in cases:
+        with browser_page(
+            width,
+            height,
+            has_touch=True,
+            standalone=standalone,
+            safe_area_insets=safe_area,
+        ) as page:
+            console_errors: list[str] = []
+            page_errors: list[str] = []
+            page.on(
+                "console",
+                lambda msg, errs=console_errors: (
+                    errs.append(msg.text) if msg.type == "error" else None
+                ),
+            )
+            page.on(
+                "pageerror",
+                lambda exc, errs=page_errors: errs.append(str(exc)),
+            )
+
+            page.goto(live_server_url, wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            page.click("#btnToggleMobileChrome")
+            page.click("#btnAuditBundle")
+            page.wait_for_selector("#auditModal[open]", timeout=10_000)
+            page.wait_for_function(
+                """() => {
+                    const body = document.getElementById('auditModalBody');
+                    return Boolean(body && body.getBoundingClientRect().height > 0);
+                }""",
+                timeout=10_000,
+            )
+
+            m = page.evaluate(
+                """() => {
+                    const modal = document.getElementById('auditModal');
+                    const header = modal.querySelector('.audit-modal__header');
+                    const footer = modal.querySelector('.audit-modal__footer');
+                    const body = document.getElementById('auditModalBody');
+                    const optBtn = document.getElementById('btnToggleAuditOptions');
+                    const optRow = document.getElementById('auditModalControlsOptions');
+                    const devStrip = document.getElementById('auditDeviceStrip');
+                    const mr = modal.getBoundingClientRect();
+                    const hr = header.getBoundingClientRect();
+                    const fr = footer.getBoundingClientRect();
+                    const br = body.getBoundingClientRect();
+                    return {
+                        innerWidth: window.innerWidth,
+                        scrollWidth: document.documentElement.scrollWidth,
+                        modalW: mr.width,
+                        modalH: mr.height,
+                        headerBottom: hr.bottom,
+                        footerTop: fr.top,
+                        footerH: fr.height,
+                        bodyH: br.height,
+                        bodyVisibleH: Math.min(br.bottom, fr.top) - Math.max(br.top, hr.bottom),
+                        optExpanded: optBtn.getAttribute('aria-expanded'),
+                        optRowDisplay: getComputedStyle(optRow).display,
+                        devStripHidden: devStrip.hidden,
+                    };
+                }"""
+            )
+            bottom_inset = safe_area["bottom"] if safe_area else 0
+            assert m["scrollWidth"] <= m["innerWidth"], (width, height, m)
+            assert m["modalW"] >= width - 2, (width, height, m)
+            assert m["modalH"] >= height - 2, (width, height, m)
+            assert m["bodyVisibleH"] >= min_body_h, (width, height, m)
+            assert m["footerH"] <= 72 + bottom_inset, (width, height, m)
+            assert m["optExpanded"] == "false", (width, height, m)
+            assert m["optRowDisplay"] == "none", (width, height, m)
+            assert m["devStripHidden"] is True, (width, height, m)
+
+            # Toggle secondary options open and closed
+            page.click("#btnToggleAuditOptions")
+            expanded_state = page.evaluate(
+                """() => ({
+                    expanded: document.getElementById('btnToggleAuditOptions')
+                        .getAttribute('aria-expanded'),
+                    optRowDisplay: getComputedStyle(
+                        document.getElementById('auditModalControlsOptions')
+                    ).display,
+                    headerSelectsDisplay: getComputedStyle(
+                        document.getElementById('auditHeaderSelects')
+                    ).display,
+                })"""
+            )
+            assert expanded_state["expanded"] == "true", expanded_state
+            assert expanded_state["optRowDisplay"] != "none", expanded_state
+            assert expanded_state["headerSelectsDisplay"] != "none", expanded_state
+
+            page.click("#btnToggleAuditOptions")
+            assert (
+                page.get_attribute("#btnToggleAuditOptions", "aria-expanded") == "false"
+            )
+            assert console_errors == [], console_errors
+            assert page_errors == [], page_errors
+
+    # Desktop 1280x800 regression: centered dialog, options toggle hidden, controls expanded
+    with browser_page(1280, 800) as desktop_page:
+        desktop_page.goto(live_server_url, wait_until="networkidle")
+        desktop_page.wait_for_selector(".device-card", timeout=10_000)
+        desktop_page.click("#btnAuditBundle")
+        desktop_page.wait_for_selector("#auditModal[open]", timeout=10_000)
+        dm = desktop_page.evaluate(
+            """() => ({
+                modalW: document.getElementById('auditModal').getBoundingClientRect().width,
+                optBtnDisplay: getComputedStyle(
+                    document.getElementById('btnToggleAuditOptions')
+                ).display,
+                optRowDisplay: getComputedStyle(
+                    document.getElementById('auditModalControlsOptions')
+                ).display,
+                devStripHidden: document.getElementById('auditDeviceStrip').hidden,
+            })"""
+        )
+        assert dm["modalW"] < 1000, dm
+        assert dm["optBtnDisplay"] == "none", dm
+        assert dm["optRowDisplay"] != "none", dm
+        assert dm["devStripHidden"] is False, dm
 
 
 def test_live_touch_modal_guards_ios_from_scrcpy(
