@@ -9,6 +9,7 @@ from typing import Any, Protocol, runtime_checkable
 from PIL import Image, ImageStat
 
 from backend.core.models import DeviceInfo, QaIssue, UiNode, WebInspectResult
+from backend.core.security import validate_xpath
 
 # Flutter/HyperOS uiautomator dump omits hintText on empty interactive controls.
 # Always whitelist these widget classes even when both text and content-desc are empty.
@@ -27,13 +28,20 @@ def compress_ui_xml(xml_str: str, xpath: str | None = None) -> list[UiNode]:
     Preserves interactive nodes and always retains EditText, Switch, and RadioButton
     elements even when text and content-desc are empty (anti-hintText-drop guard).
     """
+    clean_xpath = validate_xpath(xpath)
     if not xml_str or not xml_str.strip():
         return []
 
     root = ET.fromstring(xml_str)
-    candidates = root.findall(xpath) if xpath else list(root.iter("node"))
-    if not candidates and not xpath:
-        candidates = list(root.iter())
+    if clean_xpath:
+        try:
+            candidates = root.findall(clean_xpath)
+        except (SyntaxError, KeyError, RecursionError, TypeError) as exc:
+            raise ValueError("Invalid XPath expression") from exc
+    else:
+        candidates = list(root.iter("node"))
+        if not candidates:
+            candidates = list(root.iter())
 
     nodes: list[UiNode] = []
     for idx, elem in enumerate(candidates):

@@ -11,10 +11,48 @@ from urllib.parse import urlparse
 _SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 _SAFE_TOKEN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _KEYCODE_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
+_XPATH_QUOTED_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
 
 MAX_SERIALS_PER_REQUEST = 64
 MAX_BATCH_STEPS = 50
 MAX_BATCH_WAIT_SEC = 30.0
+MAX_XPATH_LENGTH = 256
+MAX_XPATH_STEPS = 16
+MAX_XPATH_DESCENDANTS = 2
+
+
+def validate_xpath(xpath: str | None) -> str | None:
+    """Validate and bound a relative ElementTree XPath expression."""
+    if xpath is None:
+        return None
+    if not isinstance(xpath, str):
+        raise ValueError(f"Invalid XPath expression: {xpath!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in xpath):
+        raise ValueError("Invalid XPath expression: control characters are not allowed")
+    if len(xpath) > MAX_XPATH_LENGTH:
+        raise ValueError(
+            f"Invalid XPath expression: length exceeds maximum of {MAX_XPATH_LENGTH}"
+        )
+    cleaned = xpath.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("/"):
+        raise ValueError("Invalid XPath expression: leading '/' is not allowed")
+
+    structural = _XPATH_QUOTED_RE.sub("", cleaned)
+    if ".." in structural:
+        raise ValueError("Invalid XPath expression: parent traversal ('..') is not allowed")
+    if structural.count("//") > MAX_XPATH_DESCENDANTS:
+        raise ValueError(
+            "Invalid XPath expression: too many descendant ('//') operators "
+            f"(maximum {MAX_XPATH_DESCENDANTS})"
+        )
+    steps = [step for step in structural.split("/") if step]
+    if len(steps) > MAX_XPATH_STEPS:
+        raise ValueError(
+            f"Invalid XPath expression: path exceeds maximum of {MAX_XPATH_STEPS} steps"
+        )
+    return cleaned
 
 
 def validate_keycode(keycode: str | int) -> str:

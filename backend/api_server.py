@@ -33,6 +33,7 @@ from backend.core.security import (
     validate_serial,
     validate_serials,
     validate_url,
+    validate_xpath,
     verify_bearer_token,
 )
 from backend.wda_proxy import (
@@ -657,7 +658,10 @@ def create_app(
     async def device_ui_tree(serial: str, xpath: str | None = None) -> list[dict[str, Any]]:
         clean = _safe_serial(serial)
         try:
-            nodes = await runtime.fleet.get_ui_tree(clean, xpath=xpath)
+            clean_xpath = validate_xpath(xpath)
+            nodes = await runtime.fleet.get_ui_tree(clean, xpath=clean_xpath)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return [n.model_dump(by_alias=True) for n in nodes]

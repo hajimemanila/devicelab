@@ -103,6 +103,14 @@ async def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     classes = {n["class"] for n in tree["result"]}
     assert "android.widget.EditText" in classes
 
+    with pytest.raises(Exception, match="Invalid XPath expression"):
+        await mcp.call_tool("get_ui_tree", {"serial": "mock-android-01", "xpath": "["})
+    with pytest.raises(Exception, match="Invalid XPath expression"):
+        await mcp.call_tool(
+            "get_ui_tree",
+            {"serial": "mock-android-01", "xpath": ("./" * 1000) + "node"},
+        )
+
     _, tap_res = await mcp.call_tool(
         "tap_element", {"serial": "mock-android-01", "text": "Pay Now"}
     )
