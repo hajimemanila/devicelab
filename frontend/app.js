@@ -8,6 +8,10 @@ const PINNED_URLS_STORAGE_KEY = 'devicelab.pinnedUrls';
 const DEFAULT_TARGET_URL = 'http://localhost:3000';
 const MAX_URL_HISTORY = 12;
 const VALID_GRID_LAYOUTS = new Set(['row-scroll', 'grid-2x2', 'fit-all']);
+const PREVIEW_POOL_CONCURRENCY = 4;
+const PREVIEW_REQUEST_TIMEOUT_MS = 5000;
+const PREVIEW_BACKOFF_BASE_MS = 1000;
+const PREVIEW_BACKOFF_MAX_MS = 15000;
 const COMPACT_CHROME_MEDIA_QUERY = '(max-width: 1024px), (max-height: 500px)';
 const STACKED_INSPECTOR_MEDIA_QUERY = '(max-width: 1024px)';
 
@@ -161,6 +165,8 @@ const state = {
   previewEtags: {},
   previewInFlight: {},
   previewSeq: {},
+  previewFailures: {},
+  previewBackoffUntil: {},
   renderCache: {
     summaryHtml: '',
     mobileChromeBadgeKey: '',
@@ -924,6 +930,7 @@ function ensureGridVisibilityObserver() {
   gridVisibilityObserver = new IntersectionObserver(
     (entries) => {
       gridVisibilityObserverReady = true;
+      const newlyVisibleSerials = [];
       for (const entry of entries) {
         const serial = entry.target?.getAttribute?.('data-serial');
         if (!serial) continue;
@@ -934,13 +941,17 @@ function ensureGridVisibilityObserver() {
             !wasVisible &&
             state.view === 'grid' &&
             !isBlockingModalOpen() &&
-            !document.hidden
+            !document.hidden &&
+            !crossViewCoordinator.isGridSuspended()
           ) {
-            loadPreviewFrame(serial);
+            newlyVisibleSerials.push(serial);
           }
         } else {
           visibleGridSerials.delete(serial);
         }
+      }
+      if (newlyVisibleSerials.length > 0) {
+        previewRequestPool.enqueueMany(newlyVisibleSerials, { scheduled: true });
       }
     },
     { root: null, threshold: 0.01 }
@@ -1224,17 +1235,212 @@ function isActiveDeviceSerial(serial) {
   return Boolean(serial) && state.devices.some((d) => d.serial === serial);
 }
 
-async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
-  if (!serial) return null;
-  if (crossViewCoordinator.isGridSuspended()) return null;
-  const signal = crossViewCoordinator.getGridSignal();
-  if (signal?.aborted) return null;
-  if (!fresh && state.previewInFlight[serial]) {
-    return state.previewInFlight[serial];
+function isPreviewBackedOff(serial, now = Date.now()) {
+  const deadline = state.previewBackoffUntil[serial];
+  return Boolean(deadline && now < deadline);
+}
+
+function recordPreviewFailure(serial, now = Date.now()) {
+  if (!serial || !isActiveDeviceSerial(serial)) return;
+  const failures = (state.previewFailures[serial] || 0) + 1;
+  state.previewFailures[serial] = failures;
+  const delayMs = Math.min(
+    PREVIEW_BACKOFF_MAX_MS,
+    PREVIEW_BACKOFF_BASE_MS * Math.pow(2, failures - 1)
+  );
+  state.previewBackoffUntil[serial] = now + delayMs;
+}
+
+function resetPreviewBackoff(serial) {
+  if (!serial) return;
+  delete state.previewFailures[serial];
+  delete state.previewBackoffUntil[serial];
+}
+
+const previewRequestPool = (() => {
+  const maxConcurrency = PREVIEW_POOL_CONCURRENCY;
+  let activeCount = 0;
+  const queue = [];
+  const queuedBySerial = new Map();
+  const activeControllers = new Set();
+
+  function drainQueue() {
+    while (activeCount < maxConcurrency && queue.length > 0) {
+      const entry = queue.shift();
+      if (!entry) break;
+      if (queuedBySerial.get(entry.serial) === entry) {
+        queuedBySerial.delete(entry.serial);
+      }
+
+      if (
+        crossViewCoordinator.isGridSuspended() ||
+        (entry.scheduled && (isBlockingModalOpen() || document.hidden)) ||
+        !isActiveDeviceSerial(entry.serial) ||
+        (entry.scheduled && !entry.fresh && isPreviewBackedOff(entry.serial))
+      ) {
+        entry.resolve(null);
+        continue;
+      }
+
+      activeCount += 1;
+      executePreviewFrame(entry.serial, {
+        maxEdge: entry.maxEdge,
+        fresh: entry.fresh,
+        timeoutMs: entry.timeoutMs,
+        seq: entry.seq,
+      })
+        .then(
+          (result) => entry.resolve(result),
+          () => entry.resolve(null)
+        )
+        .finally(() => {
+          activeCount = Math.max(0, activeCount - 1);
+          drainQueue();
+        });
+    }
   }
 
-  const seq = (state.previewSeq[serial] || 0) + 1;
-  state.previewSeq[serial] = seq;
+  function enqueue(
+    serial,
+    {
+      maxEdge = 480,
+      fresh = false,
+      scheduled = false,
+      timeoutMs = PREVIEW_REQUEST_TIMEOUT_MS,
+    } = {}
+  ) {
+    if (!serial) return Promise.resolve(null);
+    if (crossViewCoordinator.isGridSuspended()) return Promise.resolve(null);
+    const gridSignal = crossViewCoordinator.getGridSignal();
+    if (gridSignal?.aborted) return Promise.resolve(null);
+    if (scheduled && (isBlockingModalOpen() || document.hidden)) {
+      return Promise.resolve(null);
+    }
+
+    if (fresh) {
+      resetPreviewBackoff(serial);
+    } else if (scheduled && isPreviewBackedOff(serial)) {
+      return Promise.resolve(null);
+    }
+
+    if (!fresh && state.previewInFlight[serial]) {
+      return state.previewInFlight[serial];
+    }
+
+    const existing = queuedBySerial.get(serial);
+    if (existing) {
+      if (fresh) {
+        existing.fresh = true;
+        existing.scheduled = false;
+        existing.maxEdge = maxEdge;
+        existing.timeoutMs = timeoutMs;
+        const seq = (state.previewSeq[serial] || 0) + 1;
+        state.previewSeq[serial] = seq;
+        existing.seq = seq;
+      }
+      return existing.promise;
+    }
+
+    const seq = (state.previewSeq[serial] || 0) + 1;
+    state.previewSeq[serial] = seq;
+
+    let resolveEntry;
+    const promise = new Promise((resolve) => {
+      resolveEntry = resolve;
+    });
+    const entry = {
+      serial,
+      maxEdge,
+      fresh,
+      scheduled,
+      timeoutMs,
+      seq,
+      promise,
+      resolve: resolveEntry,
+    };
+    queuedBySerial.set(serial, entry);
+    queue.push(entry);
+    drainQueue();
+    return promise;
+  }
+
+  function enqueueMany(serials, options = {}) {
+    if (!Array.isArray(serials) || serials.length === 0) {
+      return Promise.resolve([]);
+    }
+    const uniqueSerials = [...new Set(serials.filter(Boolean))];
+    if (uniqueSerials.length === 0) {
+      return Promise.resolve([]);
+    }
+    return Promise.allSettled(uniqueSerials.map((serial) => enqueue(serial, options)));
+  }
+
+  function abortAll() {
+    while (queue.length > 0) {
+      const entry = queue.shift();
+      if (entry) {
+        if (queuedBySerial.get(entry.serial) === entry) {
+          queuedBySerial.delete(entry.serial);
+        }
+        entry.resolve(null);
+      }
+    }
+    queuedBySerial.clear();
+
+    for (const controller of Array.from(activeControllers)) {
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+    }
+  }
+
+  return {
+    enqueue,
+    enqueueMany,
+    abortAll,
+    registerController(controller) {
+      activeControllers.add(controller);
+    },
+    unregisterController(controller) {
+      activeControllers.delete(controller);
+    },
+  };
+})();
+
+async function executePreviewFrame(
+  serial,
+  { maxEdge = 480, fresh = false, timeoutMs = PREVIEW_REQUEST_TIMEOUT_MS, seq = 0 } = {}
+) {
+  if (!serial) return null;
+  if (crossViewCoordinator.isGridSuspended()) return null;
+  const gridSignal = crossViewCoordinator.getGridSignal();
+  if (gridSignal?.aborted) return null;
+
+  const effectiveSeq = seq || (state.previewSeq[serial] || 0) + 1;
+  if (!seq) {
+    state.previewSeq[serial] = effectiveSeq;
+  }
+
+  const requestController = new AbortController();
+  let timedOut = false;
+  let timeoutId = null;
+
+  const onGridAbort = () => {
+    if (!requestController.signal.aborted) {
+      requestController.abort();
+    }
+  };
+  gridSignal?.addEventListener('abort', onGridAbort, { once: true });
+  previewRequestPool.registerController(requestController);
+
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      if (!requestController.signal.aborted) {
+        requestController.abort();
+      }
+    }, timeoutMs);
+  }
 
   const task = (async () => {
     try {
@@ -1258,12 +1464,13 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
 
       const res = await fetch(
         `/api/devices/${encodeURIComponent(serial)}/screenshot?${qs.toString()}`,
-        { headers, signal }
+        { headers, signal: requestController.signal }
       );
-      if (signal?.aborted || !isActiveDeviceSerial(serial)) {
+      if (requestController.signal.aborted || gridSignal?.aborted || !isActiveDeviceSerial(serial)) {
         return null;
       }
       if (res.status === 304) {
+        resetPreviewBackoff(serial);
         return state.previewObjectUrls[serial] || null;
       }
       if (!res.ok) {
@@ -1271,7 +1478,7 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
       }
       const nextEtag = res.headers.get('ETag') || '';
       const blob = await res.blob();
-      if (signal?.aborted || !isActiveDeviceSerial(serial)) {
+      if (requestController.signal.aborted || gridSignal?.aborted || !isActiveDeviceSerial(serial)) {
         return null;
       }
       const nextUrl = URL.createObjectURL(blob);
@@ -1283,11 +1490,17 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
         await probe.decode().catch(() => {});
       }
 
-      if (signal?.aborted || state.previewSeq[serial] !== seq || !isActiveDeviceSerial(serial)) {
+      if (
+        requestController.signal.aborted ||
+        gridSignal?.aborted ||
+        state.previewSeq[serial] !== effectiveSeq ||
+        !isActiveDeviceSerial(serial)
+      ) {
         URL.revokeObjectURL(nextUrl);
         return null;
       }
 
+      resetPreviewBackoff(serial);
       if (nextEtag) {
         state.previewEtags[serial] = { etag: nextEtag, maxEdge };
       } else {
@@ -1302,11 +1515,25 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
       }
       return nextUrl;
     } catch (err) {
-      if (crossViewCoordinator.isAbortError(err) || signal?.aborted) {
+      if (timedOut) {
+        recordPreviewFailure(serial);
         return null;
       }
+      if (
+        crossViewCoordinator.isAbortError(err) ||
+        gridSignal?.aborted ||
+        requestController.signal.aborted
+      ) {
+        return null;
+      }
+      recordPreviewFailure(serial);
       return null;
     } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
+      gridSignal?.removeEventListener('abort', onGridAbort);
+      previewRequestPool.unregisterController(requestController);
       if (state.previewInFlight[serial] === task) {
         delete state.previewInFlight[serial];
       }
@@ -1315,6 +1542,18 @@ async function loadPreviewFrame(serial, { maxEdge = 480, fresh = false } = {}) {
 
   state.previewInFlight[serial] = task;
   return task;
+}
+
+async function loadPreviewFrame(
+  serial,
+  {
+    maxEdge = 480,
+    fresh = false,
+    scheduled = false,
+    timeoutMs = PREVIEW_REQUEST_TIMEOUT_MS,
+  } = {}
+) {
+  return previewRequestPool.enqueue(serial, { maxEdge, fresh, scheduled, timeoutMs });
 }
 
 function getEmbedBaseUrl() {
@@ -2639,10 +2878,11 @@ function renderGrid() {
 
     syncGridCardVisibilityObserver({ reset: false });
     if (!crossViewCoordinator.isGridSuspended()) {
-      for (const serial of getVisiblePreviewSerials()) {
-        if (!state.previewObjectUrls[serial]) {
-          loadPreviewFrame(serial);
-        }
+      const missingSerials = getVisiblePreviewSerials().filter(
+        (serial) => !state.previewObjectUrls[serial]
+      );
+      if (missingSerials.length > 0) {
+        previewRequestPool.enqueueMany(missingSerials, { scheduled: true });
       }
     }
     return;
@@ -2698,10 +2938,11 @@ function renderGrid() {
   syncGridCardVisibilityObserver({ reset: true });
 
   if (!crossViewCoordinator.isGridSuspended()) {
-    for (const serial of getVisiblePreviewSerials()) {
-      if (!state.previewObjectUrls[serial]) {
-        loadPreviewFrame(serial);
-      }
+    const missingSerials = getVisiblePreviewSerials().filter(
+      (serial) => !state.previewObjectUrls[serial]
+    );
+    if (missingSerials.length > 0) {
+      previewRequestPool.enqueueMany(missingSerials, { scheduled: true });
     }
   }
 
@@ -2985,10 +3226,11 @@ function renderCompare() {
     }
 
     if (!crossViewCoordinator.isGridSuspended()) {
-      for (const serial of state.compareSerials) {
-        if (serial && !state.previewObjectUrls[serial]) {
-          loadPreviewFrame(serial);
-        }
+      const missingSerials = state.compareSerials.filter(
+        (serial) => serial && !state.previewObjectUrls[serial]
+      );
+      if (missingSerials.length > 0) {
+        previewRequestPool.enqueueMany(missingSerials, { scheduled: true });
       }
     }
     return;
@@ -3054,10 +3296,11 @@ function renderCompare() {
   }
 
   if (!crossViewCoordinator.isGridSuspended()) {
-    for (const serial of state.compareSerials) {
-      if (serial && !state.previewObjectUrls[serial]) {
-        loadPreviewFrame(serial);
-      }
+    const missingSerials = state.compareSerials.filter(
+      (serial) => serial && !state.previewObjectUrls[serial]
+    );
+    if (missingSerials.length > 0) {
+      previewRequestPool.enqueueMany(missingSerials, { scheduled: true });
     }
   }
 
@@ -4377,11 +4620,16 @@ function renderLiveControls() {
   els.btnLiveMonitor.textContent = state.liveMonitorEnabled ? 'Live: ON' : 'Live: OFF';
 }
 
-function stopLiveMonitor() {
+function clearLiveMonitorTimer() {
   if (state.liveMonitorTimer !== null) {
     clearTimeout(state.liveMonitorTimer);
     state.liveMonitorTimer = null;
   }
+}
+
+function stopLiveMonitor() {
+  clearLiveMonitorTimer();
+  previewRequestPool.abortAll();
 }
 
 function isLiveModalOpen() {
@@ -4393,7 +4641,7 @@ function isBlockingModalOpen() {
 }
 
 function scheduleLiveMonitor({ immediate = false } = {}) {
-  stopLiveMonitor();
+  clearLiveMonitorTimer();
   if (
     !state.liveMonitorEnabled ||
     document.hidden ||
@@ -4427,7 +4675,7 @@ async function runLiveMonitorTick() {
   try {
     const visibleSerials = getVisiblePreviewSerials();
     if (visibleSerials.length > 0) {
-      await Promise.all(visibleSerials.map((serial) => loadPreviewFrame(serial)));
+      await previewRequestPool.enqueueMany(visibleSerials, { scheduled: true });
     }
   } finally {
     state.liveMonitorSweepInFlight = false;
@@ -4487,6 +4735,8 @@ function pruneDisconnectedDeviceState(devices) {
   const perSerialMaps = [
     state.previewEtags,
     state.previewSeq,
+    state.previewFailures,
+    state.previewBackoffUntil,
     state.inspections,
     state.inspectHydratedUrl,
     state.inspectSeq,
@@ -4539,7 +4789,9 @@ async function runRefreshAllOnce({
       ? [...new Set(shotSerials.filter(Boolean))]
       : [];
   const startedShotSerials = new Set(eagerShotSerials);
-  const shotPromises = eagerShotSerials.map((serial) => loadPreviewFrame(serial));
+  const shotPromises = eagerShotSerials.map((serial) =>
+    previewRequestPool.enqueue(serial, { scheduled: true })
+  );
 
   try {
     const [devices, jobs] = await Promise.all([
@@ -4568,11 +4820,11 @@ async function runRefreshAllOnce({
         (serial) => !startedShotSerials.has(serial)
       );
       for (const serial of remainingSerials) {
-        shotPromises.push(loadPreviewFrame(serial));
+        shotPromises.push(previewRequestPool.enqueue(serial, { scheduled: true }));
       }
     }
     if (shotPromises.length > 0) {
-      await Promise.all(shotPromises);
+      await Promise.allSettled(shotPromises);
     }
   } catch (err) {
     if (crossViewCoordinator.isAbortError(err) || signal?.aborted) {
