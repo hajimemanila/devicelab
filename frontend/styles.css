@@ -3076,6 +3076,37 @@ dialog.live-touch-modal::backdrop {
   touch-action: none;
   display: block;
   cursor: pointer;
+  transition: opacity 160ms var(--ease);
+}
+
+.live-touch-wda__viewport.is-stream-error .live-touch-wda__img {
+  opacity: 0.45;
+}
+
+.live-touch-wda__reconnect-banner {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(17, 24, 39, 0.94);
+  border: 1px solid var(--control-border-fail);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  color: var(--text);
+}
+
+.live-touch-wda__reconnect-text {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
 }
 
 .live-touch-wda__retry-btn {

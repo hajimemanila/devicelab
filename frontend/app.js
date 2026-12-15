@@ -302,7 +302,10 @@ function showToast(message, tone = 'info') {
 async function apiGet(path, { signal } = {}) {
   const res = await fetch(path, signal ? { signal } : undefined);
   if (!res.ok) {
-    throw new Error(`${res.status} ${res.statusText}`);
+    const err = await res.json().catch(() => null);
+    const detail =
+      err && typeof err.detail === 'string' && err.detail.trim() ? err.detail.trim() : '';
+    throw new Error(detail || `${res.status} ${res.statusText}`);
   }
   return res.json();
 }
@@ -1545,8 +1548,8 @@ const IOS_WDA_CAPABILITIES = [
 function hasDeviceCapability(dev, cap) {
   if (!cap) return true;
   if (!dev) return false;
-  if (state.liveTouchWdaReady && state.liveTouchSerial === dev.serial && isIosDevice(dev)) {
-    return IOS_WDA_CAPABILITIES.includes(cap);
+  if (state.liveTouchSerial === dev.serial && isIosDevice(dev)) {
+    return Boolean(state.liveTouchWdaReady) && IOS_WDA_CAPABILITIES.includes(cap);
   }
   if (!Array.isArray(dev.capabilities)) return false;
   return dev.capabilities.includes(cap);
@@ -1736,6 +1739,7 @@ function renderIosWdaUnavailable(container, dev, detailText = '') {
   container.replaceChildren();
   if (els.liveTouchStatusPill) {
     els.liveTouchStatusPill.textContent = 'iOS WDA · 未接続';
+    els.liveTouchStatusPill.classList.add('is-error');
   }
   const box = document.createElement('div');
   box.id = 'liveTouchWdaUnavailable';
@@ -1786,12 +1790,23 @@ function renderIosWdaLiveView(container, dev, status) {
     state.liveTouchStreamDimensions = { width: winW, height: winH };
     updateLiveTouchModalWidth(dev);
   }
+  const nominalPillText =
+    winW > 0 && winH > 0 ? `iOS WDA · ${winW}×${winH}` : 'iOS WDA · Live Touch';
   if (els.liveTouchStatusPill) {
-    els.liveTouchStatusPill.textContent =
-      winW > 0 && winH > 0 ? `iOS WDA · ${winW}×${winH}` : 'iOS WDA · Live Touch';
+    els.liveTouchStatusPill.textContent = nominalPillText;
+    els.liveTouchStatusPill.classList.remove('is-error');
   }
 
   const encodedSerial = encodeURIComponent(dev.serial);
+  const mjpegBaseUrl = `/api/devices/${encodedSerial}/wda/mjpeg`;
+  const MJPEG_BACKOFF_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
+  let lastMjpegTs = 0;
+  const buildMjpegUrl = () => {
+    const now = Date.now();
+    lastMjpegTs = now > lastMjpegTs ? now : lastMjpegTs + 1;
+    return `${mjpegBaseUrl}?t=${lastMjpegTs}`;
+  };
+
   const viewport = document.createElement('div');
   viewport.className = 'live-touch-wda__viewport';
 
@@ -1800,7 +1815,24 @@ function renderIosWdaLiveView(container, dev, status) {
   img.className = 'live-touch-wda__img';
   img.draggable = false;
   img.alt = `${dev.name} WDA ライブ画面`;
-  img.src = `/api/devices/${encodedSerial}/wda/mjpeg?t=${Date.now()}`;
+
+  const banner = document.createElement('div');
+  banner.id = 'liveTouchWdaReconnectBanner';
+  banner.className = 'live-touch-wda__reconnect-banner';
+  banner.setAttribute('role', 'status');
+  banner.setAttribute('aria-live', 'polite');
+  banner.hidden = true;
+
+  const bannerText = document.createElement('span');
+  bannerText.className = 'live-touch-wda__reconnect-text';
+
+  const retryBtn = document.createElement('button');
+  retryBtn.id = 'btnLiveTouchWdaStreamRetry';
+  retryBtn.type = 'button';
+  retryBtn.className = 'live-touch-wda__retry-btn';
+  retryBtn.textContent = '再接続';
+
+  banner.append(bannerText, retryBtn);
 
   let activePointer = null;
   img.addEventListener('pointerdown', (e) => {
@@ -1862,11 +1894,83 @@ function renderIosWdaLiveView(container, dev, status) {
 
   const clampNum = (val, min, max) => Number(Math.min(max, Math.max(min, val)).toFixed(4));
   let disposed = false;
+  let reconnectAttempt = 0;
+  let reconnectTimer = null;
   let wheelTimer = null;
   let wheelInFlight = false;
   let accX = 0;
   let accY = 0;
   let lastOrigin = { x: 0.5, y: 0.5 };
+
+  const clearReconnectTimer = () => {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
+  const setStreamErrorUi = (pillText, bannerMessage) => {
+    viewport.classList.add('is-stream-error');
+    bannerText.textContent = bannerMessage;
+    banner.hidden = false;
+    if (els.liveTouchStatusPill) {
+      els.liveTouchStatusPill.textContent = pillText;
+      els.liveTouchStatusPill.classList.add('is-error');
+    }
+  };
+
+  const clearStreamErrorUi = () => {
+    viewport.classList.remove('is-stream-error');
+    banner.hidden = true;
+    if (els.liveTouchStatusPill) {
+      els.liveTouchStatusPill.textContent = nominalPillText;
+      els.liveTouchStatusPill.classList.remove('is-error');
+    }
+  };
+
+  const onImgLoad = () => {
+    if (disposed) return;
+    clearReconnectTimer();
+    reconnectAttempt = 0;
+    clearStreamErrorUi();
+  };
+
+  const onImgError = () => {
+    if (disposed) return;
+    clearReconnectTimer();
+    if (reconnectAttempt < MJPEG_BACKOFF_DELAYS_MS.length) {
+      const delayMs = MJPEG_BACKOFF_DELAYS_MS[reconnectAttempt];
+      reconnectAttempt += 1;
+      const delaySec = Math.round(delayMs / 1000);
+      setStreamErrorUi(
+        'iOS WDA · 再接続中',
+        `映像ストリーム切断 — ${delaySec}秒後に再接続 (${reconnectAttempt}/${MJPEG_BACKOFF_DELAYS_MS.length})`
+      );
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (disposed || !img.isConnected) return;
+        img.src = buildMjpegUrl();
+      }, delayMs);
+    } else {
+      setStreamErrorUi(
+        'iOS WDA · 映像エラー',
+        '映像ストリームの再接続に失敗しました。「再接続」をクリックしてください。'
+      );
+    }
+  };
+
+  const onManualRetry = () => {
+    if (disposed) return;
+    clearReconnectTimer();
+    reconnectAttempt = 0;
+    setStreamErrorUi('iOS WDA · 再接続中', '映像ストリームへ再接続中...');
+    img.src = buildMjpegUrl();
+  };
+
+  img.addEventListener('load', onImgLoad);
+  img.addEventListener('error', onImgError);
+  retryBtn.addEventListener('click', onManualRetry);
+  img.src = buildMjpegUrl();
 
   const flushWheelSwipe = () => {
     wheelTimer = null;
@@ -1952,6 +2056,7 @@ function renderIosWdaLiveView(container, dev, status) {
   img.addEventListener('wheel', onWheel, { passive: false });
   state.liveTouchWdaCleanup = () => {
     disposed = true;
+    clearReconnectTimer();
     if (wheelTimer !== null) {
       clearTimeout(wheelTimer);
       wheelTimer = null;
@@ -1959,10 +2064,16 @@ function renderIosWdaLiveView(container, dev, status) {
     accX = 0;
     accY = 0;
     wheelInFlight = false;
+    img.removeEventListener('load', onImgLoad);
+    img.removeEventListener('error', onImgError);
     img.removeEventListener('wheel', onWheel);
+    retryBtn.removeEventListener('click', onManualRetry);
+    if (els.liveTouchStatusPill) {
+      els.liveTouchStatusPill.classList.remove('is-error');
+    }
   };
 
-  viewport.appendChild(img);
+  viewport.append(img, banner);
   container.appendChild(viewport);
 }
 
@@ -1989,6 +2100,7 @@ async function mountIosWdaView(dev) {
   }
   if (els.liveTouchStatusPill) {
     els.liveTouchStatusPill.textContent = 'iOS WDA · 確認中...';
+    els.liveTouchStatusPill.classList.remove('is-error');
   }
 
   const container = document.createElement('div');
@@ -2057,6 +2169,7 @@ function applyLiveTouchEmbed(dev) {
   if (!isLiveTouchSupported(dev)) {
     if (els.liveTouchStatusPill) {
       els.liveTouchStatusPill.textContent = 'iOS / WebKit · Live Touch 非対応';
+      els.liveTouchStatusPill.classList.remove('is-error');
     }
     if (els.liveTouchExternalLink) {
       els.liveTouchExternalLink.hidden = true;
@@ -2082,6 +2195,7 @@ function applyLiveTouchEmbed(dev) {
   const embedUrl = buildLiveTouchEmbedUrl(dev, { nativeBar: state.liveTouchNativeBar });
   if (els.liveTouchStatusPill) {
     els.liveTouchStatusPill.textContent = `ws-scrcpy-web · ${new URL(embedUrl).host}`;
+    els.liveTouchStatusPill.classList.remove('is-error');
   }
   if (els.liveTouchExternalLink) {
     els.liveTouchExternalLink.hidden = false;
@@ -2236,6 +2350,9 @@ function resetLiveTouchModalState() {
   }
   if (els.btnLiveTouchNativeBar) {
     els.btnLiveTouchNativeBar.hidden = false;
+  }
+  if (els.liveTouchStatusPill) {
+    els.liveTouchStatusPill.classList.remove('is-error');
   }
   const notice = document.getElementById('liveTouchUnsupportedNotice');
   if (notice) {
