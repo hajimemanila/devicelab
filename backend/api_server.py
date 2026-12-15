@@ -9,6 +9,7 @@ import io
 import logging
 import os
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -44,6 +45,36 @@ from backend.wda_proxy import (
 logger = logging.getLogger("devicelab.api")
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 PREVIEW_CACHE_TTL_SEC = 0.8
+DEFAULT_SCREENSHOT_CONCURRENCY = 4
+MIN_SCREENSHOT_CONCURRENCY = 1
+MAX_SCREENSHOT_CONCURRENCY = 12
+_SCREENSHOT_SEMAPHORES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
+] = weakref.WeakKeyDictionary()
+
+
+def get_screenshot_concurrency() -> int:
+    """Return cross-device max concurrent screenshot captures (default 4, clamped 1..12)."""
+    raw = os.environ.get("DEVICELAB_SCREENSHOT_CONCURRENCY", "").strip()
+    if not raw:
+        return DEFAULT_SCREENSHOT_CONCURRENCY
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return DEFAULT_SCREENSHOT_CONCURRENCY
+    return max(MIN_SCREENSHOT_CONCURRENCY, min(MAX_SCREENSHOT_CONCURRENCY, parsed))
+
+
+def get_screenshot_semaphore() -> asyncio.Semaphore:
+    """Return the loop-bound global Semaphore guarding cross-device screenshot captures."""
+    loop = asyncio.get_running_loop()
+    limit = get_screenshot_concurrency()
+    cached = _SCREENSHOT_SEMAPHORES.get(loop)
+    if cached is None or cached[0] != limit:
+        sem = asyncio.Semaphore(limit)
+        _SCREENSHOT_SEMAPHORES[loop] = (limit, sem)
+        return sem
+    return cached[1]
 
 
 class NoCacheStaticFiles(StaticFiles):
@@ -537,10 +568,11 @@ def create_app(
                             headers=headers,
                         )
                     _evict_preview_key(cache_key)
-                raw_png = await runtime.fleet.take_screenshot(clean)
-                encoded, media_type, etag = await asyncio.to_thread(
-                    _encode_preview_with_etag, raw_png, max_edge=max_edge, fmt=format
-                )
+                async with get_screenshot_semaphore():
+                    raw_png = await runtime.fleet.take_screenshot(clean)
+                    encoded, media_type, etag = await asyncio.to_thread(
+                        _encode_preview_with_etag, raw_png, max_edge=max_edge, fmt=format
+                    )
                 _put_preview_cache(cache_key, encoded, media_type, etag)
                 headers = {"Cache-Control": "no-store", "ETag": etag}
                 if not fresh and _etag_matches(if_none_match, etag):

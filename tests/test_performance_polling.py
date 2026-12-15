@@ -11,10 +11,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 import backend.api_server as api_server
+import backend.core.drivers.ios_webkit as ios_webkit
 import backend.core.fleet as fleet_mod
 from backend.api_server import create_app
 from backend.core.models import DeviceFormFactor, DeviceInfo, DeviceStatus
@@ -1177,6 +1179,470 @@ def test_disconnected_device_prunes_blob_urls_state_and_stops_404_polling(
             f"Unexpected 404 screenshot polls with zero devices: {screenshot_404s}"
         )
         assert page_errors == [], f"Unexpected page errors during disconnect flow: {page_errors}"
+
+
+def _add_extra_mock_devices(app: Any, target_count: int) -> None:
+    driver = app.state.runtime.fleet.driver
+    if target_count <= 4:
+        return
+    for idx in range(5, target_count + 1):
+        serial = f"mock-android-{idx:02d}"
+        driver._devices[serial] = DeviceInfo(
+            serial=serial,
+            name=f"Pixel Extra {idx:02d} (Mock)",
+            os="Android 15",
+            browser="Chrome 134",
+            viewport="412x915 · 2.6x",
+            width=412,
+            height=915,
+            dpr=2.6,
+            form_factor=DeviceFormFactor.PHONE,
+            protocol="Playwright CDP",
+            usb_port=f"1-1.{idx}",
+            battery_pct=82,
+            charging_cutoff_80=True,
+            thermal_headroom=0.95,
+            shizuku_status="ShizukuPlus v2 active",
+            adb_reverse="tcp:3000 -> tcp:3000",
+            status=DeviceStatus.IDLE,
+            latency_ms=42,
+            lcp_sec=0.9,
+            current_url="http://localhost:3000/checkout",
+        )
+
+
+async def test_device_screenshot_enforces_cross_device_semaphore_and_bypasses_on_cache_hits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Verify default and clamping behavior of DEVICELAB_SCREENSHOT_CONCURRENCY
+    monkeypatch.delenv("DEVICELAB_SCREENSHOT_CONCURRENCY", raising=False)
+    assert api_server.get_screenshot_concurrency() == 4
+    monkeypatch.setenv("DEVICELAB_SCREENSHOT_CONCURRENCY", "0")
+    assert api_server.get_screenshot_concurrency() == 1
+    monkeypatch.setenv("DEVICELAB_SCREENSHOT_CONCURRENCY", "99")
+    assert api_server.get_screenshot_concurrency() == 12
+    monkeypatch.setenv("DEVICELAB_SCREENSHOT_CONCURRENCY", "invalid")
+    assert api_server.get_screenshot_concurrency() == 4
+
+    monkeypatch.setenv("DEVICELAB_SCREENSHOT_CONCURRENCY", "2")
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 5.0)
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    _add_extra_mock_devices(app, 6)
+    fleet = app.state.runtime.fleet
+    real_take_screenshot = fleet.take_screenshot
+
+    active = 0
+    max_active = 0
+    release_gate = asyncio.Event()
+    gate_enabled = False
+    two_entered = asyncio.Event()
+    entered_count = 0
+
+    async def tracked_take_screenshot(serial: str, *args: Any, **kwargs: Any) -> bytes:
+        nonlocal active, max_active, entered_count
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            if gate_enabled:
+                entered_count += 1
+                if entered_count >= 2:
+                    two_entered.set()
+                await release_gate.wait()
+            else:
+                await asyncio.sleep(0.08)
+            return await real_take_screenshot(serial, *args, **kwargs)
+        finally:
+            active -= 1
+
+    fleet.take_screenshot = tracked_take_screenshot
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1) 6 concurrent cache-miss captures across distinct serials must cap at 2
+        serials = [
+            "mock-android-01",
+            "mock-android-02",
+            "mock-ios-01",
+            "mock-ipad-01",
+            "mock-android-05",
+            "mock-android-06",
+        ]
+        responses = await asyncio.gather(
+            *(
+                client.get(f"/api/devices/{s}/screenshot?max_edge=480&format=webp")
+                for s in serials
+            )
+        )
+        assert all(r.status_code == 200 for r in responses)
+        assert max_active == 2, f"Expected peak concurrency 2, got {max_active}"
+        cached_etag = responses[0].headers["etag"]
+
+        # 2) Saturate the 2-slot semaphore with fresh cache misses on 2 other serials,
+        #    and verify cache hits (200) and 304 Not Modified return immediately without blocking.
+        gate_enabled = True
+        entered_count = 0
+        two_entered.clear()
+        release_gate.clear()
+
+        blocker1 = asyncio.create_task(
+            client.get("/api/devices/mock-android-05/screenshot?max_edge=480&format=webp&fresh=1")
+        )
+        blocker2 = asyncio.create_task(
+            client.get("/api/devices/mock-android-06/screenshot?max_edge=480&format=webp&fresh=1")
+        )
+        await asyncio.wait_for(two_entered.wait(), timeout=2.0)
+
+        cache_hit = await asyncio.wait_for(
+            client.get("/api/devices/mock-android-01/screenshot?max_edge=480&format=webp"),
+            timeout=0.5,
+        )
+        assert cache_hit.status_code == 200
+        assert cache_hit.headers["etag"] == cached_etag
+
+        cache_304 = await asyncio.wait_for(
+            client.get(
+                "/api/devices/mock-android-01/screenshot?max_edge=480&format=webp",
+                headers={"If-None-Match": cached_etag},
+            ),
+            timeout=0.5,
+        )
+        assert cache_304.status_code == 304
+        assert cache_304.content == b""
+
+        release_gate.set()
+        b1, b2 = await asyncio.gather(blocker1, blocker2)
+        assert b1.status_code == 200
+        assert b2.status_code == 200
+
+
+async def test_ios_screenshot_semaphore_guardrail_intact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", raising=False)
+    assert ios_webkit.get_ios_screenshot_concurrency() == 2
+    sem_default = ios_webkit.get_ios_screenshot_semaphore()
+    assert isinstance(sem_default, asyncio.Semaphore)
+    assert ios_webkit.get_ios_screenshot_semaphore() is sem_default
+
+    monkeypatch.setenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", "0")
+    assert ios_webkit.get_ios_screenshot_concurrency() == 1
+    monkeypatch.setenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", "20")
+    assert ios_webkit.get_ios_screenshot_concurrency() == 8
+    monkeypatch.setenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", "not-a-number")
+    assert ios_webkit.get_ios_screenshot_concurrency() == 2
+
+
+@pytest.mark.ui
+def test_fit_all_12_devices_caps_concurrent_screenshots_at_4(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    browser_page: BrowserPageFactory,
+) -> None:
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.0)
+    # Raise backend semaphore above 4 so this test proves the frontend pool enforces <= 4
+    monkeypatch.setenv("DEVICELAB_SCREENSHOT_CONCURRENCY", "12")
+    app = create_app(driver_mode="mock", output_dir=tmp_path)
+    _add_extra_mock_devices(app, 12)
+    fleet = app.state.runtime.fleet
+    real_take_screenshot = fleet.take_screenshot
+
+    server_active = 0
+    peak_server_active = 0
+
+    async def slow_take_screenshot(serial: str, *args: Any, **kwargs: Any) -> bytes:
+        nonlocal server_active, peak_server_active
+        server_active += 1
+        peak_server_active = max(peak_server_active, server_active)
+        try:
+            await asyncio.sleep(0.15)
+            return await real_take_screenshot(serial, *args, **kwargs)
+        finally:
+            server_active -= 1
+
+    fleet.take_screenshot = slow_take_screenshot
+
+    with (
+        run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
+        browser_page(1440, 900) as page,
+    ):
+        page.add_init_script(
+            """(() => {
+                window.__shotFetchActive = 0;
+                window.__shotFetchPeak = 0;
+                const origFetch = window.fetch.bind(window);
+                window.fetch = (...args) => {
+                    const url = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
+                    const isShot = /\\/api\\/devices\\/[^/]+\\/screenshot/.test(url);
+                    if (!isShot) return origFetch(...args);
+                    window.__shotFetchActive += 1;
+                    window.__shotFetchPeak = Math.max(
+                        window.__shotFetchPeak,
+                        window.__shotFetchActive
+                    );
+                    return origFetch(...args).finally(() => {
+                        window.__shotFetchActive -= 1;
+                    });
+                };
+            })();"""
+        )
+
+        total_completed = 0
+
+        def on_response(resp: Any) -> None:
+            nonlocal total_completed
+            if urlparse(resp.url).path.endswith("/screenshot"):
+                total_completed += 1
+
+        page.on("response", on_response)
+
+        page.goto(base_url, wait_until="domcontentloaded")
+        page.wait_for_function(
+            """() => {
+                const imgs = [...document.querySelectorAll('#gridView img[data-preview-serial]')];
+                return imgs.length === 12 && imgs.every((img) => img.src.startsWith('blob:'));
+            }""",
+            timeout=15_000,
+        )
+        assert page.get_attribute("#gridView", "data-layout") == "fit-all"
+
+        # Wait for at least one subsequent Live Monitor sweep across all 12 cards
+        deadline = time.monotonic() + 6.0
+        while total_completed < 24 and time.monotonic() < deadline:
+            page.wait_for_timeout(150)
+
+        peak_fetch = page.evaluate("() => window.__shotFetchPeak")
+        assert total_completed >= 24, f"Expected >=24 completed screenshots, got {total_completed}"
+        assert 1 <= peak_fetch <= 4, (
+            f"Expected peak concurrent browser screenshot fetches <= 4, got {peak_fetch}"
+        )
+        assert 1 <= peak_server_active <= 4, (
+            f"Expected peak concurrent server screenshot captures <= 4, got {peak_server_active}"
+        )
+
+
+@pytest.mark.ui
+def test_hung_and_failing_device_times_out_enters_backoff_without_stalling_fleet(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    browser_page: BrowserPageFactory,
+) -> None:
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.0)
+    app = create_app(driver_mode="mock", output_dir=tmp_path)
+    _add_extra_mock_devices(app, 12)
+    fleet = app.state.runtime.fleet
+    real_take_screenshot = fleet.take_screenshot
+
+    hung_mode: dict[str, Any] = {"hang": True, "release": None}
+
+    async def flaky_take_screenshot(serial: str, *args: Any, **kwargs: Any) -> bytes:
+        if serial == "mock-android-01" and hung_mode["hang"]:
+            evt = hung_mode["release"]
+            if evt is None:
+                evt = asyncio.Event()
+                hung_mode["release"] = evt
+            await evt.wait()
+        return await real_take_screenshot(serial, *args, **kwargs)
+
+    fleet.take_screenshot = flaky_take_screenshot
+
+    @app.post("/_test/emit-refresh-shots")
+    async def _emit_refresh_shots() -> dict[str, bool]:
+        await fleet.broadcast("qa_sync_completed", {"serials": []})
+        return {"ok": True}
+
+    @app.post("/_test/recover-hung-device")
+    async def _recover_hung_device() -> dict[str, bool]:
+        hung_mode["hang"] = False
+        evt = hung_mode["release"]
+        if evt is not None:
+            evt.set()
+        return {"ok": True}
+
+    with (
+        run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
+        browser_page(1440, 900) as page,
+    ):
+        failed_serials: list[tuple[str, str]] = []
+        requested_serials: list[str] = []
+
+        def on_request(req: Any) -> None:
+            path = urlparse(req.url).path
+            if path.startswith("/api/devices/") and path.endswith("/screenshot"):
+                requested_serials.append(path.split("/")[3])
+
+        def on_request_failed(req: Any) -> None:
+            path = urlparse(req.url).path
+            if path.startswith("/api/devices/") and path.endswith("/screenshot"):
+                failed_serials.append((path.split("/")[3], req.failure or ""))
+
+        page.on("request", on_request)
+        page.on("requestfailed", on_request_failed)
+
+        try:
+            page.goto(base_url, wait_until="domcontentloaded")
+
+            # The 11 healthy devices must load previews quickly without waiting on hung device
+            page.wait_for_function(
+                """() => {
+                    const sel = '#gridView img[data-preview-serial]';
+                    const imgs = [...document.querySelectorAll(sel)];
+                    if (imgs.length !== 12) return false;
+                    const healthy = imgs.filter(
+                        (img) => img.getAttribute('data-preview-serial') !== 'mock-android-01'
+                    );
+                    return (
+                        healthy.length === 11 &&
+                        healthy.every((img) => img.src.startsWith('blob:'))
+                    );
+                }""",
+                timeout=4_000,
+            )
+
+            # Hung mock-android-01 must abort at the 5000ms frontend timeout and enter backoff
+            timeout_deadline = time.monotonic() + 7.5
+            while (
+                not any(s == "mock-android-01" for s, _ in failed_serials)
+                and time.monotonic() < timeout_deadline
+            ):
+                page.wait_for_timeout(100)
+
+            assert any(
+                s == "mock-android-01" and "ERR_ABORTED" in reason for s, reason in failed_serials
+            ), f"Expected mock-android-01 timeout abort, got {failed_serials}"
+
+            # Immediately trigger a refreshAll sweep while mock-android-01 is within its 1000ms
+            # backoff; the 11 healthy devices must refresh while mock-android-01 is skipped.
+            requested_serials.clear()
+            page.evaluate("() => fetch('/_test/emit-refresh-shots', { method: 'POST' })")
+            refresh_deadline = time.monotonic() + 2.0
+            while (
+                len([s for s in requested_serials if s != "mock-android-01"]) < 11
+                and time.monotonic() < refresh_deadline
+            ):
+                page.wait_for_timeout(50)
+
+            healthy_refreshed = [s for s in requested_serials if s != "mock-android-01"]
+            assert len(healthy_refreshed) >= 11, (
+                f"Expected all 11 healthy devices to refresh without stalling, "
+                f"got {requested_serials}"
+            )
+            assert "mock-android-01" not in requested_serials[:11], (
+                f"Expected backed-off mock-android-01 to be skipped during immediate sweep, "
+                f"got {requested_serials}"
+            )
+
+            # Once mock-android-01 recovers, subsequent Live Monitor ticks load its preview
+            page.evaluate("() => fetch('/_test/recover-hung-device', { method: 'POST' })")
+            page.wait_for_function(
+                """() => {
+                    const img = document.querySelector(
+                        '#gridView img[data-preview-serial="mock-android-01"]'
+                    );
+                    return Boolean(img && img.src.startsWith('blob:'));
+                }""",
+                timeout=8_000,
+            )
+        finally:
+            page.evaluate("() => fetch('/_test/recover-hung-device', { method: 'POST' })")
+
+
+@pytest.mark.ui
+def test_live_touch_open_aborts_queued_and_active_12_device_grid_screenshots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    browser_page: BrowserPageFactory,
+) -> None:
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.0)
+    app = create_app(driver_mode="mock", output_dir=tmp_path)
+    _add_extra_mock_devices(app, 12)
+    fleet = app.state.runtime.fleet
+    real_take_screenshot = fleet.take_screenshot
+    slow_mode = {"enabled": False}
+
+    async def delayed_take_screenshot(serial: str, *args: Any, **kwargs: Any) -> bytes:
+        if slow_mode["enabled"]:
+            await asyncio.sleep(2.5)
+        return await real_take_screenshot(serial, *args, **kwargs)
+
+    fleet.take_screenshot = delayed_take_screenshot
+
+    with (
+        run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
+        browser_page(1440, 900) as page,
+    ):
+        page.goto(base_url, wait_until="networkidle")
+        page.wait_for_function(
+            """() => {
+                const imgs = [...document.querySelectorAll('#gridView img[data-preview-serial]')];
+                return imgs.length === 12 && imgs.every((img) => img.src.startsWith('blob:'));
+            }""",
+            timeout=15_000,
+        )
+
+        slow_mode["enabled"] = True
+        pre_open_shots: list[str] = []
+        post_open_shots: list[str] = []
+        failed_shots: list[tuple[str, str]] = []
+        modal_opened = {"value": False}
+
+        def on_request(req: Any) -> None:
+            path = urlparse(req.url).path
+            if path.endswith("/screenshot"):
+                if modal_opened["value"]:
+                    post_open_shots.append(path)
+                else:
+                    pre_open_shots.append(path)
+
+        def on_request_failed(req: Any) -> None:
+            path = urlparse(req.url).path
+            if path.endswith("/screenshot"):
+                failed_shots.append((path, req.failure or ""))
+
+        page.on("request", on_request)
+        page.on("requestfailed", on_request_failed)
+
+        # Wait until the 4-slot pool fills for the 12-device Live Monitor sweep
+        deadline = time.monotonic() + 5.0
+        while len(pre_open_shots) < 4 and time.monotonic() < deadline:
+            page.wait_for_timeout(50)
+        assert len(pre_open_shots) == 4, (
+            f"Expected 4 in-flight grid screenshots before Live Touch open, got {pre_open_shots}"
+        )
+
+        # Open Live Touch Modal while 4 requests are active and 8 are queued
+        modal_opened["value"] = True
+        page.click('.btn-open-fullscreen[data-fullscreen-serial="mock-android-01"]')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        abort_deadline = time.monotonic() + 2.0
+        while len(failed_shots) < 4 and time.monotonic() < abort_deadline:
+            page.wait_for_timeout(50)
+
+        assert len(failed_shots) == 4, (
+            f"Expected all 4 active grid screenshots to abort, got {failed_shots}"
+        )
+        assert all("ERR_ABORTED" in reason for _, reason in failed_shots), (
+            f"Expected net::ERR_ABORTED failures, got {failed_shots}"
+        )
+
+        # Zero queued or new grid screenshot requests may be emitted while Live Touch is open
+        page.wait_for_timeout(1800)
+        assert post_open_shots == [], (
+            f"Expected zero new grid screenshot requests while Live Touch is open, "
+            f"got {post_open_shots}"
+        )
+
+        # Closing Live Touch Modal resumes grid screenshot polling cleanly
+        slow_mode["enabled"] = False
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+        resume_deadline = time.monotonic() + 5.0
+        while len(post_open_shots) < 4 and time.monotonic() < resume_deadline:
+            page.wait_for_timeout(100)
+        assert len(post_open_shots) >= 4, (
+            f"Expected grid polling to resume after Live Touch close, got {post_open_shots}"
+        )
+
 
 
 
