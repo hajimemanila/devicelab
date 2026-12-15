@@ -267,19 +267,7 @@ class IosWebKitDriver:
         for dev in await self.list_devices():
             if dev.serial == clean:
                 return dev
-        return DeviceInfo(
-            serial=clean,
-            name="iOS Device",
-            os="iOS",
-            browser="Safari",
-            viewport="393x852",
-            width=393,
-            height=852,
-            form_factor=DeviceFormFactor.PHONE,
-            protocol="WebKit Inspector",
-            current_url=self._current_urls.get(clean, "http://localhost:3000/checkout"),
-            capabilities=["visual_qa"],
-        )
+        raise KeyError(f"iOS device not connected: {clean}")
 
     async def take_screenshot(self, serial: str) -> bytes:
         clean = validate_serial(serial)
