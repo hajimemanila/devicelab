@@ -1297,8 +1297,11 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
             assert loc.is_disabled(), selector
             assert "この端末では非対応" in (loc.get_attribute("title") or ""), selector
 
-        # Visual QA remains enabled on iOS mock device
-        assert not page.locator('[data-lt-action="visual_qa"]').is_disabled()
+        # When WDA is offline, all 17 [data-lt-cap] Live Touch sidebar buttons
+        # (including Visual QA) are disabled.
+        assert page.locator('[data-lt-action="visual_qa"]').is_disabled()
+        assert page.locator("#liveTouchModal [data-lt-cap]").count() == 17
+        assert page.locator("#liveTouchModal [data-lt-cap]:disabled").count() == 17
 
         page.click("#btnCloseLiveTouch")
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
