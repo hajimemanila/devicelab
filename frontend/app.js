@@ -1464,6 +1464,11 @@ function ensureLiveTouchUnsupportedNotice() {
 function teardownLiveTouchWdaView() {
   state.liveTouchWdaReady = false;
   state.liveTouchWdaRequestId = (state.liveTouchWdaRequestId || 0) + 1;
+  if (typeof state.liveTouchWdaCleanup === 'function') {
+    const cleanup = state.liveTouchWdaCleanup;
+    state.liveTouchWdaCleanup = null;
+    cleanup();
+  }
   const container = document.getElementById('liveTouchWdaContainer');
   if (!container) return;
   for (const img of container.querySelectorAll('img')) {
@@ -1623,6 +1628,96 @@ function renderIosWdaLiveView(container, dev, status) {
       activePointer = null;
     }
   });
+
+  const clampNum = (val, min, max) => Number(Math.min(max, Math.max(min, val)).toFixed(4));
+  let disposed = false;
+  let wheelTimer = null;
+  let wheelInFlight = false;
+  let accX = 0;
+  let accY = 0;
+  let lastOrigin = { x: 0.5, y: 0.5 };
+
+  const flushWheelSwipe = () => {
+    wheelTimer = null;
+    if (disposed || wheelInFlight) return;
+    const sumX = accX;
+    const sumY = accY;
+    accX = 0;
+    accY = 0;
+    if (sumX === 0 && sumY === 0) return;
+
+    const absX = Math.abs(sumX);
+    const absY = Math.abs(sumY);
+    const magnitude = Math.max(absX, absY);
+    const dist = Math.min(0.55, Math.max(0.18, 0.18 + (magnitude / 600) * (0.55 - 0.18)));
+    const fromX = clampNum(lastOrigin.x, 0.15, 0.85);
+    const fromY = clampNum(lastOrigin.y, 0.15, 0.85);
+    let toX = fromX;
+    let toY = fromY;
+    if (absY >= absX) {
+      toY = clampNum(sumY > 0 ? fromY - dist : fromY + dist, 0.08, 0.92);
+    } else {
+      toX = clampNum(sumX > 0 ? fromX - dist : fromX + dist, 0.08, 0.92);
+    }
+
+    wheelInFlight = true;
+    apiPost(`/api/devices/${encodedSerial}/wda/swipe`, {
+      from_x: fromX,
+      from_y: fromY,
+      to_x: toX,
+      to_y: toY,
+      duration: 0.15,
+    })
+      .catch((err) => {
+        if (!disposed) {
+          showToast(`WDA スクロール失敗: ${err.message}`, 'fail');
+        }
+      })
+      .finally(() => {
+        wheelInFlight = false;
+        if (!disposed && (accX !== 0 || accY !== 0)) {
+          wheelTimer = setTimeout(flushWheelSwipe, 120);
+        }
+      });
+  };
+
+  const onWheel = (e) => {
+    e.preventDefault();
+    const scale = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? 240 : 1;
+    const dx = (Number(e.deltaX) || 0) * scale;
+    const dy = (Number(e.deltaY) || 0) * scale;
+    if (dx === 0 && dy === 0) return;
+
+    const pt = getContainedImagePoint(img, e.clientX, e.clientY);
+    if (pt) {
+      lastOrigin = {
+        x: clampNum(pt.x, 0.15, 0.85),
+        y: clampNum(pt.y, 0.15, 0.85),
+      };
+    }
+    accX += dx;
+    accY += dy;
+
+    if (!wheelInFlight) {
+      if (wheelTimer !== null) {
+        clearTimeout(wheelTimer);
+      }
+      wheelTimer = setTimeout(flushWheelSwipe, 120);
+    }
+  };
+
+  img.addEventListener('wheel', onWheel, { passive: false });
+  state.liveTouchWdaCleanup = () => {
+    disposed = true;
+    if (wheelTimer !== null) {
+      clearTimeout(wheelTimer);
+      wheelTimer = null;
+    }
+    accX = 0;
+    accY = 0;
+    wheelInFlight = false;
+    img.removeEventListener('wheel', onWheel);
+  };
 
   viewport.appendChild(img);
   container.appendChild(viewport);

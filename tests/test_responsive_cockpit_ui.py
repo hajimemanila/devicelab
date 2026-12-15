@@ -551,7 +551,7 @@ def test_live_touch_modal_guards_ios_from_scrcpy(
             if "/wda/mjpeg" in url:
                 route.fulfill(status=200, content_type="image/png", body=tiny_png)
                 return
-            if url.endswith("/action") or url.endswith("/input-text"):
+            if url.endswith("/action") or url.endswith("/input-text") or url.endswith("/wda/swipe"):
                 payload = req.post_data_json or {}
                 action_posts.append((url, payload))
                 route.fulfill(
@@ -659,6 +659,59 @@ def test_live_touch_modal_guards_ios_from_scrcpy(
             url.endswith("/mock-ios-01/input-text") and body.get("text") == "hello"
             for url, body in action_posts
         ), action_posts
+
+        # Mouse wheel (vertical & horizontal) converts into debounced WDA swipes
+        v_prevented = page.evaluate(
+            """() => {
+                const img = document.getElementById('liveTouchWdaImg');
+                const r = img.getBoundingClientRect();
+                const ev = new WheelEvent('wheel', {
+                    deltaY: 120,
+                    clientX: r.left + r.width / 2,
+                    clientY: r.top + r.height / 2,
+                    bubbles: true,
+                    cancelable: true,
+                });
+                img.dispatchEvent(ev);
+                return ev.defaultPrevented;
+            }"""
+        )
+        assert v_prevented is True
+        page.wait_for_timeout(240)
+        v_swipes = [
+            body for url, body in action_posts if url.endswith("/mock-ios-01/wda/swipe")
+        ]
+        assert len(v_swipes) == 1, action_posts
+        assert v_swipes[0]["to_y"] < v_swipes[0]["from_y"], v_swipes[0]
+        assert 0.15 <= v_swipes[0]["from_x"] <= 0.85, v_swipes[0]
+        assert 0.15 <= v_swipes[0]["from_y"] <= 0.85, v_swipes[0]
+        assert 0.08 <= v_swipes[0]["to_y"] <= 0.92, v_swipes[0]
+        assert v_swipes[0]["duration"] == 0.15, v_swipes[0]
+
+        h_prevented = page.evaluate(
+            """() => {
+                const img = document.getElementById('liveTouchWdaImg');
+                const r = img.getBoundingClientRect();
+                const ev = new WheelEvent('wheel', {
+                    deltaX: 160,
+                    deltaY: 0,
+                    clientX: r.left + r.width / 2,
+                    clientY: r.top + r.height / 2,
+                    bubbles: true,
+                    cancelable: true,
+                });
+                img.dispatchEvent(ev);
+                return ev.defaultPrevented;
+            }"""
+        )
+        assert h_prevented is True
+        page.wait_for_timeout(240)
+        h_swipes = [
+            body for url, body in action_posts if url.endswith("/mock-ios-01/wda/swipe")
+        ]
+        assert len(h_swipes) == 2, action_posts
+        assert h_swipes[1]["to_x"] < h_swipes[1]["from_x"], h_swipes[1]
+        assert h_swipes[1]["duration"] == 0.15, h_swipes[1]
 
         # Closing modal removes WDA container & MJPEG img cleanly
         page.click("#btnCloseLiveTouch")

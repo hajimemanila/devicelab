@@ -22,9 +22,11 @@ WDA_LOW_LATENCY_SETTINGS: dict[str, Any] = {
     "waitForIdleTimeout": 0,
     "animationCoolOffTimeout": 0,
     "shouldUseCompactResponses": True,
-    "mjpegServerFramerate": 20,
-    "mjpegScalingFactor": 50,
-    "mjpegServerScreenshotQuality": 40,
+    "snapshotMaxDepth": 1,
+    "customSnapshotTimeout": 2,
+    "mjpegServerFramerate": 8,
+    "mjpegScalingFactor": 40,
+    "mjpegServerScreenshotQuality": 25,
 }
 
 WDA_IOS_CAPABILITIES: tuple[str, ...] = (

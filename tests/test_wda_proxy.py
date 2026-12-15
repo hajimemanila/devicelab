@@ -500,6 +500,8 @@ def test_wda_low_latency_settings_and_caching() -> None:
     settings_calls = [r for r in fake.requests if r[1].endswith("/appium/settings")]
     assert len(settings_calls) == 1
     assert settings_calls[0][2] == {"settings": WDA_LOW_LATENCY_SETTINGS}
+    assert settings_calls[0][2]["settings"]["snapshotMaxDepth"] == 1
+    assert settings_calls[0][2]["settings"]["customSnapshotTimeout"] == 2
 
     # Three consecutive taps reuse cached session_id and windowSize with zero extra GETs
     before_count = len(fake.requests)
