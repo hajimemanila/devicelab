@@ -552,6 +552,30 @@ def test_mcp_main_transport_dispatch_and_safe_logging(
         assert port in (8812, 8813)
 
     assert secret_token not in caplog.text
+    assert secret_token[:6] not in caplog.text
+    assert "DeviceLab MCP server ready" in caplog.text
+    assert "token=<configured>" in caplog.text
+
+    short_token = "demo12"
+    caplog.clear()
+    monkeypatch.setenv("DEVICELAB_API_TOKEN", short_token)
+    with caplog.at_level(logging.INFO, logger="devicelab.mcp"):
+        mcp_server_module.main(
+            [
+                "--transport",
+                "streamable-http",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8814",
+                "--driver",
+                "mock",
+            ]
+        )
+
+    assert short_token not in caplog.text
+    assert "DeviceLab MCP server ready" in caplog.text
+    assert "token=<configured>" in caplog.text
 
 
 async def test_mcp_serials_and_batch_actions_bounds(tmp_path: Path) -> None:

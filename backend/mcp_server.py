@@ -352,13 +352,11 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     token = generate_api_token()
-    token_preview = f"{token[:6]}..." if len(token) > 12 else "<configured>"
     logger.info(
-        "DeviceLab MCP server ready (transport=%s, host=%s, port=%d, token=%s)",
+        "DeviceLab MCP server ready (transport=%s, host=%s, port=%d, token=<configured>)",
         args.transport,
         args.host,
         args.port,
-        token_preview,
     )
     app = create_mcp_http_app(server, transport=args.transport, api_token=token)
     uvicorn.run(app, host=args.host, port=args.port)

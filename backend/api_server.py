@@ -314,8 +314,13 @@ def create_app(
     runtime = create_fleet_runtime(driver_mode=driver_mode, output_dir=output_dir)
     wda_ios_routing = runtime.driver_mode != "mock" or wda_client is not None
     wda = wda_client or WdaProxyClient()
+    token_status = (
+        "configured"
+        if api_token or os.environ.get("DEVICELAB_API_TOKEN", "").strip()
+        else "ephemeral"
+    )
     token = api_token or generate_api_token()
-    logger.info("DeviceLab API ready (driver=%s, token=%s...)", runtime.driver_mode, token[:6])
+    logger.info("DeviceLab API ready (driver=%s, token=%s)", runtime.driver_mode, token_status)
 
     app = FastAPI(title="DeviceLab API", version="0.1.0")
     app.add_middleware(SecurityHeadersMiddleware)

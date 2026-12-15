@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import gc
 import io
+import logging
+import secrets
 import subprocess
 import sys
 import threading
@@ -144,6 +146,38 @@ def test_api_auth_and_write_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     )
     assert vbus_ok.status_code == 200
     assert vbus_ok.json()["status"] == "ok"
+
+
+def test_api_startup_logs_redact_bearer_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    short_token = "demo12"
+    long_token = "inertprefix987654321"
+    random_token = secrets.token_urlsafe(32)
+
+    monkeypatch.delenv("DEVICELAB_API_TOKEN", raising=False)
+    with caplog.at_level(logging.INFO, logger="devicelab.api"):
+        app_short = create_app(driver_mode="mock", api_token=short_token, output_dir=tmp_path)
+        app_long = create_app(driver_mode="mock", api_token=long_token, output_dir=tmp_path)
+        app_random = create_app(driver_mode="mock", api_token=random_token, output_dir=tmp_path)
+        app_ephemeral = create_app(driver_mode="mock", output_dir=tmp_path)
+
+    ephemeral_token = app_ephemeral.state.api_token
+    assert app_short.state.api_token == short_token
+    assert app_long.state.api_token == long_token
+    assert app_random.state.api_token == random_token
+    assert ephemeral_token
+
+    log_output = caplog.text
+    assert "DeviceLab API ready (driver=mock, token=configured)" in log_output
+    assert "DeviceLab API ready (driver=mock, token=ephemeral)" in log_output
+    for secret_value in (short_token, long_token, random_token, ephemeral_token):
+        assert secret_value not in log_output
+        assert secret_value[:6] not in log_output
+    assert "token=demo12" not in log_output
+    assert "token=inertp" not in log_output
 
 
 def test_android_cdp_forward_commands() -> None:
