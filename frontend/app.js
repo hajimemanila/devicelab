@@ -4243,7 +4243,6 @@ async function loadAuditBundleFromHistory(bundleId) {
 
     state.lastBundle = {
       bundle_id: bundleId,
-      bundle_dir: historyRecord?.bundle_dir || null,
       contact_sheet_files: Array.isArray(auditJson.contactSheetFiles)
         ? auditJson.contactSheetFiles
         : [],
@@ -5808,7 +5807,6 @@ function bindEvents() {
     if (!b) return;
     const historyRecord =
       state.auditHistory.find((item) => item.bundle_id === b.bundle_id) || null;
-    const bundleDir = b.bundle_dir || historyRecord?.bundle_dir || null;
     const url =
       b.audit_json?.targetUrl || historyRecord?.targetUrl || els.targetUrlInput.value.trim();
     const scope =
@@ -5837,7 +5835,6 @@ function bindEvents() {
     const payload = {
       tool: 'export_audit_bundle',
       bundle_id: b.bundle_id,
-      bundle_dir: bundleDir,
       url,
       scope,
       sheet_mode: sheetMode,
@@ -5851,8 +5848,7 @@ function bindEvents() {
     };
     try {
       await copyTextToClipboard(JSON.stringify(payload, null, 2));
-      const pathHint = bundleDir ? ` · ${bundleDir}` : '';
-      showToast(`MCP export_audit_bundle ペイロードをコピーしました (${b.bundle_id}${pathHint})`, 'pass');
+      showToast(`MCP export_audit_bundle ペイロードをコピーしました (${b.bundle_id})`, 'pass');
     } catch (err) {
       showToast(`MCPペイロードのコピーに失敗しました: ${err.message}`, 'fail');
     }

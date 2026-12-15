@@ -918,6 +918,8 @@ def test_audit_bundle_archive_and_history_endpoints(tmp_path: Path) -> None:
     client = TestClient(app)
     headers = {"Authorization": "Bearer test-secret-token"}
 
+    forbidden_path_keys = ("bundle_dir", "json_path", "markdown_path", "archive_path")
+
     first = client.post(
         "/api/audit-bundle",
         json={"url": "http://localhost:3000/checkout", "scope": "issues", "sheet_mode": "single"},
@@ -925,6 +927,7 @@ def test_audit_bundle_archive_and_history_endpoints(tmp_path: Path) -> None:
     )
     assert first.status_code == 200
     first_data = first.json()
+    assert not any(key in first_data for key in forbidden_path_keys)
 
     second = client.post(
         "/api/audit-bundle",
@@ -938,6 +941,7 @@ def test_audit_bundle_archive_and_history_endpoints(tmp_path: Path) -> None:
     )
     assert second.status_code == 200
     second_data = second.json()
+    assert not any(key in second_data for key in forbidden_path_keys)
 
     # Archive endpoint returns valid ZIP with all PNG sheets, JSON, and Markdown
     zip_resp = client.get(f"/api/audit-bundle/{second_data['bundle_id']}/archive")
@@ -973,8 +977,9 @@ def test_audit_bundle_archive_and_history_endpoints(tmp_path: Path) -> None:
     assert hist_resp.status_code == 200
     history = hist_resp.json()
     assert len(history) == 3
+    for item in history:
+        assert not any(key in item for key in forbidden_path_keys)
     assert history[0]["bundle_id"] == second_data["bundle_id"]
-    assert history[0]["bundle_dir"] == str(Path(second_data["bundle_dir"]).resolve())
     assert history[0]["route"] == "/pricing"
     assert history[0]["scope"] == "all"
     assert history[0]["sheetMode"] == "per_device"
@@ -982,18 +987,19 @@ def test_audit_bundle_archive_and_history_endpoints(tmp_path: Path) -> None:
     assert history[0]["deviceCount"] == 2
     assert history[0]["contactSheetCount"] == 2
     assert history[0]["fileCount"] == 5
+    assert history[0]["hasArchive"] is True
     assert history[0]["generatedAt"]
     assert history[1]["bundle_id"] == first_data["bundle_id"]
-    assert history[1]["bundle_dir"] == str(Path(first_data["bundle_dir"]).resolve())
     assert history[1]["route"] == "/checkout"
     assert history[1]["scope"] == "issues"
     assert history[1]["sheetMode"] == "single"
     assert history[1]["serials"] is None
+    assert history[1]["hasArchive"] is True
     assert history[2]["bundle_id"] == "bundle-legacy-api"
-    assert history[2]["bundle_dir"] == str(legacy_dir.resolve())
     assert history[2]["scope"] == "issues"
     assert history[2]["serials"] is None
     assert history[2]["contactSheetFiles"] == []
+    assert history[2]["hasArchive"] is False
 
 
 def test_sync_and_inspect_omit_screenshot_b64_by_default(tmp_path: Path) -> None:

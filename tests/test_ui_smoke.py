@@ -308,9 +308,18 @@ def test_audit_bundle_history_reload_syncs_controls_and_mcp_payload(
             page.click('[data-sheet="per_device"]')
         assert per_dev_resp.value.status == 200
         filtered_bundle = per_dev_resp.value.json()
+        forbidden_path_keys = ("bundle_dir", "json_path", "markdown_path", "archive_path")
+        assert not any(key in filtered_bundle for key in forbidden_path_keys)
         filtered_id = filtered_bundle["bundle_id"]
         filtered_serials = filtered_bundle["audit_json"]["serials"]
         assert isinstance(filtered_serials, list) and len(filtered_serials) > 0
+
+        bundles_resp = page.request.get(f"{base_url}/api/audit-bundles")
+        assert bundles_resp.status == 200
+        bundles_list = bundles_resp.json()
+        assert bundles_list and all(
+            not any(key in item for key in forbidden_path_keys) for item in bundles_list
+        )
 
         # 2. Switch to legacy empty-sheet bundle from history dropdown
         page.select_option("#auditHistorySelect", "bundle-legacy-empty")
@@ -338,7 +347,7 @@ def test_audit_bundle_history_reload_syncs_controls_and_mcp_payload(
         page.wait_for_function("() => window.__copiedTexts.length === 1", timeout=5_000)
         legacy_mcp = json.loads(page.evaluate("() => window.__copiedTexts[0]"))
         assert legacy_mcp["bundle_id"] == "bundle-legacy-empty"
-        assert legacy_mcp["bundle_dir"] == str(legacy_dir.resolve())
+        assert "bundle_dir" not in legacy_mcp
         assert legacy_mcp["scope"] == "issues"
         assert legacy_mcp["sheet_mode"] == "single"
         assert legacy_mcp["serials"] is None
@@ -377,9 +386,7 @@ def test_audit_bundle_history_reload_syncs_controls_and_mcp_payload(
         page.wait_for_function("() => window.__copiedTexts.length === 2", timeout=5_000)
         filtered_mcp = json.loads(page.evaluate("() => window.__copiedTexts[1]"))
         assert filtered_mcp["bundle_id"] == filtered_id
-        assert filtered_mcp["bundle_dir"] == str(
-            Path(filtered_bundle["bundle_dir"]).resolve()
-        )
+        assert "bundle_dir" not in filtered_mcp
         assert filtered_mcp["scope"] == "all"
         assert filtered_mcp["sheet_mode"] == "per_device"
         assert filtered_mcp["serials"] == filtered_serials
