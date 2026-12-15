@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, Response
@@ -89,6 +90,64 @@ PREVIEW_CACHE_MAX_ENTRIES = 64
 PREVIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
 
+_DEFAULT_CSP_BASE_DIRECTIVES = (
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' blob: data:",
+    "connect-src 'self' ws: wss:",
+)
+_DEFAULT_CSP_TRAILING_DIRECTIVES = (
+    "object-src 'none'",
+    "base-uri 'none'",
+    "frame-ancestors 'none'",
+)
+
+
+def _extract_embed_frame_origin(raw_url: str) -> str | None:
+    """Extract a normalized http(s) origin from DEVICELAB_SCRCPY_EMBED_BASE_URL."""
+    raw = raw_url.strip()
+    if (
+        not raw
+        or any(ch in raw for ch in (";", ",", "\r", "\n"))
+        or any(ch.isspace() for ch in raw)
+    ):
+        return None
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
+    if scheme not in {"http", "https"} or not host:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    host_part = f"[{host}]" if ":" in host else host
+    if port is not None:
+        return f"{scheme}://{host_part}:{port}"
+    return f"{scheme}://{host_part}"
+
+
+def build_default_csp(scrcpy_embed_base_url: str | None = None) -> str:
+    """Build the hardened default Content-Security-Policy header value."""
+    raw_embed = (
+        os.environ.get("DEVICELAB_SCRCPY_EMBED_BASE_URL", "")
+        if scrcpy_embed_base_url is None
+        else scrcpy_embed_base_url
+    )
+    embed_origin = _extract_embed_frame_origin(raw_embed)
+    frame_source = embed_origin if embed_origin is not None else "https:"
+    return "; ".join(
+        (
+            *_DEFAULT_CSP_BASE_DIRECTIVES,
+            f"frame-src 'self' {frame_source}",
+            *_DEFAULT_CSP_TRAILING_DIRECTIVES,
+        )
+    )
+
+
 class SecurityHeadersMiddleware:
     """Pure ASGI middleware attaching defensive HTTP security headers to all HTTP responses."""
 
@@ -104,7 +163,7 @@ class SecurityHeadersMiddleware:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 headers.setdefault("X-Frame-Options", "DENY")
-                headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
+                headers.setdefault("Content-Security-Policy", build_default_csp())
                 headers.setdefault("X-Content-Type-Options", "nosniff")
             await send(message)
 
