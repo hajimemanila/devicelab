@@ -153,6 +153,85 @@ def test_mobile_portrait_default_collapsed_and_toggle(
         assert recollapsed["docScrollWidth"] <= recollapsed["viewportWidth"], recollapsed
 
 
+@pytest.mark.parametrize(
+    ("width", "height", "max_top_ratio"),
+    [
+        (360, 740, 0.45),
+        (390, 844, 0.45),
+        (667, 375, 0.55),
+        (844, 390, 0.55),
+        (768, 1024, 0.45),
+        (1024, 768, 0.45),
+    ],
+)
+def test_expanded_chrome_compact_bounds_and_auto_collapse(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+    width: int,
+    height: int,
+    max_top_ratio: float,
+) -> None:
+    """Expanded mobile chrome keeps first card visible and auto-collapses on one-shot actions."""
+    with browser_page(width, height, has_touch=True) as page:
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        page.on(
+            "console",
+            lambda msg, errs=console_errors: (
+                errs.append(msg.text) if msg.type == "error" else None
+            ),
+        )
+        page.on("pageerror", lambda exc, errs=page_errors: errs.append(str(exc)))
+
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+
+        page.click("#btnToggleMobileChrome")
+        expanded = _measure_layout(page)
+        assert expanded["toggleExpanded"] == "true", (width, height, expanded)
+        assert expanded["docScrollWidth"] <= width, (width, height, expanded)
+        assert expanded["firstCardRect"] is not None, (width, height, expanded)
+        assert expanded["firstCardRect"]["top"] <= height * max_top_ratio, (
+            width,
+            height,
+            expanded["firstCardRect"],
+        )
+
+        # Landscape & tablet keep primary top-bar row on a single horizontal band
+        if height <= 500 or width >= 721:
+            assert abs(expanded["leftRect"]["top"] - expanded["centerRect"]["top"]) <= 8, (
+                width,
+                height,
+                expanded,
+            )
+            assert abs(expanded["leftRect"]["top"] - expanded["toggleRect"]["top"]) <= 8, (
+                width,
+                height,
+                expanded,
+            )
+
+        # One-shot grid layout click auto-collapses drawer
+        page.click('[data-grid-layout="grid-2x2"]')
+        assert page.get_attribute("#btnToggleMobileChrome", "aria-expanded") == "false"
+
+        # One-shot Visual QA click auto-collapses drawer
+        page.click("#btnToggleMobileChrome")
+        with page.expect_response("**/api/qa/visual", timeout=10_000):
+            page.click("#btnVisualQa")
+        assert page.get_attribute("#btnToggleMobileChrome", "aria-expanded") == "false"
+
+        # One-shot Fleet Dispatch submit auto-collapses drawer
+        page.click('[data-mode="fleet"]')
+        page.click("#btnToggleMobileChrome")
+        page.fill("#fleetInstruction", "check mobile layout")
+        with page.expect_response("**/api/fleet/dispatch", timeout=10_000):
+            page.click("#btnDispatchFleet")
+        assert page.get_attribute("#btnToggleMobileChrome", "aria-expanded") == "false"
+
+        assert console_errors == [], console_errors
+        assert page_errors == [], page_errors
+
+
 def test_mobile_landscape_single_row_and_full_first_card_above_fold(
     live_server_url: str,
     browser_page: BrowserPageFactory,

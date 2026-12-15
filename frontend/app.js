@@ -3623,6 +3623,12 @@ function setMobileChromeExpanded(expanded) {
   syncStickyTopOffset();
 }
 
+function collapseMobileChromeOnCompact() {
+  if (window.matchMedia?.(COMPACT_CHROME_MEDIA_QUERY)?.matches && state.mobileChromeExpanded) {
+    setMobileChromeExpanded(false);
+  }
+}
+
 function focusAccordionSection(tabKey) {
   const section = els.inspectorBody?.querySelector(
     `[data-accordion-section="${CSS.escape(tabKey)}"]`
@@ -5574,6 +5580,7 @@ function bindEvents() {
   for (const btn of document.querySelectorAll('[data-grid-layout]')) {
     btn.addEventListener('click', () => {
       setGridLayout(btn.getAttribute('data-grid-layout'));
+      collapseMobileChromeOnCompact();
     });
   }
 
@@ -5615,6 +5622,7 @@ function bindEvents() {
     els.targetUrlInput.value = selectedUrl;
     syncPinButtonState();
     syncAllDevices(selectedUrl);
+    collapseMobileChromeOnCompact();
   });
 
   els.targetUrlInput.addEventListener('input', () => {
@@ -5647,6 +5655,7 @@ function bindEvents() {
   });
 
   document.getElementById('btnVisualQa').addEventListener('click', () => {
+    collapseMobileChromeOnCompact();
     runVisualQaScan({
       successMessage: 'Visual QA スキャン完了',
       errorPrefix: 'Visual QA failed',
@@ -5654,6 +5663,7 @@ function bindEvents() {
   });
 
   document.getElementById('btnAuditBundle').addEventListener('click', () => {
+    collapseMobileChromeOnCompact();
     state.auditSerials = null;
     generateAndShowAuditModal(null);
   });
@@ -5712,6 +5722,7 @@ function bindEvents() {
       showToast('並列タスク指示を入力してください', 'warn');
       return;
     }
+    collapseMobileChromeOnCompact();
     try {
       const jobs = await apiPost('/api/fleet/dispatch', {
         instruction,
