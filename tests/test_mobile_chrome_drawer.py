@@ -257,7 +257,7 @@ def test_mobile_landscape_single_row_and_full_first_card_above_fold(
         assert m["firstFullscreenRect"]["bottom"] <= 390.5, m
 
 
-@pytest.mark.parametrize("viewport", [(390, 844), (844, 390)])
+@pytest.mark.parametrize("viewport", [(390, 844), (667, 375), (844, 390)])
 def test_mobile_compare_view_slot_position_and_drawer_reveal(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -268,29 +268,30 @@ def test_mobile_compare_view_slot_position_and_drawer_reveal(
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
-        # Expand drawer to switch to Compare View, then collapse to verify compact Compare View
+        # Switching to Compare View auto-collapses global chrome and keeps diff strip visible
         page.click("#btnToggleMobileChrome")
         page.click('[data-view="compare"]')
         page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
 
-        # Expanded state is preserved after view switch and reveals Compare secondary controls
+        collapsed = _measure_layout(page)
+        assert collapsed["toggleExpanded"] == "false", collapsed
+        assert collapsed["comparePresetsVisible"] is False, collapsed
+        assert collapsed["compareActionsVisible"] is False, collapsed
+        assert collapsed["compareDiffStripVisible"] is True, collapsed
+        assert collapsed["docScrollWidth"] <= collapsed["viewportWidth"], collapsed
+        assert collapsed["firstCompareSlotRect"] is not None, collapsed
+        assert collapsed["firstCompareSlotRect"]["top"] <= height * 0.45, collapsed
+        if height <= 500:
+            assert collapsed["firstCompareSlotRect"]["bottom"] <= height + 0.5, collapsed
+
+        # Re-expanding drawer reveals Compare secondary controls with zero overflow
+        page.click("#btnToggleMobileChrome")
         expanded = _measure_layout(page)
         assert expanded["toggleExpanded"] == "true", expanded
         assert expanded["comparePresetsVisible"] is True, expanded
         assert expanded["compareActionsVisible"] is True, expanded
         assert expanded["compareDiffStripVisible"] is True, expanded
         assert expanded["docScrollWidth"] <= expanded["viewportWidth"], expanded
-
-        # Collapse drawer -> first .compare-slot starts in upper 35% of viewport
-        page.click("#btnToggleMobileChrome")
-        collapsed = _measure_layout(page)
-        assert collapsed["toggleExpanded"] == "false", collapsed
-        assert collapsed["comparePresetsVisible"] is False, collapsed
-        assert collapsed["compareActionsVisible"] is False, collapsed
-        assert collapsed["compareDiffStripVisible"] is False, collapsed
-        assert collapsed["docScrollWidth"] <= collapsed["viewportWidth"], collapsed
-        assert collapsed["firstCompareSlotRect"] is not None, collapsed
-        assert collapsed["firstCompareSlotRect"]["top"] <= height * 0.35, collapsed
 
 
 def test_tablet_and_desktop_breakpoints_behavior(

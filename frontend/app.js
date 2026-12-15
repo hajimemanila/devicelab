@@ -2982,6 +2982,13 @@ function setViewMode(nextView) {
   if (targetBtn) {
     syncToggleGroupButtons('[data-view]', targetBtn);
   }
+  if (
+    nextView === 'compare' &&
+    window.matchMedia?.(COMPACT_CHROME_MEDIA_QUERY)?.matches &&
+    state.mobileChromeExpanded
+  ) {
+    setMobileChromeExpanded(false);
+  }
   renderAll();
 }
 

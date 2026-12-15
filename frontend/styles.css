@@ -767,8 +767,7 @@ body {
   body:not(.is-mobile-chrome-expanded) #fleetPreset,
   body:not(.is-mobile-chrome-expanded) #gridToolbar,
   body:not(.is-mobile-chrome-expanded) .compare-scroll-presets,
-  body:not(.is-mobile-chrome-expanded) .compare-toolbar__actions,
-  body:not(.is-mobile-chrome-expanded) #compareDiffStrip {
+  body:not(.is-mobile-chrome-expanded) .compare-toolbar__actions {
     display: none;
   }
 
@@ -817,6 +816,27 @@ body {
     max-width: none;
     flex: 1 1 auto;
   }
+
+  .compare-diff-strip {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 6px;
+    padding: 4px 8px;
+    margin-bottom: 6px;
+  }
+
+  .compare-diff-strip::-webkit-scrollbar {
+    display: none;
+  }
+
+  .compare-diff-baseline,
+  .compare-diff-peers {
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+    white-space: nowrap;
+  }
+
   body.is-mobile-chrome-expanded .top-bar {
     padding: calc(4px + var(--sat)) calc(10px + var(--sar)) 4px calc(10px + var(--sal));
     gap: 4px 6px;
@@ -1202,10 +1222,6 @@ body {
 
   .device-grid[data-layout="row-scroll"] {
     grid-template-rows: clamp(190px, calc(100dvh - var(--sticky-top-offset, 64px) - 24px), 260px);
-  }
-
-  .compare-shot-wrap {
-    height: clamp(130px, calc(100dvh - 200px), 220px);
   }
 }
 
@@ -4374,6 +4390,39 @@ dialog.live-touch-modal::backdrop {
 
   .audit-modal__footer {
     padding: 4px calc(12px + var(--sar)) calc(4px + var(--sab)) calc(12px + var(--sal));
+  }
+
+  .workspace {
+    padding-top: 2px;
+  }
+
+  .compare-toolbar {
+    padding: 0 8px;
+    margin-bottom: 1px;
+  }
+
+  .compare-diff-strip {
+    padding: 0 8px;
+    margin-bottom: 1px;
+  }
+
+  .compare-diff-chip {
+    padding: 1px 6px;
+    font-size: 10.5px;
+  }
+
+  .compare-slot {
+    padding: 4px 6px;
+    gap: 3px;
+  }
+
+  .compare-slot .control-select {
+    min-height: var(--touch-target-compact);
+    padding: 2px 6px;
+  }
+
+  .compare-shot-wrap {
+    height: clamp(64px, calc(100dvh - 310px), 130px);
   }
 }
 
