@@ -51,4 +51,6 @@ pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
   "ui: headless Playwright browser UI smoke tests",
+  "ui_core: Core 1 overview grid, Live Touch, iOS WDA, Stream Deck hotkeys, and responsive chrome UI tests",
+  "ui_qa: Web QA module, URL sync, Visual QA, Compare View, and Audit Bundle UI tests",
 ]

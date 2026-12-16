@@ -212,6 +212,7 @@ def _run_mock_server(tmp_path: Path, *, device_count: int = 4) -> Iterator[str]:
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_live_polling_preserves_dom_nodes_and_uses_304_not_modified(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
@@ -306,6 +307,7 @@ def test_live_polling_preserves_dom_nodes_and_uses_304_not_modified(
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_compare_view_live_polling_only_fetches_visible_slots(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
@@ -378,6 +380,7 @@ def test_compare_view_live_polling_only_fetches_visible_slots(
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_audit_modal_pauses_live_monitor_and_resumes_on_close(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
@@ -429,6 +432,7 @@ def test_audit_modal_pauses_live_monitor_and_resumes_on_close(
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
@@ -533,6 +537,7 @@ def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_live_touch_open_aborts_in_flight_grid_screenshots(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -624,6 +629,7 @@ def test_live_touch_open_aborts_in_flight_grid_screenshots(
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_live_touch_defers_websocket_refreshes_and_replays_coalesced_on_close(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
@@ -720,6 +726,7 @@ def test_live_touch_defers_websocket_refreshes_and_replays_coalesced_on_close(
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_live_touch_close_aborts_wda_requests_cleanly_with_zero_stale_toasts(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
@@ -1010,6 +1017,7 @@ def test_live_touch_close_aborts_wda_requests_cleanly_with_zero_stale_toasts(
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_disconnected_device_prunes_blob_urls_state_and_stops_404_polling(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
@@ -1343,6 +1351,7 @@ async def test_ios_screenshot_semaphore_guardrail_intact(
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_fit_all_12_devices_caps_concurrent_screenshots_at_4(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1431,6 +1440,7 @@ def test_fit_all_12_devices_caps_concurrent_screenshots_at_4(
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_hung_and_failing_device_times_out_enters_backoff_without_stalling_fleet(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1557,6 +1567,7 @@ def test_hung_and_failing_device_times_out_enters_backoff_without_stalling_fleet
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_live_touch_open_aborts_queued_and_active_12_device_grid_screenshots(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1655,6 +1666,7 @@ def test_live_touch_open_aborts_queued_and_active_12_device_grid_screenshots(
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_paused_grid_observer_skips_cached_reentry_and_compare_switch_but_loads_uncached(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
@@ -1762,6 +1774,7 @@ def test_paused_grid_observer_skips_cached_reentry_and_compare_switch_but_loads_
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_zero_dimension_grid_fallback_returns_empty_and_avoids_full_fleet_fetch(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
@@ -1821,6 +1834,7 @@ def test_zero_dimension_grid_fallback_returns_empty_and_avoids_full_fleet_fetch(
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_clear_preview_etags_invalidates_in_flight_pre_mutation_screenshot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1981,6 +1995,7 @@ def test_clear_preview_etags_invalidates_in_flight_pre_mutation_screenshot(
 
 
 @pytest.mark.ui
+@pytest.mark.ui_qa
 def test_corrupt_screenshot_blob_decode_failure_preserves_valid_preview_and_etag(
     tmp_path: Path,
     browser_page: BrowserPageFactory,

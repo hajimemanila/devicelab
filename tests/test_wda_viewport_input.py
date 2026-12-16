@@ -11,7 +11,7 @@ from PIL import Image
 
 from tests.conftest import BrowserPageFactory
 
-pytestmark = pytest.mark.ui
+pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
 
 def _make_png_bytes(width: int, height: int) -> bytes:
