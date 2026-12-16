@@ -621,8 +621,31 @@ class Fleet:
         deadline = start + clean_timeout
         attempts = 0
         while True:
+            remaining = deadline - time.monotonic()
+            if attempts > 0 and remaining <= 0:
+                elapsed = time.monotonic() - start
+                return {
+                    "found": False,
+                    "serial": clean,
+                    "attempts": attempts,
+                    "elapsed_sec": round(elapsed, 3),
+                    "element": None,
+                }
             attempts += 1
-            nodes = await self.get_ui_tree(clean, xpath=clean_xpath)
+            try:
+                nodes = await asyncio.wait_for(
+                    self.get_ui_tree(clean, xpath=clean_xpath),
+                    timeout=max(0.01, remaining),
+                )
+            except TimeoutError:
+                elapsed = time.monotonic() - start
+                return {
+                    "found": False,
+                    "serial": clean,
+                    "attempts": attempts,
+                    "elapsed_sec": round(elapsed, 3),
+                    "element": None,
+                }
             for node in nodes:
                 if _matches_ui_node(
                     node,

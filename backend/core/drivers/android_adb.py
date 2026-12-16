@@ -167,7 +167,8 @@ _NOTIF_RECORD_RE = re.compile(r"NotificationRecord\([^)]*\bpkg=([^\s,):]+)")
 _NOTIF_TITLE_RE = re.compile(r"\bandroid\.title=(.+)$")
 _NOTIF_TEXT_RE = re.compile(r"\bandroid\.text=(.+)$")
 _DUMPSYS_WRAPPED_VALUE_RE = re.compile(
-    r"^(?:String|CharSequence|SpannableString|SpannedString)\s*\((.*)\)$"
+    r"^(?:String|CharSequence|SpannableString|SpannedString|SpannableStringBuilder)"
+    r"(?:\[\d+\])?\s*\((.*)\)$"
 )
 
 
@@ -176,17 +177,23 @@ def parse_pm_list_packages(output: str) -> list[str]:
     packages: set[str] = set()
     for raw_line in (output or "").splitlines():
         line = raw_line.strip()
-        if not line:
+        if not line or not line.startswith("package:"):
             continue
-        if line.startswith("package:"):
-            pkg = line.removeprefix("package:").strip()
-            if pkg:
-                packages.add(pkg)
+        remainder = line.removeprefix("package:").strip()
+        tokens = remainder.split()
+        if not tokens:
+            continue
+        if any(":" not in tok and "=" not in tok for tok in tokens[1:]):
+            continue
+        first = tokens[0]
+        pkg = first.rsplit("=", 1)[-1].strip() if "=" in first else first
+        if pkg and _PACKAGE_ID_RE.fullmatch(pkg):
+            packages.add(pkg)
     return sorted(packages)
 
 
 def _clean_dumpsys_extra_value(raw: str) -> str:
-    cleaned = raw.strip()
+    cleaned = raw.rstrip("\r").strip()
     if not cleaned or cleaned in {"null", "None"}:
         return ""
     wrapped = _DUMPSYS_WRAPPED_VALUE_RE.match(cleaned)
@@ -198,7 +205,9 @@ def _clean_dumpsys_extra_value(raw: str) -> str:
 
 def parse_dumpsys_notifications(output: str, *, limit: int = 20) -> list[dict[str, Any]]:
     """Extract notification pkg, title, and text from `dumpsys notification --noredact`."""
-    max_items = max(0, int(limit))
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError(f"Invalid limit: {limit!r} (must be an integer)")
+    max_items = max(0, limit)
     if max_items == 0 or not output:
         return []
     records: list[dict[str, Any]] = []
@@ -837,17 +846,42 @@ class AndroidAdbDriver:
 
     async def list_apps(self, serial: str, *, include_system: bool = False) -> dict[str, Any]:
         clean = validate_serial(serial)
+        if not isinstance(include_system, bool):
+            raise ValueError(f"Invalid include_system: {include_system!r} (must be a boolean)")
         args: tuple[str, ...] = (
             ("shell", "pm", "list", "packages")
             if include_system
             else ("shell", "pm", "list", "packages", "-3")
         )
-        res = await self._adb(clean, *args)
-        apps = parse_pm_list_packages(res.stdout) if res.returncode == 0 else []
+        try:
+            res = await self._adb(clean, *args)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return {
+                "serial": clean,
+                "ok": False,
+                "supported": True,
+                "include_system": include_system,
+                "apps": [],
+                "count": 0,
+                "error": str(exc),
+            }
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or f"adb exited with {res.returncode}").strip()
+            return {
+                "serial": clean,
+                "ok": False,
+                "supported": True,
+                "include_system": include_system,
+                "apps": [],
+                "count": 0,
+                "error": err,
+            }
+        apps = parse_pm_list_packages(res.stdout)
         return {
             "serial": clean,
+            "ok": True,
             "supported": True,
-            "include_system": bool(include_system),
+            "include_system": include_system,
             "apps": apps,
             "count": len(apps),
         }
@@ -858,22 +892,33 @@ class AndroidAdbDriver:
             package_or_bundle_id
         ):
             raise ValueError(f"Invalid package_or_bundle_id: {package_or_bundle_id!r}")
-        res = await self._adb(
-            clean,
-            "shell",
-            "monkey",
-            "-p",
-            package_or_bundle_id,
-            "-c",
-            "android.intent.category.LAUNCHER",
-            "1",
-        )
+        try:
+            res = await self._adb(
+                clean,
+                "shell",
+                "monkey",
+                "-p",
+                package_or_bundle_id,
+                "-c",
+                "android.intent.category.LAUNCHER",
+                "1",
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return {
+                "serial": clean,
+                "ok": False,
+                "supported": True,
+                "package_or_bundle_id": package_or_bundle_id,
+                "returncode": -1,
+                "output": str(exc),
+            }
         stdout = (res.stdout or "").strip()
         stderr = (res.stderr or "").strip()
+        combined_lower = f"{stdout}\n{stderr}".lower()
         ok = (
             res.returncode == 0
-            and "No activities found to run" not in stdout
-            and "No activities found to run" not in stderr
+            and "no activities found to run" not in combined_lower
+            and "monkey aborted" not in combined_lower
         )
         if ok:
             self._invalidate_qa_cache(clean)
@@ -888,12 +933,33 @@ class AndroidAdbDriver:
 
     async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:
         clean = validate_serial(serial)
-        res = await self._adb(clean, "shell", "dumpsys", "notification", "--noredact")
-        notifications = (
-            parse_dumpsys_notifications(res.stdout, limit=limit) if res.returncode == 0 else []
-        )
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 100:
+            raise ValueError(f"Invalid limit: {limit!r} (must be an integer between 1 and 100)")
+        try:
+            res = await self._adb(clean, "shell", "dumpsys", "notification", "--noredact")
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return {
+                "serial": clean,
+                "ok": False,
+                "supported": True,
+                "notifications": [],
+                "count": 0,
+                "error": str(exc),
+            }
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or f"adb exited with {res.returncode}").strip()
+            return {
+                "serial": clean,
+                "ok": False,
+                "supported": True,
+                "notifications": [],
+                "count": 0,
+                "error": err,
+            }
+        notifications = parse_dumpsys_notifications(res.stdout, limit=limit)
         return {
             "serial": clean,
+            "ok": True,
             "supported": True,
             "notifications": notifications,
             "count": len(notifications),

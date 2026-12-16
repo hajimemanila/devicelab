@@ -801,11 +801,13 @@ class IosWebKitDriver:
 
     async def list_apps(self, serial: str, *, include_system: bool = False) -> dict[str, Any]:
         clean = validate_serial(serial)
+        if not isinstance(include_system, bool):
+            raise ValueError(f"Invalid include_system: {include_system!r} (must be a boolean)")
         return {
             "serial": clean,
             "supported": False,
             "reason": "list_apps is not supported on iOS",
-            "include_system": bool(include_system),
+            "include_system": include_system,
             "apps": [],
             "count": 0,
         }
@@ -824,10 +826,10 @@ class IosWebKitDriver:
                 "reason": "WDA client is not configured",
                 "package_or_bundle_id": package_or_bundle_id,
             }
-        launcher = getattr(self._wda_client, "launch_app", None) or getattr(
-            self._wda_client, "activate_app", None
-        )
-        if not callable(launcher):
+        launch_fn = getattr(self._wda_client, "launch_app", None)
+        activate_fn = getattr(self._wda_client, "activate_app", None)
+        launchers = [fn for fn in (launch_fn, activate_fn) if callable(fn)]
+        if not launchers:
             return {
                 "serial": clean,
                 "ok": False,
@@ -835,17 +837,37 @@ class IosWebKitDriver:
                 "reason": "WDA client does not support launch_app",
                 "package_or_bundle_id": package_or_bundle_id,
             }
-        wda_res = await launcher(package_or_bundle_id)
+        last_exc: Exception | None = None
+        for idx, launcher in enumerate(launchers):
+            try:
+                wda_res = await launcher(package_or_bundle_id)
+                return {
+                    "serial": clean,
+                    "ok": True,
+                    "supported": True,
+                    "package_or_bundle_id": package_or_bundle_id,
+                    "wda_result": wda_res,
+                }
+            except Exception as exc:
+                last_exc = exc
+                if idx == 0 and len(launchers) > 1:
+                    logger.debug(
+                        "WDA launch_app failed for %s (%s); trying activate_app fallback",
+                        clean,
+                        exc,
+                    )
         return {
             "serial": clean,
-            "ok": True,
+            "ok": False,
             "supported": True,
+            "reason": str(last_exc) if last_exc is not None else "WDA launch failed",
             "package_or_bundle_id": package_or_bundle_id,
-            "wda_result": wda_res,
         }
 
     async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:
         clean = validate_serial(serial)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 100:
+            raise ValueError(f"Invalid limit: {limit!r} (must be an integer between 1 and 100)")
         return {
             "serial": clean,
             "supported": False,

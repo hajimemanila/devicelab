@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import re
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any
@@ -106,6 +107,7 @@ _MOCK_ANDROID_NOTIFICATIONS = [
         "text": "checkout-report.pdf",
     },
 ]
+_PACKAGE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
 
 
 def _is_ios_device(dev: DeviceInfo) -> bool:
@@ -663,6 +665,8 @@ class MockFleetDriver:
         return self._issues_for(serial, clean_url)
 
     async def list_apps(self, serial: str, *, include_system: bool = False) -> dict[str, Any]:
+        if not isinstance(include_system, bool):
+            raise ValueError(f"Invalid include_system: {include_system!r} (must be a boolean)")
         await self._maybe_delay()
         dev = self._require_device(serial)
         if _is_ios_device(dev):
@@ -670,7 +674,7 @@ class MockFleetDriver:
                 "serial": serial,
                 "supported": False,
                 "reason": "list_apps is not supported on iOS",
-                "include_system": bool(include_system),
+                "include_system": include_system,
                 "apps": [],
                 "count": 0,
             }
@@ -681,12 +685,16 @@ class MockFleetDriver:
         return {
             "serial": serial,
             "supported": True,
-            "include_system": bool(include_system),
+            "include_system": include_system,
             "apps": apps,
             "count": len(apps),
         }
 
     async def open_app(self, serial: str, package_or_bundle_id: str) -> dict[str, Any]:
+        if not isinstance(package_or_bundle_id, str) or not _PACKAGE_ID_RE.fullmatch(
+            package_or_bundle_id
+        ):
+            raise ValueError(f"Invalid package_or_bundle_id: {package_or_bundle_id!r}")
         await self._maybe_delay()
         self._require_device(serial)
         return {
@@ -697,6 +705,8 @@ class MockFleetDriver:
         }
 
     async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 100:
+            raise ValueError(f"Invalid limit: {limit!r} (must be an integer between 1 and 100)")
         await self._maybe_delay()
         dev = self._require_device(serial)
         if _is_ios_device(dev):
@@ -707,7 +717,7 @@ class MockFleetDriver:
                 "notifications": [],
                 "count": 0,
             }
-        items = [dict(n) for n in _MOCK_ANDROID_NOTIFICATIONS[: max(0, int(limit))]]
+        items = [dict(n) for n in _MOCK_ANDROID_NOTIFICATIONS[:limit]]
         return {
             "serial": serial,
             "supported": True,

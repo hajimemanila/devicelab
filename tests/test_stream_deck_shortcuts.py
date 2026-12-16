@@ -337,3 +337,32 @@ def test_url_deep_link_focus_opens_live_touch_once(
         page.goto(f"{live_server_url}/?slot=1", wait_until="networkidle")
         page.wait_for_selector("#liveTouchModal[open]", timeout=10_000)
         assert "mock-android-01" in (page.get_attribute("#liveTouchIframe", "src") or "")
+
+        # Edge cases on WS cockpit_focus handler via Playwright route_web_socket:
+        # 1. Explicit stale serial with valid slot must NOT silently fall back to slot 1
+        # 2. Boolean slot or unknown action must NOT open modal
+        intercepted_ws: list[Any] = []
+        page.route_web_socket("**/ws/events*", lambda ws: intercepted_ws.append(ws))
+
+        # ?mode=QA normalizes case; ?focus=<serial>&live_touch=0 selects without opening modal
+        page.goto(
+            f"{live_server_url}/?mode=QA&focus=mock-android-02&live_touch=0",
+            wait_until="networkidle",
+        )
+        page.wait_for_selector(
+            '.device-card[data-serial="mock-android-02"].is-selected', timeout=5_000
+        )
+        assert page.evaluate("() => document.body.dataset.cockpitMode") == "qa"
+        assert not page.locator("#liveTouchModal[open]").is_visible()
+        assert len(intercepted_ws) >= 1
+
+        ws_route = intercepted_ws[-1]
+        for payload in (
+            {"action": "live_touch", "serial": "stale-device-99", "slot": 1},
+            {"action": "live_touch", "slot": True},
+            {"action": "unknown_action", "serial": "mock-android-01"},
+        ):
+            ws_route.send(json.dumps({"type": "cockpit_focus", "payload": payload}))
+        page.wait_for_timeout(150)
+        assert not page.locator("#liveTouchModal[open]").is_visible()
+        page.unroute_all(behavior="ignoreErrors")
