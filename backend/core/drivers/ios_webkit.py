@@ -21,7 +21,7 @@ from typing import Any
 
 import websockets
 
-from backend.core.drivers.base import is_black_screen
+from backend.core.drivers.base import VISUAL_QA_JS, build_qa_issues, is_black_screen
 from backend.core.models import (
     BBox,
     DeviceFormFactor,
@@ -113,50 +113,20 @@ _IOS_LOGICAL_VIEWPORTS: dict[str, tuple[int, int]] = {
     "iPad16,5": (1032, 1376),
 }
 
-_IOS_INSPECT_JS = r"""
-(() => {
-  const doc = document.documentElement;
-  const vw = Math.max(1, window.innerWidth || (doc ? doc.clientWidth : 1) || 1);
-  const vh = Math.max(1, window.innerHeight || (doc ? doc.clientHeight : 1) || 1);
-  const sw = doc ? doc.scrollWidth : vw;
-  let overflowSelector = "document.documentElement";
-  let overflowBbox = { left: 0, top: 0, width: 100, height: 12 };
-  if (sw > vw + 1 && document.body) {
-    const els = document.querySelectorAll("body *");
-    for (let i = 0; i < Math.min(els.length, 400); i++) {
-      const el = els[i];
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0 && (r.right > vw + 1 || r.left < -1)) {
-        overflowSelector = el.id
-          ? "#" + el.id
-          : el.tagName.toLowerCase() + (el.classList[0] ? "." + el.classList[0] : "");
-        const left = Math.max(0, Math.min(98, (r.left / vw) * 100));
-        const top = Math.max(0, Math.min(98, (r.top / vh) * 100));
-        const right = Math.max(left + 1, Math.min(100, (r.right / vw) * 100));
-        const bottom = Math.max(top + 1, Math.min(100, (r.bottom / vh) * 100));
-        overflowBbox = {
-          left: Number(left.toFixed(2)),
-          top: Number(top.toFixed(2)),
-          width: Number(Math.max(1, right - left).toFixed(2)),
-          height: Number(Math.max(1, bottom - top).toFixed(2)),
-        };
-        break;
-      }
-    }
-  }
-  const nav = performance.getEntriesByType ? performance.getEntriesByType("navigation")[0] : null;
-  const lcpSec = nav && nav.domInteractive > 0 ? Number((nav.domInteractive / 1000).toFixed(2)) : 0;
-  return {
-    readyState: document.readyState || "complete",
-    lcpSec: lcpSec,
-    scrollWidth: sw,
-    innerWidth: vw,
-    innerHeight: vh,
-    overflowSelector: overflowSelector,
-    overflowBbox: overflowBbox,
-  };
-})()
-"""
+_IOS_INSPECT_JS = (
+    "(() => {\n"
+    f"  const findings = ({VISUAL_QA_JS})();\n"
+    "  const nav = performance.getEntriesByType "
+    "? performance.getEntriesByType('navigation')[0] : null;\n"
+    "  const lcpSec = nav && nav.domInteractive > 0 "
+    "? Number((nav.domInteractive / 1000).toFixed(2)) : 0;\n"
+    "  return JSON.stringify({\n"
+    "    readyState: document.readyState || 'complete',\n"
+    "    lcpSec,\n"
+    "    findings: Array.isArray(findings) ? findings : [],\n"
+    "  });\n"
+    "})()"
+)
 
 
 def _resolve_logical_viewport(product_type: str, is_ipad: bool) -> tuple[int, int]:
@@ -383,10 +353,13 @@ class IosWebKitDriver:
 
         desired = (target_url or "").strip().rstrip("/")
         if desired:
-            for tab in pool:
-                tab_url = str(tab.get("url") or "").strip().rstrip("/")
-                if tab_url == desired:
-                    return str(tab["webSocketDebuggerUrl"])
+            matching_tabs = [
+                tab
+                for tab in pool
+                if str(tab.get("url") or "").strip().rstrip("/") == desired
+            ]
+            if matching_tabs:
+                return str(matching_tabs[-1]["webSocketDebuggerUrl"])
 
         http_tabs = [
             tab
@@ -528,6 +501,59 @@ class IosWebKitDriver:
                 )
         return {"status": "ok", "serial": clean, "scroll_percent": clamped}
 
+    @staticmethod
+    def _parse_inspector_eval_reply(reply: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(reply, dict):
+            return None
+        if "error" in reply:
+            logger.warning("WebKit Inspector command error: %s", reply.get("error"))
+            return None
+        res = reply.get("result")
+        if not isinstance(res, dict):
+            return None
+        if "exceptionDetails" in res:
+            logger.warning(
+                "WebKit Inspector Runtime.evaluate exception: %s",
+                res.get("exceptionDetails"),
+            )
+            return None
+        val = res.get("result", {}).get("value")
+        if isinstance(val, str):
+            try:
+                val = json.loads(val)
+            except json.JSONDecodeError:
+                logger.warning("Failed to decode WebKit Inspector JSON result")
+                return None
+        return val if isinstance(val, dict) else None
+
+    @staticmethod
+    def _extract_qa_issues(eval_metrics: dict[str, Any] | None) -> list[QaIssue]:
+        if eval_metrics is None:
+            return []
+        if "findings" in eval_metrics:
+            return build_qa_issues(eval_metrics.get("findings"), id_prefix="ios")
+        sw = int(eval_metrics.get("scrollWidth") or 0)
+        vw = int(eval_metrics.get("innerWidth") or 0)
+        if vw > 0 and sw > vw + 1:
+            overflow_px = sw - vw
+            selector = str(eval_metrics.get("overflowSelector") or "document.documentElement")
+            return [
+                QaIssue(
+                    id="ios-horizontal-overflow-1",
+                    label="QA-01",
+                    severity="error",
+                    title="横スクロール溢れ (Horizontal Overflow)",
+                    selector=selector,
+                    bbox=_clamp_bbox(eval_metrics.get("overflowBbox")),
+                    confidence=0.95,
+                    suggestion=(
+                        f"要素がビューポート({vw}px)を{overflow_px}px超過しています。"
+                        "max-width: 100% や overflow-x の制約を確認してください。"
+                    ),
+                )
+            ]
+        return []
+
     async def web_open_and_inspect(
         self, serial: str, url: str, clear_cache: bool = False
     ) -> WebInspectResult:
@@ -539,57 +565,53 @@ class IosWebKitDriver:
         navigated = False
         navigation_method = "none"
         navigation_error: str | None = None
-        inspector_error: str | None = None
+        wda_error: str | None = None
 
-        ws_url = await self._resolve_debugger_ws_url(clean, target_url=clean_url)
-        if ws_url:
-            await self._ensure_safari_foreground(clean)
-            cmds: list[tuple[str, dict[str, Any]]] = []
-            if clear_cache:
-                cmds.append(("Network.clearBrowserCache", {}))
-            cmds.append(("Page.navigate", {"url": clean_url}))
-            cmds.append(
-                ("Runtime.evaluate", {"expression": _IOS_INSPECT_JS, "returnByValue": True})
-            )
-            try:
-                replies = await self._send_inspector_commands(ws_url, cmds)
-                last_reply = replies[-1] if replies else {}
-                val = last_reply.get("result", {}).get("result", {}).get("value")
-                if isinstance(val, dict):
-                    eval_metrics = val
-                navigated = True
-                navigation_method = "webkit_inspector"
-            except Exception as exc:
-                inspector_error = f"WebKit Inspector failed: {exc}"
-        else:
-            inspector_error = "WebKit Inspector target unavailable"
+        cmds: list[tuple[str, dict[str, Any]]] = []
+        if clear_cache:
+            cmds.append(("Network.clearBrowserCache", {}))
+        cmds.append(("Page.navigate", {"url": clean_url}))
+        cmds.append(
+            ("Runtime.evaluate", {"expression": _IOS_INSPECT_JS, "returnByValue": True})
+        )
 
+        # 1. Prefer WDA open_url to navigate Safari's foreground active tab directly.
+        try:
+            wda = self._get_wda_client()
+            await wda.open_url(clean_url)
+            await asyncio.sleep(0.8)
+            navigated = True
+            navigation_method = "wda"
+            ws_url = await self._resolve_debugger_ws_url(clean, target_url=clean_url)
+            if ws_url:
+                try:
+                    replies = await self._send_inspector_commands(ws_url, cmds)
+                    eval_metrics = self._parse_inspector_eval_reply(
+                        replies[-1] if replies else {}
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "WebKit Inspector post-WDA evaluation failed for %s: %s", clean, exc
+                    )
+        except Exception as exc:
+            wda_error = f"WDA open_url failed: {exc}"
+
+        # 2. Fallback to WebKit Inspector Page.navigate when WDA is unavailable.
         if not navigated:
-            try:
-                wda = self._get_wda_client()
-                await wda.open_url(clean_url)
-                await asyncio.sleep(0.8)
-                navigated = True
-                navigation_method = "wda"
-                retry_ws = await self._resolve_debugger_ws_url(clean, target_url=clean_url)
-                if retry_ws:
-                    with suppress(Exception):
-                        replies = await self._send_inspector_commands(
-                            retry_ws,
-                            [
-                                (
-                                    "Runtime.evaluate",
-                                    {"expression": _IOS_INSPECT_JS, "returnByValue": True},
-                                )
-                            ],
-                        )
-                        last_reply = replies[-1] if replies else {}
-                        val = last_reply.get("result", {}).get("result", {}).get("value")
-                        if isinstance(val, dict):
-                            eval_metrics = val
-            except Exception as exc:
-                wda_error = f"WDA open_url failed: {exc}"
-                navigation_error = f"{inspector_error}; {wda_error}"
+            ws_url = await self._resolve_debugger_ws_url(clean, target_url=clean_url)
+            if ws_url:
+                await self._ensure_safari_foreground(clean)
+                try:
+                    replies = await self._send_inspector_commands(ws_url, cmds)
+                    eval_metrics = self._parse_inspector_eval_reply(
+                        replies[-1] if replies else {}
+                    )
+                    navigated = True
+                    navigation_method = "webkit_inspector"
+                except Exception as exc:
+                    navigation_error = f"WebKit Inspector failed: {exc}; {wda_error}"
+            else:
+                navigation_error = f"WebKit Inspector target unavailable; {wda_error}"
 
         if navigated:
             self._current_urls[clean] = clean_url
@@ -597,29 +619,7 @@ class IosWebKitDriver:
         png = await self.take_screenshot(clean)
         black = is_black_screen(png)
         elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
-
-        qa_issues: list[QaIssue] = []
-        if eval_metrics is not None and not black:
-            sw = int(eval_metrics.get("scrollWidth") or 0)
-            vw = int(eval_metrics.get("innerWidth") or 0)
-            if vw > 0 and sw > vw + 1:
-                overflow_px = sw - vw
-                selector = str(eval_metrics.get("overflowSelector") or "document.documentElement")
-                qa_issues.append(
-                    QaIssue(
-                        id="ios-horizontal-overflow-1",
-                        label="QA-01",
-                        severity="error",
-                        title="横スクロール溢れ (Horizontal Overflow)",
-                        selector=selector,
-                        bbox=_clamp_bbox(eval_metrics.get("overflowBbox")),
-                        confidence=0.95,
-                        suggestion=(
-                            f"要素がビューポート({vw}px)を{overflow_px}px超過しています。"
-                            "max-width: 100% や overflow-x の制約を確認してください。"
-                        ),
-                    )
-                )
+        qa_issues = [] if black else self._extract_qa_issues(eval_metrics)
 
         if eval_metrics is not None:
             raw_lcp = float(eval_metrics.get("lcpSec") or 0.0)
@@ -645,6 +645,46 @@ class IosWebKitDriver:
     async def run_visual_qa(self, serial: str, url: str) -> list[QaIssue]:
         clean = validate_serial(serial)
         clean_url = validate_url(url)
+        await self._ensure_safari_foreground(clean)
+        target_url = self._current_urls.get(clean) or clean_url
+        ws_url = await self._resolve_debugger_ws_url(clean, target_url=target_url)
+        if ws_url and self._current_urls.get(clean) == clean_url:
+            try:
+                replies = await self._send_inspector_commands(
+                    ws_url,
+                    [
+                        (
+                            "Runtime.evaluate",
+                            {"expression": _IOS_INSPECT_JS, "returnByValue": True},
+                        )
+                    ],
+                )
+                eval_metrics = self._parse_inspector_eval_reply(
+                    replies[-1] if replies else {}
+                )
+                png = await self.take_screenshot(clean)
+                black = is_black_screen(png)
+                issues = [] if black else self._extract_qa_issues(eval_metrics)
+                if black:
+                    issues.append(
+                        QaIssue(
+                            id="ios-black-screen",
+                            label=f"QA-{len(issues) + 1:02d}",
+                            severity="error",
+                            title="黒画面検知 (Protected / Blank Screen)",
+                            selector="body",
+                            bbox=BBox(left=0.0, top=0.0, width=100.0, height=100.0),
+                            confidence=0.95,
+                            suggestion=(
+                                "保護画面または画面消灯の可能性があります。"
+                                "端末ロック解除および HITL 確認を行ってください。"
+                            ),
+                        )
+                    )
+                return issues
+            except Exception as exc:
+                logger.warning("Direct iOS run_visual_qa eval failed for %s: %s", clean, exc)
+
         res = await self.web_open_and_inspect(clean, clean_url)
         issues = list(res.qa_issues)
         if res.black_screen_detected:
