@@ -31,12 +31,12 @@ from backend.core.fleet import Fleet
 from backend.core.models import (
     BBox,
     ConsoleEntry,
-    DeviceInfo,
     NetworkEntry,
     QaIssue,
     WebInspectResult,
 )
 from backend.core.runtime import create_fleet_runtime
+from tests.helpers import make_test_device as _make_device
 
 
 async def test_audit_bundle_single_sheet_and_schema(tmp_path: Path) -> None:
@@ -571,25 +571,6 @@ def _extract_prompt_fence_parts(md_text: str) -> tuple[str, list[str], list[str]
     )
     assert close_idx is not None, f"Closing fence {fence!r} not found in prompt section"
     return fence, lines[1:close_idx], lines[close_idx + 1 :]
-
-
-def _make_device(
-    *,
-    serial: str = "mock-android-02",
-    name: str = "Xiaomi 15",
-    os: str = "Android 17 (SDK 37)",
-    browser: str = "Chrome 134",
-    viewport: str = "393x873 · 3x",
-) -> DeviceInfo:
-    return DeviceInfo(
-        serial=serial,
-        name=name,
-        os=os,
-        browser=browser,
-        viewport=viewport,
-        width=393,
-        height=873,
-    )
 
 
 def test_fix_plan_sanitizes_console_newlines_and_backticks(tmp_path: Path) -> None:

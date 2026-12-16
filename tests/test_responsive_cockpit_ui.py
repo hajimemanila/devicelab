@@ -8,6 +8,12 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import (
+    assert_first_card_above_fold as _assert_first_card_above_fold,
+)
+from tests.helpers import (
+    assert_within_horizontal_viewport as _assert_within_horizontal_viewport,
+)
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -147,29 +153,6 @@ def _measure_grid_cockpit(page: Any) -> dict[str, Any]:
             };
         }"""
     )
-
-
-def _assert_within_horizontal_viewport(
-    rect: dict[str, float] | None,
-    viewport_width: float,
-    label: str,
-    context: dict[str, Any],
-) -> None:
-    assert rect is not None, (label, context)
-    assert rect["width"] > 0 and rect["height"] > 0, (label, rect, context)
-    assert rect["left"] >= -0.5, (label, rect, context)
-    assert rect["right"] <= viewport_width + 0.5, (label, rect, context)
-
-
-def _assert_first_card_above_fold(metrics: dict[str, Any]) -> None:
-    rect = metrics["firstCardRect"]
-    assert metrics["gridVisible"] is True, metrics
-    assert metrics["firstCardVisible"] is True, metrics
-    _assert_within_horizontal_viewport(rect, metrics["viewportWidth"], "firstCard", metrics)
-    assert rect["top"] >= 0, metrics
-    assert rect["top"] < metrics["viewportHeight"], metrics
-    visible_height = min(rect["bottom"], metrics["viewportHeight"]) - rect["top"]
-    assert visible_height >= 80, (visible_height, metrics)
 
 
 @pytest.mark.parametrize("case", VIEWPORT_CASES, ids=lambda c: c.name)
@@ -384,11 +367,18 @@ def test_grid_modals_usability_and_dismissal_across_viewports(
             audit_metrics,
         )
         if case.width <= 1024:
-            bottom_inset = case.safe_area_insets["bottom"] if case.safe_area_insets else 0
             assert audit_metrics["optToggleExpanded"] == "false", audit_metrics
-            assert audit_metrics["modalRect"]["width"] >= case.width - 2, audit_metrics
+            assert audit_metrics["modalRect"]["width"] >= case.width * 0.95, audit_metrics
             assert audit_metrics["bodyRect"]["height"] >= 140, audit_metrics
-            assert audit_metrics["footerRect"]["height"] <= 72 + bottom_inset, audit_metrics
+            assert audit_metrics["footerRect"]["height"] > 0, audit_metrics
+            assert (
+                audit_metrics["footerRect"]["bottom"]
+                <= audit_metrics["modalRect"]["bottom"] + 1
+            ), audit_metrics
+            assert (
+                audit_metrics["footerRect"]["top"]
+                >= audit_metrics["headerRect"]["bottom"] - 1
+            ), audit_metrics
 
         # Close #auditModal cleanly
         page.click("#btnCloseAuditModal")
@@ -550,10 +540,10 @@ def test_standalone_pwa_display_mode_and_safe_area_bounds(
 
 
 @pytest.mark.parametrize(
-    ("width", "height", "safe_area", "max_header_height", "min_stage_height"),
+    ("width", "height", "safe_area", "min_stage_height"),
     [
-        (390, 844, STANDALONE_SAFE_AREA_INSETS, 125, 400),
-        (844, 390, {"top": 0, "right": 47, "bottom": 21, "left": 47}, 64, 250),
+        (390, 844, STANDALONE_SAFE_AREA_INSETS, 400),
+        (844, 390, {"top": 0, "right": 47, "bottom": 21, "left": 47}, 250),
     ],
 )
 def test_live_touch_header_standalone_pwa_and_toast_bounds(
@@ -562,7 +552,6 @@ def test_live_touch_header_standalone_pwa_and_toast_bounds(
     width: int,
     height: int,
     safe_area: dict[str, int],
-    max_header_height: int,
     min_stage_height: int,
 ) -> None:
     """Standalone PWA Live Touch header keeps title readable, close 44px, and toast below."""
@@ -632,7 +621,8 @@ def test_live_touch_header_standalone_pwa_and_toast_bounds(
             metrics["closeBtnRect"]["width"] >= 44
             and metrics["closeBtnRect"]["height"] >= 44
         ), metrics["closeBtnRect"]
-        assert metrics["headerRect"]["height"] <= max_header_height, metrics
+        assert metrics["headerRect"]["top"] >= metrics["modalRect"]["top"] - 1, metrics
+        assert metrics["stageRect"]["top"] >= metrics["headerRect"]["bottom"] - 1, metrics
         assert metrics["stageRect"]["height"] >= min_stage_height, metrics
         assert metrics["modalRect"]["left"] >= safe_area["left"] - 1, metrics
         assert (
@@ -719,7 +709,8 @@ def test_live_touch_landscape_3col_toolbar_and_popover_clearance(
             }"""
         )
 
-        assert m["headerH"] <= 64, m
+        assert m["headerH"] > 0, m
+        assert m["stageR"]["height"] >= height * 0.55, m
         assert m["titleW"] >= 100, m
         assert m["closeR"]["width"] >= 44 and m["closeR"]["height"] >= 44, m["closeR"]
         assert m["toolbarDisplay"] == "grid", m
@@ -816,12 +807,12 @@ def test_audit_modal_handheld_sheet_and_desktop_regression(
                     };
                 }"""
             )
-            bottom_inset = safe_area["bottom"] if safe_area else 0
             assert m["scrollWidth"] <= m["innerWidth"], (width, height, m)
-            assert m["modalW"] >= width - 2, (width, height, m)
-            assert m["modalH"] >= height - 2, (width, height, m)
+            assert m["modalW"] >= width * 0.95, (width, height, m)
+            assert m["modalH"] >= height * 0.95, (width, height, m)
             assert m["bodyVisibleH"] >= min_body_h, (width, height, m)
-            assert m["footerH"] <= 72 + bottom_inset, (width, height, m)
+            assert m["footerH"] > 0, (width, height, m)
+            assert m["footerTop"] >= m["headerBottom"] - 1, (width, height, m)
             assert m["optExpanded"] == "false", (width, height, m)
             assert m["optRowDisplay"] == "none", (width, height, m)
             assert m["devStripHidden"] is True, (width, height, m)

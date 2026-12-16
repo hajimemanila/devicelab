@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import open_ios_live_touch as _open_ios_live_touch
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -17,14 +18,6 @@ pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 _TINY_PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 )
-
-
-def _open_ios_live_touch(page: Any, url: str) -> None:
-    page.goto(url, wait_until="networkidle")
-    page.wait_for_selector('.device-card[data-serial="mock-ios-01"]', timeout=10_000)
-    page.click("#btnLiveMonitor")
-    page.click('.device-card[data-serial="mock-ios-01"] .btn-open-fullscreen')
-    page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
 
 
 def test_wda_mjpeg_503_shows_error_pill_banner_and_recovers_on_backoff(

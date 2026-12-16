@@ -1,0 +1,220 @@
+"""Shared canonical helpers and behavioral layout assertions for DeviceLab tests."""
+
+from __future__ import annotations
+
+import io
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, NamedTuple
+
+from PIL import Image
+
+from backend.core.audit_bundle import AuditBundleGenerator
+from backend.core.drivers.mock_driver import MockFleetDriver
+from backend.core.fleet import Fleet
+from backend.core.models import DeviceFormFactor, DeviceInfo, DeviceStatus
+from backend.core.orchestrator import FleetOrchestrator
+from backend.mcp_server import create_mcp_server
+from tests.conftest import run_uvicorn_server
+
+
+def make_solid_png(
+    color: tuple[int, int, int],
+    *,
+    width: int = 240,
+    height: int = 460,
+) -> bytes:
+    """Create a solid RGB PNG image as bytes."""
+    img = Image.new("RGB", (width, height), color=color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def black_png_bytes(width: int = 64, height: int = 64) -> bytes:
+    """Create a solid black RGB PNG image as bytes (simulating FLAG_SECURE)."""
+    return make_solid_png((0, 0, 0), width=width, height=height)
+
+
+def dispatch_shortcut(page: Any, code: str, *, is_composing: bool = False) -> None:
+    """Dispatch a Ctrl+Alt+Shift+<code/> Stream Deck keyboard shortcut on document."""
+    page.evaluate(
+        """({ code, isComposing }) => {
+            const ev = new KeyboardEvent('keydown', {
+                code,
+                key: code,
+                ctrlKey: true,
+                altKey: true,
+                shiftKey: true,
+                metaKey: false,
+                bubbles: true,
+                cancelable: true,
+                isComposing,
+            });
+            document.dispatchEvent(ev);
+        }""",
+        {"code": code, "isComposing": is_composing},
+    )
+
+
+def make_test_device(
+    *,
+    serial: str = "mock-android-02",
+    name: str = "Xiaomi 15",
+    os: str = "Android 17 (SDK 37)",
+    browser: str = "Chrome 134",
+    viewport: str = "393x873 · 3x",
+    width: int = 393,
+    height: int = 873,
+    form_factor: DeviceFormFactor = DeviceFormFactor.PHONE,
+) -> DeviceInfo:
+    """Create a DeviceInfo instance with sensible defaults for unit tests."""
+    return DeviceInfo(
+        serial=serial,
+        name=name,
+        os=os,
+        browser=browser,
+        viewport=viewport,
+        width=width,
+        height=height,
+        form_factor=form_factor,
+    )
+
+
+def make_mcp_stack(
+    tmp_path: Path,
+    *,
+    include_tags: set[str] | None = None,
+) -> tuple[MockFleetDriver, Fleet, Any]:
+    """Build a MockFleetDriver + Fleet + FleetOrchestrator + FastMCP stack."""
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    orchestrator = FleetOrchestrator(fleet)
+    bundle_gen = AuditBundleGenerator(output_root=tmp_path)
+    mcp = create_mcp_server(fleet, orchestrator, bundle_gen, include_tags=include_tags)
+    return driver, fleet, mcp
+
+
+def open_ios_live_touch(page: Any, url: str) -> None:
+    """Navigate to url, pause live polling, and open the iOS WDA Live Touch modal."""
+    page.goto(url, wait_until="networkidle")
+    page.wait_for_selector('.device-card[data-serial="mock-ios-01"]', timeout=10_000)
+    page.click("#btnLiveMonitor")
+    page.click('.device-card[data-serial="mock-ios-01"] .btn-open-fullscreen')
+    page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+
+class MockServerHandle(NamedTuple):
+    """Handle yielded by run_mock_server supporting both tuple unpacking and attributes."""
+
+    url: str
+    app: Any
+    list_devices_calls: list[int]
+
+
+@contextmanager
+def run_mock_server(
+    tmp_path: Path,
+    *,
+    device_count: int = 4,
+    scrcpy_embed_base_url: str | None = None,
+) -> Iterator[MockServerHandle]:
+    """Start an isolated mock FastAPI server with optional extra devices and call counter."""
+    from backend.api_server import create_app
+
+    app = create_app(driver_mode="mock", output_dir=tmp_path)
+    runtime = app.state.runtime
+
+    if device_count > 4:
+        driver = runtime.fleet.driver
+        for idx in range(5, device_count + 1):
+            serial = f"mock-android-{idx:02d}"
+            driver._devices[serial] = DeviceInfo(
+                serial=serial,
+                name=f"Pixel Extra {idx:02d} (Mock)",
+                os="Android 15",
+                browser="Chrome 134",
+                viewport="412x915 · 2.6x",
+                width=412,
+                height=915,
+                dpr=2.6,
+                form_factor=DeviceFormFactor.PHONE,
+                protocol="Playwright CDP",
+                usb_port=f"1-1.{idx}",
+                battery_pct=82,
+                charging_cutoff_80=True,
+                thermal_headroom=0.95,
+                shizuku_status="ShizukuPlus v2 active",
+                adb_reverse="tcp:3000 -> tcp:3000",
+                status=DeviceStatus.IDLE,
+                latency_ms=42,
+                lcp_sec=0.9,
+                current_url="http://localhost:3000/checkout",
+            )
+
+    list_devices_calls: list[int] = [0]
+    original_list_devices = runtime.fleet.list_devices
+
+    async def _counted_list_devices() -> list[DeviceInfo]:
+        list_devices_calls[0] += 1
+        return await original_list_devices()
+
+    runtime.fleet.list_devices = _counted_list_devices
+
+    env_overrides: dict[str, str | None] = {"DEVICELAB_DRIVER": "mock"}
+    if scrcpy_embed_base_url is not None:
+        env_overrides["DEVICELAB_SCRCPY_EMBED_BASE_URL"] = scrcpy_embed_base_url
+
+    with run_uvicorn_server(app, env_overrides=env_overrides) as url:
+        yield MockServerHandle(url=url, app=app, list_devices_calls=list_devices_calls)
+
+
+def assert_within_horizontal_viewport(
+    rect: dict[str, float] | None,
+    viewport_width: float,
+    label: str,
+    context: Any,
+) -> None:
+    """Assert that a DOM bounding rect is visible and stays within horizontal viewport bounds."""
+    assert rect is not None, (label, context)
+    assert rect["width"] > 0 and rect["height"] > 0, (label, rect, context)
+    assert rect["left"] >= -0.5, (label, rect, context)
+    assert rect["right"] <= viewport_width + 0.5, (label, rect, context)
+
+
+def assert_same_vertical_band(
+    rect_a: dict[str, float] | None,
+    rect_b: dict[str, float] | None,
+    label: str,
+    context: Any,
+) -> None:
+    """Assert that two DOM rects overlap vertically (occupying the same horizontal row)."""
+    assert rect_a is not None and rect_b is not None, (label, rect_a, rect_b, context)
+    assert rect_a["height"] > 0 and rect_b["height"] > 0, (label, rect_a, rect_b, context)
+    overlap = min(rect_a["bottom"], rect_b["bottom"]) - max(rect_a["top"], rect_b["top"])
+    assert overlap > 0, (label, rect_a, rect_b, context)
+
+
+def assert_first_card_above_fold(
+    metrics: dict[str, Any],
+    *,
+    min_visible_height: float = 80.0,
+    max_top_ratio: float | None = None,
+) -> None:
+    """Assert that the first device card is visible above the fold with ample vertical height."""
+    rect = metrics["firstCardRect"]
+    if "gridVisible" in metrics:
+        assert metrics["gridVisible"] is True, metrics
+    if "firstCardVisible" in metrics:
+        assert metrics["firstCardVisible"] is True, metrics
+    assert_within_horizontal_viewport(rect, metrics["viewportWidth"], "firstCard", metrics)
+    assert rect["top"] >= 0, metrics
+    assert rect["top"] < metrics["viewportHeight"], metrics
+    if max_top_ratio is not None:
+        assert rect["top"] <= metrics["viewportHeight"] * max_top_ratio, (
+            max_top_ratio,
+            metrics,
+        )
+    visible_height = min(rect["bottom"], metrics["viewportHeight"]) - rect["top"]
+    assert visible_height >= min_visible_height, (visible_height, metrics)

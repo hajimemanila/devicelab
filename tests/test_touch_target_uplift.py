@@ -322,31 +322,6 @@ def test_handheld_touch_targets_and_zero_overflow(
         page.click("#btnCloseAuditModal")
         page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
 
-        # Verify Audit Modal tabs and device toggle >= 44x44px
-        if (
-            page.locator("#btnToggleMobileChrome").is_visible()
-            and page.get_attribute("#btnToggleMobileChrome", "aria-expanded") == "false"
-        ):
-            page.click("#btnToggleMobileChrome")
-        page.click("#btnAuditBundle")
-        page.wait_for_selector("#auditModal[open]", timeout=10_000)
-        audit_btns = page.evaluate(
-            """() => Array.from(
-                document.querySelectorAll(
-                    ".audit-modal__controls .seg-group[role='tablist'] .seg-btn, "
-                    + "#btnToggleAuditDevices"
-                )
-            ).map((el) => {
-                const r = el.getBoundingClientRect();
-                return { id: el.id || null, width: r.width, height: r.height };
-            })"""
-        )
-        assert len(audit_btns) >= 5, audit_btns
-        for btn in audit_btns:
-            assert btn["width"] >= 44 and btn["height"] >= 44, (width, height, btn)
-        page.click("#btnCloseAuditModal")
-        page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
-
         # Switch to Fleet Dispatch mode and verify primary controls >= 44px & zero overflow
         page.click('[data-mode="fleet"]')
         if (

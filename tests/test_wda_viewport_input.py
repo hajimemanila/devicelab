@@ -10,6 +10,7 @@ import pytest
 from PIL import Image
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import open_ios_live_touch as _open_ios_live_touch
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -21,14 +22,6 @@ def _make_png_bytes(width: int, height: int) -> bytes:
 
 
 _WIDE_PNG_BYTES = _make_png_bytes(200, 100)
-
-
-def _open_ios_live_touch(page: Any, url: str) -> None:
-    page.goto(url, wait_until="networkidle")
-    page.wait_for_selector('.device-card[data-serial="mock-ios-01"]', timeout=10_000)
-    page.click("#btnLiveMonitor")
-    page.click('.device-card[data-serial="mock-ios-01"] .btn-open-fullscreen')
-    page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
 
 
 def _route_wda_common(

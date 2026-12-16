@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -21,6 +19,7 @@ import backend.core.fleet as fleet_mod
 from backend.api_server import create_app
 from backend.core.models import DeviceFormFactor, DeviceInfo, DeviceStatus
 from tests.conftest import BrowserPageFactory, run_uvicorn_server
+from tests.helpers import run_mock_server
 
 TOKEN = "perf-polling-test-token"
 AUTH_HEADERS = {"Authorization": f"Bearer {TOKEN}"}
@@ -176,48 +175,16 @@ async def test_blocking_helpers_offloaded_via_asyncio_to_thread(
     assert "list_bundles" in offloaded_names
 
 
-@contextmanager
-def _run_mock_server(tmp_path: Path, *, device_count: int = 4) -> Iterator[str]:
-    app = create_app(driver_mode="mock", output_dir=tmp_path)
-    driver = app.state.runtime.fleet.driver
-
-    if device_count > 4:
-        for idx in range(5, device_count + 1):
-            serial = f"mock-android-{idx:02d}"
-            driver._devices[serial] = DeviceInfo(
-                serial=serial,
-                name=f"Pixel Extra {idx:02d} (Mock)",
-                os="Android 15",
-                browser="Chrome 134",
-                viewport="412x915 · 2.6x",
-                width=412,
-                height=915,
-                dpr=2.6,
-                form_factor=DeviceFormFactor.PHONE,
-                protocol="Playwright CDP",
-                usb_port=f"1-1.{idx}",
-                battery_pct=82,
-                charging_cutoff_80=True,
-                thermal_headroom=0.95,
-                shizuku_status="ShizukuPlus v2 active",
-                adb_reverse="tcp:3000 -> tcp:3000",
-                status=DeviceStatus.IDLE,
-                latency_ms=42,
-                lcp_sec=0.9,
-                current_url="http://localhost:3000/checkout",
-            )
-
-    with run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as url:
-        yield url
-
-
 @pytest.mark.ui
 @pytest.mark.ui_qa
 def test_live_polling_preserves_dom_nodes_and_uses_304_not_modified(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
 ) -> None:
-    with _run_mock_server(tmp_path, device_count=4) as base_url, browser_page(1280, 800) as page:
+    with (
+        run_mock_server(tmp_path, device_count=4) as (base_url, _, _),
+        browser_page(1280, 800) as page,
+    ):
         shot_statuses: list[tuple[str, int]] = []
 
         def on_response(resp: Any) -> None:
@@ -312,7 +279,10 @@ def test_compare_view_live_polling_only_fetches_visible_slots(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
 ) -> None:
-    with _run_mock_server(tmp_path, device_count=6) as base_url, browser_page(1280, 800) as page:
+    with (
+        run_mock_server(tmp_path, device_count=6) as (base_url, _, _),
+        browser_page(1280, 800) as page,
+    ):
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
             "() => document.querySelectorAll('#gridView .device-card').length === 6",
@@ -385,7 +355,10 @@ def test_audit_modal_pauses_live_monitor_and_resumes_on_close(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
 ) -> None:
-    with _run_mock_server(tmp_path, device_count=4) as base_url, browser_page(1280, 800) as page:
+    with (
+        run_mock_server(tmp_path, device_count=4) as (base_url, _, _),
+        browser_page(1280, 800) as page,
+    ):
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
             """() => {
@@ -437,7 +410,10 @@ def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
 ) -> None:
-    with _run_mock_server(tmp_path, device_count=4) as base_url, browser_page(800, 600) as page:
+    with (
+        run_mock_server(tmp_path, device_count=4) as (base_url, _, _),
+        browser_page(800, 600) as page,
+    ):
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
             "() => document.querySelectorAll('#gridView .device-card').length === 4",
@@ -634,7 +610,10 @@ def test_live_touch_defers_websocket_refreshes_and_replays_coalesced_on_close(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
 ) -> None:
-    with _run_mock_server(tmp_path, device_count=4) as base_url, browser_page(1280, 800) as page:
+    with (
+        run_mock_server(tmp_path, device_count=4) as (base_url, _, _),
+        browser_page(1280, 800) as page,
+    ):
         ws_holder: dict[str, Any] = {"ws": None}
 
         def handle_ws(ws: Any) -> None:
@@ -1671,7 +1650,10 @@ def test_paused_grid_observer_skips_cached_reentry_and_compare_switch_but_loads_
     tmp_path: Path,
     browser_page: BrowserPageFactory,
 ) -> None:
-    with _run_mock_server(tmp_path, device_count=4) as base_url, browser_page(800, 600) as page:
+    with (
+        run_mock_server(tmp_path, device_count=4) as (base_url, _, _),
+        browser_page(800, 600) as page,
+    ):
         page.add_init_script("localStorage.setItem('devicelab.gridLayout', 'row-scroll');")
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
@@ -1779,7 +1761,10 @@ def test_zero_dimension_grid_fallback_returns_empty_and_avoids_full_fleet_fetch(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
 ) -> None:
-    with _run_mock_server(tmp_path, device_count=6) as base_url, browser_page(1280, 800) as page:
+    with (
+        run_mock_server(tmp_path, device_count=6) as (base_url, _, _),
+        browser_page(1280, 800) as page,
+    ):
         # Keep gridVisibilityObserverReady false and force #gridView to 0x0 before layout settles
         page.add_init_script(
             """(() => {
@@ -2000,7 +1985,10 @@ def test_corrupt_screenshot_blob_decode_failure_preserves_valid_preview_and_etag
     tmp_path: Path,
     browser_page: BrowserPageFactory,
 ) -> None:
-    with _run_mock_server(tmp_path, device_count=4) as base_url, browser_page(1280, 800) as page:
+    with (
+        run_mock_server(tmp_path, device_count=4) as (base_url, _, _),
+        browser_page(1280, 800) as page,
+    ):
         initial_etags: list[str] = []
 
         def on_response(resp: Any) -> None:

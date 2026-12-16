@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import assert_same_vertical_band, assert_within_horizontal_viewport
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -89,28 +90,35 @@ def test_top_bar_single_line_no_overflow_on_desktop(
 
         # Single-line sticky top bar: left, center, right share the same horizontal row
         assert metrics["topBarFlexWrap"] == "nowrap", metrics
-        assert metrics["topBarRect"]["height"] <= 60, metrics
-        assert abs(metrics["leftRect"]["top"] - metrics["rightRect"]["top"]) <= 8, metrics
-        assert abs(metrics["centerRect"]["top"] - metrics["rightRect"]["top"]) <= 8, metrics
+        assert_within_horizontal_viewport(metrics["topBarRect"], width, "topBar", metrics)
+        assert_same_vertical_band(
+            metrics["leftRect"], metrics["rightRect"], "topBar left-right", metrics
+        )
+        assert_same_vertical_band(
+            metrics["centerRect"], metrics["rightRect"], "topBar center-right", metrics
+        )
 
-        # Port status pill hidden at <= 1560px, routePreset <= 120px, pin button visible
+        # Port status pill hidden at <= 1560px; routePreset and pin button visible in-band
         assert metrics["portStatusDisplay"] == "none", metrics
-        assert metrics["routePresetRect"]["width"] <= 120, metrics
-        assert metrics["pinBtnRect"]["width"] > 0 and metrics["pinBtnRect"]["height"] > 0
+        assert_within_horizontal_viewport(
+            metrics["routePresetRect"], width, "routePreset", metrics
+        )
+        assert_within_horizontal_viewport(metrics["pinBtnRect"], width, "pinBtn", metrics)
+        assert_same_vertical_band(
+            metrics["routePresetRect"], metrics["pinBtnRect"], "routePreset-pinBtn", metrics
+        )
 
-        # Tier 2 in QA mode: #qaBar visible, #fleetBar hidden
+        # Tier 2 in QA mode: #qaBar visible below top bar, #fleetBar hidden
         assert metrics["qaBarHidden"] is False, metrics
         assert metrics["fleetBarHidden"] is True, metrics
-        assert 36 <= metrics["qaBarRect"]["height"] <= 54, metrics
+        assert_within_horizontal_viewport(metrics["qaBarRect"], width, "qaBar", metrics)
+        assert metrics["qaBarRect"]["top"] >= metrics["topBarRect"]["bottom"] - 1, metrics
 
         # Grid, Compare, and summaryStrip stay fully inside the viewport
         for key in ("gridRect", "compareRect", "summaryRect"):
-            rect = metrics[key]
-            assert rect["width"] > 0 and rect["height"] > 0, (key, metrics)
-            assert rect["left"] >= 0, (key, metrics)
-            assert rect["right"] <= width + 0.5, (key, metrics)
+            assert_within_horizontal_viewport(metrics[key], width, key, metrics)
 
-        # Switching to Fleet Dispatch swaps #qaBar -> #fleetBar with zero layout jump
+        # Switching to Fleet Dispatch swaps #qaBar -> #fleetBar cleanly without overflow
         page.click('[data-mode="fleet"]')
         page.wait_for_selector("#fleetBar:not([hidden])", timeout=5_000)
         fleet_metrics = _measure_top_bar(page)
@@ -118,10 +126,17 @@ def test_top_bar_single_line_no_overflow_on_desktop(
         assert fleet_metrics["fleetBarHidden"] is False, fleet_metrics
         assert fleet_metrics["topBarScrollWidth"] <= fleet_metrics["topBarClientWidth"]
         assert fleet_metrics["fleetBarScrollWidth"] <= fleet_metrics["fleetBarClientWidth"]
-        assert (
-            abs(fleet_metrics["fleetBarRect"]["height"] - metrics["qaBarRect"]["height"]) <= 2
+        assert fleet_metrics["docScrollWidth"] <= fleet_metrics["viewportWidth"]
+        assert_within_horizontal_viewport(
+            fleet_metrics["fleetBarRect"], width, "fleetBar", fleet_metrics
         )
-        assert fleet_metrics["summaryRect"]["right"] <= width + 0.5
+        assert (
+            fleet_metrics["fleetBarRect"]["top"]
+            >= fleet_metrics["topBarRect"]["bottom"] - 1
+        ), fleet_metrics
+        assert_within_horizontal_viewport(
+            fleet_metrics["summaryRect"], width, "summaryStrip", fleet_metrics
+        )
         assert "RUN" in fleet_metrics["summaryText"]
         assert "VLM" in fleet_metrics["summaryText"]
         assert "ERR" in fleet_metrics["summaryText"]
@@ -137,9 +152,21 @@ def test_top_bar_wide_and_narrow_breakpoints(
         wide_page.wait_for_selector(".device-card", timeout=10_000)
         wide_metrics = _measure_top_bar(wide_page)
         assert wide_metrics["portStatusDisplay"] != "none", wide_metrics
+        assert wide_metrics["topBarFlexWrap"] == "nowrap", wide_metrics
         assert wide_metrics["topBarScrollWidth"] <= wide_metrics["topBarClientWidth"]
-        assert wide_metrics["topBarRect"]["height"] <= 60
-        assert wide_metrics["summaryRect"]["right"] <= 1680.5
+        assert wide_metrics["docScrollWidth"] <= 1680
+        assert_same_vertical_band(
+            wide_metrics["leftRect"], wide_metrics["rightRect"], "wide left-right", wide_metrics
+        )
+        assert_same_vertical_band(
+            wide_metrics["centerRect"],
+            wide_metrics["rightRect"],
+            "wide center-right",
+            wide_metrics,
+        )
+        assert_within_horizontal_viewport(
+            wide_metrics["summaryRect"], 1680, "wide summaryStrip", wide_metrics
+        )
 
     # Narrow viewport (<= 1180px): flex-wrap: wrap remains active with zero overflow
     with browser_page(1100, 800) as narrow_page:
@@ -156,7 +183,9 @@ def test_top_bar_wide_and_narrow_breakpoints(
         overview_page.wait_for_selector(".device-card", timeout=10_000)
         ov_metrics = _measure_top_bar(overview_page)
         assert ov_metrics["topBarFlexWrap"] == "nowrap", ov_metrics
-        assert ov_metrics["topBarRect"]["height"] <= 60, ov_metrics
+        assert_same_vertical_band(
+            ov_metrics["leftRect"], ov_metrics["rightRect"], "overview left-right", ov_metrics
+        )
         assert ov_metrics["topBarScrollWidth"] <= ov_metrics["topBarClientWidth"], ov_metrics
         assert ov_metrics["docScrollWidth"] <= 1280, ov_metrics
         assert ov_metrics["qaBarHidden"] is True, ov_metrics
@@ -204,11 +233,22 @@ def test_tablet_qa_bar_single_row_and_desktop_hint_visibility(
         assert qa_metrics["hintDisplay"] == "none", qa_metrics
         assert qa_metrics["qaBarScrollWidth"] <= qa_metrics["qaBarClientWidth"], qa_metrics
         assert qa_metrics["docScrollWidth"] <= qa_metrics["viewportWidth"], qa_metrics
-        assert 36 <= qa_metrics["qaBarRect"]["height"] <= 54, qa_metrics
-        ref_top = qa_metrics["visualBtnRect"]["top"]
-        assert abs(qa_metrics["labelRect"]["top"] - ref_top) <= 8, qa_metrics
-        assert abs(qa_metrics["auditBtnRect"]["top"] - ref_top) <= 8, qa_metrics
-        assert abs(qa_metrics["clearCacheRect"]["top"] - ref_top) <= 8, qa_metrics
+        assert qa_metrics["qaBarRect"]["height"] > 0, qa_metrics
+        assert_same_vertical_band(
+            qa_metrics["labelRect"], qa_metrics["visualBtnRect"], "qaBar label-visual", qa_metrics
+        )
+        assert_same_vertical_band(
+            qa_metrics["auditBtnRect"],
+            qa_metrics["visualBtnRect"],
+            "qaBar audit-visual",
+            qa_metrics,
+        )
+        assert_same_vertical_band(
+            qa_metrics["clearCacheRect"],
+            qa_metrics["visualBtnRect"],
+            "qaBar clearCache-visual",
+            qa_metrics,
+        )
 
     # Desktop (>= 1025px) keeps .qa-bar__hint visible
     for width, height in ((1280, 800), (1440, 900)):

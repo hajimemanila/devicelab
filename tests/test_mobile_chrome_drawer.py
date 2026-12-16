@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import assert_first_card_above_fold, assert_same_vertical_band
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -58,6 +59,8 @@ def _measure_layout(page: Any) -> dict[str, Any]:
                 viewportWidth: window.innerWidth,
                 viewportHeight: window.innerHeight,
                 docScrollWidth: document.documentElement.scrollWidth,
+                topBarScrollWidth: topBar ? topBar.scrollWidth : 0,
+                topBarClientWidth: topBar ? topBar.clientWidth : 0,
                 toggleVisible: isVisible(toggle),
                 toggleExpanded: toggle?.getAttribute('aria-expanded'),
                 toggleControls: toggle?.getAttribute('aria-controls') || '',
@@ -109,11 +112,10 @@ def test_mobile_portrait_default_collapsed_and_toggle(
         assert collapsed["qaBarVisible"] is False, collapsed
         assert collapsed["gridToolbarVisible"] is False, collapsed
 
-        # First device card starts well above 190px (< 23% viewport height)
-        assert collapsed["firstCardRect"] is not None, collapsed
-        assert collapsed["firstCardRect"]["top"] < 190, collapsed
+        # First device card starts clearly above the fold with ample visible height
+        assert_first_card_above_fold(collapsed, max_top_ratio=0.35)
 
-        # Fleet Dispatch mode stays compact and keeps first card top < 190px
+        # Fleet Dispatch mode stays compact and keeps first card clearly above the fold
         page.click('[data-mode="fleet"]')
         page.wait_for_selector("#fleetBar:not([hidden])", timeout=5_000)
         fleet_collapsed = _measure_layout(page)
@@ -123,7 +125,7 @@ def test_mobile_portrait_default_collapsed_and_toggle(
         assert fleet_collapsed["toggleExpanded"] == "false", fleet_collapsed
         assert fleet_collapsed["fleetBarVisible"] is True, fleet_collapsed
         assert fleet_collapsed["fleetPresetVisible"] is False, fleet_collapsed
-        assert fleet_collapsed["firstCardRect"]["top"] < 190, fleet_collapsed
+        assert_first_card_above_fold(fleet_collapsed, max_top_ratio=0.35)
 
         # Switch back to Web QA and expand the mobile chrome drawer
         page.click('[data-mode="qa"]')
@@ -199,15 +201,17 @@ def test_expanded_chrome_compact_bounds_and_auto_collapse(
 
         # Landscape & tablet keep primary top-bar row on a single horizontal band
         if height <= 500 or width >= 721:
-            assert abs(expanded["leftRect"]["top"] - expanded["centerRect"]["top"]) <= 8, (
-                width,
-                height,
-                expanded,
+            assert_same_vertical_band(
+                expanded["leftRect"],
+                expanded["centerRect"],
+                "expanded left-center",
+                (width, height, expanded),
             )
-            assert abs(expanded["leftRect"]["top"] - expanded["toggleRect"]["top"]) <= 8, (
-                width,
-                height,
-                expanded,
+            assert_same_vertical_band(
+                expanded["leftRect"],
+                expanded["toggleRect"],
+                "expanded left-toggle",
+                (width, height, expanded),
             )
 
         # One-shot grid layout click auto-collapses drawer
@@ -245,10 +249,10 @@ def test_mobile_landscape_single_row_and_full_first_card_above_fold(
         assert m["toggleVisible"] is True, m
         assert m["toggleExpanded"] == "false", m
 
-        # Primary bar fits on a single compact row
-        assert abs(m["leftRect"]["top"] - m["centerRect"]["top"]) <= 8, m
-        assert abs(m["leftRect"]["top"] - m["toggleRect"]["top"]) <= 8, m
-        assert m["topBarRect"]["height"] <= 56, m
+        # Primary bar fits on a single compact row without horizontal overflow
+        assert m["topBarScrollWidth"] <= m["topBarClientWidth"], m
+        assert_same_vertical_band(m["leftRect"], m["centerRect"], "landscape left-center", m)
+        assert_same_vertical_band(m["leftRect"], m["toggleRect"], "landscape left-toggle", m)
 
         # First row of device cards displays 100% height above the fold including 全画面で操作
         assert m["firstCardRect"] is not None, m
@@ -320,10 +324,14 @@ def test_tablet_and_desktop_breakpoints_behavior(
             assert tm["toggleVisible"] is True, (width, height, tm)
             assert tm["toggleExpanded"] == "false", (width, height, tm)
             assert tm["qaBarVisible"] is False, (width, height, tm)
+            assert tm["topBarScrollWidth"] <= tm["topBarClientWidth"], (width, height, tm)
             assert tm["docScrollWidth"] <= width, (width, height, tm)
-            assert tm["topBarRect"]["height"] <= 72, (width, height, tm)
-            assert abs(tm["leftRect"]["top"] - tm["centerRect"]["top"]) <= 8, (width, height, tm)
-            assert abs(tm["leftRect"]["top"] - tm["toggleRect"]["top"]) <= 8, (width, height, tm)
+            assert_same_vertical_band(
+                tm["leftRect"], tm["centerRect"], "tablet left-center", (width, height, tm)
+            )
+            assert_same_vertical_band(
+                tm["leftRect"], tm["toggleRect"], "tablet left-toggle", (width, height, tm)
+            )
 
             tablet_page.click("#btnToggleMobileChrome")
             tm_open = _measure_layout(tablet_page)

@@ -7,7 +7,7 @@ import os
 import socket
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import (
     AbstractContextManager,
     asynccontextmanager,
@@ -252,3 +252,47 @@ def fresh_server_url(tmp_path: Path) -> Iterator[str]:
 def browser_page() -> BrowserPageFactory:
     """Return the shared lazy-imported Playwright page context manager factory."""
     return open_browser_page
+
+
+def validate_ui_markers(items: Iterable[Any]) -> list[str]:
+    """Validate that Playwright UI tests carry 'ui' plus exactly one of 'ui_core' or 'ui_qa'."""
+    violations: list[str] = []
+    for item in items:
+        has_ui = item.get_closest_marker("ui") is not None
+        has_ui_core = item.get_closest_marker("ui_core") is not None
+        has_ui_qa = item.get_closest_marker("ui_qa") is not None
+        fixturenames = getattr(item, "fixturenames", ())
+        uses_browser_page = "browser_page" in fixturenames
+
+        if has_ui and not (has_ui_core or has_ui_qa):
+            violations.append(
+                f"{item.nodeid}: marked with 'ui' but missing shard marker ('ui_core' or 'ui_qa')"
+            )
+        if has_ui_core and has_ui_qa:
+            violations.append(
+                f"{item.nodeid}: marked with both 'ui_core' and 'ui_qa' "
+                "(shard markers must be disjoint)"
+            )
+        if (has_ui_core or has_ui_qa) and not has_ui:
+            violations.append(
+                f"{item.nodeid}: marked with 'ui_core'/'ui_qa' without required 'ui' marker"
+            )
+        if uses_browser_page and not has_ui:
+            violations.append(
+                f"{item.nodeid}: uses 'browser_page' fixture without required 'ui' marker"
+            )
+    return violations
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Fail pytest collection immediately if any UI marker invariant is violated."""
+    del config
+    violations = validate_ui_markers(items)
+    if violations:
+        details = "\n  - ".join(violations)
+        raise pytest.UsageError(
+            "UI marker invariant violations detected. Every Playwright UI test must carry "
+            "@pytest.mark.ui and exactly one of @pytest.mark.ui_core or @pytest.mark.ui_qa:\n"
+            f"  - {details}"
+        )

@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from io import BytesIO
 
 import pytest
-from PIL import Image
 
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
 from backend.core.models import DeviceStatus, QaIssue, WebInspectResult
 from backend.core.orchestrator import FleetOrchestrator
+from tests.helpers import black_png_bytes as _black_png_bytes
 
 
 def _drain_job_events(
@@ -30,12 +29,6 @@ def _drain_job_events(
         if job_id is None or payload.get("job_id") == job_id:
             events.append(payload)
     return events
-
-
-def _black_png_bytes() -> bytes:
-    buf = BytesIO()
-    Image.new("RGB", (64, 64), (0, 0, 0)).save(buf, format="PNG")
-    return buf.getvalue()
 
 
 async def test_immediate_cancel_of_queued_job_finalizes_state_and_broadcasts() -> None:

@@ -4,36 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import io
 from pathlib import Path
 
 import pytest
-from PIL import Image
 
 from backend import mcp_server as mcp_server_module
-from backend.core.audit_bundle import AuditBundleGenerator
-from backend.core.drivers.mock_driver import MockFleetDriver
-from backend.core.fleet import Fleet
 from backend.core.models import DeviceStatus, UiNode
-from backend.core.orchestrator import FleetOrchestrator
-from backend.mcp_server import create_mcp_server
-
-
-def _make_stack(
-    tmp_path: Path, *, include_tags: set[str] | None = None
-) -> tuple[MockFleetDriver, Fleet, object]:
-    driver = MockFleetDriver()
-    fleet = Fleet(driver=driver, power_driver=driver)
-    orchestrator = FleetOrchestrator(fleet)
-    bundle_gen = AuditBundleGenerator(output_root=tmp_path)
-    mcp = create_mcp_server(fleet, orchestrator, bundle_gen, include_tags=include_tags)
-    return driver, fleet, mcp
-
-
-def _black_png_bytes(width: int = 64, height: int = 64) -> bytes:
-    buf = io.BytesIO()
-    Image.new("RGB", (width, height), (0, 0, 0)).save(buf, format="PNG")
-    return buf.getvalue()
+from tests.helpers import black_png_bytes as _black_png_bytes
+from tests.helpers import make_mcp_stack as _make_stack
 
 
 async def test_get_screenshot_fleet_and_mcp(

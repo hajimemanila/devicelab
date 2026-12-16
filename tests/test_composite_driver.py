@@ -22,6 +22,7 @@ from backend.core.models import (
     WebInspectResult,
 )
 from backend.core.runtime import create_fleet_runtime
+from tests.helpers import make_test_device
 
 
 class _StubDriver:
@@ -177,22 +178,27 @@ class _ExtendedStubDriver(_StubDriver):
         }
 
 
-def _make_device(serial: str, *, os_name: str, browser: str) -> DeviceInfo:
-    return DeviceInfo(
-        serial=serial,
-        name=f"Test {serial}",
-        os=os_name,
-        browser=browser,
+async def test_composite_driver_combines_devices_and_satisfies_protocol() -> None:
+    android_dev = make_test_device(
+        serial="mock-android-01",
+        name="Test mock-android-01",
+        os="Android SDK 35",
+        browser="Chrome",
         viewport="390x844",
         width=390,
         height=844,
         form_factor=DeviceFormFactor.PHONE,
     )
-
-
-async def test_composite_driver_combines_devices_and_satisfies_protocol() -> None:
-    android_dev = _make_device("mock-android-01", os_name="Android SDK 35", browser="Chrome")
-    ios_dev = _make_device("mock-ios-01", os_name="iOS 18.2", browser="Safari")
+    ios_dev = make_test_device(
+        serial="mock-ios-01",
+        name="Test mock-ios-01",
+        os="iOS 18.2",
+        browser="Safari",
+        viewport="390x844",
+        width=390,
+        height=844,
+        form_factor=DeviceFormFactor.PHONE,
+    )
     android = _ExtendedStubDriver([android_dev], tag="android")
     ios = _StubDriver([ios_dev], tag="ios")
 
@@ -206,8 +212,26 @@ async def test_composite_driver_combines_devices_and_satisfies_protocol() -> Non
 
 
 async def test_composite_driver_isolates_list_devices_exceptions() -> None:
-    android_dev = _make_device("mock-android-01", os_name="Android SDK 35", browser="Chrome")
-    ios_dev = _make_device("mock-ios-01", os_name="iOS 18.2", browser="Safari")
+    android_dev = make_test_device(
+        serial="mock-android-01",
+        name="Test mock-android-01",
+        os="Android SDK 35",
+        browser="Chrome",
+        viewport="390x844",
+        width=390,
+        height=844,
+        form_factor=DeviceFormFactor.PHONE,
+    )
+    ios_dev = make_test_device(
+        serial="mock-ios-01",
+        name="Test mock-ios-01",
+        os="iOS 18.2",
+        browser="Safari",
+        viewport="390x844",
+        width=390,
+        height=844,
+        form_factor=DeviceFormFactor.PHONE,
+    )
 
     # Android fails, iOS succeeds
     composite_ios_only = CompositeDeviceDriver(
@@ -231,8 +255,26 @@ async def test_composite_driver_isolates_list_devices_exceptions() -> None:
 
 
 async def test_composite_driver_routes_per_device_calls_to_owning_driver() -> None:
-    android_dev = _make_device("mock-android-01", os_name="Android SDK 35", browser="Chrome")
-    ios_dev = _make_device("mock-ios-01", os_name="iOS 18.2", browser="Safari")
+    android_dev = make_test_device(
+        serial="mock-android-01",
+        name="Test mock-android-01",
+        os="Android SDK 35",
+        browser="Chrome",
+        viewport="390x844",
+        width=390,
+        height=844,
+        form_factor=DeviceFormFactor.PHONE,
+    )
+    ios_dev = make_test_device(
+        serial="mock-ios-01",
+        name="Test mock-ios-01",
+        os="iOS 18.2",
+        browser="Safari",
+        viewport="390x844",
+        width=390,
+        height=844,
+        form_factor=DeviceFormFactor.PHONE,
+    )
     android = _ExtendedStubDriver([android_dev], tag="android")
     ios = _StubDriver([ios_dev], tag="ios")
     composite = CompositeDeviceDriver([android, ios])
@@ -291,11 +333,33 @@ async def test_composite_driver_routes_per_device_calls_to_owning_driver() -> No
 
 async def test_composite_driver_unknown_serial_raises_key_error() -> None:
     android = _StubDriver(
-        [_make_device("mock-android-01", os_name="Android SDK 35", browser="Chrome")],
+        [
+            make_test_device(
+                serial="mock-android-01",
+                name="Test mock-android-01",
+                os="Android SDK 35",
+                browser="Chrome",
+                viewport="390x844",
+                width=390,
+                height=844,
+                form_factor=DeviceFormFactor.PHONE,
+            )
+        ],
         tag="android",
     )
     ios = _StubDriver(
-        [_make_device("mock-ios-01", os_name="iOS 18.2", browser="Safari")],
+        [
+            make_test_device(
+                serial="mock-ios-01",
+                name="Test mock-ios-01",
+                os="iOS 18.2",
+                browser="Safari",
+                viewport="390x844",
+                width=390,
+                height=844,
+                form_factor=DeviceFormFactor.PHONE,
+            )
+        ],
         tag="ios",
     )
     composite = CompositeDeviceDriver([android, ios])
