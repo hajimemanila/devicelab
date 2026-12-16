@@ -5650,6 +5650,108 @@ async function runVisualQaScan({ serials = null, successMessage, errorPrefix }) 
   }
 }
 
+function resolveDeviceFromFocusPayload(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  if (typeof payload.serial === 'string' && payload.serial) {
+    const bySerial = state.devices.find((d) => d.serial === payload.serial);
+    if (bySerial) return bySerial;
+  }
+  const slot = Number(payload.slot);
+  if (Number.isInteger(slot) && slot >= 1 && slot <= 9) {
+    return state.devices[slot - 1] || null;
+  }
+  return null;
+}
+
+function handleCockpitFocusEvent(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  if (typeof payload.mode === 'string' && VALID_COCKPIT_MODES.has(payload.mode)) {
+    setCockpitMode(payload.mode);
+  }
+  if (typeof payload.layout === 'string' && VALID_GRID_LAYOUTS.has(payload.layout)) {
+    setGridLayout(payload.layout);
+  }
+
+  const action = payload.action || 'live_touch';
+  if (action === 'close_live_touch') {
+    if (els.liveTouchModal?.open) {
+      closeLiveTouchModal();
+    }
+    return;
+  }
+  if (action === 'mode' || action === 'layout') {
+    return;
+  }
+
+  const dev = resolveDeviceFromFocusPayload(payload);
+  if (!dev) {
+    showToast('指定された端末が見つかりません', 'warn');
+    return;
+  }
+
+  if (action === 'select') {
+    selectGridDevice(dev.serial);
+    return;
+  }
+
+  if (action === 'live_touch') {
+    if (state.selectedSerial !== dev.serial) {
+      state.selectedSerial = dev.serial;
+      state.highlightedIssueId = null;
+      renderAll();
+    }
+    if (els.liveTouchModal?.open) {
+      switchLiveTouchDevice(dev);
+    } else {
+      openLiveTouchModal(dev);
+    }
+  }
+}
+
+let initialFocusHandled = false;
+
+function applyInitialUrlFocusOnce() {
+  if (initialFocusHandled) return;
+  initialFocusHandled = true;
+  let params;
+  try {
+    params = new URLSearchParams(window.location.search);
+  } catch {
+    return;
+  }
+  const focusSerial = (params.get('focus') || '').trim();
+  const rawSlot = params.get('slot');
+  const trimmedSlot = rawSlot !== null ? rawSlot.trim() : '';
+  const slotNum = trimmedSlot !== '' ? Number(trimmedSlot) : NaN;
+  const hasValidSlot = Number.isInteger(slotNum) && slotNum >= 1 && slotNum <= 9;
+  if (!focusSerial && !hasValidSlot) {
+    return;
+  }
+
+  let dev = null;
+  if (focusSerial) {
+    dev = state.devices.find((d) => d.serial === focusSerial) || null;
+  } else if (hasValidSlot) {
+    dev = state.devices[slotNum - 1] || null;
+  }
+
+  if (!dev) {
+    showToast('指定された端末が見つかりません', 'warn');
+    return;
+  }
+
+  if (state.selectedSerial !== dev.serial) {
+    state.selectedSerial = dev.serial;
+    state.highlightedIssueId = null;
+    renderAll();
+  }
+  const liveTouchParam = (params.get('live_touch') || '').trim().toLowerCase();
+  const wantsLiveTouch = liveTouchParam !== '0' && liveTouchParam !== 'false';
+  if (wantsLiveTouch) {
+    openLiveTouchModal(dev);
+  }
+}
+
 function setupWebSocket() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/ws/events?token=${encodeURIComponent(apiToken)}`);
@@ -5657,6 +5759,10 @@ function setupWebSocket() {
     try {
       const msg = JSON.parse(evt.data);
       if (!msg.type || msg.type === 'heartbeat') return;
+      if (msg.type === 'cockpit_focus') {
+        handleCockpitFocusEvent(msg.payload);
+        return;
+      }
       if (msg.type === 'lock_changed') {
         const lock = msg.payload;
         const dev = state.devices.find((d) => d.serial === lock?.serial);
@@ -6546,6 +6652,7 @@ applyGridLayout();
 renderAll();
 setupWebSocket();
 Promise.all([loadHealth(), refreshAll({ refreshShots: true })]).then(() => {
+  applyInitialUrlFocusOnce();
   scheduleLiveMonitor();
 });
 

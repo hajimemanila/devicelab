@@ -1,0 +1,164 @@
+"""Contract tests for POST /api/cockpit/focus and WS cockpit_focus broadcasts."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from backend.api_server import create_app
+
+TOKEN = "test-focus-token"
+
+
+def _auth_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {TOKEN}"}
+
+
+def test_cockpit_focus_requires_bearer_auth(tmp_path: Path) -> None:
+    app = create_app(driver_mode="mock", output_dir=tmp_path, api_token=TOKEN)
+    client = TestClient(app)
+
+    res_no_auth = client.post("/api/cockpit/focus", json={"action": "live_touch", "slot": 1})
+    assert res_no_auth.status_code == 401
+
+    res_bad_auth = client.post(
+        "/api/cockpit/focus",
+        json={"action": "live_touch", "slot": 1},
+        headers={"Authorization": "Bearer wrong-token"},
+    )
+    assert res_bad_auth.status_code == 401
+
+
+def test_cockpit_focus_resolves_slot_and_broadcasts_ws_event(tmp_path: Path) -> None:
+    app = create_app(driver_mode="mock", output_dir=tmp_path, api_token=TOKEN)
+    client = TestClient(app)
+
+    devices = client.get("/api/devices").json()
+    assert len(devices) >= 2
+    first_serial = devices[0]["serial"]
+    second_serial = devices[1]["serial"]
+
+    with client.websocket_connect(f"/ws/events?token={TOKEN}") as ws:
+        # 1. slot=1 resolves to devices[0].serial and broadcasts cockpit_focus
+        res1 = client.post(
+            "/api/cockpit/focus",
+            json={"action": "live_touch", "slot": 1},
+            headers=_auth_headers(),
+        )
+        assert res1.status_code == 200
+        body1 = res1.json()
+        assert body1 == {
+            "ok": True,
+            "action": "live_touch",
+            "serial": first_serial,
+            "slot": 1,
+            "mode": None,
+            "layout": None,
+        }
+        ev1 = ws.receive_json()
+        assert ev1["type"] == "cockpit_focus"
+        assert "timestamp" in ev1
+        assert ev1["payload"] == {
+            "action": "live_touch",
+            "serial": first_serial,
+            "slot": 1,
+            "mode": None,
+            "layout": None,
+        }
+
+        # 2. serial + mode + layout selection
+        res2 = client.post(
+            "/api/cockpit/focus",
+            json={
+                "action": "select",
+                "serial": second_serial,
+                "mode": "qa",
+                "layout": "grid-2x2",
+            },
+            headers=_auth_headers(),
+        )
+        assert res2.status_code == 200
+        assert res2.json()["serial"] == second_serial
+        ev2 = ws.receive_json()
+        assert ev2["type"] == "cockpit_focus"
+        assert "timestamp" in ev2
+        assert ev2["payload"] == {
+            "action": "select",
+            "serial": second_serial,
+            "slot": None,
+            "mode": "qa",
+            "layout": "grid-2x2",
+        }
+
+        # 3. close_live_touch, mode, and layout actions without serial/slot
+        for req_body in (
+            {"action": "close_live_touch"},
+            {"action": "mode", "mode": "fleet"},
+            {"action": "layout", "layout": "row-scroll"},
+        ):
+            res = client.post("/api/cockpit/focus", json=req_body, headers=_auth_headers())
+            assert res.status_code == 200
+            assert res.json()["ok"] is True
+            ev = ws.receive_json()
+            assert ev["type"] == "cockpit_focus"
+            assert ev["payload"]["action"] == req_body["action"]
+
+
+def test_cockpit_focus_validation_and_error_codes(tmp_path: Path) -> None:
+    app = create_app(driver_mode="mock", output_dir=tmp_path, api_token=TOKEN)
+    client = TestClient(app)
+    headers = _auth_headers()
+
+    # Out-of-range slot (0, 10) -> 422
+    assert (
+        client.post(
+            "/api/cockpit/focus", json={"action": "live_touch", "slot": 0}, headers=headers
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/cockpit/focus", json={"action": "live_touch", "slot": 10}, headers=headers
+        ).status_code
+        == 422
+    )
+
+    # Missing required params for live_touch / select / mode / layout -> 422
+    for invalid_body in (
+        {"action": "live_touch"},
+        {"action": "select"},
+        {"action": "mode"},
+        {"action": "layout"},
+    ):
+        assert (
+            client.post("/api/cockpit/focus", json=invalid_body, headers=headers).status_code == 422
+        )
+
+    # Unknown serial or unavailable slot -> 404
+    assert (
+        client.post(
+            "/api/cockpit/focus",
+            json={"action": "live_touch", "serial": "nonexistent-device-01"},
+            headers=headers,
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            "/api/cockpit/focus",
+            json={"action": "live_touch", "slot": 9},
+            headers=headers,
+        ).status_code
+        == 404
+    )
+
+    # Invalid serial syntax -> 400
+    assert (
+        client.post(
+            "/api/cockpit/focus",
+            json={"action": "live_touch", "serial": "bad serial!"},
+            headers=headers,
+        ).status_code
+        == 400
+    )

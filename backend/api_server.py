@@ -349,6 +349,14 @@ class ChargeLimitRequest(BaseModel):
     enabled: bool
 
 
+class CockpitFocusRequest(BaseModel):
+    action: Literal["live_touch", "close_live_touch", "select", "mode", "layout"] = "live_touch"
+    serial: str | None = None
+    slot: int | None = Field(default=None, ge=1, le=9)
+    mode: Literal["overview", "qa", "fleet"] | None = None
+    layout: Literal["fit-all", "grid-2x2", "row-scroll"] | None = None
+
+
 async def _execute_device_route(
     serial: str,
     operation: Callable[[str], Awaitable[dict[str, Any]]],
@@ -1033,6 +1041,44 @@ def create_app(
             lambda clean: runtime.fleet.set_charge_limit(clean, body.enabled),
             error_status_map={PermissionError: 403, KeyError: 404},
         )
+
+    @app.post("/api/cockpit/focus", dependencies=[Depends(require_auth)])
+    async def cockpit_focus(body: CockpitFocusRequest) -> dict[str, Any]:
+        if body.action in {"live_touch", "select"} and body.serial is None and body.slot is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Either 'serial' or 'slot' is required for this action",
+            )
+        if body.action == "mode" and body.mode is None:
+            raise HTTPException(status_code=422, detail="'mode' is required for action='mode'")
+        if body.action == "layout" and body.layout is None:
+            raise HTTPException(status_code=422, detail="'layout' is required for action='layout'")
+
+        resolved_serial: str | None = None
+        if body.serial is not None:
+            clean_serial = _safe_serial(body.serial)
+            devices = await runtime.fleet.list_devices()
+            if not any(d.serial == clean_serial for d in devices):
+                raise HTTPException(status_code=404, detail=f"Unknown device: {clean_serial}")
+            resolved_serial = clean_serial
+        elif body.slot is not None:
+            devices = await runtime.fleet.list_devices()
+            if body.slot > len(devices):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Device slot {body.slot} not available (connected: {len(devices)})",
+                )
+            resolved_serial = devices[body.slot - 1].serial
+
+        payload: dict[str, Any] = {
+            "action": body.action,
+            "serial": resolved_serial,
+            "slot": body.slot,
+            "mode": body.mode,
+            "layout": body.layout,
+        }
+        await runtime.fleet.broadcast("cockpit_focus", payload)
+        return {"ok": True, **payload}
 
     @app.websocket("/ws/events")
     async def ws_events(
