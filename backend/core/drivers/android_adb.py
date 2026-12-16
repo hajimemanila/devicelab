@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
+import logging
 import re
 import shutil
 import subprocess
@@ -36,6 +38,8 @@ from backend.core.models import (
     WebInspectResult,
 )
 from backend.core.security import validate_keycode, validate_serial, validate_url, validate_xpath
+
+logger = logging.getLogger(__name__)
 
 
 def resolve_adb_bin(adb_bin: str = "adb") -> str:
@@ -889,10 +893,17 @@ class AndroidAdbDriver:
                         ),
                         None,
                     )
+                    http_pages = [
+                        candidate
+                        for candidate in existing_pages
+                        if str(getattr(candidate, "url", "") or "").startswith(
+                            ("http://", "https://")
+                        )
+                    ]
                     if matched_page is not None:
                         page = matched_page
-                    elif existing_pages:
-                        page = existing_pages[-1]
+                    elif http_pages:
+                        page = http_pages[-1]
                     else:
                         # Always create tabs on context, never browser.new_page()
                         page = await context.new_page()
@@ -915,10 +926,12 @@ class AndroidAdbDriver:
                         )
                     if clear_cache:
                         await context.clear_cookies()
+                    await page.bring_to_front()
                     if matched_page is None:
                         await page.goto(clean_url, wait_until="domcontentloaded", timeout=20000)
                         with suppress(Exception):
                             await page.wait_for_load_state("load", timeout=5000)
+                        await page.bring_to_front()
                     yield page
                 finally:
                     with suppress(Exception):
@@ -945,16 +958,44 @@ class AndroidAdbDriver:
         console_logs: list[ConsoleEntry] = []
         network_logs: list[NetworkEntry] = []
         t0 = time.monotonic()
-        async with self._cdp_page_session(
-            clean_serial,
-            clean_url,
-            clear_cache=clear_cache,
-            console_logs=console_logs,
-            network_logs=network_logs,
-        ) as page:
-            has_body = await page.evaluate("!!document.querySelector('body')")
-            raw_findings = await page.evaluate(_VISUAL_QA_JS) if has_body else []
-            png = await page.screenshot()
+        has_body = False
+        raw_findings: list[dict[str, Any]] = []
+        try:
+            async with self._cdp_page_session(
+                clean_serial,
+                clean_url,
+                clear_cache=clear_cache,
+                console_logs=console_logs,
+                network_logs=network_logs,
+            ) as page:
+                has_body = await page.evaluate("!!document.querySelector('body')")
+                raw_findings = await page.evaluate(_VISUAL_QA_JS) if has_body else []
+                try:
+                    sig = inspect.signature(page.screenshot)
+                    accepts_timeout = "timeout" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                    shot_coro = (
+                        page.screenshot(timeout=8000)
+                        if accepts_timeout
+                        else page.screenshot()
+                    )
+                    png = await asyncio.wait_for(shot_coro, timeout=8.5)
+                except Exception as exc:
+                    logger.warning(
+                        "CDP page.screenshot failed for %s (%s); falling back to take_screenshot",
+                        clean_serial,
+                        exc,
+                    )
+                    png = await self.take_screenshot(clean_serial)
+        except Exception as exc:
+            logger.warning(
+                "CDP web_open_and_inspect failed for %s (%s); falling back to take_screenshot",
+                clean_serial,
+                exc,
+            )
+            png = await self.take_screenshot(clean_serial)
 
         black = is_black_screen(png)
         qa_issues = [] if black else _build_qa_issues(raw_findings)

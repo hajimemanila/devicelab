@@ -111,6 +111,7 @@ def test_android_cdp_reuses_matching_tab_without_new_page_or_close(
         on=lambda *_args, **_kwargs: None,
         goto=AsyncMock(),
         wait_for_load_state=AsyncMock(),
+        bring_to_front=AsyncMock(),
         close=AsyncMock(),
     )
     context = SimpleNamespace(
@@ -130,6 +131,7 @@ def test_android_cdp_reuses_matching_tab_without_new_page_or_close(
 
     context.new_page.assert_not_awaited()
     matching_page.goto.assert_not_awaited()
+    matching_page.bring_to_front.assert_awaited_once()
     matching_page.close.assert_not_awaited()
     browser.close.assert_awaited_once()
 
@@ -151,6 +153,7 @@ def test_android_cdp_does_not_close_tab_after_navigation(
         on=lambda *_args, **_kwargs: None,
         goto=AsyncMock(),
         wait_for_load_state=AsyncMock(),
+        bring_to_front=AsyncMock(),
         close=AsyncMock(),
     )
     context = SimpleNamespace(
@@ -172,5 +175,100 @@ def test_android_cdp_does_not_close_tab_after_navigation(
     active_page.goto.assert_awaited_once_with(
         "https://gist.github.com/example", wait_until="domcontentloaded", timeout=20000
     )
+    assert active_page.bring_to_front.await_count >= 1
     active_page.close.assert_not_awaited()
     browser.close.assert_awaited_once()
+
+
+def test_android_cdp_skips_non_http_tabs_and_uses_new_page_with_bring_to_front(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = AndroidAdbDriver(adb_bin="adb")
+    monkeypatch.setattr(driver, "_adb", AsyncMock(return_value=(0, "", "")))
+    monkeypatch.setattr(driver, "_forward_cdp_port", AsyncMock(return_value=19222))
+    monkeypatch.setattr(driver, "_wait_cdp_ready", AsyncMock())
+    monkeypatch.setattr(
+        "backend.core.drivers.android_adb.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+
+    native_tab = SimpleNamespace(
+        url="chrome-native://newtab/",
+        on=lambda *_args, **_kwargs: None,
+        goto=AsyncMock(),
+        wait_for_load_state=AsyncMock(),
+        bring_to_front=AsyncMock(),
+        close=AsyncMock(),
+    )
+    created_page = SimpleNamespace(
+        url="about:blank",
+        on=lambda *_args, **_kwargs: None,
+        goto=AsyncMock(),
+        wait_for_load_state=AsyncMock(),
+        bring_to_front=AsyncMock(),
+        close=AsyncMock(),
+    )
+    context = SimpleNamespace(
+        pages=[native_tab],
+        new_page=AsyncMock(return_value=created_page),
+        clear_cookies=AsyncMock(),
+    )
+    browser = _install_fake_playwright(monkeypatch, context)
+
+    async def _run() -> None:
+        async with driver._cdp_page_session(
+            "mock-android-01", "https://gist.github.com/example"
+        ) as page:
+            assert page is created_page
+
+    asyncio.run(_run())
+
+    context.new_page.assert_awaited_once()
+    native_tab.goto.assert_not_awaited()
+    created_page.goto.assert_awaited_once_with(
+        "https://gist.github.com/example", wait_until="domcontentloaded", timeout=20000
+    )
+    assert created_page.bring_to_front.await_count >= 1
+    created_page.close.assert_not_awaited()
+    browser.close.assert_awaited_once()
+
+
+def test_android_web_open_and_inspect_falls_back_to_take_screenshot_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = AndroidAdbDriver(adb_bin="adb")
+    monkeypatch.setattr(driver, "_adb", AsyncMock(return_value=(0, "", "")))
+    monkeypatch.setattr(driver, "_forward_cdp_port", AsyncMock(return_value=19222))
+    monkeypatch.setattr(driver, "_wait_cdp_ready", AsyncMock())
+    monkeypatch.setattr(driver, "take_screenshot", AsyncMock(return_value=_TINY_PNG))
+    monkeypatch.setattr(
+        "backend.core.drivers.android_adb.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+
+    stalled_page = SimpleNamespace(
+        url="https://gist.github.com/example",
+        on=lambda *_args, **_kwargs: None,
+        evaluate=AsyncMock(side_effect=[True, []]),
+        screenshot=AsyncMock(side_effect=TimeoutError("Page.screenshot: Timeout 8000ms exceeded.")),
+        goto=AsyncMock(),
+        wait_for_load_state=AsyncMock(),
+        bring_to_front=AsyncMock(),
+        close=AsyncMock(),
+    )
+    context = SimpleNamespace(
+        pages=[stalled_page],
+        new_page=AsyncMock(),
+        clear_cookies=AsyncMock(),
+    )
+    _install_fake_playwright(monkeypatch, context)
+
+    result = asyncio.run(
+        driver.web_open_and_inspect("mock-android-01", "https://gist.github.com/example")
+    )
+
+    stalled_page.screenshot.assert_awaited_once_with(timeout=8000)
+    driver.take_screenshot.assert_awaited_once_with("mock-android-01")
+    assert result.serial == "mock-android-01"
+    assert result.url == "https://gist.github.com/example"
+    assert result.screenshot_b64 != ""
