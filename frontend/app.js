@@ -688,16 +688,63 @@ function renderSummary() {
   els.summaryStrip.innerHTML = nextHtml;
 }
 
-function renderBboxesHtml(issues) {
+function getBrowserViewportInset(device) {
+  if (!device) return { topPct: 0, bottomPct: 0 };
+  if (isIosDevice(device)) {
+    return { topPct: 6.5, bottomPct: 12.0 };
+  }
+  const platform = String(device.platform || '').toLowerCase();
+  const os = String(device.os || '');
+  if (platform === 'android' || /\bandroid\b/i.test(os)) {
+    return { topPct: 11.5, bottomPct: 4.0 };
+  }
+  return { topPct: 0, bottomPct: 0 };
+}
+
+function mapQaBboxForOverlay(issue, device) {
+  const raw = issue?.bbox || {};
+  const rawLeft = Number(raw.left ?? 0);
+  const rawTop = Number(raw.top ?? 0);
+  const rawWidth = Number(raw.width ?? 0);
+  const rawHeight = Number(raw.height ?? 0);
+
+  const isFullscreen =
+    issue?.category === 'black-screen' ||
+    String(issue?.id || '').includes('black-screen') ||
+    (rawTop === 0 && rawHeight >= 99);
+
+  let mappedTop = rawTop;
+  let mappedHeight = rawHeight;
+  if (!isFullscreen) {
+    const { topPct, bottomPct } = getBrowserViewportInset(device);
+    const contentHeightPct = Math.max(1, 100 - topPct - bottomPct);
+    mappedTop = topPct + (rawTop / 100) * contentHeightPct;
+    mappedHeight = (rawHeight / 100) * contentHeightPct;
+  }
+
+  const left = Math.max(0, Math.min(100, rawLeft));
+  const top = Math.max(0, Math.min(100, mappedTop));
+  const width = Math.max(0, Math.min(100 - left, rawWidth));
+  const height = Math.max(0, Math.min(100 - top, mappedHeight));
+  return {
+    left: Number(left.toFixed(2)),
+    top: Number(top.toFixed(2)),
+    width: Number(width.toFixed(2)),
+    height: Number(height.toFixed(2)),
+  };
+}
+
+function renderBboxesHtml(issues, device = null) {
   return (issues || [])
     .map((issue) => {
+      const box = mapQaBboxForOverlay(issue, device);
       const errCls = issue.severity === 'error' ? ' is-error' : '';
       let focusCls = '';
       if (state.highlightedIssueId) {
         focusCls = issue.id === state.highlightedIssueId ? ' is-highlighted' : ' is-dimmed';
       }
       return `
-        <div class="qa-bbox${errCls}${focusCls}" data-issue-id="${escapeHtml(issue.id)}" style="left:${issue.bbox.left}%;top:${issue.bbox.top}%;width:${issue.bbox.width}%;height:${issue.bbox.height}%">
+        <div class="qa-bbox${errCls}${focusCls}" data-issue-id="${escapeHtml(issue.id)}" style="left:${box.left}%;top:${box.top}%;width:${box.width}%;height:${box.height}%">
           <span class="qa-bbox__tag mono">${escapeHtml(issue.label)}</span>
         </div>`;
     })
@@ -3120,7 +3167,7 @@ function buildGridCardViewModel(dev) {
     state.mode === 'fleet'
       ? job?.logs?.[job.logs.length - 1] || dev.current_url
       : dev.current_url;
-  const bboxesHtml = renderBboxesHtml(qaIssues);
+  const bboxesHtml = renderBboxesHtml(qaIssues, dev);
   const subText = `${dev.browser} · ${dev.viewport}`;
   const cardSig = [
     state.mode,
@@ -3454,7 +3501,7 @@ function buildCompareSlotViewModel(slotIdx, serial) {
             </div>
           </div>`
     : '';
-  const bboxesHtml = renderBboxesHtml(qaIssues);
+  const bboxesHtml = renderBboxesHtml(qaIssues, dev);
   const slotSig = [
     serial,
     isSelected ? '1' : '0',
