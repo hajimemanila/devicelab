@@ -175,12 +175,7 @@ class DeviceSession:
                 self.serial, DeviceStatus.ERROR if has_err else DeviceStatus.IDLE
             )
         self.fleet.set_cached_inspect(self.serial, res)
-        self.fleet.set_visual_qa_state(
-            self.serial,
-            res.url,
-            res.qa_issues,
-            black_screen_detected=res.black_screen_detected,
-        )
+        self.fleet._visual_qa_cache.pop(self.serial, None)
         return res
 
     def _mark_black_screen_hitl(
@@ -354,6 +349,21 @@ class Fleet:
     def get_visual_qa_state(self, serial: str) -> VisualQaState | None:
         return self._visual_qa_cache.get(validate_serial(serial))
 
+    def clear_visual_qa_state(self, serial: str | None = None) -> list[str]:
+        """Clear persisted Visual QA issues for one serial or the entire fleet."""
+        if serial is not None:
+            clean = validate_serial(serial)
+            self._visual_qa_cache.pop(clean, None)
+            cached = self._inspect_cache.get(clean)
+            if cached is not None:
+                cached.qa_issues = []
+            return [clean]
+        cleared = sorted(set(self._visual_qa_cache) | set(self._inspect_cache))
+        self._visual_qa_cache.clear()
+        for cached in self._inspect_cache.values():
+            cached.qa_issues = []
+        return cleared
+
     def get_scroll_percent(self, serial: str, *, current_url: str | None = None) -> int:
         clean = validate_serial(serial)
         if clean in self._scroll_positions:
@@ -490,7 +500,9 @@ class Fleet:
         clean_x = _validate_percentage("x_pct", x_pct)
         clean_y = _validate_percentage("y_pct", y_pct)
         async with self.session(clean, "tap_coordinates") as sess:
-            return await sess.tap_coordinates(clean_x, clean_y)
+            res = await sess.tap_coordinates(clean_x, clean_y)
+        self.clear_visual_qa_state(clean)
+        return res
 
     async def swipe(
         self,
@@ -510,9 +522,11 @@ class Fleet:
         if not callable(getattr(self.driver, "swipe", None)):
             raise NotImplementedError("Driver does not support swipe gestures")
         async with self.session(clean, "swipe") as sess:
-            return await sess.swipe(
+            res = await sess.swipe(
                 clean_x1, clean_y1, clean_x2, clean_y2, duration_ms=clean_duration
             )
+        self.clear_visual_qa_state(clean)
+        return res
 
     async def set_soft_keyboard(
         self, serial: str, visible: bool | None = None
@@ -537,7 +551,9 @@ class Fleet:
             raise ValueError(f"Invalid keycode: {keycode!r}")
         clean_keycode = validate_keycode(keycode)
         async with self.session(clean, "keyevent") as sess:
-            return await sess.keyevent(clean_keycode)
+            res = await sess.keyevent(clean_keycode)
+        self.clear_visual_qa_state(clean)
+        return res
 
     async def perform_action(
         self, serial: str, action: str, params: dict[str, Any] | None = None
@@ -550,7 +566,9 @@ class Fleet:
         if not callable(action_fn):
             raise NotImplementedError("Driver does not support unified device actions")
         async with self.session(clean, f"action:{clean_action}") as sess:
-            return await sess.perform_action(clean_action, params=params)
+            res = await sess.perform_action(clean_action, params=params)
+        self.clear_visual_qa_state(clean)
+        return res
 
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
         clean = validate_serial(serial)
@@ -562,6 +580,7 @@ class Fleet:
             if cached:
                 cached.scroll_percent = res["scroll_percent"]
                 self._stale_inspect_screenshots.add(clean)
+            self.clear_visual_qa_state(clean)
             return res
 
     async def batch_actions(
@@ -644,6 +663,7 @@ class Fleet:
                 if return_ui_tree
                 else []
             )
+        self.clear_visual_qa_state(clean)
         return {
             "status": "ok",
             "serial": clean,
@@ -801,6 +821,7 @@ class Fleet:
         clean_delay = _validate_bounded_int("delay_sec", delay_sec, minimum=3, maximum=10)
         async with self.session(clean, "hardware_vbus_cycle"):
             res = await self.power_driver.vbus_cycle(clean, delay_sec=clean_delay)
+        self.clear_visual_qa_state(clean)
         await self.broadcast("hardware_vbus_cycled", res)
         return res
 

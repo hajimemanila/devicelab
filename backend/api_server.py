@@ -17,7 +17,16 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import (
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
@@ -791,6 +800,31 @@ def create_app(
         for serial in mapping:
             _invalidate_preview_cache(serial)
         return {k: [issue.model_dump() for issue in v] for k, v in mapping.items()}
+
+    @app.post("/api/qa/visual/clear", dependencies=[Depends(require_auth)])
+    async def qa_visual_clear(request: Request) -> dict[str, Any]:
+        raw_bytes = await request.body()
+        raw_serial: Any = None
+        if raw_bytes.strip():
+            try:
+                import json
+
+                parsed = json.loads(raw_bytes)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+            if parsed is not None:
+                if not isinstance(parsed, dict):
+                    raise HTTPException(status_code=400, detail="JSON body must be an object")
+                raw_serial = parsed.get("serial")
+        if raw_serial is not None and not isinstance(raw_serial, str):
+            raise HTTPException(status_code=400, detail="serial must be a string")
+        clean_serial = _safe_serial(raw_serial) if raw_serial else None
+        cleared = runtime.fleet.clear_visual_qa_state(clean_serial)
+        await runtime.fleet.broadcast(
+            "visual_qa_cleared",
+            {"serial": clean_serial, "cleared": cleared},
+        )
+        return {"status": "ok", "serial": clean_serial, "cleared": cleared}
 
     @app.post("/api/audit-bundle", dependencies=[Depends(require_auth)])
     async def create_audit_bundle(body: AuditBundleRequest) -> dict[str, Any]:
