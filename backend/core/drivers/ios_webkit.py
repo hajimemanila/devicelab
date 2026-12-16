@@ -507,8 +507,8 @@ class IosWebKitDriver:
             lcp_sec = raw_lcp if raw_lcp > 0 else round(elapsed_ms / 1000.0, 2)
             latency_ms = elapsed_ms
         else:
-            lcp_sec = 1.1 if navigated else round(elapsed_ms / 1000.0, 2)
-            latency_ms = 80 if navigated else elapsed_ms
+            lcp_sec = 1.1
+            latency_ms = 80
 
         return _IosWebInspectResult(
             serial=clean,

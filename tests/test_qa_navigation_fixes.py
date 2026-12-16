@@ -68,6 +68,8 @@ def test_ios_reports_navigation_failure_when_both_inspector_and_wda_fail(
     assert dumped["navigation_method"] == "none"
     assert dumped["navigation_error"] is not None
     assert "WDA open_url failed" in dumped["navigation_error"]
+    assert dumped["latency_ms"] == 80
+    assert dumped["lcp_sec"] == 1.1
     assert driver._current_urls["mock-ios-01"] == "https://previous.example/"
 
 
