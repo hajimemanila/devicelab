@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import io
 import logging
+import re
 import secrets
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -251,6 +253,132 @@ def test_api_auth_and_write_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     )
     assert vbus_ok.status_code == 200
     assert vbus_ok.json()["status"] == "ok"
+
+
+_MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _collect_mutating_routes(app: Any) -> list[tuple[str, str]]:
+    """Recursively collect (method, path) for all mutating HTTP routes on a FastAPI app."""
+    discovered: list[tuple[str, str]] = []
+
+    def _walk(routes: list[Any], prefix: str = "") -> None:
+        for route in routes:
+            if isinstance(route, APIRoute):
+                full_path = f"{prefix}{route.path}"
+                for method in sorted((route.methods or set()) & _MUTATING_HTTP_METHODS):
+                    discovered.append((method, full_path))
+                continue
+            # FastAPI >=0.165 wraps included routers in _IncludedRouter with original_router
+            original_router = getattr(route, "original_router", None)
+            if original_router is not None:
+                include_ctx = getattr(route, "include_context", None)
+                inc_prefix = getattr(include_ctx, "prefix", "") or ""
+                _walk(list(getattr(original_router, "routes", [])), prefix=f"{prefix}{inc_prefix}")
+                continue
+            nested_routes = getattr(route, "routes", None)
+            if nested_routes:
+                nested_prefix = getattr(route, "path", "") or ""
+                _walk(list(nested_routes), prefix=f"{prefix}{nested_prefix}")
+
+    _walk(list(app.routes))
+    return discovered
+
+
+def test_all_mutating_routes_require_bearer_auth(tmp_path: Path) -> None:
+    secret_token = "test-secret-token"
+    app = create_app(driver_mode="mock", api_token=secret_token, output_dir=tmp_path)
+    client = TestClient(app)
+
+    mutating_routes = _collect_mutating_routes(app)
+    assert len(mutating_routes) >= 20, (
+        f"Expected at least 20 mutating routes, discovered {len(mutating_routes)}: "
+        f"{mutating_routes}"
+    )
+
+    discovered_paths = {path for _, path in mutating_routes}
+    expected_previously_uncovered = {
+        "/api/qa/visual/clear",
+        "/api/fleet/dispatch",
+        "/api/devices/{serial}/keyevent",
+        "/api/devices/{serial}/input-text",
+        "/api/hardware/{serial}/vbus-cycle",
+        "/api/devices/{serial}/wda/swipe",
+        "/api/devices/{serial}/wda/keys",
+    }
+    missing = expected_previously_uncovered - discovered_paths
+    assert not missing, f"Expected mutating routes missing from discovery: {sorted(missing)}"
+
+    # MJPEG stream remains GET/HEAD only (browser <img> cannot send Authorization headers)
+    assert "/api/devices/{serial}/wda/mjpeg" not in discovered_paths
+
+    auth_cases: list[tuple[str, dict[str, str]]] = [
+        ("missing Authorization header", {}),
+        ("wrong Bearer token", {"Authorization": "Bearer wrong-secret-token"}),
+        ("non-Bearer Basic scheme", {"Authorization": "Basic dXNlcjpwYXNz"}),
+        ("non-Bearer Token scheme", {"Authorization": f"Token {secret_token}"}),
+    ]
+
+    for method, route_path in mutating_routes:
+        concrete_path = re.sub(r"\{[^}]+\}", "mock-android-01", route_path)
+        for case_name, headers in auth_cases:
+            resp = client.request(method, concrete_path, json={}, headers=headers)
+            assert resp.status_code == 401, (
+                f"{method} {route_path} ({concrete_path}) with {case_name} returned "
+                f"HTTP {resp.status_code} instead of 401"
+            )
+
+
+@pytest.mark.parametrize(
+    ("env_value", "expected_status"),
+    [
+        (None, 403),
+        ("", 403),
+        ("0", 403),
+        ("true", 403),
+        ("True", 403),
+        ("yes", 403),
+        ("on", 403),
+        ("2", 403),
+        ("1", 200),
+    ],
+)
+def test_hardware_write_gate_env_boundaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_value: str | None,
+    expected_status: int,
+) -> None:
+    if env_value is None:
+        monkeypatch.delenv("DEVICELAB_ALLOW_WRITE", raising=False)
+    else:
+        monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", env_value)
+
+    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    vbus_resp = client.post(
+        "/api/hardware/mock-android-01/vbus-cycle",
+        json={"delay_sec": 3},
+        headers=headers,
+    )
+    assert vbus_resp.status_code == expected_status, (
+        f"vbus-cycle with DEVICELAB_ALLOW_WRITE={env_value!r} returned {vbus_resp.status_code}"
+    )
+
+    charge_resp = client.post(
+        "/api/hardware/mock-android-01/charge-limit",
+        json={"enabled": True},
+        headers=headers,
+    )
+    assert charge_resp.status_code == expected_status, (
+        f"charge-limit with DEVICELAB_ALLOW_WRITE={env_value!r} returned {charge_resp.status_code}"
+    )
+
+    if expected_status == 200:
+        assert vbus_resp.json()["status"] == "ok"
+        assert charge_resp.json()["status"] == "ok"
 
 
 def test_api_startup_logs_redact_bearer_tokens(

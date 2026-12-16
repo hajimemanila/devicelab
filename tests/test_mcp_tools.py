@@ -152,6 +152,47 @@ async def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert json.loads(json.dumps(vbus_res))["status"] == "ok"
 
 
+@pytest.mark.parametrize(
+    ("env_value", "should_allow"),
+    [
+        (None, False),
+        ("", False),
+        ("0", False),
+        ("true", False),
+        ("True", False),
+        ("yes", False),
+        ("on", False),
+        ("2", False),
+        ("1", True),
+    ],
+)
+async def test_mcp_hardware_vbus_cycle_write_gate_boundaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_value: str | None,
+    should_allow: bool,
+) -> None:
+    if env_value is None:
+        monkeypatch.delenv("DEVICELAB_ALLOW_WRITE", raising=False)
+    else:
+        monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", env_value)
+
+    mcp = _build_mcp(tmp_path)
+    if should_allow:
+        _, vbus_res = await mcp.call_tool(
+            "hardware_vbus_cycle", {"serial": "mock-android-01", "delay_sec": 3}
+        )
+        assert vbus_res["status"] == "ok"
+    else:
+        with pytest.raises(Exception, match="DEVICELAB_ALLOW_WRITE") as exc_info:
+            await mcp.call_tool(
+                "hardware_vbus_cycle", {"serial": "mock-android-01", "delay_sec": 3}
+            )
+        assert isinstance(exc_info.value, PermissionError) or isinstance(
+            exc_info.value.__cause__, PermissionError
+        )
+
+
 async def test_mcp_web_sync_and_inspect_omits_screenshot_by_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
