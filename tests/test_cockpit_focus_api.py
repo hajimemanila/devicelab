@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from backend.api_server import create_app
 
@@ -103,6 +105,122 @@ def test_cockpit_focus_resolves_slot_and_broadcasts_ws_event(tmp_path: Path) -> 
             ev = ws.receive_json()
             assert ev["type"] == "cockpit_focus"
             assert ev["payload"]["action"] == req_body["action"]
+
+
+def test_cockpit_focus_mode_overview_and_ws_reconnect_no_subscriber_leak(
+    tmp_path: Path,
+) -> None:
+    """mode=overview broadcasts cleanly and sequential WS reconnect leaks no subscribers."""
+    app = create_app(driver_mode="mock", output_dir=tmp_path, api_token=TOKEN)
+    client = TestClient(app)
+    fleet = app.state.runtime.fleet
+
+    devices = client.get("/api/devices").json()
+    assert len(devices) >= 1
+    first_serial = devices[0]["serial"]
+    assert len(fleet._subscribers) == 0
+
+    # Invalid token closes with 1008 and leaves no subscriber behind
+    with (
+        pytest.raises(WebSocketDisconnect) as exc_info,
+        client.websocket_connect("/ws/events?token=wrong-token"),
+    ):
+        pass
+    assert exc_info.value.code == 1008
+    assert len(fleet._subscribers) == 0
+
+    # First connection receives qa -> overview transitions
+    with client.websocket_connect(f"/ws/events?token={TOKEN}") as ws1:
+        assert len(fleet._subscribers) == 1
+
+        res_qa = client.post(
+            "/api/cockpit/focus",
+            json={"action": "mode", "mode": "qa", "layout": "grid-2x2"},
+            headers=_auth_headers(),
+        )
+        assert res_qa.status_code == 200
+        ev_qa = ws1.receive_json()
+        assert ev_qa["type"] == "cockpit_focus"
+        assert ev_qa["payload"] == {
+            "action": "mode",
+            "serial": None,
+            "slot": None,
+            "mode": "qa",
+            "layout": "grid-2x2",
+        }
+
+        res_overview = client.post(
+            "/api/cockpit/focus",
+            json={"action": "mode", "mode": "overview"},
+            headers=_auth_headers(),
+        )
+        assert res_overview.status_code == 200
+        assert res_overview.json() == {
+            "ok": True,
+            "action": "mode",
+            "serial": None,
+            "slot": None,
+            "mode": "overview",
+            "layout": None,
+        }
+        ev_overview = ws1.receive_json()
+        assert ev_overview["type"] == "cockpit_focus"
+        assert "timestamp" in ev_overview
+        assert ev_overview["payload"] == {
+            "action": "mode",
+            "serial": None,
+            "slot": None,
+            "mode": "overview",
+            "layout": None,
+        }
+
+    # After disconnect, subscriber queue is cleaned up and broadcasts while disconnected do not leak
+    assert len(fleet._subscribers) == 0
+    res_while_disconnected = client.post(
+        "/api/cockpit/focus",
+        json={"action": "mode", "mode": "fleet"},
+        headers=_auth_headers(),
+    )
+    assert res_while_disconnected.status_code == 200
+    assert len(fleet._subscribers) == 0
+
+    # Sequential reconnect subscribes cleanly and receives subsequent cockpit_focus broadcasts
+    with client.websocket_connect(f"/ws/events?token={TOKEN}") as ws2:
+        assert len(fleet._subscribers) == 1
+
+        res_post_reconnect = client.post(
+            "/api/cockpit/focus",
+            json={"action": "mode", "mode": "overview"},
+            headers=_auth_headers(),
+        )
+        assert res_post_reconnect.status_code == 200
+        ev_post_reconnect = ws2.receive_json()
+        assert ev_post_reconnect["type"] == "cockpit_focus"
+        assert ev_post_reconnect["payload"] == {
+            "action": "mode",
+            "serial": None,
+            "slot": None,
+            "mode": "overview",
+            "layout": None,
+        }
+
+        res_focus = client.post(
+            "/api/cockpit/focus",
+            json={"action": "live_touch", "slot": 1},
+            headers=_auth_headers(),
+        )
+        assert res_focus.status_code == 200
+        ev_focus = ws2.receive_json()
+        assert ev_focus["type"] == "cockpit_focus"
+        assert ev_focus["payload"] == {
+            "action": "live_touch",
+            "serial": first_serial,
+            "slot": 1,
+            "mode": None,
+            "layout": None,
+        }
+
+    assert len(fleet._subscribers) == 0
 
 
 def test_cockpit_focus_validation_and_error_codes(tmp_path: Path) -> None:
