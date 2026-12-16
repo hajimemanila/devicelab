@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import math
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -30,6 +31,8 @@ from backend.core.security import (
     validate_url,
     validate_xpath,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _b64_encode_ascii(data: bytes) -> str:
@@ -649,6 +652,31 @@ class Fleet:
             "ui_tree": ui_tree,
         }
 
+    async def _gather_per_serial[T](
+        self,
+        serials: list[str],
+        operation: str,
+        worker: Callable[[str], Coroutine[Any, Any, T]],
+    ) -> tuple[list[tuple[str, T]], list[tuple[str, Exception]]]:
+        if not serials:
+            return [], []
+        raw_results = await asyncio.gather(
+            *(worker(serial) for serial in serials),
+            return_exceptions=True,
+        )
+        for item in raw_results:
+            if isinstance(item, BaseException) and not isinstance(item, Exception):
+                raise item
+        succeeded: list[tuple[str, T]] = []
+        failed: list[tuple[str, Exception]] = []
+        for serial, item in zip(serials, raw_results, strict=True):
+            if isinstance(item, Exception):
+                failed.append((serial, item))
+                logger.warning("Fleet %s failed for serial %s: %s", operation, serial, item)
+            else:
+                succeeded.append((serial, item))
+        return succeeded, failed
+
     async def web_sync_and_inspect(
         self,
         serials: list[str] | None,
@@ -662,12 +690,25 @@ class Fleet:
             async with self.session(serial, "web_sync_and_inspect") as sess:
                 return await sess.web_open_and_inspect(clean_url, clear_cache=clear_cache)
 
-        results = await asyncio.gather(*(_inspect_one(s) for s in targets))
-        await self.broadcast(
-            "qa_sync_completed",
-            {"url": clean_url, "serials": targets, "count": len(results)},
+        succeeded, failed = await self._gather_per_serial(
+            targets, "web_sync_and_inspect", _inspect_one
         )
-        return list(results)
+        if targets and not succeeded:
+            raise failed[0][1]
+        succeeded_serials = [serial for serial, _ in succeeded]
+        results = [res for _, res in succeeded]
+        payload: dict[str, Any] = {
+            "url": clean_url,
+            "serials": succeeded_serials,
+            "count": len(results),
+        }
+        if failed:
+            payload["failed_serials"] = [serial for serial, _ in failed]
+            payload["errors"] = {
+                serial: str(exc) or type(exc).__name__ for serial, exc in failed
+            }
+        await self.broadcast("qa_sync_completed", payload)
+        return results
 
     async def collect_inspections_for_audit(
         self,
@@ -692,19 +733,35 @@ class Fleet:
                     stale.append(dev.serial)
             else:
                 missing.append(dev.serial)
+
+        first_error: Exception | None = None
         if stale:
-            refreshed_list = await asyncio.gather(
-                *(self.refresh_stale_inspect_screenshot(s) for s in stale)
+            refreshed_ok, refreshed_failed = await self._gather_per_serial(
+                stale,
+                "collect_inspections_for_audit",
+                self.refresh_stale_inspect_screenshot,
             )
-            for serial, refreshed in zip(stale, refreshed_list, strict=True):
+            if refreshed_failed and first_error is None:
+                first_error = refreshed_failed[0][1]
+            for serial, _ in refreshed_failed:
+                inspections.pop(serial, None)
+            for serial, refreshed in refreshed_ok:
                 if refreshed and refreshed.url == clean_url:
                     inspections[serial] = refreshed
                 else:
                     inspections.pop(serial, None)
                     missing.append(serial)
         if missing:
-            for res in await self.web_sync_and_inspect(missing, clean_url):
-                inspections[res.serial] = res
+            try:
+                synced_results = await self.web_sync_and_inspect(missing, clean_url)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+            else:
+                for res in synced_results:
+                    inspections[res.serial] = res
+        if devices and not inspections and first_error is not None:
+            raise first_error
         return devices, inspections
 
     async def run_visual_qa(
@@ -713,17 +770,26 @@ class Fleet:
         clean_url = validate_url(url)
         targets = await self.resolve_serials(serials)
 
-        async def _qa_one(serial: str) -> tuple[str, list[QaIssue]]:
+        async def _qa_one(serial: str) -> list[QaIssue]:
             async with self.session(serial, "run_visual_qa") as sess:
-                issues = await sess.run_visual_qa(clean_url, fresh=fresh)
-                return serial, issues
+                return await sess.run_visual_qa(clean_url, fresh=fresh)
 
-        pairs = await asyncio.gather(*(_qa_one(s) for s in targets))
-        mapping = dict(pairs)
-        await self.broadcast(
-            "visual_qa_completed",
-            {"url": clean_url, "issues_by_serial": {k: len(v) for k, v in mapping.items()}},
+        succeeded, failed = await self._gather_per_serial(
+            targets, "run_visual_qa", _qa_one
         )
+        if targets and not succeeded:
+            raise failed[0][1]
+        mapping = dict(succeeded)
+        payload: dict[str, Any] = {
+            "url": clean_url,
+            "issues_by_serial": {k: len(v) for k, v in mapping.items()},
+        }
+        if failed:
+            payload["failed_serials"] = [serial for serial, _ in failed]
+            payload["errors"] = {
+                serial: str(exc) or type(exc).__name__ for serial, exc in failed
+            }
+        await self.broadcast("visual_qa_completed", payload)
         return mapping
 
     async def hardware_vbus_cycle(self, serial: str, delay_sec: int = 3) -> dict[str, Any]:
