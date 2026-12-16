@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -21,6 +23,52 @@ class FleetOrchestrator:
         self.fleet = fleet
         self._jobs: dict[str, FleetJobState] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._serial_locks: dict[str, asyncio.Lock] = {}
+        self._serial_lock_waiters: dict[str, int] = {}
+
+    @staticmethod
+    def _validate_dispatch_inputs(
+        instruction: str,
+        assignments: dict[str, str] | None,
+    ) -> None:
+        if not isinstance(instruction, str):
+            raise ValueError(f"Invalid instruction: {instruction!r}")
+        if assignments is not None:
+            if not isinstance(assignments, dict):
+                raise ValueError(f"Invalid assignments: {assignments!r}")
+            validate_serials(list(assignments.keys()))
+            for serial, task_text in assignments.items():
+                if not isinstance(task_text, str):
+                    raise ValueError(
+                        f"Invalid assignment instruction for {serial!r}: {task_text!r}"
+                    )
+
+    @asynccontextmanager
+    async def _serial_lock(self, serial: str) -> AsyncIterator[None]:
+        lock = self._serial_locks.get(serial)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._serial_locks[serial] = lock
+        self._serial_lock_waiters[serial] = self._serial_lock_waiters.get(serial, 0) + 1
+        acquired = False
+        try:
+            await lock.acquire()
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                lock.release()
+            remaining = self._serial_lock_waiters.get(serial, 1) - 1
+            if remaining <= 0:
+                self._serial_lock_waiters.pop(serial, None)
+            else:
+                self._serial_lock_waiters[serial] = remaining
+            if (
+                not lock.locked()
+                and self._serial_lock_waiters.get(serial, 0) == 0
+                and self._serial_locks.get(serial) is lock
+            ):
+                self._serial_locks.pop(serial, None)
 
     def plan_assignments(
         self,
@@ -29,7 +77,8 @@ class FleetOrchestrator:
         assignments: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Decompose natural language or explicit assignments into per-device job plans."""
-        if assignments:
+        self._validate_dispatch_inputs(instruction, assignments)
+        if assignments is not None:
             planned: list[dict[str, Any]] = []
             dev_map = {d.serial: d for d in devices}
             for serial, task_text in assignments.items():
@@ -180,40 +229,21 @@ class FleetOrchestrator:
                 self._tasks.pop(serial, None)
             await self.fleet.broadcast("job_updated", job.model_dump())
 
-    async def dispatch(
+    async def _dispatch_single(
         self,
-        instruction: str,
-        assignments: dict[str, str] | None = None,
-        target_url: str = "http://localhost:3000/checkout",
-        wait: bool = False,
-    ) -> list[FleetJobState]:
-        clean_url = validate_url(target_url)
-        if assignments is not None:
-            if not isinstance(assignments, dict):
-                raise ValueError(f"Invalid assignments: {assignments!r}")
-            validate_serials(list(assignments.keys()))
-
-        devices = await self.fleet.list_devices()
-        plans = self.plan_assignments(instruction, devices, assignments=assignments)
-        created: list[FleetJobState] = []
-        created_tasks: list[asyncio.Task[None]] = []
-
-        prev_entries: list[tuple[str, FleetJobState | None, asyncio.Task[None]]] = []
-        for plan in plans:
-            serial = plan["serial"]
+        plan: dict[str, Any],
+        clean_url: str,
+    ) -> tuple[FleetJobState, asyncio.Task[None]]:
+        serial = plan["serial"]
+        async with self._serial_lock(serial):
             prev = self._tasks.get(serial)
             if prev and not prev.done():
                 prev_job = self._jobs.get(serial)
                 prev.cancel()
-                prev_entries.append((serial, prev_job, prev))
-        if prev_entries:
-            await asyncio.gather(*(task for _, _, task in prev_entries), return_exceptions=True)
-            for serial, prev_job, prev_task in prev_entries:
+                await asyncio.gather(prev, return_exceptions=True)
                 if prev_job is not None:
-                    await self._finalize_cancelled_job(serial, prev_job, prev_task)
+                    await self._finalize_cancelled_job(serial, prev_job, prev)
 
-        for plan in plans:
-            serial = plan["serial"]
             job = FleetJobState(
                 job_id=f"job-{uuid.uuid4().hex[:8]}",
                 serial=serial,
@@ -228,27 +258,62 @@ class FleetOrchestrator:
             await self.fleet.broadcast("job_updated", job.model_dump())
             task = asyncio.create_task(self._run_job(job, clean_url))
             self._tasks[serial] = task
-            created.append(job)
-            created_tasks.append(task)
+            return job, task
+
+    async def dispatch(
+        self,
+        instruction: str,
+        assignments: dict[str, str] | None = None,
+        target_url: str = "http://localhost:3000/checkout",
+        wait: bool = False,
+    ) -> list[FleetJobState]:
+        clean_url = validate_url(target_url)
+        self._validate_dispatch_inputs(instruction, assignments)
+        if assignments is not None and not assignments:
+            return []
+
+        devices = await self.fleet.list_devices()
+        plans = self.plan_assignments(instruction, devices, assignments=assignments)
+        if not plans:
+            return []
+
+        if len(plans) == 1:
+            pairs = [await self._dispatch_single(plans[0], clean_url)]
+        else:
+            pairs = list(
+                await asyncio.gather(*(self._dispatch_single(plan, clean_url) for plan in plans))
+            )
+        created = [job for job, _ in pairs]
+        created_tasks = [task for _, task in pairs]
 
         if wait and created_tasks:
             await asyncio.gather(*created_tasks, return_exceptions=True)
-        return [self._jobs[j.serial] for j in created]
+        return created
 
     async def cancel(self, serial: str) -> FleetJobState | None:
         clean = validate_serial(serial)
-        job = self._jobs.get(clean)
-        if job is None:
-            return None
-        if job.status in _TERMINAL_JOB_STATUSES:
-            return job
+        has_lock = clean in self._serial_locks
+        existing_task = self._tasks.get(clean)
+        existing_job = self._jobs.get(clean)
+        has_active_work = (existing_task is not None and not existing_task.done()) or (
+            existing_job is not None and existing_job.status not in _TERMINAL_JOB_STATUSES
+        )
+        if not has_lock and not has_active_work:
+            return existing_job
 
-        task = self._tasks.get(clean)
-        if task and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        await self._finalize_cancelled_job(clean, job, task)
-        return job
+        async with self._serial_lock(clean):
+            job = self._jobs.get(clean)
+            if job is None:
+                return None
+            if job.status in _TERMINAL_JOB_STATUSES:
+                return job
+
+            task = self._tasks.get(clean)
+            if task and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            await self._finalize_cancelled_job(clean, job, task)
+            return job
 
     def list_jobs(self) -> list[FleetJobState]:
         return list(self._jobs.values())
