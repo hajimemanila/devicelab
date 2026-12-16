@@ -232,3 +232,108 @@ def test_stream_deck_postmessage_bridge_origin_validation(
             "Content Security Policy" in msg or "Refused to" in msg
             for msg in console_errors
         ), json.dumps(console_errors)
+
+
+def test_ws_cockpit_focus_opens_switches_and_closes_live_touch(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """POST /api/cockpit/focus drives Live Touch, mode, and layout over WS /ws/events."""
+    embed_html = (
+        "<!doctype html><html><body>mock scrcpy"
+        "<script>window.parent.postMessage({type:'ws-scrcpy-web:theme-ready'},'*');</script>"
+        "</body></html>"
+    )
+
+    with browser_page(1440, 900) as page:
+        page.route(
+            "**/embed.html*",
+            lambda route: route.fulfill(status=200, content_type="text/html", body=embed_html),
+        )
+        with page.expect_websocket(timeout=5_000):
+            page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+        page.wait_for_timeout(150)
+
+        token = page.evaluate(
+            "() => document.querySelector('meta[name=\"devicelab-token\"]')"
+            "?.getAttribute('content') || ''"
+        )
+        assert token
+
+        def _post_focus(body: dict[str, Any]) -> dict[str, Any]:
+            return page.evaluate(
+                """async ({ body, token }) => {
+                    const res = await fetch('/api/cockpit/focus', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            Authorization: `Bearer ${token}`,
+                        },
+                        body: JSON.stringify(body),
+                    });
+                    return { status: res.status, data: await res.json() };
+                }""",
+                {"body": body, "token": token},
+            )
+
+        r1 = _post_focus({"action": "live_touch", "serial": "mock-android-01"})
+        assert r1["status"] == 200
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        assert "mock-android-01" in (page.get_attribute("#liveTouchIframe", "src") or "")
+
+        r2 = _post_focus({"action": "live_touch", "slot": 2})
+        assert r2["status"] == 200
+        page.wait_for_function(
+            "() => (document.getElementById('liveTouchIframe')?.getAttribute('src') || '')"
+            ".includes('mock-android-02')",
+            timeout=5_000,
+        )
+
+        r3 = _post_focus({"action": "close_live_touch"})
+        assert r3["status"] == 200
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        r4 = _post_focus({"action": "mode", "mode": "qa", "layout": "grid-2x2"})
+        assert r4["status"] == 200
+        page.wait_for_function(
+            "() => document.body.dataset.cockpitMode === 'qa' && "
+            "document.getElementById('gridView')?.getAttribute('data-layout') === 'grid-2x2'",
+            timeout=5_000,
+        )
+
+
+def test_url_deep_link_focus_opens_live_touch_once(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """/?focus=<serial>&live_touch=1 and /?slot=1 open Live Touch once on initial load."""
+    embed_html = (
+        "<!doctype html><html><body>mock scrcpy"
+        "<script>window.parent.postMessage({type:'ws-scrcpy-web:theme-ready'},'*');</script>"
+        "</body></html>"
+    )
+
+    with browser_page(1440, 900) as page:
+        page.route(
+            "**/embed.html*",
+            lambda route: route.fulfill(status=200, content_type="text/html", body=embed_html),
+        )
+
+        page.goto(
+            f"{live_server_url}/?focus=mock-android-02&live_touch=1",
+            wait_until="networkidle",
+        )
+        page.wait_for_selector("#liveTouchModal[open]", timeout=10_000)
+        assert "mock-android-02" in (page.get_attribute("#liveTouchIframe", "src") or "")
+
+        # Closing modal must NOT re-open on subsequent Live Monitor ticks
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+        page.wait_for_timeout(1800)
+        assert not page.locator("#liveTouchModal[open]").is_visible()
+
+        # Deep-link via 1-indexed ?slot=1
+        page.goto(f"{live_server_url}/?slot=1", wait_until="networkidle")
+        page.wait_for_selector("#liveTouchModal[open]", timeout=10_000)
+        assert "mock-android-01" in (page.get_attribute("#liveTouchIframe", "src") or "")
