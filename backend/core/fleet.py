@@ -392,7 +392,7 @@ class Fleet:
         lock = self._lock_for(clean)
         self._lock_waiters[clean] = self._lock_waiters.get(clean, 0) + 1
         acquired = False
-        disconnected = False
+        released_state: dict[str, Any] | None = None
         try:
             await lock.acquire()
             acquired = True
@@ -402,32 +402,28 @@ class Fleet:
                 acquired_at=datetime.now(UTC).isoformat(),
             )
             await self.broadcast("lock_changed", self.get_lock_state(clean))
-            try:
-                yield DeviceSession(self, clean)
-            except KeyError:
-                disconnected = True
-                raise
+            yield DeviceSession(self, clean)
         finally:
             if acquired:
                 self._lock_states[clean] = LockState(
                     locked=False, holder_op=None, acquired_at=None
                 )
+                released_state = self.get_lock_state(clean)
                 lock.release()
             remaining = self._lock_waiters.get(clean, 1) - 1
             if remaining <= 0:
                 self._lock_waiters.pop(clean, None)
             else:
                 self._lock_waiters[clean] = remaining
-            if acquired:
-                await self.broadcast("lock_changed", self.get_lock_state(clean))
             if (
-                disconnected
-                and not lock.locked()
+                not lock.locked()
                 and self._lock_waiters.get(clean, 0) == 0
                 and self._locks.get(clean) is lock
             ):
                 self._locks.pop(clean, None)
                 self._lock_states.pop(clean, None)
+            if released_state is not None:
+                await self.broadcast("lock_changed", released_state)
 
     async def list_devices(self) -> list[DeviceInfo]:
         devices = await self.driver.list_devices()

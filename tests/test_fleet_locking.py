@@ -159,6 +159,186 @@ async def test_disconnect_mid_session_evicts_idle_lock_and_respects_waiters() ->
     assert serial not in fleet._lock_waiters
 
 
+async def test_session_exit_evicts_idle_lock_on_normal_and_runtime_error_exit() -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    serial = "mock-android-01"
+
+    async with fleet.session(serial, "op-normal"):
+        assert serial in fleet._locks
+        assert serial in fleet._lock_states
+        assert fleet.get_lock_state(serial)["locked"] is True
+
+    assert serial not in fleet._locks
+    assert serial not in fleet._lock_states
+    assert serial not in fleet._lock_waiters
+    assert fleet.get_lock_state(serial) == {
+        "serial": serial,
+        "locked": False,
+        "holder_op": None,
+        "acquired_at": None,
+    }
+
+    with pytest.raises(RuntimeError, match="boom"):
+        async with fleet.session(serial, "op-runtime-error"):
+            assert serial in fleet._locks
+            raise RuntimeError("boom")
+
+    assert serial not in fleet._locks
+    assert serial not in fleet._lock_states
+    assert serial not in fleet._lock_waiters
+
+
+async def test_holder_keyerror_with_cancelled_waiter_evicts_idle_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    serial = "mock-android-01"
+    holder_entered = asyncio.Event()
+    waiter_queued = asyncio.Event()
+    waiter_task: asyncio.Task[None] | None = None
+    original_broadcast = fleet.broadcast
+
+    async def _cancel_waiter_on_release(event_type: str, payload: dict[str, object]) -> None:
+        if (
+            event_type == "lock_changed"
+            and payload.get("locked") is False
+            and waiter_task is not None
+        ):
+            # Holder saw remaining waiter > 0 so lock stayed registered; now cancel waiter.
+            assert serial in fleet._locks
+            waiter_task.cancel()
+        await original_broadcast(event_type, payload)
+
+    monkeypatch.setattr(fleet, "broadcast", _cancel_waiter_on_release)
+
+    async def holder() -> None:
+        async with fleet.session(serial, "op-holder") as sess:
+            holder_entered.set()
+            await waiter_queued.wait()
+            driver._devices.pop(serial, None)
+            await sess.take_screenshot()
+
+    async def _run_waiter_session() -> None:
+        async with fleet.session(serial, "op-waiter"):
+            pytest.fail("cancelled waiter should not enter session body")
+
+    async def waiter() -> None:
+        nonlocal waiter_task
+        await holder_entered.wait()
+        waiter_task = asyncio.create_task(_run_waiter_session())
+        while fleet._lock_waiters.get(serial, 0) < 2:
+            await asyncio.sleep(0.005)
+        waiter_queued.set()
+        await waiter_task
+
+    results = await asyncio.gather(holder(), waiter(), return_exceptions=True)
+    assert isinstance(results[0], KeyError)
+    assert isinstance(results[1], asyncio.CancelledError)
+    assert fleet._locks == {}
+    assert fleet._lock_states == {}
+    assert fleet._lock_waiters == {}
+
+
+async def test_multi_device_session_churn_evicts_all_idle_locks() -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    serials = await fleet.resolve_serials(None)
+    assert len(serials) == 4
+
+    async def churn(serial: str, rounds: int) -> None:
+        for idx in range(rounds):
+            async with fleet.session(serial, f"op-{idx}") as sess:
+                await sess.get_ui_tree()
+
+    await asyncio.gather(*(churn(serial, 3) for serial in serials))
+    await fleet.web_sync_and_inspect(serials, "http://localhost:3000/checkout")
+
+    assert fleet._locks == {}
+    assert fleet._lock_states == {}
+    assert fleet._lock_waiters == {}
+
+
+async def test_session_handoff_broadcasts_unlocked_snapshot_and_evicts_on_broadcast_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    serial = "mock-android-01"
+    events = fleet.subscribe()
+    holder_entered = asyncio.Event()
+    waiter_queued = asyncio.Event()
+    original_broadcast = fleet.broadcast
+
+    async def _yielding_broadcast(event_type: str, payload: dict[str, object]) -> None:
+        if event_type == "lock_changed" and payload.get("locked") is False:
+            # Yield so the queued waiter acquires the lock and mutates _lock_states first.
+            await asyncio.sleep(0)
+        await original_broadcast(event_type, payload)
+
+    monkeypatch.setattr(fleet, "broadcast", _yielding_broadcast)
+
+    try:
+        async def holder() -> None:
+            async with fleet.session(serial, "op-holder"):
+                holder_entered.set()
+                await waiter_queued.wait()
+
+        async def _run_waiter_session() -> None:
+            async with fleet.session(serial, "op-waiter"):
+                assert fleet.get_lock_state(serial)["holder_op"] == "op-waiter"
+
+        async def waiter() -> None:
+            await holder_entered.wait()
+            task = asyncio.create_task(_run_waiter_session())
+            while fleet._lock_waiters.get(serial, 0) < 2:
+                await asyncio.sleep(0.005)
+            waiter_queued.set()
+            await task
+
+        await asyncio.gather(holder(), waiter())
+
+        lock_events: list[dict[str, object]] = []
+        while not events.empty():
+            msg = events.get_nowait()
+            if msg["type"] == "lock_changed":
+                lock_events.append(msg["payload"])
+
+        locked_events = [p for p in lock_events if p["locked"] is True]
+        unlocked_events = [p for p in lock_events if p["locked"] is False]
+        assert {p["holder_op"] for p in locked_events} == {"op-holder", "op-waiter"}
+        assert len(unlocked_events) == 2
+        for payload in unlocked_events:
+            assert payload == {
+                "serial": serial,
+                "locked": False,
+                "holder_op": None,
+                "acquired_at": None,
+            }
+        assert fleet._locks == {}
+        assert fleet._lock_states == {}
+        assert fleet._lock_waiters == {}
+
+        async def _failing_release_broadcast(
+            event_type: str, payload: dict[str, object]
+        ) -> None:
+            if event_type == "lock_changed" and payload.get("locked") is False:
+                raise RuntimeError("broadcast failed")
+            await original_broadcast(event_type, payload)
+
+        monkeypatch.setattr(fleet, "broadcast", _failing_release_broadcast)
+        with pytest.raises(RuntimeError, match="broadcast failed"):
+            async with fleet.session(serial, "op-broadcast-fail"):
+                pass
+
+        assert fleet._locks == {}
+        assert fleet._lock_states == {}
+        assert fleet._lock_waiters == {}
+    finally:
+        fleet.unsubscribe(events)
+
+
 class _ScreenshotCountingDriver(MockFleetDriver):
     def __init__(self, simulated_delay_sec: float = 0.0) -> None:
         super().__init__(simulated_delay_sec=simulated_delay_sec)
