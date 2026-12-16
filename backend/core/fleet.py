@@ -33,6 +33,7 @@ from backend.core.security import (
 )
 
 logger = logging.getLogger(__name__)
+MAX_BATCH_STEP_WAIT_SEC = 10.0
 
 
 def _b64_encode_ascii(data: bytes) -> str:
@@ -570,16 +571,20 @@ class Fleet:
         self.clear_visual_qa_state(clean)
         return res
 
+    def _record_scroll_state(self, serial: str, res: dict[str, Any]) -> None:
+        scroll_percent = int(res["scroll_percent"])
+        self._scroll_positions[serial] = scroll_percent
+        cached = self.get_cached_inspect(serial)
+        if cached:
+            cached.scroll_percent = scroll_percent
+            self._stale_inspect_screenshots.add(serial)
+
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
         clean = validate_serial(serial)
         clean_percent = _validate_bounded_int("percent", percent, minimum=0, maximum=100)
         async with self.session(clean, "set_scroll") as sess:
             res = await sess.set_scroll(clean_percent)
-            self._scroll_positions[clean] = int(res["scroll_percent"])
-            cached = self.get_cached_inspect(clean)
-            if cached:
-                cached.scroll_percent = res["scroll_percent"]
-                self._stale_inspect_screenshots.add(clean)
+            self._record_scroll_state(clean, res)
             self.clear_visual_qa_state(clean)
             return res
 
@@ -597,12 +602,22 @@ class Fleet:
             )
         parsed_steps: list[ActionStep] = []
         for raw_step in steps:
-            if isinstance(raw_step, dict) and raw_step.get("action") == "scroll":
-                raw_percent = raw_step.get("percent", 0)
-                if isinstance(raw_percent, bool):
-                    raise ValueError(
-                        f"Invalid percent: {raw_percent!r} (must be an integer between 0 and 100)"
-                    )
+            if isinstance(raw_step, dict):
+                raw_action = raw_step.get("action")
+                if raw_action == "scroll":
+                    raw_percent = raw_step.get("percent", 0)
+                    if isinstance(raw_percent, bool):
+                        raise ValueError(
+                            f"Invalid percent: {raw_percent!r} "
+                            "(must be an integer between 0 and 100)"
+                        )
+                elif raw_action == "wait":
+                    raw_seconds = raw_step.get("seconds", 0.2)
+                    if isinstance(raw_seconds, bool):
+                        raise ValueError(
+                            f"Invalid wait duration: {raw_seconds!r} "
+                            f"(must be between 0.0 and {MAX_BATCH_STEP_WAIT_SEC:.1f}s)"
+                        )
             parsed_steps.append(
                 raw_step
                 if isinstance(raw_step, ActionStep)
@@ -612,8 +627,16 @@ class Fleet:
         validated_urls: dict[int, str] = {}
         for idx, step in enumerate(parsed_steps):
             if step.action == "wait":
-                if not math.isfinite(step.seconds) or step.seconds < 0.0:
-                    raise ValueError(f"Invalid wait duration: {step.seconds!r}")
+                if (
+                    isinstance(step.seconds, bool)
+                    or not math.isfinite(step.seconds)
+                    or step.seconds < 0.0
+                    or step.seconds > MAX_BATCH_STEP_WAIT_SEC
+                ):
+                    raise ValueError(
+                        f"Invalid wait duration: {step.seconds!r} "
+                        f"(must be between 0.0 and {MAX_BATCH_STEP_WAIT_SEC:.1f}s)"
+                    )
                 total_wait_sec += step.seconds
             elif step.action == "open_url":
                 if not step.url:
@@ -648,8 +671,9 @@ class Fleet:
                     out = {"status": "ok", "url": inspect_res.url}
                 elif step.action == "scroll":
                     out = await sess.set_scroll(step.percent)
+                    self._record_scroll_state(clean, out)
                 elif step.action == "wait":
-                    await asyncio.sleep(max(0.0, min(10.0, step.seconds)))
+                    await asyncio.sleep(step.seconds)
                     out = {"status": "ok", "waited_sec": step.seconds}
                 else:
                     raise ValueError(f"Unsupported action: {step.action}")
