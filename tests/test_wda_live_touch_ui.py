@@ -11,7 +11,7 @@ import pytest
 
 from tests.conftest import BrowserPageFactory
 
-pytestmark = pytest.mark.ui
+pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
 # Valid 1x1 dark PNG returned when simulating a recovered MJPEG frame.
 _TINY_PNG_BYTES = base64.b64decode(

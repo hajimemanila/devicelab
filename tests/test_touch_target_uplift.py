@@ -10,7 +10,7 @@ import pytest
 
 from tests.conftest import BrowserPageFactory
 
-pytestmark = pytest.mark.ui
+pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
 HANDHELD_VIEWPORTS = [
     (390, 844, True),

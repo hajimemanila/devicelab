@@ -9,7 +9,7 @@ import pytest
 
 from tests.conftest import BrowserPageFactory
 
-pytestmark = pytest.mark.ui
+pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
 
 
 def test_lazy_hydration_and_console_net_error_filtering(

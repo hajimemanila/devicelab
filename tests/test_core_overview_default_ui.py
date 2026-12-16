@@ -8,7 +8,7 @@ import pytest
 
 from tests.conftest import BrowserPageFactory
 
-pytestmark = pytest.mark.ui
+pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
 
 def _dispatch_shortcut(page: Any, code: str) -> None:

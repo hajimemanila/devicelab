@@ -15,7 +15,7 @@ import pytest
 from backend.core.models import DeviceFormFactor, DeviceInfo, DeviceStatus
 from tests.conftest import BrowserPageFactory, run_uvicorn_server
 
-pytestmark = pytest.mark.ui
+pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
 
 
 @contextmanager

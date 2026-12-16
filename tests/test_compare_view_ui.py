@@ -9,7 +9,7 @@ import pytest
 
 from tests.conftest import BrowserPageFactory
 
-pytestmark = pytest.mark.ui
+pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
 
 
 def _open_compare_view(page: Any, url: str) -> None:

@@ -9,7 +9,7 @@ import pytest
 
 from tests.conftest import BrowserPageFactory
 
-pytestmark = pytest.mark.ui
+pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
 STANDALONE_SAFE_AREA_INSETS: dict[str, int] = {
     "top": 47,

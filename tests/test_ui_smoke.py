@@ -11,6 +11,7 @@ from tests.conftest import BrowserPageFactory, run_uvicorn_server
 pytestmark = pytest.mark.ui
 
 
+@pytest.mark.ui_qa
 def test_grid_and_compare_visibility_toggle(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -40,6 +41,7 @@ def test_grid_and_compare_visibility_toggle(
         assert not page.locator("#compareView").is_visible()
 
 
+@pytest.mark.ui_core
 def test_live_touch_tap_and_soft_keyboard_requests(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -84,6 +86,7 @@ def test_live_touch_tap_and_soft_keyboard_requests(
         assert kbd_off_resp.json()["soft_keyboard_visible"] is False
 
 
+@pytest.mark.ui_qa
 def test_compare_sync_scroll_and_audit_bundle_modal(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -145,6 +148,7 @@ def test_compare_sync_scroll_and_audit_bundle_modal(
         assert "devicelab.audit_bundle.v1" in json_text
 
 
+@pytest.mark.ui_qa
 def test_visual_qa_button_updates_views_and_refreshes_screenshots(
     fresh_server_url: str,
     browser_page: BrowserPageFactory,
@@ -236,6 +240,7 @@ def test_visual_qa_button_updates_views_and_refreshes_screenshots(
         )
 
 
+@pytest.mark.ui_qa
 def test_audit_bundle_history_reload_syncs_controls_and_mcp_payload(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
@@ -398,6 +403,7 @@ def test_audit_bundle_history_reload_syncs_controls_and_mcp_payload(
         }
 
 
+@pytest.mark.ui_core
 def test_right_side_inspector_accordions_quick_jump_and_collapse(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -520,6 +526,7 @@ def test_right_side_inspector_accordions_quick_jump_and_collapse(
         assert stacked["inspectorWidth"] >= 650, stacked
 
 
+@pytest.mark.ui_qa
 def test_visual_qa_and_sync_persist_across_live_refreshes(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -573,6 +580,7 @@ def test_visual_qa_and_sync_persist_across_live_refreshes(
         assert "0 issues" not in card_text
 
 
+@pytest.mark.ui_core
 def test_grid_layout_switcher_modes_persistence_overlay_and_inspector_tabs(
     fresh_server_url: str,
     browser_page: BrowserPageFactory,
@@ -732,6 +740,7 @@ def test_grid_layout_switcher_modes_persistence_overlay_and_inspector_tabs(
                 assert tab["scrollW"] <= tab["clientW"] + 1, (panel_width, tab)
 
 
+@pytest.mark.ui_core
 def test_fit_all_3col_no_clipped_metrics_and_grid_2x2_scroll_with_8_devices(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
@@ -820,6 +829,7 @@ def test_fit_all_3col_no_clipped_metrics_and_grid_2x2_scroll_with_8_devices(
         assert g2x2["scrollH"] > g2x2["clientH"] + 50, g2x2
 
 
+@pytest.mark.ui_qa
 def test_card_selection_uses_cache_only_inspect_and_explicit_actions_run_active_checks(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
@@ -911,6 +921,7 @@ def test_card_selection_uses_cache_only_inspect_and_explicit_actions_run_active_
         assert sync_calls[-1][2] is True
 
 
+@pytest.mark.ui_core
 def test_live_touch_modal_responsive_aspect_fit_width(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -1026,6 +1037,7 @@ def test_live_touch_modal_responsive_aspect_fit_width(
         )
 
 
+@pytest.mark.ui_core
 def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -1314,6 +1326,7 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
 
 
+@pytest.mark.ui_core
 def test_live_touch_modal_stream_dimensions_sync_and_validation(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -1507,6 +1520,7 @@ def test_live_touch_modal_stream_dimensions_sync_and_validation(
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
 
 
+@pytest.mark.ui_core
 def test_live_touch_iframe_load_requests_dimensions(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -1617,6 +1631,7 @@ def test_live_touch_iframe_load_requests_dimensions(
         assert page.evaluate("() => window.__blankPostMessageCalls") == 0
 
 
+@pytest.mark.ui_qa
 def test_url_history_bookmarks_and_two_tier_mode_bars(
     fresh_server_url: str,
     browser_page: BrowserPageFactory,
@@ -1749,6 +1764,7 @@ def test_url_history_bookmarks_and_two_tier_mode_bars(
         assert dispatch_payload["target_url"] == url_one
 
 
+@pytest.mark.ui_qa
 def test_compare_view_diff_strip_swap_sync_toggle_and_inspector_selection(
     fresh_server_url: str,
     browser_page: BrowserPageFactory,
@@ -1869,6 +1885,7 @@ def test_compare_view_diff_strip_swap_sync_toggle_and_inspector_selection(
         assert overlay_check["bboxInsideOverlay"], overlay_check
 
 
+@pytest.mark.ui_qa
 def test_audit_bundle_modal_summary_breakdown_and_actions_mixed_os(
     fresh_server_url: str,
     browser_page: BrowserPageFactory,
@@ -1962,6 +1979,7 @@ def test_audit_bundle_modal_summary_breakdown_and_actions_mixed_os(
         assert page.locator("#auditDeviceStrip .audit-device-chip").count() == 4
 
 
+@pytest.mark.ui_core
 def test_wcag_landmarks_headings_tablists_accordions_and_labels(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -2193,6 +2211,7 @@ def test_wcag_landmarks_headings_tablists_accordions_and_labels(
         assert all(item["hasLabel"] for item in labeled_controls), labeled_controls
 
 
+@pytest.mark.ui_core
 def test_wcag_keyboard_focus_visibility_navigation_and_restoration(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -2360,6 +2379,7 @@ def test_wcag_keyboard_focus_visibility_navigation_and_restoration(
         )
 
 
+@pytest.mark.ui_core
 def test_wcag_1280px_zero_horizontal_overflow_across_modes_and_views(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -2391,6 +2411,7 @@ def test_wcag_1280px_zero_horizontal_overflow_across_modes_and_views(
                 assert metrics["scrollWidth"] <= metrics["innerWidth"], (mode, view, metrics)
 
 
+@pytest.mark.ui_qa
 def test_wcag_320px_reflow_grid_toolbar_and_audit_modal(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -2528,6 +2549,7 @@ def test_wcag_320px_reflow_grid_toolbar_and_audit_modal(
         assert desktop_metrics["uniqueChipRows"] == 1, desktop_metrics
 
 
+@pytest.mark.ui_qa
 def test_mobile_audit_modal_scroll_collapsible_overview_and_footer(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -2683,6 +2705,7 @@ def test_mobile_audit_modal_scroll_collapsible_overview_and_footer(
         assert desktop["modalOverflow"] <= 0, desktop
 
 
+@pytest.mark.ui_core
 def test_wcag_focus_not_obscured_and_sticky_scroll_padding(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -2902,6 +2925,7 @@ def test_wcag_focus_not_obscured_and_sticky_scroll_padding(
         assert any(item["inTopBar"] for item in desktop_visited), desktop_visited
 
 
+@pytest.mark.ui_core
 def test_wcag_nontext_contrast_interactive_control_borders(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -3078,6 +3102,7 @@ def test_wcag_nontext_contrast_interactive_control_borders(
         assert total_checked >= 47, f"Expected >= 47 controls audited, got {total_checked}"
 
 
+@pytest.mark.ui_qa
 def test_audit_modal_regression_diff_tab(tmp_path: Path, browser_page: BrowserPageFactory) -> None:
     """Verify baseline selector, overview delta summary, Diff tab, and clearing baseline."""
     import json
@@ -3280,6 +3305,7 @@ def test_audit_modal_regression_diff_tab(tmp_path: Path, browser_page: BrowserPa
         assert page.locator(".audit-diff-empty").is_visible()
 
 
+@pytest.mark.ui_qa
 def test_audit_bundle_modal_hitl_and_viewport_tags(
     fresh_server_url: str,
     browser_page: BrowserPageFactory,
