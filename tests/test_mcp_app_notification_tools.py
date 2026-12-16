@@ -1,0 +1,306 @@
+"""Tests for Fleet & MCP list_apps, open_app, and get_notifications tools."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from backend import mcp_server as mcp_server_module
+from backend.core.audit_bundle import AuditBundleGenerator
+from backend.core.drivers.android_adb import (
+    AndroidAdbDriver,
+    parse_dumpsys_notifications,
+    parse_pm_list_packages,
+)
+from backend.core.drivers.base import DeviceDriver
+from backend.core.drivers.composite import CompositeDeviceDriver
+from backend.core.drivers.ios_webkit import IosWebKitDriver
+from backend.core.drivers.mock_driver import MockFleetDriver
+from backend.core.fleet import Fleet
+from backend.core.models import DeviceInfo
+from backend.core.orchestrator import FleetOrchestrator
+from backend.mcp_server import create_mcp_server
+
+
+def _make_stack(
+    tmp_path: Path, *, include_tags: set[str] | None = None
+) -> tuple[MockFleetDriver, Fleet, Any]:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    orchestrator = FleetOrchestrator(fleet)
+    bundle_gen = AuditBundleGenerator(output_root=tmp_path)
+    mcp = create_mcp_server(fleet, orchestrator, bundle_gen, include_tags=include_tags)
+    return driver, fleet, mcp
+
+
+async def test_mock_android_and_ios_app_notification_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "0")
+    _, fleet, mcp = _make_stack(tmp_path)
+
+    _, third_party = await mcp.call_tool(
+        "list_apps", {"serial": "mock-android-01", "include_system": False}
+    )
+    assert third_party["supported"] is True
+    assert third_party["include_system"] is False
+    assert third_party["apps"] == sorted(third_party["apps"])
+    assert third_party["count"] == len(third_party["apps"])
+
+    _, all_apps = await mcp.call_tool(
+        "list_apps", {"serial": "mock-android-01", "include_system": True}
+    )
+    assert all_apps["supported"] is True
+    assert all_apps["include_system"] is True
+    assert all_apps["count"] > third_party["count"]
+
+    _, ios_apps = await mcp.call_tool(
+        "list_apps", {"serial": "mock-ios-01", "include_system": False}
+    )
+    assert ios_apps["supported"] is False
+    assert ios_apps["apps"] == []
+    assert ios_apps["count"] == 0
+
+    _, android_open = await mcp.call_tool(
+        "open_app", {"serial": "mock-android-01", "package_or_bundle_id": "com.devicelab.app"}
+    )
+    assert android_open["ok"] is True
+    assert android_open["package_or_bundle_id"] == "com.devicelab.app"
+
+    _, ios_open = await mcp.call_tool(
+        "open_app", {"serial": "mock-ios-01", "package_or_bundle_id": "com.apple.mobilesafari"}
+    )
+    assert ios_open["ok"] is True
+    assert ios_open["package_or_bundle_id"] == "com.apple.mobilesafari"
+
+    _, notifs = await mcp.call_tool(
+        "get_notifications", {"serial": "mock-android-01", "limit": 2}
+    )
+    assert notifs["supported"] is True
+    assert notifs["count"] == 2
+    assert len(notifs["notifications"]) == 2
+    assert {"pkg", "title", "text"} <= set(notifs["notifications"][0].keys())
+
+    ios_notifs = await fleet.get_notifications("mock-ios-01", limit=10)
+    assert ios_notifs["supported"] is False
+    assert ios_notifs["notifications"] == []
+    assert ios_notifs["count"] == 0
+
+
+def test_android_parsers_pm_and_dumpsys() -> None:
+    pm_raw = "\npackage:com.example.shop\npackage:com.android.chrome\npackage:com.example.shop\n\n"
+    assert parse_pm_list_packages(pm_raw) == ["com.android.chrome", "com.example.shop"]
+
+    dumpsys_raw = """
+      NotificationRecord(0xabc: pkg=com.devicelab.app user=UserHandle{0} id=1)
+        extras={
+          android.title=String (Deploy Ready)
+          android.text=SpannableString (Preview build passed)
+        }
+      NotificationRecord(0xdef: pkg=com.example.shop user=UserHandle{0} id=2)
+        extras={
+          android.title=null
+          android.text=Order #42 shipped
+        }
+      NotificationRecord(0x111: pkg=com.android.chrome user=UserHandle{0} id=3)
+        extras={
+          android.title=String (Tab synced)
+          android.text=String (localhost:3000)
+        }
+    """
+    parsed = parse_dumpsys_notifications(dumpsys_raw, limit=2)
+    assert parsed == [
+        {"pkg": "com.devicelab.app", "title": "Deploy Ready", "text": "Preview build passed"},
+        {"pkg": "com.example.shop", "title": "", "text": "Order #42 shipped"},
+    ]
+
+
+async def test_android_adb_driver_app_and_notification_methods(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = AndroidAdbDriver(adb_bin="adb")
+    recorded_cmds: list[tuple[str, tuple[str, ...]]] = []
+
+    async def _fake_adb(
+        serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append((serial, args))
+        if args[:4] == ("shell", "pm", "list", "packages"):
+            if "-3" in args:
+                return subprocess.CompletedProcess(args, 0, stdout="package:com.devicelab.app\n")
+            return subprocess.CompletedProcess(
+                args, 0, stdout="package:android\npackage:com.devicelab.app\n"
+            )
+        if args[:2] == ("shell", "monkey"):
+            if "com.missing.app" in args:
+                return subprocess.CompletedProcess(
+                    args, 0, stdout="** No activities found to run, monkey aborted.\n"
+                )
+            return subprocess.CompletedProcess(args, 0, stdout="Events injected: 1\n")
+        if args[:3] == ("shell", "dumpsys", "notification"):
+            return subprocess.CompletedProcess(
+                args,
+                0,
+                stdout=(
+                    "  NotificationRecord(0x1: pkg=com.devicelab.app user=UserHandle{0})\n"
+                    "    android.title=String (Hello)\n"
+                    "    android.text=String (World)\n"
+                ),
+            )
+        raise AssertionError(f"Unexpected adb args: {args}")
+
+    monkeypatch.setattr(driver, "_adb", _fake_adb)
+
+    res_3p = await driver.list_apps("mock-android-01", include_system=False)
+    assert res_3p["apps"] == ["com.devicelab.app"]
+    assert recorded_cmds[-1] == ("mock-android-01", ("shell", "pm", "list", "packages", "-3"))
+
+    res_all = await driver.list_apps("mock-android-01", include_system=True)
+    assert res_all["apps"] == ["android", "com.devicelab.app"]
+    assert recorded_cmds[-1] == ("mock-android-01", ("shell", "pm", "list", "packages"))
+
+    ok_open = await driver.open_app("mock-android-01", "com.devicelab.app")
+    assert ok_open["ok"] is True
+    assert recorded_cmds[-1] == (
+        "mock-android-01",
+        (
+            "shell",
+            "monkey",
+            "-p",
+            "com.devicelab.app",
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "1",
+        ),
+    )
+
+    fail_open = await driver.open_app("mock-android-01", "com.missing.app")
+    assert fail_open["ok"] is False
+
+    notifs = await driver.get_notifications("mock-android-01", limit=5)
+    assert notifs["supported"] is True
+    assert notifs["count"] == 1
+    assert notifs["notifications"] == [
+        {"pkg": "com.devicelab.app", "title": "Hello", "text": "World"}
+    ]
+
+
+async def test_ios_webkit_driver_app_and_notification_methods() -> None:
+    ios_no_wda = IosWebKitDriver(wda_client=None)
+    apps = await ios_no_wda.list_apps("mock-ios-01")
+    assert apps == {
+        "serial": "mock-ios-01",
+        "supported": False,
+        "reason": "list_apps is not supported on iOS",
+        "include_system": False,
+        "apps": [],
+        "count": 0,
+    }
+    notifs = await ios_no_wda.get_notifications("mock-ios-01")
+    assert notifs == {
+        "serial": "mock-ios-01",
+        "supported": False,
+        "reason": "get_notifications is not supported on iOS",
+        "notifications": [],
+        "count": 0,
+    }
+    no_wda_open = await ios_no_wda.open_app("mock-ios-01", "com.apple.mobilesafari")
+    assert no_wda_open["ok"] is False
+    assert no_wda_open["supported"] is False
+    assert no_wda_open["reason"] == "WDA client is not configured"
+
+    class _StubWda:
+        def __init__(self) -> None:
+            self.launched: list[str] = []
+
+        async def launch_app(self, bundle_id: str) -> dict[str, Any]:
+            self.launched.append(bundle_id)
+            return {"status": "ok", "bundle_id": bundle_id}
+
+    wda_stub = _StubWda()
+    ios_with_wda = IosWebKitDriver(wda_client=wda_stub)
+    opened = await ios_with_wda.open_app("mock-ios-01", "com.apple.mobilesafari")
+    assert opened["ok"] is True
+    assert opened["supported"] is True
+    assert wda_stub.launched == ["com.apple.mobilesafari"]
+
+
+async def test_composite_driver_delegates_app_and_notification_methods() -> None:
+    class _StubDriver(MockFleetDriver):
+        def __init__(self, serial_filter: str) -> None:
+            super().__init__()
+            self._serial_filter = serial_filter
+
+        async def list_devices(self) -> list[DeviceInfo]:
+            return [d for d in await super().list_devices() if d.serial == self._serial_filter]
+
+    android_sub = _StubDriver("mock-android-01")
+    ios_sub = _StubDriver("mock-ios-01")
+    composite = CompositeDeviceDriver([android_sub, ios_sub])
+    assert isinstance(composite, DeviceDriver)
+
+    assert (await composite.list_apps("mock-android-01"))["supported"] is True
+    assert (await composite.list_apps("mock-ios-01"))["supported"] is False
+    assert (await composite.open_app("mock-ios-01", "com.apple.mobilesafari"))["ok"] is True
+    assert (await composite.get_notifications("mock-android-01", limit=1))["count"] == 1
+    assert (await composite.get_notifications("mock-ios-01"))["supported"] is False
+
+
+async def test_fleet_pre_lock_validation_for_app_and_notification_tools(tmp_path: Path) -> None:
+    _, fleet, _ = _make_stack(tmp_path)
+
+    for bad_serial in ("", "../bad", "bad;serial"):
+        with pytest.raises(ValueError, match="Invalid device serial"):
+            await fleet.list_apps(bad_serial)
+        with pytest.raises(ValueError, match="Invalid device serial"):
+            await fleet.open_app(bad_serial, "com.devicelab.app")
+        with pytest.raises(ValueError, match="Invalid device serial"):
+            await fleet.get_notifications(bad_serial)
+
+    for bad_flag in (1, "true", None):
+        with pytest.raises(ValueError, match="include_system"):
+            await fleet.list_apps("mock-android-01", include_system=bad_flag)  # type: ignore[arg-type]
+
+    for bad_pkg in (
+        "",
+        "   ",
+        "com.app; rm -rf /",
+        "com.app foo",
+        "com.app\n",
+        ".com.app",
+        "a" * 257,
+        123,
+        True,
+    ):
+        with pytest.raises(ValueError, match="package_or_bundle_id"):
+            await fleet.open_app("mock-android-01", bad_pkg)  # type: ignore[arg-type]
+
+    for bad_limit in (0, -1, 101, True, False, "20"):
+        with pytest.raises(ValueError, match="limit"):
+            await fleet.get_notifications("mock-android-01", limit=bad_limit)  # type: ignore[arg-type]
+
+    assert fleet._locks == {}
+
+
+async def test_mcp_app_notification_registration_and_tags(tmp_path: Path) -> None:
+    assert len(mcp_server_module.TOOL_TAGS) == 15
+    for name in ("list_apps", "open_app", "get_notifications"):
+        assert mcp_server_module.TOOL_TAGS[name] == "fleet"
+
+    _, _, fleet_mcp = _make_stack(tmp_path, include_tags={"fleet"})
+    fleet_tools = {t.name: t for t in await fleet_mcp.list_tools()}
+    for name in ("list_apps", "open_app", "get_notifications"):
+        assert name in fleet_tools
+        assert (fleet_tools[name].meta or {}).get("tags") == ["fleet"]
+
+    _, _, qa_mcp = _make_stack(tmp_path, include_tags={"qa"})
+    qa_names = {t.name for t in await qa_mcp.list_tools()}
+    assert qa_names == {
+        "list_devices",
+        "web_sync_and_inspect",
+        "run_visual_qa",
+        "export_audit_bundle",
+    }

@@ -79,6 +79,38 @@ _SUPPORTED_ACTIONS = {
     "open_url",
 }
 
+_MOCK_ANDROID_THIRD_PARTY_APPS = [
+    "com.android.chrome",
+    "com.devicelab.app",
+    "com.example.shop",
+]
+_MOCK_ANDROID_SYSTEM_APPS = [
+    "android",
+    "com.android.settings",
+    "com.android.systemui",
+]
+_MOCK_ANDROID_NOTIFICATIONS = [
+    {
+        "pkg": "com.devicelab.app",
+        "title": "Build Complete",
+        "text": "Preview build 42 is ready for QA",
+    },
+    {
+        "pkg": "com.example.shop",
+        "title": "Order Confirmed",
+        "text": "Your test order #1024 has been placed",
+    },
+    {
+        "pkg": "com.android.chrome",
+        "title": "Download finished",
+        "text": "checkout-report.pdf",
+    },
+]
+
+
+def _is_ios_device(dev: DeviceInfo) -> bool:
+    return dev.os.lower().startswith(("ios", "ipados"))
+
 
 def _build_initial_devices() -> dict[str, DeviceInfo]:
     return {
@@ -629,6 +661,59 @@ class MockFleetDriver:
         clean_url = validate_url(url)
         dev.current_url = clean_url
         return self._issues_for(serial, clean_url)
+
+    async def list_apps(self, serial: str, *, include_system: bool = False) -> dict[str, Any]:
+        await self._maybe_delay()
+        dev = self._require_device(serial)
+        if _is_ios_device(dev):
+            return {
+                "serial": serial,
+                "supported": False,
+                "reason": "list_apps is not supported on iOS",
+                "include_system": bool(include_system),
+                "apps": [],
+                "count": 0,
+            }
+        apps = sorted(
+            _MOCK_ANDROID_THIRD_PARTY_APPS
+            + (_MOCK_ANDROID_SYSTEM_APPS if include_system else [])
+        )
+        return {
+            "serial": serial,
+            "supported": True,
+            "include_system": bool(include_system),
+            "apps": apps,
+            "count": len(apps),
+        }
+
+    async def open_app(self, serial: str, package_or_bundle_id: str) -> dict[str, Any]:
+        await self._maybe_delay()
+        self._require_device(serial)
+        return {
+            "serial": serial,
+            "ok": True,
+            "supported": True,
+            "package_or_bundle_id": package_or_bundle_id,
+        }
+
+    async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:
+        await self._maybe_delay()
+        dev = self._require_device(serial)
+        if _is_ios_device(dev):
+            return {
+                "serial": serial,
+                "supported": False,
+                "reason": "get_notifications is not supported on iOS",
+                "notifications": [],
+                "count": 0,
+            }
+        items = [dict(n) for n in _MOCK_ANDROID_NOTIFICATIONS[: max(0, int(limit))]]
+        return {
+            "serial": serial,
+            "supported": True,
+            "notifications": items,
+            "count": len(items),
+        }
 
     async def vbus_cycle(self, serial: str, delay_sec: int = 3) -> dict[str, Any]:
         await self._maybe_delay()

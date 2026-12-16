@@ -419,6 +419,14 @@ class DeviceDriver(Protocol):
 
     async def run_visual_qa(self, serial: str, url: str) -> list[QaIssue]: ...
 
+    async def list_apps(
+        self, serial: str, *, include_system: bool = False
+    ) -> dict[str, Any]: ...
+
+    async def open_app(self, serial: str, package_or_bundle_id: str) -> dict[str, Any]: ...
+
+    async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]: ...
+
 
 @runtime_checkable
 class Phase2InteractionDriver(Protocol):

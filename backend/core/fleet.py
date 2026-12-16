@@ -7,6 +7,7 @@ import base64
 import io
 import logging
 import math
+import re
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
@@ -36,6 +37,16 @@ from backend.core.security import (
 
 logger = logging.getLogger(__name__)
 MAX_BATCH_STEP_WAIT_SEC = 10.0
+_PACKAGE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
+
+
+def _validate_package_or_bundle_id(value: str) -> str:
+    if not isinstance(value, str) or not _PACKAGE_ID_RE.fullmatch(value):
+        raise ValueError(
+            f"Invalid package_or_bundle_id: {value!r} "
+            "(must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$)"
+        )
+    return value
 
 
 def _b64_encode_ascii(data: bytes) -> str:
@@ -211,6 +222,15 @@ class DeviceSession:
 
     async def set_scroll(self, percent: int) -> dict[str, Any]:
         return await self.fleet.driver.set_scroll(self.serial, percent)
+
+    async def list_apps(self, *, include_system: bool = False) -> dict[str, Any]:
+        return await self.fleet.driver.list_apps(self.serial, include_system=include_system)
+
+    async def open_app(self, package_or_bundle_id: str) -> dict[str, Any]:
+        return await self.fleet.driver.open_app(self.serial, package_or_bundle_id)
+
+    async def get_notifications(self, *, limit: int = 20) -> dict[str, Any]:
+        return await self.fleet.driver.get_notifications(self.serial, limit=limit)
 
     async def web_open_and_inspect(
         self, url: str, clear_cache: bool = False
@@ -745,6 +765,30 @@ class Fleet:
             self._record_scroll_state(clean, res)
             self.clear_visual_qa_state(clean)
             return res
+
+    async def list_apps(self, serial: str, *, include_system: bool = False) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        if not isinstance(include_system, bool):
+            raise ValueError(
+                f"Invalid include_system: {include_system!r} (must be a boolean)"
+            )
+        async with self.session(clean, "list_apps") as sess:
+            return await sess.list_apps(include_system=include_system)
+
+    async def open_app(self, serial: str, package_or_bundle_id: str) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        clean_pkg = _validate_package_or_bundle_id(package_or_bundle_id)
+        async with self.session(clean, "open_app") as sess:
+            res = await sess.open_app(clean_pkg)
+        if res.get("ok"):
+            self.clear_visual_qa_state(clean)
+        return res
+
+    async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        clean_limit = _validate_bounded_int("limit", limit, minimum=1, maximum=100)
+        async with self.session(clean, "get_notifications") as sess:
+            return await sess.get_notifications(limit=clean_limit)
 
     async def batch_actions(
         self,
