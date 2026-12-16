@@ -307,6 +307,16 @@ class Fleet:
         self._inspect_cache.pop(clean, None)
         self._stale_inspect_screenshots.discard(clean)
 
+    def _clear_device_state(self, serial: str) -> None:
+        clean = validate_serial(serial)
+        self._inspect_cache.pop(clean, None)
+        self._stale_inspect_screenshots.discard(clean)
+        self._visual_qa_cache.pop(clean, None)
+        self._status_overrides.pop(clean, None)
+        self._job_titles.pop(clean, None)
+        self._scroll_positions.pop(clean, None)
+        self._soft_keyboard_states.pop(clean, None)
+
     def is_inspect_screenshot_stale(self, serial: str) -> bool:
         return validate_serial(serial) in self._stale_inspect_screenshots
 
@@ -417,6 +427,9 @@ class Fleet:
             )
             await self.broadcast("lock_changed", self.get_lock_state(clean))
             yield DeviceSession(self, clean)
+        except KeyError:
+            self._clear_device_state(clean)
+            raise
         finally:
             if acquired:
                 self._lock_states[clean] = LockState(
@@ -845,7 +858,7 @@ class Fleet:
         clean_delay = _validate_bounded_int("delay_sec", delay_sec, minimum=3, maximum=10)
         async with self.session(clean, "hardware_vbus_cycle"):
             res = await self.power_driver.vbus_cycle(clean, delay_sec=clean_delay)
-        self.clear_visual_qa_state(clean)
+            self._clear_device_state(clean)
         await self.broadcast("hardware_vbus_cycled", res)
         return res
 

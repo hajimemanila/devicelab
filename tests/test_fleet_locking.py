@@ -925,3 +925,275 @@ async def test_batch_actions_rejects_invalid_waits_before_session_and_reports_ex
     assert slept == [0.0, 0.25, MAX_BATCH_STEP_WAIT_SEC]
     assert [step["result"]["waited_sec"] for step in out["results"]] == slept
 
+
+class _InspectCountingDriver(_ScreenshotCountingDriver):
+    def __init__(self, simulated_delay_sec: float = 0.0) -> None:
+        super().__init__(simulated_delay_sec=simulated_delay_sec)
+        self.inspect_calls = 0
+
+    async def web_open_and_inspect(
+        self, serial: str, url: str, clear_cache: bool = False
+    ):  # type: ignore[override]
+        self.inspect_calls += 1
+        return await super().web_open_and_inspect(serial, url, clear_cache=clear_cache)
+
+
+async def _populate_all_device_state(fleet: Fleet, serial: str, url: str) -> None:
+    await fleet.web_sync_and_inspect([serial], url)
+    await fleet.set_scroll(serial, 45)
+    await fleet.set_soft_keyboard(serial, True)
+    fleet.set_visual_qa_state(
+        serial,
+        url,
+        [
+            QaIssue(
+                id="stale-qa-1",
+                label="QA-01",
+                title="Stale issue",
+                selector="#cta",
+                bbox=BBox(left=1.0, top=2.0, width=30.0, height=10.0),
+            )
+        ],
+    )
+    fleet.mark_status(serial, DeviceStatus.HITL_REQUIRED)
+    fleet.set_active_job(serial, "checkout audit")
+    assert serial in fleet._inspect_cache
+    assert serial in fleet._stale_inspect_screenshots
+    assert serial in fleet._visual_qa_cache
+    assert serial in fleet._status_overrides
+    assert serial in fleet._job_titles
+    assert serial in fleet._scroll_positions
+    assert serial in fleet._soft_keyboard_states
+
+
+def _assert_all_device_state_cleared(fleet: Fleet, serial: str) -> None:
+    assert serial not in fleet._inspect_cache
+    assert serial not in fleet._stale_inspect_screenshots
+    assert serial not in fleet._visual_qa_cache
+    assert serial not in fleet._status_overrides
+    assert serial not in fleet._job_titles
+    assert serial not in fleet._scroll_positions
+    assert serial not in fleet._soft_keyboard_states
+
+
+def _assert_all_device_state_present(fleet: Fleet, serial: str) -> None:
+    assert serial in fleet._inspect_cache
+    assert serial in fleet._stale_inspect_screenshots
+    assert serial in fleet._visual_qa_cache
+    assert serial in fleet._status_overrides
+    assert serial in fleet._job_titles
+    assert serial in fleet._scroll_positions
+    assert serial in fleet._soft_keyboard_states
+
+
+async def test_clear_device_state_empty_is_noop() -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    serial = "mock-android-01"
+
+    fleet._clear_device_state(serial)
+    _assert_all_device_state_cleared(fleet, serial)
+
+
+async def test_mid_session_disconnect_clears_all_state_and_forces_fresh_results() -> None:
+    driver = _InspectCountingDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    serial = "mock-ios-01"
+    other_serial = "mock-android-01"
+    url = "http://localhost:3000/checkout"
+
+    await _populate_all_device_state(fleet, serial, url)
+    await _populate_all_device_state(fleet, other_serial, url)
+
+    saved_device = driver._devices[serial]
+    with pytest.raises(KeyError):
+        async with fleet.session(serial, "op-disconnect") as sess:
+            driver._devices.pop(serial)
+            await sess.take_screenshot()
+
+    _assert_all_device_state_cleared(fleet, serial)
+    _assert_all_device_state_present(fleet, other_serial)
+    assert serial not in fleet._locks
+    assert serial not in fleet._lock_states
+    assert serial not in fleet._lock_waiters
+
+    # Simulate device reconnecting with clean device-side state
+    saved_device.status = DeviceStatus.IDLE
+    driver._devices[serial] = saved_device
+    driver._scroll_positions[serial] = 0
+    driver._soft_keyboard_visible[serial] = False
+    driver.screenshot_calls = 0
+    driver.visual_qa_calls = 0
+    driver.inspect_calls = 0
+
+    dev = await fleet.get_device(serial)
+    assert dev.status == DeviceStatus.IDLE
+    assert dev.active_job is None
+
+    qa_map = await fleet.run_visual_qa([serial], url)
+    assert driver.screenshot_calls == 1
+    assert driver.visual_qa_calls == 1
+    assert len(qa_map[serial]) == 1
+
+    _, inspections = await fleet.collect_inspections_for_audit(url, [serial])
+    assert driver.inspect_calls == 1
+    assert inspections[serial].scroll_percent == 0
+    assert inspections[serial].soft_keyboard_visible is False
+
+
+async def test_queued_waiter_disconnect_sees_cleared_state_before_lock_drain() -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    serial = "mock-android-01"
+    url = "http://localhost:3000/checkout"
+    await _populate_all_device_state(fleet, serial, url)
+
+    holder_entered = asyncio.Event()
+    waiter_queued = asyncio.Event()
+    waiter_observed_clean_state = False
+
+    async def holder() -> None:
+        async with fleet.session(serial, "op-holder") as sess:
+            holder_entered.set()
+            await waiter_queued.wait()
+            driver._devices.pop(serial, None)
+            await sess.take_screenshot()
+
+    async def _run_waiter_session() -> None:
+        nonlocal waiter_observed_clean_state
+        async with fleet.session(serial, "op-waiter") as sess:
+            assert serial in fleet._locks
+            _assert_all_device_state_cleared(fleet, serial)
+            waiter_observed_clean_state = True
+            await sess.take_screenshot()
+
+    async def waiter() -> None:
+        await holder_entered.wait()
+        task = asyncio.create_task(_run_waiter_session())
+        while fleet._lock_waiters.get(serial, 0) < 2:
+            await asyncio.sleep(0.005)
+        waiter_queued.set()
+        await task
+
+    results = await asyncio.gather(holder(), waiter(), return_exceptions=True)
+    assert isinstance(results[0], KeyError)
+    assert isinstance(results[1], KeyError)
+    assert waiter_observed_clean_state is True
+    _assert_all_device_state_cleared(fleet, serial)
+    assert serial not in fleet._locks
+    assert serial not in fleet._lock_states
+    assert serial not in fleet._lock_waiters
+
+
+async def test_ephemeral_serial_disconnect_does_not_leak_cached_state() -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    ephemeral_serial = "ephemeral-android-99"
+    url = "http://localhost:3000/checkout"
+
+    ephemeral_device = driver._devices["mock-android-01"].model_copy(
+        update={"serial": ephemeral_serial, "name": "Ephemeral Pixel (Mock)"}
+    )
+    driver._devices[ephemeral_serial] = ephemeral_device
+    driver._scroll_positions[ephemeral_serial] = 0
+    driver._inputs[ephemeral_serial] = {}
+    driver._tap_history[ephemeral_serial] = []
+    driver._swipe_history[ephemeral_serial] = []
+    driver._soft_keyboard_visible[ephemeral_serial] = False
+
+    await _populate_all_device_state(fleet, ephemeral_serial, url)
+    assert bool(fleet._inspect_cache[ephemeral_serial].screenshot_b64)
+
+    with pytest.raises(KeyError):
+        async with fleet.session(ephemeral_serial, "op-ephemeral-disconnect") as sess:
+            driver._devices.pop(ephemeral_serial)
+            await sess.take_screenshot()
+
+    _assert_all_device_state_cleared(fleet, ephemeral_serial)
+    assert ephemeral_serial not in fleet._locks
+    assert ephemeral_serial not in fleet._lock_states
+    assert ephemeral_serial not in fleet._lock_waiters
+
+
+async def test_hardware_vbus_cycle_clears_state_under_lock_and_forces_fresh_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = _InspectCountingDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    serial = "mock-ios-01"
+    other_serial = "mock-android-01"
+    url = "http://localhost:3000/checkout"
+    monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "1")
+
+    await _populate_all_device_state(fleet, serial, url)
+    await _populate_all_device_state(fleet, other_serial, url)
+
+    # Non-KeyError vbus_cycle failure preserves existing cached state
+    original_vbus = driver.vbus_cycle
+
+    async def _failing_vbus(target_serial: str, delay_sec: int = 3):
+        raise RuntimeError("USB hub busy")
+
+    monkeypatch.setattr(driver, "vbus_cycle", _failing_vbus)
+    with pytest.raises(RuntimeError, match="USB hub busy"):
+        await fleet.hardware_vbus_cycle(serial, delay_sec=3)
+    _assert_all_device_state_present(fleet, serial)
+    _assert_all_device_state_present(fleet, other_serial)
+
+    # Successful vbus_cycle clears all 7 containers before releasing the session lock
+    vbus_entered = asyncio.Event()
+    waiter_queued = asyncio.Event()
+    waiter_observed_clean_state = False
+
+    async def _coordinated_vbus(target_serial: str, delay_sec: int = 3):
+        vbus_entered.set()
+        await waiter_queued.wait()
+        res = await original_vbus(target_serial, delay_sec=delay_sec)
+        driver._scroll_positions[target_serial] = 0
+        driver._soft_keyboard_visible[target_serial] = False
+        return res
+
+    monkeypatch.setattr(driver, "vbus_cycle", _coordinated_vbus)
+
+    async def _run_waiter_after_vbus() -> None:
+        nonlocal waiter_observed_clean_state
+        async with fleet.session(serial, "op-post-vbus-waiter"):
+            _assert_all_device_state_cleared(fleet, serial)
+            waiter_observed_clean_state = True
+
+    async def waiter() -> None:
+        await vbus_entered.wait()
+        task = asyncio.create_task(_run_waiter_after_vbus())
+        while fleet._lock_waiters.get(serial, 0) < 2:
+            await asyncio.sleep(0.005)
+        waiter_queued.set()
+        await task
+
+    vbus_res, _ = await asyncio.gather(
+        fleet.hardware_vbus_cycle(serial, delay_sec=3),
+        waiter(),
+    )
+    assert vbus_res["status"] == "ok"
+    assert waiter_observed_clean_state is True
+    _assert_all_device_state_cleared(fleet, serial)
+    _assert_all_device_state_present(fleet, other_serial)
+
+    driver.screenshot_calls = 0
+    driver.visual_qa_calls = 0
+    driver.inspect_calls = 0
+
+    dev = await fleet.get_device(serial)
+    assert dev.status == DeviceStatus.IDLE
+    assert dev.active_job is None
+
+    qa_map = await fleet.run_visual_qa([serial], url)
+    assert driver.screenshot_calls == 1
+    assert driver.visual_qa_calls == 1
+    assert len(qa_map[serial]) == 1
+
+    _, inspections = await fleet.collect_inspections_for_audit(url, [serial])
+    assert driver.inspect_calls == 1
+    assert inspections[serial].scroll_percent == 0
+    assert inspections[serial].soft_keyboard_visible is False
+
+
