@@ -51,7 +51,7 @@ def test_grid_fullscreen_click_delegation_no_listener_leak(
     """Verify 5 Grid renders + 20 Compare refreshes attach 0 fullscreen listeners."""
     with browser_page(1280, 800) as page:
         page.add_init_script(_INSTRUMENT_SCRIPT)
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Pause live monitor so periodic screenshot ticks do not add noise
@@ -129,7 +129,7 @@ def test_grid_card_selection_keyboard_and_inspector_live_touch(
     """Verify card click selection, Enter/Space keyboard selection, and inspector Live Touch."""
     with browser_page(1280, 800) as page:
         page.add_init_script(_INSTRUMENT_SCRIPT)
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Pause live monitor so periodic screenshot ticks do not add noise

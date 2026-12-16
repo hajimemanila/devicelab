@@ -113,7 +113,7 @@ def test_handheld_touch_targets_and_zero_overflow(
 ) -> None:
     """Verify primary (>=44px), compact (>=36px), checkbox (>=20px), and 0px overflow."""
     with _open_touch_page(width, height, is_mobile=is_mobile) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Collapsed Web QA mode has zero horizontal overflow
@@ -381,7 +381,7 @@ def test_desktop_fine_pointer_preserves_compact_top_bar(
 ) -> None:
     """Desktop fine-pointer viewports (>= 1025px) keep compact single-line top bar."""
     with browser_page(1280, 800) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         metrics = page.evaluate(

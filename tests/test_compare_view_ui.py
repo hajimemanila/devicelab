@@ -13,7 +13,7 @@ pytestmark = pytest.mark.ui
 
 
 def _open_compare_view(page: Any, url: str) -> None:
-    page.goto(url, wait_until="networkidle")
+    page.goto(f"{url}/?mode=qa", wait_until="networkidle")
     page.wait_for_selector(".device-card", timeout=10_000)
     toggle = page.locator("#btnToggleMobileChrome")
     if toggle.is_visible() and toggle.get_attribute("aria-expanded") != "true":
@@ -233,7 +233,7 @@ def test_compare_toggle_hides_grid_toolbar_and_preserves_grid_layout_mode(
 ) -> None:
     """Switching Grid -> Compare -> Grid hides grid sub-toolbar in Compare and preserves mode."""
     with browser_page(1280, 800) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         assert page.locator("#gridToolbar").is_visible()
@@ -292,7 +292,7 @@ def test_compare_view_non_selected_network_errors_three_slot_summary_and_rotatio
 ) -> None:
     """Verify 2 err on non-selected slot, 3-slot baseline summary deltas, and 3-slot rotation."""
     with browser_page(1280, 800) as page:
-        page.goto(fresh_server_url, wait_until="networkidle")
+        page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Pause live monitor so polling doesn't race assertions

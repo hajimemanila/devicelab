@@ -35,7 +35,7 @@ def test_lazy_hydration_and_console_net_error_filtering(
             ),
             timeout=10_000,
         ) as initial_inspect_resp:
-            page.goto(fresh_server_url, wait_until="networkidle")
+            page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # /api/devices must stay lightweight (no console_logs or network_logs arrays)
@@ -124,7 +124,7 @@ def test_visual_qa_highlight_audit_export_and_single_device_reverify(
 ) -> None:
     """Visual QA tab supports bbox highlight across Grid/Compare, per-device audit, and reverify."""
     with browser_page(1440, 900) as page:
-        page.goto(fresh_server_url, wait_until="networkidle")
+        page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Run explicit Visual QA so QA-01 (iPhone) and QA-02 (Xiaomi) issues are populated
@@ -220,7 +220,7 @@ def test_compare_visual_qa_clears_stale_highlight_dimming(
 ) -> None:
     """Compare Visual QA clears stale highlight state so remaining bboxes are not dimmed."""
     with browser_page(1440, 900) as page:
-        page.goto(fresh_server_url, wait_until="networkidle")
+        page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Populate checkout issues: mock-ios-01 (ios-safe-area) and mock-android-02 (QA-02)

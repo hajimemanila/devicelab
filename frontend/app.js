@@ -8,6 +8,55 @@ const PINNED_URLS_STORAGE_KEY = 'devicelab.pinnedUrls';
 const DEFAULT_TARGET_URL = 'http://localhost:3000';
 const MAX_URL_HISTORY = 12;
 const VALID_GRID_LAYOUTS = new Set(['row-scroll', 'grid-2x2', 'fit-all']);
+const VALID_COCKPIT_MODES = new Set(['overview', 'qa', 'fleet']);
+
+function loadInitialCockpitMode() {
+  try {
+    const mode = new URLSearchParams(window.location.search).get('mode');
+    if (mode && VALID_COCKPIT_MODES.has(mode)) {
+      return mode;
+    }
+  } catch {
+    // Ignore URL parsing errors
+  }
+  return 'overview';
+}
+
+function defaultActiveTabForMode(mode) {
+  if (mode === 'qa') return 'visual-qa';
+  if (mode === 'fleet') return 'fleet-job';
+  return 'live-touch';
+}
+
+function defaultOpenAccordionsForMode(mode) {
+  if (mode === 'qa') {
+    return {
+      'visual-qa': true,
+      'fleet-job': true,
+      'console-net': false,
+      'live-touch': false,
+      hardware: false,
+    };
+  }
+  if (mode === 'fleet') {
+    return {
+      'visual-qa': false,
+      'fleet-job': true,
+      'console-net': false,
+      'live-touch': false,
+      hardware: false,
+    };
+  }
+  return {
+    'visual-qa': false,
+    'fleet-job': false,
+    'console-net': false,
+    'live-touch': true,
+    hardware: false,
+  };
+}
+
+const initialCockpitMode = loadInitialCockpitMode();
 const PREVIEW_POOL_CONCURRENCY = 4;
 const PREVIEW_REQUEST_TIMEOUT_MS = 5000;
 const PREVIEW_BACKOFF_BASE_MS = 1000;
@@ -122,19 +171,13 @@ function computeFitAllGrid(deviceCount) {
 }
 
 const state = {
-  mode: 'qa', // 'qa' | 'fleet'
+  mode: initialCockpitMode, // 'overview' | 'qa' | 'fleet'
   view: 'grid', // 'grid' | 'compare'
   gridLayout: loadStoredGridLayout(), // 'row-scroll' | 'grid-2x2' | 'fit-all'
   urlHistory: loadStoredUrlList(URL_HISTORY_STORAGE_KEY, MAX_URL_HISTORY),
   pinnedUrls: loadStoredUrlList(PINNED_URLS_STORAGE_KEY, 50),
-  activeTab: 'visual-qa',
-  openAccordions: {
-    'visual-qa': true,
-    'fleet-job': true,
-    'console-net': false,
-    'live-touch': false,
-    hardware: false,
-  },
+  activeTab: defaultActiveTabForMode(initialCockpitMode),
+  openAccordions: defaultOpenAccordionsForMode(initialCockpitMode),
   drawerCollapsed: false,
   mobileChromeExpanded: false,
   selectedSerial: null,
@@ -736,6 +779,7 @@ function mapQaBboxForOverlay(issue, device) {
 
 function renderBboxesHtml(issues, device = null) {
   if (state.mode === 'fleet') return '';
+  if (state.mode !== 'qa') return '';
   return (issues || [])
     .map((issue) => {
       const box = mapQaBboxForOverlay(issue, device);
@@ -3085,8 +3129,44 @@ function setGridLayout(mode) {
   applyGridLayout();
 }
 
+function setCockpitMode(nextMode) {
+  if (!VALID_COCKPIT_MODES.has(nextMode)) return;
+  const prevMode = state.mode;
+  state.mode = nextMode;
+  const targetBtn = document.querySelector(`[data-mode="${nextMode}"]`);
+  if (targetBtn) {
+    syncToggleGroupButtons('[data-mode]', targetBtn);
+  }
+  if (prevMode === 'qa' && nextMode !== 'qa') {
+    if (state.view === 'compare') {
+      state.view = 'grid';
+      const gridBtn = document.querySelector('[data-view="grid"]');
+      if (gridBtn) {
+        syncToggleGroupButtons('[data-view]', gridBtn);
+      }
+    }
+    clearVisualQaOverlays(null, { localOnly: true, silent: true });
+  }
+  if (prevMode !== nextMode) {
+    if (nextMode === 'overview') {
+      setActiveInspectorTab('live-touch');
+      state.openAccordions['visual-qa'] = false;
+      state.openAccordions['live-touch'] = true;
+    } else if (nextMode === 'qa') {
+      setActiveInspectorTab('visual-qa');
+      state.openAccordions['visual-qa'] = true;
+    } else if (nextMode === 'fleet') {
+      setActiveInspectorTab('fleet-job');
+      state.openAccordions['visual-qa'] = false;
+      state.openAccordions['fleet-job'] = true;
+    }
+  }
+  renderAll();
+}
+
 function setViewMode(nextView) {
   if (nextView !== 'grid' && nextView !== 'compare') return;
+  if (nextView === 'compare' && state.mode !== 'qa') return;
   state.view = nextView;
   const targetBtn = document.querySelector(`[data-view="${nextView}"]`);
   if (targetBtn) {
@@ -3144,7 +3224,26 @@ function handleGlobalStreamDeckShortcut(payload) {
     return true;
   }
   if (code === 'KeyM') {
-    setViewMode(state.view === 'compare' ? 'grid' : 'compare');
+    if (state.view === 'compare') {
+      setViewMode('grid');
+    } else {
+      if (state.mode !== 'qa') {
+        setCockpitMode('qa');
+      }
+      setViewMode('compare');
+    }
+    return true;
+  }
+  if (code === 'KeyO') {
+    setCockpitMode('overview');
+    return true;
+  }
+  if (code === 'KeyQ') {
+    setCockpitMode('qa');
+    return true;
+  }
+  if (code === 'KeyD') {
+    setCockpitMode('fleet');
     return true;
   }
 
@@ -3182,7 +3281,7 @@ function buildGridCardViewModel(dev) {
     state.mode === 'fleet'
       ? job?.logs?.[job.logs.length - 1] || dev.current_url
       : dev.current_url;
-  const bboxesHtml = renderBboxesHtml(qaIssues, dev);
+  const bboxesHtml = state.mode === 'qa' ? renderBboxesHtml(qaIssues, dev) : '';
   const subText = `${dev.browser} · ${dev.viewport}`;
   const cardSig = [
     state.mode,
@@ -3516,7 +3615,7 @@ function buildCompareSlotViewModel(slotIdx, serial) {
             </div>
           </div>`
     : '';
-  const bboxesHtml = renderBboxesHtml(qaIssues, dev);
+  const bboxesHtml = state.mode === 'qa' ? renderBboxesHtml(qaIssues, dev) : '';
   const slotSig = [
     serial,
     isSelected ? '1' : '0',
@@ -3729,6 +3828,13 @@ function syncMobileChromeUi() {
     els.btnToggleMobileChrome || document.getElementById('btnToggleMobileChrome');
   if (toggleBtn) {
     els.btnToggleMobileChrome = toggleBtn;
+    const controls =
+      state.mode === 'qa'
+        ? 'topBarSecondary qaBar gridToolbar'
+        : state.mode === 'fleet'
+          ? 'topBarSecondary fleetBar gridToolbar'
+          : 'topBarSecondary gridToolbar';
+    toggleBtn.setAttribute('aria-controls', controls);
     toggleBtn.setAttribute('aria-expanded', String(state.mobileChromeExpanded));
     toggleBtn.classList.toggle('is-expanded', state.mobileChromeExpanded);
   }
@@ -5010,17 +5116,35 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
 
 function renderAll() {
   document.body.dataset.cockpitMode = state.mode;
-  syncMobileChromeUi();
-  if (els.qaBar) {
-    els.qaBar.hidden = state.mode !== 'qa';
+  const isQa = state.mode === 'qa';
+  const isFleet = state.mode === 'fleet';
+  if (!isQa && state.view === 'compare') {
+    state.view = 'grid';
+    const gridBtn = document.querySelector('[data-view="grid"]');
+    if (gridBtn) {
+      syncToggleGroupButtons('[data-view]', gridBtn);
+    }
   }
-  els.fleetBar.hidden = state.mode !== 'fleet';
+  syncMobileChromeUi();
+  if (els.urlForm) {
+    els.urlForm.hidden = !isQa;
+  }
+  if (els.qaBar) {
+    els.qaBar.hidden = !isQa;
+  }
+  if (els.fleetBar) {
+    els.fleetBar.hidden = !isFleet;
+  }
+  const compareViewBtn = document.querySelector('[data-view="compare"]');
+  if (compareViewBtn) {
+    compareViewBtn.hidden = !isQa;
+  }
   syncStickyTopOffset();
   if (els.gridToolbar) {
     els.gridToolbar.hidden = state.view !== 'grid';
   }
   els.gridView.hidden = state.view !== 'grid';
-  els.compareView.hidden = state.view !== 'compare';
+  els.compareView.hidden = !isQa || state.view !== 'compare';
   renderSummary();
   if (state.view === 'grid') renderGrid();
   else renderCompare();
@@ -5431,11 +5555,15 @@ async function syncAllDevices(url) {
   }
 }
 
-async function clearVisualQaOverlays(serial = null) {
-  const clearBtn = document.getElementById('btnClearVisualQa');
-  setButtonBusy(clearBtn, true);
+async function clearVisualQaOverlays(serial = null, { localOnly = false, silent = false } = {}) {
+  const clearBtn = localOnly ? null : document.getElementById('btnClearVisualQa');
+  if (clearBtn) {
+    setButtonBusy(clearBtn, true);
+  }
   try {
-    await apiPost('/api/qa/visual/clear', serial ? { serial } : {});
+    if (!localOnly) {
+      await apiPost('/api/qa/visual/clear', serial ? { serial } : {});
+    }
     for (const dev of state.devices) {
       if (!serial || dev.serial === serial) {
         dev.qa_issues = [];
@@ -5453,12 +5581,20 @@ async function clearVisualQaOverlays(serial = null) {
       }
     }
     state.highlightedIssueId = null;
-    renderAll();
-    showToast('QA オーバーレイをクリアしました', 'info');
+    if (!localOnly) {
+      renderAll();
+    }
+    if (!silent) {
+      showToast('QA オーバーレイをクリアしました', 'info');
+    }
   } catch (err) {
-    showToast(`QA クリア失敗: ${err.message}`, 'fail');
+    if (!silent) {
+      showToast(`QA クリア失敗: ${err.message}`, 'fail');
+    }
   } finally {
-    setButtonBusy(clearBtn, false);
+    if (clearBtn) {
+      setButtonBusy(clearBtn, false);
+    }
   }
 }
 
@@ -5750,9 +5886,7 @@ function bindEvents() {
 
   for (const btn of document.querySelectorAll('[data-mode]')) {
     btn.addEventListener('click', () => {
-      state.mode = btn.getAttribute('data-mode');
-      syncToggleGroupButtons('[data-mode]', btn);
-      renderAll();
+      setCockpitMode(btn.getAttribute('data-mode'));
     });
   }
 
@@ -6402,8 +6536,14 @@ const initialDrawerCollapsed = isStackedInspectorViewport()
 setDrawerCollapsed(initialDrawerCollapsed, { persist: false });
 setMobileChromeExpanded(false);
 ensureStickyTopOffsetObserver();
+const initialModeBtn = document.querySelector(`[data-mode="${state.mode}"]`);
+if (initialModeBtn) {
+  syncToggleGroupButtons('[data-mode]', initialModeBtn);
+}
+setActiveInspectorTab(state.activeTab);
 renderLiveControls();
 applyGridLayout();
+renderAll();
 setupWebSocket();
 Promise.all([loadHealth(), refreshAll({ refreshShots: true })]).then(() => {
   scheduleLiveMonitor();
