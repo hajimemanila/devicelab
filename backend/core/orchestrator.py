@@ -9,6 +9,7 @@ from typing import Any
 
 from backend.core.fleet import Fleet
 from backend.core.models import DeviceInfo, DeviceStatus, FleetJobState
+from backend.core.security import validate_serial, validate_serials, validate_url
 
 
 class FleetOrchestrator:
@@ -139,6 +140,12 @@ class FleetOrchestrator:
         target_url: str = "http://localhost:3000/checkout",
         wait: bool = False,
     ) -> list[FleetJobState]:
+        clean_url = validate_url(target_url)
+        if assignments is not None:
+            if not isinstance(assignments, dict):
+                raise ValueError(f"Invalid assignments: {assignments!r}")
+            validate_serials(list(assignments.keys()))
+
         devices = await self.fleet.list_devices()
         plans = self.plan_assignments(instruction, devices, assignments=assignments)
         created: list[FleetJobState] = []
@@ -166,7 +173,7 @@ class FleetOrchestrator:
             )
             self._jobs[serial] = job
             await self.fleet.broadcast("job_updated", job.model_dump())
-            task = asyncio.create_task(self._run_job(job, target_url))
+            task = asyncio.create_task(self._run_job(job, clean_url))
             self._tasks[serial] = task
             created.append(job)
 
@@ -178,11 +185,12 @@ class FleetOrchestrator:
         return [self._jobs[j.serial] for j in created]
 
     async def cancel(self, serial: str) -> FleetJobState | None:
-        task = self._tasks.get(serial)
+        clean = validate_serial(serial)
+        task = self._tasks.get(clean)
         if task and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        return self._jobs.get(serial)
+        return self._jobs.get(clean)
 
     def list_jobs(self) -> list[FleetJobState]:
         return list(self._jobs.values())

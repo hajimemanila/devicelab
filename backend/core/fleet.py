@@ -24,14 +24,39 @@ from backend.core.security import (
     MAX_BATCH_STEPS,
     MAX_BATCH_WAIT_SEC,
     allow_write,
+    validate_keycode,
     validate_serial,
     validate_serials,
     validate_url,
+    validate_xpath,
 )
 
 
 def _b64_encode_ascii(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
+
+
+def _validate_percentage(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(
+            f"Invalid {name}: {value!r} (must be a finite number between 0.0 and 100.0)"
+        )
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0 or val > 100.0:
+        raise ValueError(f"Invalid {name}: {value!r} (must be between 0.0 and 100.0)")
+    return val
+
+
+def _validate_bounded_int(name: str, value: int, *, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"Invalid {name}: {value!r} (must be an integer between {minimum} and {maximum})"
+        )
+    if value < minimum or value > maximum:
+        raise ValueError(
+            f"Invalid {name}: {value!r} (must be between {minimum} and {maximum})"
+        )
+    return value
 
 
 @dataclass
@@ -432,8 +457,10 @@ class Fleet:
             return await sess.take_screenshot()
 
     async def get_ui_tree(self, serial: str, xpath: str | None = None) -> list[UiNode]:
-        async with self.session(serial, "get_ui_tree") as sess:
-            return await sess.get_ui_tree(xpath=xpath)
+        clean = validate_serial(serial)
+        clean_xpath = validate_xpath(xpath)
+        async with self.session(clean, "get_ui_tree") as sess:
+            return await sess.get_ui_tree(xpath=clean_xpath)
 
     async def tap_element(
         self,
@@ -460,8 +487,11 @@ class Fleet:
             )
 
     async def tap_coordinates(self, serial: str, x_pct: float, y_pct: float) -> dict[str, Any]:
-        async with self.session(serial, "tap_coordinates") as sess:
-            return await sess.tap_coordinates(x_pct, y_pct)
+        clean = validate_serial(serial)
+        clean_x = _validate_percentage("x_pct", x_pct)
+        clean_y = _validate_percentage("y_pct", y_pct)
+        async with self.session(clean, "tap_coordinates") as sess:
+            return await sess.tap_coordinates(clean_x, clean_y)
 
     async def swipe(
         self,
@@ -473,10 +503,17 @@ class Fleet:
         duration_ms: int = 250,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
+        clean_x1 = _validate_percentage("x1_pct", x1_pct)
+        clean_y1 = _validate_percentage("y1_pct", y1_pct)
+        clean_x2 = _validate_percentage("x2_pct", x2_pct)
+        clean_y2 = _validate_percentage("y2_pct", y2_pct)
+        clean_duration = _validate_bounded_int("duration_ms", duration_ms, minimum=50, maximum=3000)
         if not callable(getattr(self.driver, "swipe", None)):
             raise NotImplementedError("Driver does not support swipe gestures")
         async with self.session(clean, "swipe") as sess:
-            return await sess.swipe(x1_pct, y1_pct, x2_pct, y2_pct, duration_ms=duration_ms)
+            return await sess.swipe(
+                clean_x1, clean_y1, clean_x2, clean_y2, duration_ms=clean_duration
+            )
 
     async def set_soft_keyboard(
         self, serial: str, visible: bool | None = None
@@ -496,23 +533,31 @@ class Fleet:
         return res
 
     async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
-        async with self.session(serial, "keyevent") as sess:
-            return await sess.keyevent(keycode)
+        clean = validate_serial(serial)
+        if isinstance(keycode, bool):
+            raise ValueError(f"Invalid keycode: {keycode!r}")
+        clean_keycode = validate_keycode(keycode)
+        async with self.session(clean, "keyevent") as sess:
+            return await sess.keyevent(clean_keycode)
 
     async def perform_action(
         self, serial: str, action: str, params: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
+        if not isinstance(action, str) or not action.strip():
+            raise ValueError(f"Invalid action: {action!r}")
+        clean_action = action.strip()
         action_fn = getattr(self.driver, "perform_action", None)
         if not callable(action_fn):
             raise NotImplementedError("Driver does not support unified device actions")
-        async with self.session(clean, f"action:{action}") as sess:
-            return await sess.perform_action(action, params=params)
+        async with self.session(clean, f"action:{clean_action}") as sess:
+            return await sess.perform_action(clean_action, params=params)
 
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
         clean = validate_serial(serial)
+        clean_percent = _validate_bounded_int("percent", percent, minimum=0, maximum=100)
         async with self.session(clean, "set_scroll") as sess:
-            res = await sess.set_scroll(percent)
+            res = await sess.set_scroll(clean_percent)
             self._scroll_positions[clean] = int(res["scroll_percent"])
             cached = self.get_cached_inspect(clean)
             if cached:
@@ -527,27 +572,44 @@ class Fleet:
         return_ui_tree: bool = True,
     ) -> dict[str, Any]:
         """Execute multiple deterministic steps under a single Fleet.session(serial) lock."""
+        clean = validate_serial(serial)
         if len(steps) > MAX_BATCH_STEPS:
             raise ValueError(
                 f"Too many batch steps: {len(steps)} exceeds maximum of {MAX_BATCH_STEPS}"
             )
-        parsed_steps = [
-            step if isinstance(step, ActionStep) else ActionStep.model_validate(step)
-            for step in steps
-        ]
+        parsed_steps: list[ActionStep] = []
+        for raw_step in steps:
+            if isinstance(raw_step, dict) and raw_step.get("action") == "scroll":
+                raw_percent = raw_step.get("percent", 0)
+                if isinstance(raw_percent, bool):
+                    raise ValueError(
+                        f"Invalid percent: {raw_percent!r} (must be an integer between 0 and 100)"
+                    )
+            parsed_steps.append(
+                raw_step
+                if isinstance(raw_step, ActionStep)
+                else ActionStep.model_validate(raw_step)
+            )
         total_wait_sec = 0.0
-        for step in parsed_steps:
+        validated_urls: dict[int, str] = {}
+        for idx, step in enumerate(parsed_steps):
             if step.action == "wait":
                 if not math.isfinite(step.seconds) or step.seconds < 0.0:
                     raise ValueError(f"Invalid wait duration: {step.seconds!r}")
                 total_wait_sec += step.seconds
+            elif step.action == "open_url":
+                if not step.url:
+                    raise ValueError("open_url step requires url")
+                validated_urls[idx] = validate_url(step.url)
+            elif step.action == "scroll":
+                _validate_bounded_int("percent", step.percent, minimum=0, maximum=100)
         if total_wait_sec > MAX_BATCH_WAIT_SEC:
             raise ValueError(
                 f"Total wait duration {total_wait_sec:.2f}s exceeds maximum of "
                 f"{MAX_BATCH_WAIT_SEC:.2f}s"
             )
         results: list[dict[str, Any]] = []
-        async with self.session(serial, "batch_actions") as sess:
+        async with self.session(clean, "batch_actions") as sess:
             for idx, step in enumerate(parsed_steps):
                 if step.action == "tap":
                     out = await sess.tap_element(
@@ -560,12 +622,10 @@ class Fleet:
                         clear_first=step.clear_first,
                     )
                 elif step.action == "open_url":
-                    if not step.url:
-                        raise ValueError("open_url step requires url")
-                    inspect_res = await sess.web_open_and_inspect(step.url)
+                    inspect_res = await sess.web_open_and_inspect(validated_urls[idx])
                     out = {"status": "ok", "url": inspect_res.url, "lcp_sec": inspect_res.lcp_sec}
                 elif step.action == "reload":
-                    dev = await self.driver.get_device(serial)
+                    dev = await self.driver.get_device(clean)
                     inspect_res = await sess.web_open_and_inspect(dev.current_url, clear_cache=True)
                     out = {"status": "ok", "url": inspect_res.url}
                 elif step.action == "scroll":
@@ -587,7 +647,7 @@ class Fleet:
             )
         return {
             "status": "ok",
-            "serial": validate_serial(serial),
+            "serial": clean,
             "executed": len(results),
             "results": results,
             "ui_tree": ui_tree,
@@ -675,8 +735,10 @@ class Fleet:
             raise PermissionError("DEVICELAB_ALLOW_WRITE=1 is required for hardware VBUS cycle")
         if self.power_driver is None:
             raise RuntimeError("No PowerDriver configured")
-        async with self.session(serial, "hardware_vbus_cycle"):
-            res = await self.power_driver.vbus_cycle(validate_serial(serial), delay_sec=delay_sec)
+        clean = validate_serial(serial)
+        clean_delay = _validate_bounded_int("delay_sec", delay_sec, minimum=3, maximum=10)
+        async with self.session(clean, "hardware_vbus_cycle"):
+            res = await self.power_driver.vbus_cycle(clean, delay_sec=clean_delay)
         await self.broadcast("hardware_vbus_cycled", res)
         return res
 
