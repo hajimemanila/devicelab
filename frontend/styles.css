@@ -1289,6 +1289,10 @@ body {
   pointer-events: none;
 }
 
+body[data-cockpit-mode="fleet"] .preview-overlay-layer {
+  display: none;
+}
+
 .qa-bbox {
   position: absolute;
   border: 2px solid var(--warn);

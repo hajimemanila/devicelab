@@ -735,6 +735,7 @@ function mapQaBboxForOverlay(issue, device) {
 }
 
 function renderBboxesHtml(issues, device = null) {
+  if (state.mode === 'fleet') return '';
   return (issues || [])
     .map((issue) => {
       const box = mapQaBboxForOverlay(issue, device);
@@ -2939,10 +2940,24 @@ function resetLiveTouchModalState() {
 }
 
 function closeLiveTouchModal() {
+  const closedSerial = state.liveTouchSerial;
   if (els.liveTouchModal?.open) {
     els.liveTouchModal.close();
   }
   crossViewCoordinator.exitLiveTouch();
+  if (closedSerial) {
+    for (const dev of state.devices) {
+      if (dev.serial === closedSerial) {
+        dev.qa_issues = [];
+      }
+    }
+    if (state.inspections[closedSerial]) {
+      state.inspections[closedSerial].qa_issues = [];
+    }
+    state.highlightedIssueId = null;
+    renderAll();
+    apiPost('/api/qa/visual/clear', { serial: closedSerial }).catch(() => {});
+  }
 }
 
 function openLiveTouchModal(dev) {
@@ -5416,6 +5431,37 @@ async function syncAllDevices(url) {
   }
 }
 
+async function clearVisualQaOverlays(serial = null) {
+  const clearBtn = document.getElementById('btnClearVisualQa');
+  setButtonBusy(clearBtn, true);
+  try {
+    await apiPost('/api/qa/visual/clear', serial ? { serial } : {});
+    for (const dev of state.devices) {
+      if (!serial || dev.serial === serial) {
+        dev.qa_issues = [];
+      }
+    }
+    if (serial) {
+      if (state.inspections[serial]) {
+        state.inspections[serial].qa_issues = [];
+      }
+    } else {
+      for (const key of Object.keys(state.inspections)) {
+        if (state.inspections[key]) {
+          state.inspections[key].qa_issues = [];
+        }
+      }
+    }
+    state.highlightedIssueId = null;
+    renderAll();
+    showToast('QA オーバーレイをクリアしました', 'info');
+  } catch (err) {
+    showToast(`QA クリア失敗: ${err.message}`, 'fail');
+  } finally {
+    setButtonBusy(clearBtn, false);
+  }
+}
+
 async function runVisualQaScan({ serials = null, successMessage, errorPrefix }) {
   const qaBtn = document.getElementById(serials ? 'btnCompareVisualQa' : 'btnVisualQa');
   setButtonBusy(qaBtn, true);
@@ -5799,6 +5845,11 @@ function bindEvents() {
       successMessage: 'Visual QA スキャン完了',
       errorPrefix: 'Visual QA failed',
     });
+  });
+
+  document.getElementById('btnClearVisualQa')?.addEventListener('click', () => {
+    collapseMobileChromeOnCompact();
+    clearVisualQaOverlays();
   });
 
   document.getElementById('btnAuditBundle').addEventListener('click', () => {
