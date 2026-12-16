@@ -108,7 +108,7 @@ def test_health_cached_at_startup_and_zero_health_calls_after_load(
                 api_paths.append(path)
 
         page.on("request", on_request)
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         _disable_live_monitor(page)
 
@@ -148,7 +148,7 @@ def test_sync_all_devices_coalesces_to_single_refresh(
         _run_mock_server(tmp_path, device_count=4) as (base_url, _app, list_calls),
         browser_page(1280, 800) as page,
     ):
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         _disable_live_monitor(page)
         page.wait_for_timeout(200)
@@ -263,7 +263,9 @@ def test_fleet_dispatch_4_devices_coalesces_and_matches_server_state(
         assert selected_job["logs"][-1] in inspector_text
 
         # Now dispatch against /secure-pay to verify hitl_required status, badge, and logs
+        page.click('[data-mode="qa"]')
         page.fill("#targetUrlInput", "http://localhost:3000/secure-pay")
+        page.click('[data-mode="fleet"]')
         page.fill("#fleetInstruction", "決済画面のセキュリティ検証")
         with page.expect_response(
             lambda r: r.request.method == "POST" and r.url.endswith("/api/fleet/dispatch"),
@@ -368,7 +370,7 @@ def test_reverify_device_deduplicates_screenshot_and_flushes_immediately(
         runtime.fleet.take_screenshot = _counted_take_screenshot
 
         with browser_page(1280, 800) as page:
-            page.goto(base_url, wait_until="networkidle")
+            page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
             page.wait_for_selector(".device-card", timeout=10_000)
             _disable_live_monitor(page)
 
@@ -456,7 +458,7 @@ def test_interactive_qa_actions_flush_immediately_without_duplicate_cycles(
         _run_mock_server(tmp_path, device_count=4) as (base_url, _app, _list_calls),
         browser_page(1280, 800) as page,
     ):
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         _disable_live_monitor(page)
         page.wait_for_timeout(200)

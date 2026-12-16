@@ -186,7 +186,7 @@ def test_grid_mode_web_qa_and_fleet_dispatch_responsive_layout(
         standalone=case.standalone,
         safe_area_insets=case.safe_area_insets,
     ) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # 1. Default initial Web QA view in #gridView
@@ -296,7 +296,7 @@ def test_grid_modals_usability_and_dismissal_across_viewports(
         standalone=case.standalone,
         safe_area_insets=case.safe_area_insets,
     ) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         _pause_live_monitor(page)
 
@@ -774,7 +774,7 @@ def test_audit_modal_handheld_sheet_and_desktop_regression(
                 lambda exc, errs=page_errors: errs.append(str(exc)),
             )
 
-            page.goto(live_server_url, wait_until="networkidle")
+            page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
             page.wait_for_selector(".device-card", timeout=10_000)
             page.click("#btnToggleMobileChrome")
             page.click("#btnAuditBundle")
@@ -853,7 +853,7 @@ def test_audit_modal_handheld_sheet_and_desktop_regression(
 
     # Desktop 1280x800 regression: centered dialog, options toggle hidden, controls expanded
     with browser_page(1280, 800) as desktop_page:
-        desktop_page.goto(live_server_url, wait_until="networkidle")
+        desktop_page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         desktop_page.wait_for_selector(".device-card", timeout=10_000)
         desktop_page.click("#btnAuditBundle")
         desktop_page.wait_for_selector("#auditModal[open]", timeout=10_000)

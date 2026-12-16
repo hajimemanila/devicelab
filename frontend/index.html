@@ -18,8 +18,9 @@
     <div class="top-bar__left">
       <h1 class="brand-wordmark">DeviceLab</h1>
       <div class="seg-group" role="group" aria-label="Workspace mode">
-        <button type="button" class="seg-btn is-active" data-mode="qa" aria-pressed="true">Web QA</button>
-        <button type="button" class="seg-btn" data-mode="fleet" aria-pressed="false">Fleet Dispatch</button>
+        <button type="button" class="seg-btn is-active" data-mode="overview" aria-pressed="true">Overview</button>
+        <button type="button" class="seg-btn" data-mode="qa" aria-pressed="false">Web QA</button>
+        <button type="button" class="seg-btn" data-mode="fleet" aria-pressed="false">Fleet</button>
       </div>
       <span class="port-pill mono" id="portStatus">:8801 · MCP :8802</span>
     </div>
@@ -29,14 +30,14 @@
       class="btn btn-mobile-chrome-toggle"
       id="btnToggleMobileChrome"
       aria-expanded="false"
-      aria-controls="topBarSecondary qaBar gridToolbar"
+      aria-controls="topBarSecondary gridToolbar"
     >
       <span class="mobile-chrome-badge mono is-pass" id="mobileChromeBadge">PASS 0</span>
       <span class="mobile-chrome-toggle__label">詳細操作</span>
       <span class="mobile-chrome-toggle__caret" aria-hidden="true">▾</span>
     </button>
 
-    <form class="top-bar__center" id="urlForm">
+    <form class="top-bar__center" id="urlForm" hidden>
       <label for="routePreset" class="visually-hidden">URL history and bookmarks</label>
       <select id="routePreset" class="control-select mono" aria-label="URL履歴・ピン留め">
         <option value="">履歴 / ピン</option>
@@ -78,7 +79,7 @@
       </div>
       <div class="seg-group" role="group" aria-label="View layout">
         <button type="button" class="seg-btn is-active" data-view="grid" aria-pressed="true">Grid</button>
-        <button type="button" class="seg-btn" data-view="compare" aria-pressed="false">Compare</button>
+        <button type="button" class="seg-btn" data-view="compare" aria-pressed="false" hidden>Compare</button>
       </div>
       <div class="summary-strip mono" id="summaryStrip" aria-live="polite" aria-atomic="true">
         <span class="sum-pass">PASS 0</span>
@@ -88,7 +89,7 @@
     </div>
   </header>
 
-  <section class="mode-bar qa-bar" id="qaBar" aria-label="Web QA Controls">
+  <section class="mode-bar qa-bar" id="qaBar" hidden aria-label="Web QA Controls">
     <div class="qa-bar__content">
       <div class="qa-bar__left">
         <span class="qa-bar__label">Web QA 一括操作:</span>
@@ -180,10 +181,10 @@
       </div>
       <div class="inspector-tabs" role="navigation" aria-label="Inspector section quick jump">
         <div class="seg-group inspector-tabs__group" role="group" aria-label="Inspector Tabs">
-          <button type="button" class="seg-btn is-active" data-tab="visual-qa" aria-pressed="true" aria-controls="accordion-panel-visual-qa">Visual QA</button>
+          <button type="button" class="seg-btn" data-tab="visual-qa" aria-pressed="false" aria-controls="accordion-panel-visual-qa">Visual QA</button>
           <button type="button" class="seg-btn" data-tab="fleet-job" aria-pressed="false" aria-controls="accordion-panel-fleet-job">Fleet Job</button>
           <button type="button" class="seg-btn" data-tab="console-net" aria-pressed="false" aria-controls="accordion-panel-console-net">Console &amp; Net</button>
-          <button type="button" class="seg-btn" data-tab="live-touch" aria-pressed="false" aria-controls="accordion-panel-live-touch">Live Touch</button>
+          <button type="button" class="seg-btn is-active" data-tab="live-touch" aria-pressed="true" aria-controls="accordion-panel-live-touch">Live Touch</button>
           <button type="button" class="seg-btn" data-tab="hardware" aria-pressed="false" aria-controls="accordion-panel-hardware">Hardware</button>
         </div>
       </div>
@@ -662,6 +663,9 @@
             <div class="lt-hotkey-row"><dt>テキスト送信</dt><dd><kbd class="lt-kbd mono">Alt+I</kbd></dd></div>
             <div class="lt-hotkey-row"><dt>Visual QA</dt><dd><kbd class="lt-kbd mono">Alt+V</kbd></dd></div>
             <div class="lt-hotkey-row" data-lt-platform="android"><dt>詳細バー切替</dt><dd><kbd class="lt-kbd mono">Alt+T</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>Overview モード</dt><dd><kbd class="lt-kbd mono">Ctrl+Alt+Shift+O</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>Web QA モード</dt><dd><kbd class="lt-kbd mono">Ctrl+Alt+Shift+Q</kbd></dd></div>
+            <div class="lt-hotkey-row"><dt>Fleet モード</dt><dd><kbd class="lt-kbd mono">Ctrl+Alt+Shift+D</kbd></dd></div>
             <div class="lt-hotkey-row"><dt>ポップオーバー / モーダルを閉じる</dt><dd><kbd class="lt-kbd mono">Esc</kbd></dd></div>
           </dl>
         </div>

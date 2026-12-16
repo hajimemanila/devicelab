@@ -92,7 +92,7 @@ def test_mobile_portrait_default_collapsed_and_toggle(
 ) -> None:
     width, height = viewport
     with browser_page(width, height) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         collapsed = _measure_layout(page)
@@ -183,7 +183,7 @@ def test_expanded_chrome_compact_bounds_and_auto_collapse(
         )
         page.on("pageerror", lambda exc, errs=page_errors: errs.append(str(exc)))
 
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         page.click("#btnToggleMobileChrome")
@@ -237,7 +237,7 @@ def test_mobile_landscape_single_row_and_full_first_card_above_fold(
     browser_page: BrowserPageFactory,
 ) -> None:
     with browser_page(844, 390) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         m = _measure_layout(page)
@@ -265,7 +265,7 @@ def test_mobile_compare_view_slot_position_and_drawer_reveal(
 ) -> None:
     width, height = viewport
     with browser_page(width, height) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Switching to Compare View auto-collapses global chrome and keeps diff strip visible
@@ -314,7 +314,7 @@ def test_tablet_and_desktop_breakpoints_behavior(
                 lambda exc, errors=page_errors: errors.append(str(exc)),
             )
 
-            tablet_page.goto(live_server_url, wait_until="networkidle")
+            tablet_page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
             tablet_page.wait_for_selector(".device-card", timeout=10_000)
             tm = _measure_layout(tablet_page)
             assert tm["toggleVisible"] is True, (width, height, tm)
@@ -337,7 +337,7 @@ def test_tablet_and_desktop_breakpoints_behavior(
 
     # Desktop 1280x800: disclosure toggle hidden, full desktop chrome visible
     with browser_page(1280, 800) as desktop_page:
-        desktop_page.goto(live_server_url, wait_until="networkidle")
+        desktop_page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         desktop_page.wait_for_selector(".device-card", timeout=10_000)
         dm = _measure_layout(desktop_page)
         assert dm["toggleVisible"] is False, dm
@@ -370,7 +370,7 @@ def test_mobile_chrome_touch_tap_keyboard_and_versioned_assets(
             else None,
         )
         try:
-            page.goto(live_server_url, wait_until="networkidle")
+            page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
             page.wait_for_selector(".device-card", timeout=10_000)
 
             assert page_errors == [], page_errors

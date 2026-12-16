@@ -77,7 +77,7 @@ def test_top_bar_single_line_no_overflow_on_desktop(
 ) -> None:
     width, height = viewport
     with browser_page(width, height) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         metrics = _measure_top_bar(page)
@@ -133,7 +133,7 @@ def test_top_bar_wide_and_narrow_breakpoints(
 ) -> None:
     # Wide desktop (> 1560px): #portStatus is visible, single-line, zero overflow
     with browser_page(1680, 900) as wide_page:
-        wide_page.goto(live_server_url, wait_until="networkidle")
+        wide_page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         wide_page.wait_for_selector(".device-card", timeout=10_000)
         wide_metrics = _measure_top_bar(wide_page)
         assert wide_metrics["portStatusDisplay"] != "none", wide_metrics
@@ -143,12 +143,24 @@ def test_top_bar_wide_and_narrow_breakpoints(
 
     # Narrow viewport (<= 1180px): flex-wrap: wrap remains active with zero overflow
     with browser_page(1100, 800) as narrow_page:
-        narrow_page.goto(live_server_url, wait_until="networkidle")
+        narrow_page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         narrow_page.wait_for_selector(".device-card", timeout=10_000)
         narrow_metrics = _measure_top_bar(narrow_page)
         assert narrow_metrics["topBarFlexWrap"] == "wrap", narrow_metrics
         assert narrow_metrics["topBarScrollWidth"] <= narrow_metrics["topBarClientWidth"]
         assert narrow_metrics["docScrollWidth"] <= 1100
+
+    # Default overview mode (1280x800): single-line top bar, zero overflow, #qaBar/#urlForm hidden
+    with browser_page(1280, 800) as overview_page:
+        overview_page.goto(live_server_url, wait_until="networkidle")
+        overview_page.wait_for_selector(".device-card", timeout=10_000)
+        ov_metrics = _measure_top_bar(overview_page)
+        assert ov_metrics["topBarFlexWrap"] == "nowrap", ov_metrics
+        assert ov_metrics["topBarRect"]["height"] <= 60, ov_metrics
+        assert ov_metrics["topBarScrollWidth"] <= ov_metrics["topBarClientWidth"], ov_metrics
+        assert ov_metrics["docScrollWidth"] <= 1280, ov_metrics
+        assert ov_metrics["qaBarHidden"] is True, ov_metrics
+        assert ov_metrics["fleetBarHidden"] is True, ov_metrics
 
 
 def test_tablet_qa_bar_single_row_and_desktop_hint_visibility(
@@ -157,7 +169,7 @@ def test_tablet_qa_bar_single_row_and_desktop_hint_visibility(
 ) -> None:
     """At 768x1024 #qaBar hides .qa-bar__hint and stays on a single row; desktop keeps hint."""
     with browser_page(768, 1024) as tablet_page:
-        tablet_page.goto(live_server_url, wait_until="networkidle")
+        tablet_page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         tablet_page.wait_for_selector(".device-card", timeout=10_000)
 
         # Expand compact chrome so #qaBar is revealed on tablet
@@ -201,7 +213,7 @@ def test_tablet_qa_bar_single_row_and_desktop_hint_visibility(
     # Desktop (>= 1025px) keeps .qa-bar__hint visible
     for width, height in ((1280, 800), (1440, 900)):
         with browser_page(width, height) as desktop_page:
-            desktop_page.goto(live_server_url, wait_until="networkidle")
+            desktop_page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
             desktop_page.wait_for_selector(".device-card", timeout=10_000)
             hint_display = desktop_page.evaluate(
                 "() => getComputedStyle(document.querySelector('.qa-bar__hint')).display"

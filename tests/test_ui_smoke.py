@@ -16,7 +16,7 @@ def test_grid_and_compare_visibility_toggle(
     browser_page: BrowserPageFactory,
 ) -> None:
     with browser_page(1280, 800) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Grid view is visible initially; Compare view is hidden
@@ -89,7 +89,7 @@ def test_compare_sync_scroll_and_audit_bundle_modal(
     browser_page: BrowserPageFactory,
 ) -> None:
     with browser_page(1280, 800) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Switch to Compare View
@@ -150,7 +150,7 @@ def test_visual_qa_button_updates_views_and_refreshes_screenshots(
     browser_page: BrowserPageFactory,
 ) -> None:
     with browser_page(1280, 800) as page:
-        page.goto(fresh_server_url, wait_until="networkidle")
+        page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         screenshot_urls: list[str] = []
@@ -280,7 +280,7 @@ def test_audit_bundle_history_reload_syncs_controls_and_mcp_payload(
                 });
                 """
         )
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # 1. Generate a Compare-filtered bundle with scope="all", sheet_mode="per_device"
@@ -404,7 +404,7 @@ def test_right_side_inspector_accordions_quick_jump_and_collapse(
 ) -> None:
     """Verify 2-column desktop layout, multi-open accordions, badges, quick-jump, and collapse."""
     with browser_page(1440, 900) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         def expanded(key: str) -> str | None:
@@ -525,7 +525,7 @@ def test_visual_qa_and_sync_persist_across_live_refreshes(
     browser_page: BrowserPageFactory,
 ) -> None:
     with browser_page(1280, 800) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Ensure Live: ON is active and set the fastest interval (1000ms)
@@ -579,7 +579,7 @@ def test_grid_layout_switcher_modes_persistence_overlay_and_inspector_tabs(
 ) -> None:
     """Verify 3-mode switcher, localStorage persistence, uniform cards, overlays, and tabs."""
     with browser_page(1440, 900) as page:
-        page.goto(fresh_server_url, wait_until="networkidle")
+        page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnLiveMonitor")
 
@@ -851,7 +851,7 @@ def test_card_selection_uses_cache_only_inspect_and_explicit_actions_run_active_
                 inspect_requests.append(url_str)
 
         page.on("request", on_request)
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Pause Live monitor to avoid background noise
@@ -1625,7 +1625,7 @@ def test_url_history_bookmarks_and_two_tier_mode_bars(
     import json
 
     with browser_page(1440, 900) as page:
-        page.goto(fresh_server_url, wait_until="networkidle")
+        page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnLiveMonitor")
 
@@ -1755,7 +1755,7 @@ def test_compare_view_diff_strip_swap_sync_toggle_and_inspector_selection(
 ) -> None:
     """Verify Compare diff strip, Swap, Sync Scroll toggle, Compare Visual QA, and inspector."""
     with browser_page(1280, 800) as page:
-        page.goto(fresh_server_url, wait_until="networkidle")
+        page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnLiveMonitor")
 
@@ -1888,7 +1888,7 @@ def test_audit_bundle_modal_summary_breakdown_and_actions_mixed_os(
             });
             """
         )
-        page.goto(fresh_server_url, wait_until="networkidle")
+        page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnLiveMonitor")
 
@@ -1968,7 +1968,7 @@ def test_wcag_landmarks_headings_tablists_accordions_and_labels(
 ) -> None:
     """Verify WCAG 2.2 landmarks, heading hierarchy, tablists, 5 accordions, and labels."""
     with browser_page(1280, 800) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnLiveMonitor")
 
@@ -2007,8 +2007,9 @@ def test_wcag_landmarks_headings_tablists_accordions_and_labels(
         # 2. Toggle-group / aria-pressed semantics on workspace mode & view switchers,
         #    plus toolbar/region roles on #gridToolbar & #compareDiffStrip
         mode_group = page.locator('[role="group"][aria-label="Workspace mode"]')
-        assert mode_group.locator("button[data-mode]").count() == 2
+        assert mode_group.locator("button[data-mode]").count() == 3
         assert mode_group.locator('[role="tab"]').count() == 0
+        assert page.get_attribute('[data-mode="overview"]', "aria-pressed") == "false"
         assert page.get_attribute('[data-mode="qa"]', "aria-pressed") == "true"
         assert page.get_attribute('[data-mode="fleet"]', "aria-pressed") == "false"
         assert page.get_attribute('[data-mode="qa"]', "aria-selected") is None
@@ -2198,7 +2199,7 @@ def test_wcag_keyboard_focus_visibility_navigation_and_restoration(
 ) -> None:
     """Verify :focus-visible rings, nested card keyboard activation, and dialog/popover focus."""
     with browser_page(1280, 800) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnLiveMonitor")
 
@@ -2363,15 +2364,19 @@ def test_wcag_1280px_zero_horizontal_overflow_across_modes_and_views(
     live_server_url: str,
     browser_page: BrowserPageFactory,
 ) -> None:
-    """Verify zero horizontal document overflow at 1280px across Web QA/Fleet and Grid/Compare."""
+    """Verify zero horizontal document overflow at 1280px across Overview/Web QA/Fleet and views."""
     with browser_page(1280, 800) as page:
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnLiveMonitor")
 
-        for mode in ("qa", "fleet"):
+        for mode, views in (
+            ("overview", ("grid",)),
+            ("qa", ("grid", "compare")),
+            ("fleet", ("grid",)),
+        ):
             page.click(f'[data-mode="{mode}"]')
-            for view in ("grid", "compare"):
+            for view in views:
                 page.click(f'[data-view="{view}"]')
                 if view == "compare":
                     page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
@@ -2392,7 +2397,7 @@ def test_wcag_320px_reflow_grid_toolbar_and_audit_modal(
 ) -> None:
     """Verify WCAG 2.2 SC 1.4.10 reflow at 320x640 and desktop preservation at 1280x800."""
     with browser_page(320, 640) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnToggleMobileChrome")
         page.click("#btnLiveMonitor")
@@ -2575,7 +2580,7 @@ def test_mobile_audit_modal_scroll_collapsible_overview_and_footer(
 
     # 1. Mobile portrait (390x844) + orientation change to landscape (844x390)
     with browser_page(390, 844) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnToggleMobileChrome")
         page.click("#btnLiveMonitor")
@@ -2639,7 +2644,7 @@ def test_mobile_audit_modal_scroll_collapsible_overview_and_footer(
 
     # 2. Fresh open on mobile landscape (844x390), then resize to desktop (1280x800)
     with browser_page(844, 390) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnToggleMobileChrome")
         page.click("#btnLiveMonitor")
@@ -2770,7 +2775,7 @@ def test_wcag_focus_not_obscured_and_sticky_scroll_padding(
 
     with browser_page(320, 640) as page:
         # 1. 320x640 mobile viewport: static .top-bar, 0px overflow, zero obscured controls
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnToggleMobileChrome")
         page.click("#btnToggleDrawer")
@@ -3003,7 +3008,7 @@ def test_wcag_nontext_contrast_interactive_control_borders(
     }
     """
     with browser_page(1440, 900) as page:
-        page.goto(live_server_url, wait_until="networkidle")
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Verify non-interactive device card keeps subtle --border (#1f2b40)
@@ -3199,7 +3204,7 @@ def test_audit_modal_regression_diff_tab(tmp_path: Path, browser_page: BrowserPa
                 });
                 """
         )
-        page.goto(server_url, wait_until="networkidle")
+        page.goto(f"{server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector("#gridView .device-card", timeout=10_000)
 
         page.click("#btnAuditBundle")
@@ -3281,7 +3286,7 @@ def test_audit_bundle_modal_hitl_and_viewport_tags(
 ) -> None:
     """Verify Audit Bundle modal shows HITL, Scroll, and KBD tags on /secure-pay."""
     with browser_page(1280, 800) as page:
-        page.goto(fresh_server_url, wait_until="networkidle")
+        page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnLiveMonitor")
 

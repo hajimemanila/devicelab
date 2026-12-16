@@ -13,7 +13,7 @@ pytestmark = pytest.mark.ui
 
 
 def _open_cockpit(page: Any, live_server_url: str) -> None:
-    page.goto(live_server_url, wait_until="domcontentloaded")
+    page.goto(f"{live_server_url}/?mode=qa", wait_until="domcontentloaded")
     page.locator(".device-card").first.wait_for(state="visible", timeout=10_000)
     btn = page.locator("#btnLiveMonitor")
     if btn.is_visible() and btn.get_attribute("aria-pressed") == "true":

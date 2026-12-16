@@ -954,12 +954,12 @@ body {
   }
 
   .top-bar .brand-wordmark {
-    font-size: 14px;
+    font-size: 12.5px;
   }
 
   .top-bar .seg-btn {
-    padding: 3px 7px;
-    font-size: 11px;
+    padding: 3px 6px;
+    font-size: 10.5px;
   }
 
   .top-bar__left,
@@ -1017,8 +1017,8 @@ body {
 
 @media (max-width: 380px) {
   .top-bar {
-    padding-left: calc(8px + var(--sal));
-    padding-right: calc(8px + var(--sar));
+    padding-left: calc(6px + var(--sal));
+    padding-right: calc(6px + var(--sar));
     gap: 6px 4px;
   }
 
@@ -1027,18 +1027,18 @@ body {
   }
 
   .top-bar .brand-wordmark {
-    font-size: 13px;
+    font-size: 12px;
   }
 
   .top-bar .seg-btn {
-    padding: 4px 6px;
-    font-size: 10.5px;
+    padding: 3px 5px;
+    font-size: 10px;
   }
 
   .top-bar .btn-mobile-chrome-toggle {
-    padding: 4px 6px;
-    gap: 4px;
-    font-size: 10.5px;
+    padding: 3px 5px;
+    gap: 3px;
+    font-size: 10px;
   }
 }
 
@@ -1289,7 +1289,9 @@ body {
   pointer-events: none;
 }
 
-body[data-cockpit-mode="fleet"] .preview-overlay-layer {
+body[data-cockpit-mode="overview"] .preview-overlay-layer,
+body[data-cockpit-mode="fleet"] .preview-overlay-layer,
+body:not([data-cockpit-mode="qa"]) .preview-overlay-layer {
   display: none;
 }
 
@@ -4302,13 +4304,24 @@ dialog.live-touch-modal::backdrop {
 }
 
 @media (max-width: 720px) {
+  .top-bar .brand-wordmark {
+    font-size: 12.5px;
+  }
+
   .top-bar .seg-btn {
-    padding: 6px 7px;
-    font-size: 11px;
+    padding: 6px 5px;
+    font-size: 10.5px;
   }
 
   .top-bar .btn-mobile-chrome-toggle {
-    padding: 6px 8px;
+    padding: 6px 6px;
+    gap: 4px;
+    font-size: 11px;
+  }
+
+  .mobile-chrome-badge {
+    padding: 1px 5px;
+    font-size: 10px;
   }
 }
 

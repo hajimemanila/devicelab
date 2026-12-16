@@ -225,7 +225,7 @@ def test_live_polling_preserves_dom_nodes_and_uses_304_not_modified(
                 shot_statuses.append((path, resp.status))
 
         page.on("response", on_response)
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
             """() => {
                 const sel = '#gridView img[data-preview-serial]';
@@ -311,7 +311,7 @@ def test_compare_view_live_polling_only_fetches_visible_slots(
     browser_page: BrowserPageFactory,
 ) -> None:
     with _run_mock_server(tmp_path, device_count=6) as base_url, browser_page(1280, 800) as page:
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
             "() => document.querySelectorAll('#gridView .device-card').length === 6",
             timeout=10_000,
@@ -383,7 +383,7 @@ def test_audit_modal_pauses_live_monitor_and_resumes_on_close(
     browser_page: BrowserPageFactory,
 ) -> None:
     with _run_mock_server(tmp_path, device_count=4) as base_url, browser_page(1280, 800) as page:
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
             """() => {
                 const sel = '#gridView img[data-preview-serial]';
@@ -434,7 +434,7 @@ def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(
     browser_page: BrowserPageFactory,
 ) -> None:
     with _run_mock_server(tmp_path, device_count=4) as base_url, browser_page(800, 600) as page:
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
             "() => document.querySelectorAll('#gridView .device-card').length === 4",
             timeout=10_000,
@@ -1049,7 +1049,7 @@ def test_disconnected_device_prunes_blob_urls_state_and_stops_404_polling(
             })();"""
         )
 
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
             """() => {
                 const imgs = [...document.querySelectorAll('#gridView img[data-preview-serial]')];
@@ -1661,7 +1661,7 @@ def test_paused_grid_observer_skips_cached_reentry_and_compare_switch_but_loads_
 ) -> None:
     with _run_mock_server(tmp_path, device_count=4) as base_url, browser_page(800, 600) as page:
         page.add_init_script("localStorage.setItem('devicelab.gridLayout', 'row-scroll');")
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
             """() => {
                 const imgs = [...document.querySelectorAll('#gridView img[data-preview-serial]')];
@@ -1795,7 +1795,7 @@ def test_zero_dimension_grid_fallback_returns_empty_and_avoids_full_fleet_fetch(
                 polled_serials.append(path.split("/")[3])
 
         page.on("request", on_request)
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
             "() => document.querySelectorAll('#gridView .device-card').length === 6",
             timeout=10_000,
@@ -1892,7 +1892,7 @@ def test_clear_preview_etags_invalidates_in_flight_pre_mutation_screenshot(
         browser_page(1280, 800) as page,
     ):
         try:
-            page.goto(base_url, wait_until="networkidle")
+            page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
             page.wait_for_function(
                 """() => {
                     const sel = '#gridView img[data-preview-serial]';
@@ -1996,7 +1996,7 @@ def test_corrupt_screenshot_blob_decode_failure_preserves_valid_preview_and_etag
                     initial_etags.append(etag)
 
         page.on("response", on_response)
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
             """() => {
                 const imgs = [...document.querySelectorAll('#gridView img[data-preview-serial]')];
