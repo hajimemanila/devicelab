@@ -37,6 +37,9 @@ TOOL_TAGS: dict[str, str] = {
     "wait_for_element": "fleet",
     "tap_element": "fleet",
     "input_text_safe": "fleet",
+    "list_apps": "fleet",
+    "open_app": "fleet",
+    "get_notifications": "fleet",
     "dispatch_fleet_jobs": "fleet",
     "web_sync_and_inspect": "qa",
     "run_visual_qa": "qa",
@@ -186,6 +189,36 @@ def create_mcp_server(
             return await fleet.input_text_safe(
                 serial, text, resource_id=resource_id, clear_first=clear_first
             )
+
+    if _enabled("list_apps"):
+
+        @mcp.tool(
+            name="list_apps",
+            description="List installed application packages on an Android device.",
+            meta={"tags": ["fleet"]},
+        )
+        async def list_apps(serial: str, include_system: bool = False) -> dict[str, Any]:
+            return await fleet.list_apps(serial, include_system=include_system)
+
+    if _enabled("open_app"):
+
+        @mcp.tool(
+            name="open_app",
+            description="Launch an application by Android package name or iOS bundle ID.",
+            meta={"tags": ["fleet"]},
+        )
+        async def open_app(serial: str, package_or_bundle_id: str) -> dict[str, Any]:
+            return await fleet.open_app(serial, package_or_bundle_id)
+
+    if _enabled("get_notifications"):
+
+        @mcp.tool(
+            name="get_notifications",
+            description="Read recent notifications on an Android device via dumpsys.",
+            meta={"tags": ["fleet"]},
+        )
+        async def get_notifications(serial: str, limit: int = 20) -> dict[str, Any]:
+            return await fleet.get_notifications(serial, limit=limit)
 
     if _enabled("web_sync_and_inspect"):
 

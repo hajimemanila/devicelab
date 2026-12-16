@@ -152,6 +152,18 @@ class CompositeDeviceDriver:
         driver = await self._resolve_driver(serial)
         return await driver.run_visual_qa(serial, url)
 
+    async def list_apps(self, serial: str, *, include_system: bool = False) -> dict[str, Any]:
+        driver = await self._resolve_driver(serial)
+        return await driver.list_apps(serial, include_system=include_system)
+
+    async def open_app(self, serial: str, package_or_bundle_id: str) -> dict[str, Any]:
+        driver = await self._resolve_driver(serial)
+        return await driver.open_app(serial, package_or_bundle_id)
+
+    async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:
+        driver = await self._resolve_driver(serial)
+        return await driver.get_notifications(serial, limit=limit)
+
     async def perform_action(
         self, serial: str, action: str, params: dict[str, Any] | None = None
     ) -> dict[str, Any]:

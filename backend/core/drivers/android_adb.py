@@ -162,6 +162,70 @@ def _parse_shizuku_status(res: subprocess.CompletedProcess[str]) -> str:
     return "Shizuku not installed"
 
 
+_PACKAGE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
+_NOTIF_RECORD_RE = re.compile(r"NotificationRecord\([^)]*\bpkg=([^\s,):]+)")
+_NOTIF_TITLE_RE = re.compile(r"\bandroid\.title=(.+)$")
+_NOTIF_TEXT_RE = re.compile(r"\bandroid\.text=(.+)$")
+_DUMPSYS_WRAPPED_VALUE_RE = re.compile(
+    r"^(?:String|CharSequence|SpannableString|SpannedString)\s*\((.*)\)$"
+)
+
+
+def parse_pm_list_packages(output: str) -> list[str]:
+    """Parse `pm list packages` output into sorted deduplicated package IDs."""
+    packages: set[str] = set()
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("package:"):
+            pkg = line.removeprefix("package:").strip()
+            if pkg:
+                packages.add(pkg)
+    return sorted(packages)
+
+
+def _clean_dumpsys_extra_value(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned or cleaned in {"null", "None"}:
+        return ""
+    wrapped = _DUMPSYS_WRAPPED_VALUE_RE.match(cleaned)
+    if wrapped:
+        inner = wrapped.group(1).strip()
+        return "" if inner in {"", "null", "None"} else inner
+    return cleaned
+
+
+def parse_dumpsys_notifications(output: str, *, limit: int = 20) -> list[dict[str, Any]]:
+    """Extract notification pkg, title, and text from `dumpsys notification --noredact`."""
+    max_items = max(0, int(limit))
+    if max_items == 0 or not output:
+        return []
+    records: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for line in output.splitlines():
+        rec_match = _NOTIF_RECORD_RE.search(line)
+        if rec_match:
+            if current is not None:
+                records.append(current)
+            current = {"pkg": rec_match.group(1), "title": "", "text": ""}
+            continue
+        if current is None:
+            continue
+        if not current["title"]:
+            title_match = _NOTIF_TITLE_RE.search(line)
+            if title_match:
+                current["title"] = _clean_dumpsys_extra_value(title_match.group(1))
+                continue
+        if not current["text"]:
+            text_match = _NOTIF_TEXT_RE.search(line)
+            if text_match:
+                current["text"] = _clean_dumpsys_extra_value(text_match.group(1))
+    if current is not None:
+        records.append(current)
+    return records[:max_items]
+
+
 class AndroidAdbDriver:
     """Concrete Android driver isolated from core orchestration and tests."""
 
@@ -770,3 +834,67 @@ class AndroidAdbDriver:
         qa_issues = _build_qa_issues(raw_findings)
         self._recent_qa_cache[clean_serial] = (clean_url, time.monotonic(), list(qa_issues))
         return qa_issues
+
+    async def list_apps(self, serial: str, *, include_system: bool = False) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        args: tuple[str, ...] = (
+            ("shell", "pm", "list", "packages")
+            if include_system
+            else ("shell", "pm", "list", "packages", "-3")
+        )
+        res = await self._adb(clean, *args)
+        apps = parse_pm_list_packages(res.stdout) if res.returncode == 0 else []
+        return {
+            "serial": clean,
+            "supported": True,
+            "include_system": bool(include_system),
+            "apps": apps,
+            "count": len(apps),
+        }
+
+    async def open_app(self, serial: str, package_or_bundle_id: str) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        if not isinstance(package_or_bundle_id, str) or not _PACKAGE_ID_RE.fullmatch(
+            package_or_bundle_id
+        ):
+            raise ValueError(f"Invalid package_or_bundle_id: {package_or_bundle_id!r}")
+        res = await self._adb(
+            clean,
+            "shell",
+            "monkey",
+            "-p",
+            package_or_bundle_id,
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "1",
+        )
+        stdout = (res.stdout or "").strip()
+        stderr = (res.stderr or "").strip()
+        ok = (
+            res.returncode == 0
+            and "No activities found to run" not in stdout
+            and "No activities found to run" not in stderr
+        )
+        if ok:
+            self._invalidate_qa_cache(clean)
+        return {
+            "serial": clean,
+            "ok": ok,
+            "supported": True,
+            "package_or_bundle_id": package_or_bundle_id,
+            "returncode": res.returncode,
+            "output": stdout or stderr,
+        }
+
+    async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        res = await self._adb(clean, "shell", "dumpsys", "notification", "--noredact")
+        notifications = (
+            parse_dumpsys_notifications(res.stdout, limit=limit) if res.returncode == 0 else []
+        )
+        return {
+            "serial": clean,
+            "supported": True,
+            "notifications": notifications,
+            "count": len(notifications),
+        }

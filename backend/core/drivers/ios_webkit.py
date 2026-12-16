@@ -46,6 +46,7 @@ class _IosWebInspectResult(WebInspectResult):
 _DEFAULT_PHONE_VIEWPORT = (390, 844)
 _DEFAULT_TABLET_VIEWPORT = (820, 1180)
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+_PACKAGE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
 
 DEFAULT_IOS_SCREENSHOT_CONCURRENCY = 2
 MIN_IOS_SCREENSHOT_CONCURRENCY = 1
@@ -797,3 +798,58 @@ class IosWebKitDriver:
                 )
             )
         return issues
+
+    async def list_apps(self, serial: str, *, include_system: bool = False) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        return {
+            "serial": clean,
+            "supported": False,
+            "reason": "list_apps is not supported on iOS",
+            "include_system": bool(include_system),
+            "apps": [],
+            "count": 0,
+        }
+
+    async def open_app(self, serial: str, package_or_bundle_id: str) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        if not isinstance(package_or_bundle_id, str) or not _PACKAGE_ID_RE.fullmatch(
+            package_or_bundle_id
+        ):
+            raise ValueError(f"Invalid package_or_bundle_id: {package_or_bundle_id!r}")
+        if self._wda_client is None:
+            return {
+                "serial": clean,
+                "ok": False,
+                "supported": False,
+                "reason": "WDA client is not configured",
+                "package_or_bundle_id": package_or_bundle_id,
+            }
+        launcher = getattr(self._wda_client, "launch_app", None) or getattr(
+            self._wda_client, "activate_app", None
+        )
+        if not callable(launcher):
+            return {
+                "serial": clean,
+                "ok": False,
+                "supported": False,
+                "reason": "WDA client does not support launch_app",
+                "package_or_bundle_id": package_or_bundle_id,
+            }
+        wda_res = await launcher(package_or_bundle_id)
+        return {
+            "serial": clean,
+            "ok": True,
+            "supported": True,
+            "package_or_bundle_id": package_or_bundle_id,
+            "wda_result": wda_res,
+        }
+
+    async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        return {
+            "serial": clean,
+            "supported": False,
+            "reason": "get_notifications is not supported on iOS",
+            "notifications": [],
+            "count": 0,
+        }
