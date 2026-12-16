@@ -10,6 +10,7 @@ import pytest
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
 from backend.core.models import BBox, DeviceStatus, QaIssue
+from backend.core.orchestrator import FleetOrchestrator
 from backend.core.security import (
     MAX_BATCH_STEPS,
     MAX_BATCH_WAIT_SEC,
@@ -346,3 +347,265 @@ async def test_batch_actions_enforces_step_and_wait_limits_before_session(
     assert out["status"] == "ok"
     assert out["executed"] == MAX_BATCH_STEPS
     assert MAX_BATCH_WAIT_SEC == 30.0
+
+
+async def test_single_device_methods_validate_inputs_before_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    serial = "mock-android-01"
+
+    session_entered = False
+    original_session = fleet.session
+
+    def _guarded_session(target_serial: str, operation: str = "op"):
+        nonlocal session_entered
+        session_entered = True
+        return original_session(target_serial, operation)
+
+    monkeypatch.setattr(fleet, "session", _guarded_session)
+
+    # get_ui_tree: invalid serial and invalid XPaths
+    with pytest.raises(ValueError):
+        await fleet.get_ui_tree("../bad")
+    for bad_xpath in ("/hierarchy/node", "..//node", "a//b//c//d", "node\n"):
+        with pytest.raises(ValueError):
+            await fleet.get_ui_tree(serial, xpath=bad_xpath)
+
+    # tap_coordinates: out-of-bounds, NaN/inf, bool, invalid serial
+    with pytest.raises(ValueError):
+        await fleet.tap_coordinates("../bad", 50.0, 50.0)
+    for bad_coord in (-0.1, 100.1, float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(ValueError):
+            await fleet.tap_coordinates(serial, bad_coord, 50.0)
+        with pytest.raises(ValueError):
+            await fleet.tap_coordinates(serial, 50.0, bad_coord)
+
+    # swipe: out-of-bounds coordinates, non-finite, bool, and duration_ms bounds
+    with pytest.raises(ValueError):
+        await fleet.swipe("../bad", 10.0, 20.0, 30.0, 40.0)
+    for bad_coord in (-1.0, 100.5, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            await fleet.swipe(serial, bad_coord, 20.0, 30.0, 40.0)
+        with pytest.raises(ValueError):
+            await fleet.swipe(serial, 10.0, 20.0, 30.0, bad_coord)
+    for bad_duration in (49, 3001, True, False, 250.5):
+        with pytest.raises(ValueError):
+            await fleet.swipe(serial, 10.0, 20.0, 30.0, 40.0, duration_ms=bad_duration)  # type: ignore[arg-type]
+
+    # keyevent: invalid serial, invalid keycode, bool
+    with pytest.raises(ValueError):
+        await fleet.keyevent("../bad", "KEYCODE_HOME")
+    for bad_key in ("", "KEYCODE_HOME; id", "bad key", True, False):
+        with pytest.raises(ValueError):
+            await fleet.keyevent(serial, bad_key)  # type: ignore[arg-type]
+
+    # perform_action: invalid serial, empty/whitespace action
+    with pytest.raises(ValueError):
+        await fleet.perform_action("../bad", "back")
+    for bad_action in ("", "   ", "\t\n"):
+        with pytest.raises(ValueError):
+            await fleet.perform_action(serial, bad_action)
+
+    # set_scroll: invalid serial, out-of-bounds, bool, float
+    with pytest.raises(ValueError):
+        await fleet.set_scroll("../bad", 50)
+    for bad_pct in (-1, 101, True, False, 50.5):
+        with pytest.raises(ValueError):
+            await fleet.set_scroll(serial, bad_pct)  # type: ignore[arg-type]
+
+    # hardware_vbus_cycle: write gate and missing power_driver checks stay ahead of session
+    monkeypatch.delenv("DEVICELAB_ALLOW_WRITE", raising=False)
+    with pytest.raises(PermissionError):
+        await fleet.hardware_vbus_cycle(serial, delay_sec=99)
+
+    monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "1")
+    fleet_no_power = Fleet(driver=driver, power_driver=None)
+    with pytest.raises(RuntimeError):
+        await fleet_no_power.hardware_vbus_cycle(serial, delay_sec=99)
+
+    with pytest.raises(ValueError):
+        await fleet.hardware_vbus_cycle("../bad", delay_sec=3)
+    for bad_delay in (2, 11, True, False, 3.5):
+        with pytest.raises(ValueError):
+            await fleet.hardware_vbus_cycle(serial, delay_sec=bad_delay)  # type: ignore[arg-type]
+
+    assert session_entered is False
+    assert fleet._locks == {}
+
+    # Valid boundary values succeed
+    nodes = await fleet.get_ui_tree(serial, xpath=".//node")
+    assert len(nodes) >= 1
+    assert session_entered is True
+
+    tap_res = await fleet.tap_coordinates(serial, 0.0, 100.0)
+    assert tap_res["status"] == "ok"
+
+    swipe_min = await fleet.swipe(serial, 0.0, 100.0, 100.0, 0.0, duration_ms=50)
+    assert swipe_min["duration_ms"] == 50
+    swipe_max = await fleet.swipe(serial, 0.0, 0.0, 100.0, 100.0, duration_ms=3000)
+    assert swipe_max["duration_ms"] == 3000
+
+    key_str = await fleet.keyevent(serial, "KEYCODE_HOME")
+    assert key_str["status"] == "ok"
+    key_int = await fleet.keyevent(serial, 4)
+    assert key_int["status"] == "ok"
+
+    action_res = await fleet.perform_action(serial, "  swipe_prev  ")
+    assert action_res["status"] == "ok"
+
+    scroll_min = await fleet.set_scroll(serial, 0)
+    assert scroll_min["scroll_percent"] == 0
+    scroll_max = await fleet.set_scroll(serial, 100)
+    assert scroll_max["scroll_percent"] == 100
+
+    vbus_min = await fleet.hardware_vbus_cycle(serial, delay_sec=3)
+    assert vbus_min["status"] == "ok"
+    vbus_max = await fleet.hardware_vbus_cycle(serial, delay_sec=10)
+    assert vbus_max["status"] == "ok"
+
+
+async def test_batch_actions_validates_serial_open_url_and_scroll_before_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    serial = "mock-android-01"
+
+    session_entered = False
+    original_session = fleet.session
+
+    def _guarded_session(target_serial: str, operation: str = "op"):
+        nonlocal session_entered
+        session_entered = True
+        return original_session(target_serial, operation)
+
+    monkeypatch.setattr(fleet, "session", _guarded_session)
+
+    # Invalid serial rejected before session
+    with pytest.raises(ValueError):
+        await fleet.batch_actions("../bad", [{"action": "wait", "seconds": 0.0}])
+
+    # Invalid open_url in a later step fails before running earlier steps or acquiring session
+    for bad_url_step in (
+        {"action": "open_url"},
+        {"action": "open_url", "url": ""},
+        {"action": "open_url", "url": "javascript:alert(1)"},
+        {"action": "open_url", "url": "file:///etc/passwd"},
+    ):
+        with pytest.raises(ValueError):
+            await fleet.batch_actions(
+                serial,
+                [
+                    {"action": "tap", "text": "Pay Now"},
+                    bad_url_step,
+                ],
+                return_ui_tree=False,
+            )
+
+    # Invalid scroll percent in a later step fails before running earlier steps or acquiring session
+    for bad_pct in (-1, 101, True, False):
+        with pytest.raises(ValueError):
+            await fleet.batch_actions(
+                serial,
+                [
+                    {"action": "tap", "text": "Pay Now"},
+                    {"action": "scroll", "percent": bad_pct},
+                ],
+                return_ui_tree=False,
+            )
+
+    assert session_entered is False
+    assert fleet._locks == {}
+    assert driver._tap_history[serial] == []
+
+    # Valid boundary steps succeed
+    out = await fleet.batch_actions(
+        serial,
+        [
+            {"action": "open_url", "url": "http://localhost:3000/checkout"},
+            {"action": "scroll", "percent": 0},
+            {"action": "scroll", "percent": 100},
+        ],
+        return_ui_tree=False,
+    )
+    assert session_entered is True
+    assert out["status"] == "ok"
+    assert out["executed"] == 3
+
+
+async def test_orchestrator_dispatch_and_cancel_validate_before_mutating_state() -> None:
+    driver = MockFleetDriver(simulated_delay_sec=0.3)
+    fleet = Fleet(driver=driver, power_driver=driver)
+    orchestrator = FleetOrchestrator(fleet)
+
+    jobs = await orchestrator.dispatch(
+        "checkout",
+        assignments={"mock-android-01": "Check checkout flow"},
+        target_url="http://localhost:3000/checkout",
+        wait=False,
+    )
+    assert len(jobs) == 1
+    active_job_id = jobs[0].job_id
+    active_task = orchestrator._tasks["mock-android-01"]
+    await asyncio.sleep(0.02)
+    assert not active_task.done()
+
+    try:
+        # Invalid target_url must fail before cancelling active tasks or mutating _jobs
+        for bad_url in ("file:///etc/passwd", "javascript:alert(1)", "not-a-url"):
+            with pytest.raises(ValueError):
+                await orchestrator.dispatch(
+                    "checkout",
+                    assignments={"mock-android-01": "Replace job"},
+                    target_url=bad_url,
+                    wait=False,
+                )
+            assert not active_task.done()
+            assert orchestrator._jobs["mock-android-01"].job_id == active_job_id
+
+        # Invalid assignment serials or too many serials must fail before cancelling active tasks
+        with pytest.raises(ValueError):
+            await orchestrator.dispatch(
+                "checkout",
+                assignments={"mock-android-01": "Valid", "../bad": "Invalid"},
+                target_url="http://localhost:3000/checkout",
+                wait=False,
+            )
+        assert not active_task.done()
+        assert orchestrator._jobs["mock-android-01"].job_id == active_job_id
+
+        too_many_assignments = {
+            f"mock-dev-{idx}": "Check" for idx in range(MAX_SERIALS_PER_REQUEST + 1)
+        }
+        with pytest.raises(ValueError, match="Too many serials"):
+            await orchestrator.dispatch(
+                "checkout",
+                assignments=too_many_assignments,
+                target_url="http://localhost:3000/checkout",
+                wait=False,
+            )
+        assert not active_task.done()
+        assert orchestrator._jobs["mock-android-01"].job_id == active_job_id
+
+        # cancel rejects invalid serials without touching active tasks
+        with pytest.raises(ValueError):
+            await orchestrator.cancel("../bad")
+        assert not active_task.done()
+    finally:
+        cancelled = await orchestrator.cancel("mock-android-01")
+        assert cancelled is not None
+        assert cancelled.status == "cancelled"
+
+    # Empty instruction is allowed when explicit valid assignments are passed
+    fast_orchestrator = FleetOrchestrator(Fleet(driver=MockFleetDriver(), power_driver=driver))
+    explicit_jobs = await fast_orchestrator.dispatch(
+        "",
+        assignments={"mock-android-01": "Verify checkout"},
+        target_url="http://localhost:3000/checkout",
+        wait=True,
+    )
+    assert len(explicit_jobs) == 1
+    assert explicit_jobs[0].serial == "mock-android-01"
+    assert explicit_jobs[0].status == "completed"
