@@ -538,6 +538,141 @@ def test_ios_two_hop_picks_latest_matching_tab(
     assert ws_url == "ws://127.0.0.1:9222/devtools/page/7"
 
 
+def test_ios_target_multiplexing_recovers_from_32601_and_unwraps_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from contextlib import asynccontextmanager
+
+    import backend.core.drivers.ios_webkit as ios_mod
+
+    driver = IosWebKitDriver(proxy_port=9221)
+    sent_messages: list[dict[str, Any]] = []
+
+    class _TargetMuxWs:
+        def __init__(self) -> None:
+            self._queue: list[str] = []
+            self._sent_target_event = False
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            sent_messages.append(msg)
+            if msg["method"] == "Runtime.evaluate":
+                # Simulate iOS Safari rejecting direct Runtime.evaluate with -32601,
+                # followed by emitting Target.targetCreated.
+                self._queue.append(
+                    json.dumps(
+                        {
+                            "id": msg["id"],
+                            "error": {"code": -32601, "message": "'Runtime' domain was not found"},
+                        }
+                    )
+                )
+                if not self._sent_target_event:
+                    self._sent_target_event = True
+                    self._queue.append(
+                        json.dumps(
+                            {
+                                "method": "Target.targetCreated",
+                                "params": {
+                                    "targetInfo": {"targetId": "page-6", "type": "page"}
+                                },
+                            }
+                        )
+                    )
+            elif msg["method"] == "Target.sendMessageToTarget":
+                inner = json.loads(msg["params"]["message"])
+                assert msg["params"]["targetId"] == "page-6"
+                self._queue.append(json.dumps({"id": msg["id"], "result": {}}))
+                self._queue.append(
+                    json.dumps(
+                        {
+                            "method": "Target.dispatchMessageFromTarget",
+                            "params": {
+                                "targetId": "page-6",
+                                "message": json.dumps(
+                                    {
+                                        "id": inner["id"],
+                                        "result": {
+                                            "result": {
+                                                "value": '{"lcpSec":0.35,"findings":[]}'
+                                            }
+                                        },
+                                    }
+                                ),
+                            },
+                        }
+                    )
+                )
+
+        async def recv(self) -> str:
+            return self._queue.pop(0)
+
+    @asynccontextmanager
+    async def _fake_connect(ws_url: str, **kwargs: Any):  # type: ignore[no-untyped-def]
+        yield _TargetMuxWs()
+
+    monkeypatch.setattr(ios_mod.websockets, "connect", _fake_connect)
+
+    replies = asyncio.run(
+        driver._send_inspector_commands(
+            "ws://127.0.0.1:9222/devtools/page/6",
+            [("Runtime.evaluate", {"expression": "1+1", "returnByValue": True})],
+        )
+    )
+
+    assert [m["method"] for m in sent_messages] == [
+        "Runtime.evaluate",
+        "Target.sendMessageToTarget",
+    ]
+    assert len(replies) == 1
+    assert replies[0]["result"]["result"]["value"] == '{"lcpSec":0.35,"findings":[]}'
+
+
+def test_ios_direct_inspector_protocol_backward_compatible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from contextlib import asynccontextmanager
+
+    import backend.core.drivers.ios_webkit as ios_mod
+
+    driver = IosWebKitDriver(proxy_port=9221)
+
+    class _DirectWs:
+        def __init__(self) -> None:
+            self._queue: list[str] = []
+
+        async def send(self, raw: str) -> None:
+            msg = json.loads(raw)
+            self._queue.append(
+                json.dumps(
+                    {
+                        "id": msg["id"],
+                        "result": {"result": {"value": {"lcpSec": 0.5, "findings": []}}},
+                    }
+                )
+            )
+
+        async def recv(self) -> str:
+            return self._queue.pop(0)
+
+    @asynccontextmanager
+    async def _fake_connect(ws_url: str, **kwargs: Any):  # type: ignore[no-untyped-def]
+        yield _DirectWs()
+
+    monkeypatch.setattr(ios_mod.websockets, "connect", _fake_connect)
+
+    replies = asyncio.run(
+        driver._send_inspector_commands(
+            "ws://127.0.0.1:9222/devtools/page/1",
+            [("Runtime.evaluate", {"expression": "1+1", "returnByValue": True})],
+        )
+    )
+    assert len(replies) == 1
+    assert replies[0]["result"]["result"]["value"] == {"lcpSec": 0.5, "findings": []}
+
+
 def test_ios_continues_ws_navigate_even_when_wda_foreground_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

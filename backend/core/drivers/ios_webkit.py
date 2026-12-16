@@ -427,14 +427,107 @@ class IosWebKitDriver:
     ) -> list[dict[str, Any]]:
         responses: list[dict[str, Any]] = []
         async with websockets.connect(ws_url, open_timeout=3.0, close_timeout=2.0) as ws:
-            for msg_id, (method, params) in enumerate(commands, start=1):
-                await ws.send(json.dumps({"id": msg_id, "method": method, "params": params}))
+            target_id: str | None = None
+            target_type: str | None = None
+            outer_id = 0
+            inner_id = 0
+
+            def _record_target_event(msg: dict[str, Any]) -> None:
+                nonlocal target_id, target_type
+                if msg.get("method") != "Target.targetCreated":
+                    return
+                params = msg.get("params") or {}
+                info = params.get("targetInfo") or {}
+                tid = info.get("targetId")
+                ttype = str(info.get("type") or "")
+                if (
+                    isinstance(tid, str)
+                    and tid
+                    and (
+                        target_id is None
+                        or (
+                            ttype in ("page", "web-page")
+                            and target_type not in ("page", "web-page")
+                        )
+                    )
+                ):
+                    target_id = tid
+                    target_type = ttype
+
+            async def _drain_target_events(duration_sec: float) -> None:
+                deadline = time.monotonic() + duration_sec
+                while time.monotonic() < deadline:
+                    remaining = max(0.02, deadline - time.monotonic())
+                    try:
+                        raw_ev = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                    except (TimeoutError, IndexError):
+                        break
+                    ev = json.loads(raw_ev)
+                    if isinstance(ev, dict):
+                        _record_target_event(ev)
+                    if target_id is not None and target_type in ("page", "web-page"):
+                        break
+
+            async def _send_direct(method: str, params: dict[str, Any]) -> dict[str, Any]:
+                nonlocal outer_id
+                outer_id += 1
+                req_id = outer_id
+                await ws.send(json.dumps({"id": req_id, "method": method, "params": params}))
                 while True:
                     raw_reply = await asyncio.wait_for(ws.recv(), timeout=5.0)
                     reply = json.loads(raw_reply)
-                    if isinstance(reply, dict) and reply.get("id") == msg_id:
-                        responses.append(reply)
-                        break
+                    if isinstance(reply, dict):
+                        _record_target_event(reply)
+                        if reply.get("id") == req_id:
+                            return reply
+
+            async def _send_target(method: str, params: dict[str, Any]) -> dict[str, Any]:
+                nonlocal outer_id, inner_id
+                outer_id += 1
+                inner_id += 1
+                cur_inner_id = inner_id
+                wrapped = {
+                    "id": outer_id,
+                    "method": "Target.sendMessageToTarget",
+                    "params": {
+                        "targetId": target_id,
+                        "message": json.dumps(
+                            {"id": cur_inner_id, "method": method, "params": params}
+                        ),
+                    },
+                }
+                await ws.send(json.dumps(wrapped))
+                while True:
+                    raw_reply = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                    reply = json.loads(raw_reply)
+                    if not isinstance(reply, dict):
+                        continue
+                    _record_target_event(reply)
+                    if reply.get("method") == "Target.dispatchMessageFromTarget":
+                        rparams = reply.get("params") or {}
+                        if rparams.get("targetId") == target_id and isinstance(
+                            rparams.get("message"), str
+                        ):
+                            inner_reply = json.loads(rparams["message"])
+                            if (
+                                isinstance(inner_reply, dict)
+                                and inner_reply.get("id") == cur_inner_id
+                            ):
+                                return inner_reply
+
+            await _drain_target_events(0.15)
+            for method, params in commands:
+                if target_id is not None:
+                    reply = await _send_target(method, params)
+                else:
+                    reply = await _send_direct(method, params)
+                    err = reply.get("error")
+                    if isinstance(err, dict) and err.get("code") == -32601:
+                        if target_id is None:
+                            await _drain_target_events(1.0)
+                        if target_id is not None:
+                            reply = await _send_target(method, params)
+                responses.append(reply)
         return responses
 
     async def get_ui_tree(self, serial: str, xpath: str | None = None) -> list[UiNode]:
