@@ -8,8 +8,8 @@ import time
 import pytest
 
 from backend.core.drivers.mock_driver import MockFleetDriver
-from backend.core.fleet import Fleet
-from backend.core.models import BBox, DeviceStatus, QaIssue
+from backend.core.fleet import MAX_BATCH_STEP_WAIT_SEC, Fleet
+from backend.core.models import ActionStep, BBox, DeviceStatus, QaIssue
 from backend.core.orchestrator import FleetOrchestrator
 from backend.core.security import (
     MAX_BATCH_STEPS,
@@ -789,3 +789,139 @@ async def test_orchestrator_dispatch_and_cancel_validate_before_mutating_state()
     assert len(explicit_jobs) == 1
     assert explicit_jobs[0].serial == "mock-android-01"
     assert explicit_jobs[0].status == "completed"
+
+
+async def test_batch_scroll_syncs_state_and_refreshes_stale_audit_screenshot() -> None:
+    driver = _ScreenshotCountingDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    serial = "mock-android-01"
+    url = "http://localhost:3000/checkout"
+
+    # Scrolling without a cached inspection updates _scroll_positions without marking stale
+    out_uncached = await fleet.batch_actions(
+        serial,
+        [{"action": "scroll", "percent": 35}],
+        return_ui_tree=False,
+    )
+    assert out_uncached["status"] == "ok"
+    assert fleet.get_scroll_percent(serial) == 35
+    assert fleet.get_cached_inspect(serial) is None
+    assert fleet.is_inspect_screenshot_stale(serial) is False
+
+    # Populate cached inspection, then scroll via batch_actions
+    await fleet.web_sync_and_inspect([serial], url)
+    cached = fleet.get_cached_inspect(serial)
+    assert cached is not None
+    assert fleet.is_inspect_screenshot_stale(serial) is False
+    driver.screenshot_calls = 0
+
+    out_scrolled = await fleet.batch_actions(
+        serial,
+        [{"action": "scroll", "percent": 70}],
+        return_ui_tree=False,
+    )
+    assert out_scrolled["results"][0]["result"]["scroll_percent"] == 70
+    assert fleet.get_scroll_percent(serial) == 70
+    assert cached.scroll_percent == 70
+    assert fleet.is_inspect_screenshot_stale(serial) is True
+
+    # collect_inspections_for_audit refreshes the stale screenshot and clears the stale flag
+    _, inspections = await fleet.collect_inspections_for_audit(url, [serial])
+    assert driver.screenshot_calls == 1
+    assert inspections[serial].scroll_percent == 70
+    assert fleet.is_inspect_screenshot_stale(serial) is False
+
+    # scroll followed by open_url or reload clears the stale flag via set_cached_inspect
+    await fleet.batch_actions(
+        serial,
+        [
+            {"action": "scroll", "percent": 40},
+            {"action": "open_url", "url": url},
+        ],
+        return_ui_tree=False,
+    )
+    assert fleet.get_scroll_percent(serial) == 40
+    assert fleet.is_inspect_screenshot_stale(serial) is False
+
+    await fleet.batch_actions(
+        serial,
+        [
+            {"action": "scroll", "percent": 80},
+            {"action": "reload"},
+        ],
+        return_ui_tree=False,
+    )
+    assert fleet.get_scroll_percent(serial) == 80
+    assert fleet.is_inspect_screenshot_stale(serial) is False
+
+
+async def test_batch_actions_rejects_invalid_waits_before_session_and_reports_exact_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    serial = "mock-android-01"
+
+    session_entered = False
+    original_session = fleet.session
+
+    def _guarded_session(target_serial: str, operation: str = "op"):
+        nonlocal session_entered
+        session_entered = True
+        return original_session(target_serial, operation)
+
+    monkeypatch.setattr(fleet, "session", _guarded_session)
+
+    # Boolean, negative, non-finite, and > MAX_BATCH_STEP_WAIT_SEC waits fail before locking
+    invalid_waits: list[ActionStep | dict[str, object]] = [
+        {"action": "wait", "seconds": True},
+        {"action": "wait", "seconds": False},
+        ActionStep.model_construct(action="wait", seconds=True),
+        {"action": "wait", "seconds": -0.1},
+        {"action": "wait", "seconds": float("nan")},
+        {"action": "wait", "seconds": float("inf")},
+        {"action": "wait", "seconds": float("-inf")},
+        {"action": "wait", "seconds": MAX_BATCH_STEP_WAIT_SEC + 0.01},
+        {"action": "wait", "seconds": 15.0},
+    ]
+    for bad_wait in invalid_waits:
+        with pytest.raises(ValueError, match="Invalid wait duration"):
+            await fleet.batch_actions(
+                serial,
+                [{"action": "tap", "text": "Pay Now"}, bad_wait],
+                return_ui_tree=False,
+            )
+
+    # Four 10.0s steps pass per-step bounds and still fail cumulative wait check before locking
+    with pytest.raises(ValueError, match="Total wait duration"):
+        await fleet.batch_actions(
+            serial,
+            [{"action": "wait", "seconds": MAX_BATCH_STEP_WAIT_SEC}] * 4,
+            return_ui_tree=False,
+        )
+
+    assert session_entered is False
+    assert fleet._locks == {}
+    assert driver._tap_history[serial] == []
+
+    # Valid boundary wait values sleep for the exact reported duration
+    slept: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr("backend.core.fleet.asyncio.sleep", _fake_sleep)
+
+    out = await fleet.batch_actions(
+        serial,
+        [
+            {"action": "wait", "seconds": 0.0},
+            {"action": "wait", "seconds": 0.25},
+            {"action": "wait", "seconds": MAX_BATCH_STEP_WAIT_SEC},
+        ],
+        return_ui_tree=False,
+    )
+    assert session_entered is True
+    assert slept == [0.0, 0.25, MAX_BATCH_STEP_WAIT_SEC]
+    assert [step["result"]["waited_sec"] for step in out["results"]] == slept
+
