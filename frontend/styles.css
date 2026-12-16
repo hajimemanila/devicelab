@@ -3966,6 +3966,7 @@ dialog.live-touch-modal::backdrop {
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    min-width: var(--touch-target-primary);
     padding: 8px 10px;
   }
 
@@ -3983,10 +3984,25 @@ dialog.live-touch-modal::backdrop {
   }
 
   .btn-pin,
-  .top-bar .btn-pin {
+  .top-bar .btn-pin,
+  .inspector-drawer.is-collapsed #btnToggleDrawer {
     min-width: var(--touch-target-primary);
     min-height: var(--touch-target-primary);
     padding: 0;
+  }
+
+  .inspector-body .seg-btn,
+  .audit-modal__controls .seg-btn,
+  .audit-devices-toggle,
+  .audit-modal__actions .btn,
+  .audit-modal__footer form .btn {
+    min-width: var(--touch-target-primary);
+    min-height: var(--touch-target-primary);
+  }
+
+  #syncScrollSlider {
+    min-height: var(--touch-target-primary);
+    touch-action: manipulation;
   }
 
   .btn-mobile-chrome-toggle {
@@ -4019,9 +4035,11 @@ dialog.live-touch-modal::backdrop {
 
   #gridLayoutSwitcher .seg-btn,
   .compare-scroll-presets .seg-btn {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    min-width: var(--touch-target-primary);
     min-height: var(--touch-target-compact);
     padding: 6px 10px;
     font-size: 12px;
@@ -4029,6 +4047,8 @@ dialog.live-touch-modal::backdrop {
   }
 
   .device-card__footer .btn-open-fullscreen {
+    position: relative;
+    min-width: var(--touch-target-primary);
     min-height: var(--touch-target-compact);
     padding: 6px 12px;
     font-size: 12px;
@@ -4048,20 +4068,37 @@ dialog.live-touch-modal::backdrop {
     width: max-content;
     min-width: 100%;
     max-width: none;
-    gap: 1px;
+    gap: 2px;
   }
 
   .inspector-tabs__group .seg-btn {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex: 1 0 auto;
     flex-shrink: 0;
+    min-width: var(--touch-target-primary);
     min-height: var(--touch-target-compact);
     padding: 6px 6px;
     font-size: 12px;
     letter-spacing: -0.015em;
     touch-action: manipulation;
+  }
+
+  #gridLayoutSwitcher .seg-btn::after,
+  .compare-scroll-presets .seg-btn::after,
+  .device-card__footer .btn-open-fullscreen::after,
+  .inspector-tabs__group .seg-btn::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    min-width: var(--touch-target-primary);
+    min-height: var(--touch-target-primary);
+    width: 100%;
+    height: 100%;
   }
 
   .live-touch-toolbar {
@@ -4336,8 +4373,22 @@ dialog.live-touch-modal::backdrop {
   }
 
   .live-touch-modal__nav .btn-sm:not(#btnCloseLiveTouch) {
+    position: relative;
+    min-width: var(--touch-target-primary);
     min-height: var(--touch-target-compact);
     padding: 4px 10px;
+  }
+
+  .live-touch-modal__nav .btn-sm:not(#btnCloseLiveTouch)::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    min-width: var(--touch-target-primary);
+    min-height: var(--touch-target-primary);
+    width: 100%;
+    height: 100%;
   }
 
   #btnCloseLiveTouch {
@@ -4380,7 +4431,7 @@ dialog.live-touch-modal::backdrop {
   }
 
   .audit-modal__header {
-    padding: calc(4px + var(--sat)) calc(12px + var(--sar)) 4px calc(12px + var(--sal));
+    padding: calc(2px + var(--sat)) calc(12px + var(--sar)) 2px calc(12px + var(--sal));
   }
 
   .audit-modal__controls,
@@ -4396,9 +4447,39 @@ dialog.live-touch-modal::backdrop {
     padding-top: 2px;
   }
 
+  body.is-mobile-chrome-expanded .compare-toolbar {
+    padding: 0 8px;
+    margin-bottom: 1px;
+  }
+
   .compare-toolbar {
     padding: 0 8px;
     margin-bottom: 1px;
+  }
+
+  .compare-scroll-wrap {
+    gap: 4px;
+  }
+
+  #syncScrollSlider {
+    margin: -4px 0;
+  }
+
+  .audit-modal__controls {
+    padding: 2px 12px;
+    gap: 2px;
+  }
+
+  .audit-modal__controls .control-label {
+    display: none;
+  }
+
+  .audit-modal__overview {
+    padding: 2px 12px;
+  }
+
+  .audit-summary-bar__meta {
+    flex: 1 1 auto;
   }
 
   .compare-diff-strip {

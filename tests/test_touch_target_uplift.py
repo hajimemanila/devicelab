@@ -170,13 +170,81 @@ def test_handheld_touch_targets_and_zero_overflow(
         assert qa_metrics["inspectorTabsOverflowOk"] is True
         assert qa_metrics["firstCardLogOverflow"] is True
 
-        # Switch to Compare view and verify compact scroll presets >= 36px
+        # Verify compact controls expose 44x44px ::after hit areas via elementFromPoint
+        compact_hit_ok = page.evaluate(
+            """() => {
+                const probe = (selector) => {
+                    const el = document.querySelector(selector);
+                    if (!el) return null;
+                    const after = getComputedStyle(el, '::after');
+                    el.scrollIntoView({ block: 'center', inline: 'center' });
+                    const r = el.getBoundingClientRect();
+                    const cx = r.left + r.width / 2;
+                    const topHit = document.elementFromPoint(cx, r.top - 2);
+                    const botHit = document.elementFromPoint(cx, r.bottom + 2);
+                    return {
+                        minW: parseFloat(after.minWidth) || 0,
+                        minH: parseFloat(after.minHeight) || 0,
+                        topOk: topHit === el || el.contains(topHit),
+                        botOk: botHit === el || el.contains(botHit),
+                    };
+                };
+                return {
+                    gridBtn: probe('#gridLayoutSwitcher .seg-btn'),
+                    inspectorTab: probe('.inspector-tabs__group .seg-btn'),
+                    fullscreenBtn: probe('.device-card__footer .btn-open-fullscreen'),
+                };
+            }"""
+        )
+        for key, res in compact_hit_ok.items():
+            assert res is not None, (width, height, key)
+            assert res["minW"] >= 44 and res["minH"] >= 44, (width, height, key, res)
+            assert res["topOk"] and res["botOk"], (width, height, key, res)
+
+        # Verify collapsed #btnToggleDrawer and .inspector-body .seg-btn >= 44x44px
+        page.click("#btnToggleDrawer")
+        collapsed_drawer_btn = page.evaluate(
+            """() => {
+                const r = document.getElementById('btnToggleDrawer').getBoundingClientRect();
+                return { width: r.width, height: r.height };
+            }"""
+        )
+        assert collapsed_drawer_btn["width"] >= 44 and collapsed_drawer_btn["height"] >= 44, (
+            width,
+            height,
+            collapsed_drawer_btn,
+        )
+        page.click("#btnToggleDrawer")
+        if page.locator('.accordion-header[data-accordion-tab="console-net"]').is_visible():
+            page.click('.accordion-header[data-accordion-tab="console-net"]')
+        else:
+            page.click('.inspector-tabs__group .seg-btn[data-tab="console-net"]')
+        inspector_filter_btns = page.evaluate(
+            """() => Array.from(document.querySelectorAll('.inspector-body .seg-btn'))
+                .map((el) => {
+                    const r = el.getBoundingClientRect();
+                    return { width: r.width, height: r.height };
+                })
+                .filter((r) => r.width > 0 || r.height > 0)"""
+        )
+        assert len(inspector_filter_btns) >= 2, (width, height, inspector_filter_btns)
+        for btn in inspector_filter_btns:
+            assert btn["width"] >= 44 and btn["height"] >= 44, (width, height, btn)
+
+        # Switch to Compare view and verify compact scroll presets >= 36px & slider >= 44px
         page.click('[data-view="compare"]')
+        if (
+            page.locator("#btnToggleMobileChrome").is_visible()
+            and page.get_attribute("#btnToggleMobileChrome", "aria-expanded") == "false"
+        ):
+            page.click("#btnToggleMobileChrome")
         page.wait_for_selector(".compare-scroll-presets .seg-btn", state="visible", timeout=5_000)
         compare_metrics = page.evaluate(
             """() => ({
                 innerWidth: window.innerWidth,
                 scrollWidth: document.documentElement.scrollWidth,
+                sliderHeight: document.getElementById('syncScrollSlider')
+                    ?.getBoundingClientRect().height || 0,
                 presets: Array.from(
                     document.querySelectorAll('.compare-scroll-presets .seg-btn')
                 ).map((el) => {
@@ -186,6 +254,7 @@ def test_handheld_touch_targets_and_zero_overflow(
             })"""
         )
         assert compare_metrics["scrollWidth"] <= compare_metrics["innerWidth"], compare_metrics
+        assert compare_metrics["sliderHeight"] >= 44, (width, height, compare_metrics)
         assert len(compare_metrics["presets"]) == 3
         for preset in compare_metrics["presets"]:
             assert preset["height"] >= 36, (width, height, preset)
@@ -228,8 +297,63 @@ def test_handheld_touch_targets_and_zero_overflow(
         page.click("#btnCloseLiveTouch")
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
 
+        # Verify Audit Modal tabs and device toggle >= 44x44px
+        if (
+            page.locator("#btnToggleMobileChrome").is_visible()
+            and page.get_attribute("#btnToggleMobileChrome", "aria-expanded") == "false"
+        ):
+            page.click("#btnToggleMobileChrome")
+        page.click("#btnAuditBundle")
+        page.wait_for_selector("#auditModal[open]", timeout=10_000)
+        audit_btns = page.evaluate(
+            """() => Array.from(
+                document.querySelectorAll(
+                    ".audit-modal__controls .seg-group[role='tablist'] .seg-btn, "
+                    + "#btnToggleAuditDevices"
+                )
+            ).map((el) => {
+                const r = el.getBoundingClientRect();
+                return { id: el.id || null, width: r.width, height: r.height };
+            })"""
+        )
+        assert len(audit_btns) >= 5, audit_btns
+        for btn in audit_btns:
+            assert btn["width"] >= 44 and btn["height"] >= 44, (width, height, btn)
+        page.click("#btnCloseAuditModal")
+        page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
+
+        # Verify Audit Modal tabs and device toggle >= 44x44px
+        if (
+            page.locator("#btnToggleMobileChrome").is_visible()
+            and page.get_attribute("#btnToggleMobileChrome", "aria-expanded") == "false"
+        ):
+            page.click("#btnToggleMobileChrome")
+        page.click("#btnAuditBundle")
+        page.wait_for_selector("#auditModal[open]", timeout=10_000)
+        audit_btns = page.evaluate(
+            """() => Array.from(
+                document.querySelectorAll(
+                    ".audit-modal__controls .seg-group[role='tablist'] .seg-btn, "
+                    + "#btnToggleAuditDevices"
+                )
+            ).map((el) => {
+                const r = el.getBoundingClientRect();
+                return { id: el.id || null, width: r.width, height: r.height };
+            })"""
+        )
+        assert len(audit_btns) >= 5, audit_btns
+        for btn in audit_btns:
+            assert btn["width"] >= 44 and btn["height"] >= 44, (width, height, btn)
+        page.click("#btnCloseAuditModal")
+        page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
+
         # Switch to Fleet Dispatch mode and verify primary controls >= 44px & zero overflow
         page.click('[data-mode="fleet"]')
+        if (
+            page.locator("#btnToggleMobileChrome").is_visible()
+            and page.get_attribute("#btnToggleMobileChrome", "aria-expanded") == "false"
+        ):
+            page.click("#btnToggleMobileChrome")
         page.wait_for_selector("#fleetBar:not([hidden])", timeout=5_000)
         fleet_metrics = page.evaluate(
             """() => ({
