@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -272,3 +273,113 @@ def test_android_web_open_and_inspect_falls_back_to_take_screenshot_on_timeout(
     assert result.serial == "mock-android-01"
     assert result.url == "https://gist.github.com/example"
     assert result.screenshot_b64 != ""
+
+
+def test_ios_two_hop_iwdp_resolution_skips_non_http_tabs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = IosWebKitDriver(proxy_port=9221)
+    requested_endpoints: list[str] = []
+
+    async def _fake_fetch_json_list(endpoint: str) -> list[dict[str, Any]]:
+        requested_endpoints.append(endpoint)
+        if endpoint == "http://127.0.0.1:9221/json":
+            return [{"deviceId": "ios-udid-1", "url": "127.0.0.1:9222"}]
+        if endpoint == "http://127.0.0.1:9222/json":
+            return [
+                {
+                    "url": "data:text/html,",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/5",
+                },
+                {
+                    "url": "https://gist.github.com/example",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/6",
+                },
+            ]
+        return []
+
+    monkeypatch.setattr(driver, "_fetch_json_list", _fake_fetch_json_list)
+
+    ws_url = asyncio.run(
+        driver._resolve_debugger_ws_url("ios-udid-1", target_url="https://other.example/")
+    )
+    assert ws_url == "ws://127.0.0.1:9222/devtools/page/6"
+    assert requested_endpoints == [
+        "http://127.0.0.1:9221/json",
+        "http://127.0.0.1:9222/json",
+    ]
+
+
+def test_ios_two_hop_iwdp_isolates_multiple_devices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = IosWebKitDriver(proxy_port=9221)
+
+    async def _fake_fetch_json_list(endpoint: str) -> list[dict[str, Any]]:
+        if endpoint == "http://127.0.0.1:9221/json":
+            return [
+                {"deviceId": "ios-udid-1", "url": "127.0.0.1:9222"},
+                {"deviceId": "ios-udid-2", "url": "127.0.0.1:9223"},
+            ]
+        if endpoint == "http://127.0.0.1:9223/json":
+            return [
+                {
+                    "url": "https://target.example/",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1:9223/devtools/page/2",
+                }
+            ]
+        raise AssertionError(f"Unexpected endpoint queried: {endpoint}")
+
+    monkeypatch.setattr(driver, "_fetch_json_list", _fake_fetch_json_list)
+
+    ws_url = asyncio.run(driver._resolve_debugger_ws_url("ios-udid-2"))
+    assert ws_url == "ws://127.0.0.1:9223/devtools/page/2"
+
+
+def test_ios_run_visual_qa_executes_dom_inspection_via_two_hop_ws(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = IosWebKitDriver(proxy_port=9221)
+
+    async def _fake_fetch_json_list(endpoint: str) -> list[dict[str, Any]]:
+        if endpoint == "http://127.0.0.1:9221/json":
+            return [{"deviceId": "ios-udid-1", "url": "127.0.0.1:9222"}]
+        if endpoint == "http://127.0.0.1:9222/json":
+            return [
+                {
+                    "url": "https://gist.github.com/example",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/6",
+                }
+            ]
+        return []
+
+    async def _fake_inspector_cmds(
+        ws_url: str, commands: list[tuple[str, dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        assert ws_url == "ws://127.0.0.1:9222/devtools/page/6"
+        return [
+            {"id": 1, "result": {}},
+            {
+                "id": 2,
+                "result": {
+                    "result": {
+                        "value": {
+                            "scrollWidth": 520,
+                            "innerWidth": 390,
+                            "lcpSec": 0.45,
+                            "overflowSelector": ".wide-code",
+                            "overflowBbox": {"left": 0, "top": 10, "width": 100, "height": 20},
+                        }
+                    }
+                },
+            },
+        ]
+
+    monkeypatch.setattr(driver, "_fetch_json_list", _fake_fetch_json_list)
+    monkeypatch.setattr(driver, "_send_inspector_commands", _fake_inspector_cmds)
+    monkeypatch.setattr(driver, "take_screenshot", AsyncMock(return_value=_TINY_PNG))
+
+    issues = asyncio.run(driver.run_visual_qa("ios-udid-1", "https://gist.github.com/example"))
+    assert len(issues) == 1
+    assert issues[0].id == "ios-horizontal-overflow-1"
+    assert issues[0].selector == ".wide-code"

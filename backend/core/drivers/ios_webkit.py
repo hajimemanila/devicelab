@@ -316,9 +316,7 @@ class IosWebKitDriver:
         async with get_ios_screenshot_semaphore():
             return await asyncio.to_thread(_grab)
 
-    async def _fetch_proxy_targets(self) -> list[dict[str, Any]]:
-        endpoint = f"http://127.0.0.1:{self.proxy_port}/json"
-
+    async def _fetch_json_list(self, endpoint: str) -> list[dict[str, Any]]:
         def _get() -> list[dict[str, Any]]:
             try:
                 with urllib.request.urlopen(endpoint, timeout=3.0) as resp:
@@ -332,20 +330,100 @@ class IosWebKitDriver:
 
         return await asyncio.to_thread(_get)
 
-    async def _resolve_debugger_ws_url(self, serial: str) -> str | None:
+    async def _fetch_proxy_targets(self, endpoint: str | None = None) -> list[dict[str, Any]]:
+        target_endpoint = endpoint or f"http://127.0.0.1:{self.proxy_port}/json"
+        return await self._fetch_json_list(target_endpoint)
+
+    @staticmethod
+    def _select_ws_url_from_tabs(
+        tabs: list[dict[str, Any]],
+        *,
+        serial: str,
+        target_url: str | None = None,
+    ) -> str | None:
+        valid_tabs: list[dict[str, Any]] = []
+        for tab in tabs:
+            ws_url = tab.get("webSocketDebuggerUrl")
+            if isinstance(ws_url, str) and ws_url.startswith(("ws://", "wss://")):
+                valid_tabs.append(tab)
+        if not valid_tabs:
+            return None
+
+        # In flat mode, prefer tabs explicitly tagged with matching serial if any exist.
+        serial_matched = [
+            tab
+            for tab in valid_tabs
+            if (tab.get("deviceId") or tab.get("udid") or tab.get("id") or "") == serial
+        ]
+        pool = serial_matched or valid_tabs
+
+        desired = (target_url or "").strip().rstrip("/")
+        if desired:
+            for tab in pool:
+                tab_url = str(tab.get("url") or "").strip().rstrip("/")
+                if tab_url == desired:
+                    return str(tab["webSocketDebuggerUrl"])
+
+        http_tabs = [
+            tab
+            for tab in pool
+            if str(tab.get("url") or "").strip().startswith(("http://", "https://"))
+        ]
+        if http_tabs:
+            return str(http_tabs[-1]["webSocketDebuggerUrl"])
+
+        return str(pool[-1]["webSocketDebuggerUrl"])
+
+    async def _resolve_debugger_ws_url(
+        self, serial: str, target_url: str | None = None
+    ) -> str | None:
         clean = validate_serial(serial)
+        desired_url = target_url or self._current_urls.get(clean)
         targets = await self._fetch_proxy_targets()
-        fallback_ws: str | None = None
-        for target in targets:
-            ws_url = target.get("webSocketDebuggerUrl")
-            if not isinstance(ws_url, str) or not ws_url.startswith(("ws://", "wss://")):
-                continue
-            target_udid = target.get("deviceId") or target.get("udid") or ""
-            if target_udid == clean:
-                return ws_url
-            if fallback_ws is None and target.get("type", "page") == "page":
-                fallback_ws = ws_url
-        return fallback_ws
+        if not targets:
+            return None
+
+        # Flat format (direct tab list or legacy mocks with webSocketDebuggerUrl)
+        if any(
+            isinstance(t.get("webSocketDebuggerUrl"), str)
+            and str(t.get("webSocketDebuggerUrl")).startswith(("ws://", "wss://"))
+            for t in targets
+        ):
+            return self._select_ws_url_from_tabs(
+                targets, serial=clean, target_url=desired_url
+            )
+
+        # Two-hop iwdp format: 9221/json returns device entries pointing to per-device ports
+        matched_device: dict[str, Any] | None = None
+        for entry in targets:
+            entry_udid = str(
+                entry.get("deviceId") or entry.get("udid") or entry.get("id") or ""
+            ).strip()
+            if entry_udid == clean:
+                matched_device = entry
+                break
+        if matched_device is None and len(targets) == 1:
+            only_udid = str(
+                targets[0].get("deviceId") or targets[0].get("udid") or targets[0].get("id") or ""
+            ).strip()
+            if not only_udid:
+                matched_device = targets[0]
+        if matched_device is None:
+            return None
+
+        raw_device_url = str(matched_device.get("url") or "").strip()
+        if not raw_device_url:
+            return None
+        if not raw_device_url.startswith(("http://", "https://")):
+            raw_device_url = f"http://{raw_device_url}"
+        device_endpoint = raw_device_url.rstrip("/")
+        if not device_endpoint.endswith("/json"):
+            device_endpoint = f"{device_endpoint}/json"
+
+        device_tabs = await self._fetch_json_list(device_endpoint)
+        return self._select_ws_url_from_tabs(
+            device_tabs, serial=clean, target_url=desired_url
+        )
 
     async def _send_inspector_commands(
         self, ws_url: str, commands: list[tuple[str, dict[str, Any]]]
@@ -439,7 +517,7 @@ class IosWebKitDriver:
         navigation_error: str | None = None
         inspector_error: str | None = None
 
-        ws_url = await self._resolve_debugger_ws_url(clean)
+        ws_url = await self._resolve_debugger_ws_url(clean, target_url=clean_url)
         if ws_url:
             cmds: list[tuple[str, dict[str, Any]]] = []
             if clear_cache:
@@ -468,6 +546,22 @@ class IosWebKitDriver:
                 await asyncio.sleep(0.8)
                 navigated = True
                 navigation_method = "wda"
+                retry_ws = await self._resolve_debugger_ws_url(clean, target_url=clean_url)
+                if retry_ws:
+                    with suppress(Exception):
+                        replies = await self._send_inspector_commands(
+                            retry_ws,
+                            [
+                                (
+                                    "Runtime.evaluate",
+                                    {"expression": _IOS_INSPECT_JS, "returnByValue": True},
+                                )
+                            ],
+                        )
+                        last_reply = replies[-1] if replies else {}
+                        val = last_reply.get("result", {}).get("result", {}).get("value")
+                        if isinstance(val, dict):
+                            eval_metrics = val
             except Exception as exc:
                 wda_error = f"WDA open_url failed: {exc}"
                 navigation_error = f"{inspector_error}; {wda_error}"
