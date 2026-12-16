@@ -11,6 +11,8 @@ from backend.core.fleet import Fleet
 from backend.core.models import DeviceInfo, DeviceStatus, FleetJobState
 from backend.core.security import validate_serial, validate_serials, validate_url
 
+_TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "hitl_required", "cancelled"})
+
 
 class FleetOrchestrator:
     """Plans and executes heterogeneous parallel jobs across the device fleet."""
@@ -81,17 +83,37 @@ class FleetOrchestrator:
             )
         return planned
 
-    async def _run_job(self, job: FleetJobState, target_url: str) -> None:
-        serial = job.serial
-        job.status = "running"
-        job.started_at = datetime.now(UTC).isoformat()
-        job.progress = 15
-        job.logs.append(f"[{job.layer}] Acquiring Fleet.session({serial})")
-        self.fleet.mark_status(serial, DeviceStatus.RUNNING)
-        self.fleet.set_active_job(serial, job.title)
+    async def _finalize_cancelled_job(
+        self,
+        serial: str,
+        job: FleetJobState,
+        task: asyncio.Task[None] | None = None,
+    ) -> None:
+        if task is not None and self._tasks.get(serial) is task:
+            self._tasks.pop(serial, None)
+        if job.status in _TERMINAL_JOB_STATUSES:
+            return
+        job.status = "cancelled"
+        job.finished_at = datetime.now(UTC).isoformat()
+        job.logs.append("Job cancelled by operator")
+        if self._jobs.get(serial) is job:
+            self.fleet.mark_status(serial, DeviceStatus.IDLE)
+            self.fleet.set_active_job(serial, None)
         await self.fleet.broadcast("job_updated", job.model_dump())
 
+    async def _run_job(self, job: FleetJobState, target_url: str) -> None:
+        serial = job.serial
+        current_task = asyncio.current_task()
         try:
+            job.status = "running"
+            job.started_at = datetime.now(UTC).isoformat()
+            job.progress = 15
+            job.logs.append(f"[{job.layer}] Acquiring Fleet.session({serial})")
+            if self._jobs.get(serial) is job:
+                self.fleet.mark_status(serial, DeviceStatus.RUNNING)
+                self.fleet.set_active_job(serial, job.title)
+            await self.fleet.broadcast("job_updated", job.model_dump())
+
             async with self.fleet.session(serial, f"fleet_job:{job.job_id}") as sess:
                 job.progress = 45
                 job.logs.append(f"Inspecting {target_url}")
@@ -107,30 +129,55 @@ class FleetOrchestrator:
                     job.status = "hitl_required"
                     job.progress = 75
                     job.logs.append("FLAG_SECURE black screen detected -> hitl_required")
-                    self.fleet.mark_status(serial, DeviceStatus.HITL_REQUIRED)
+                    if self._jobs.get(serial) is job:
+                        self.fleet.mark_status(serial, DeviceStatus.HITL_REQUIRED)
                 else:
                     job.progress = 80
                     await self.fleet.broadcast("job_updated", job.model_dump())
                     if job.layer == "vlm":
                         issues = await sess.run_visual_qa(target_url)
-                        job.logs.append(f"Visual QA complete ({len(issues)} issue(s))")
+                        vqa_state = self.fleet.get_visual_qa_state(serial)
+                        hitl_detected = (
+                            vqa_state is not None and vqa_state.black_screen_detected
+                        ) or self.fleet.get_status_override(serial) == DeviceStatus.HITL_REQUIRED
+                        if hitl_detected:
+                            job.status = "hitl_required"
+                            job.progress = 75
+                            job.logs.append(
+                                "FLAG_SECURE black screen detected during Visual QA "
+                                "-> hitl_required"
+                            )
+                            if self._jobs.get(serial) is job:
+                                self.fleet.mark_status(serial, DeviceStatus.HITL_REQUIRED)
+                        else:
+                            job.logs.append(f"Visual QA complete ({len(issues)} issue(s))")
+                            job.progress = 100
+                            job.status = "completed"
+                            if self._jobs.get(serial) is job:
+                                self.fleet.mark_status(serial, DeviceStatus.IDLE)
                     else:
                         nodes = await sess.get_ui_tree()
                         job.logs.append(f"Deterministic tree check ({len(nodes)} nodes)")
-                    job.progress = 100
-                    job.status = "completed"
-                    self.fleet.mark_status(serial, DeviceStatus.IDLE)
+                        job.progress = 100
+                        job.status = "completed"
+                        if self._jobs.get(serial) is job:
+                            self.fleet.mark_status(serial, DeviceStatus.IDLE)
         except asyncio.CancelledError:
             job.status = "cancelled"
             job.logs.append("Job cancelled by operator")
-            self.fleet.mark_status(serial, DeviceStatus.IDLE)
+            if self._jobs.get(serial) is job:
+                self.fleet.mark_status(serial, DeviceStatus.IDLE)
         except Exception as exc:
             job.status = "failed"
             job.logs.append(f"Job failed: {exc}")
-            self.fleet.mark_status(serial, DeviceStatus.ERROR)
+            if self._jobs.get(serial) is job:
+                self.fleet.mark_status(serial, DeviceStatus.ERROR)
         finally:
             job.finished_at = datetime.now(UTC).isoformat()
-            self.fleet.set_active_job(serial, None)
+            if self._jobs.get(serial) is job:
+                self.fleet.set_active_job(serial, None)
+            if current_task is not None and self._tasks.get(serial) is current_task:
+                self._tasks.pop(serial, None)
             await self.fleet.broadcast("job_updated", job.model_dump())
 
     async def dispatch(
@@ -149,15 +196,21 @@ class FleetOrchestrator:
         devices = await self.fleet.list_devices()
         plans = self.plan_assignments(instruction, devices, assignments=assignments)
         created: list[FleetJobState] = []
+        created_tasks: list[asyncio.Task[None]] = []
 
-        prev_tasks: list[asyncio.Task[None]] = []
+        prev_entries: list[tuple[str, FleetJobState | None, asyncio.Task[None]]] = []
         for plan in plans:
-            prev = self._tasks.get(plan["serial"])
+            serial = plan["serial"]
+            prev = self._tasks.get(serial)
             if prev and not prev.done():
+                prev_job = self._jobs.get(serial)
                 prev.cancel()
-                prev_tasks.append(prev)
-        if prev_tasks:
-            await asyncio.gather(*prev_tasks, return_exceptions=True)
+                prev_entries.append((serial, prev_job, prev))
+        if prev_entries:
+            await asyncio.gather(*(task for _, _, task in prev_entries), return_exceptions=True)
+            for serial, prev_job, prev_task in prev_entries:
+                if prev_job is not None:
+                    await self._finalize_cancelled_job(serial, prev_job, prev_task)
 
         for plan in plans:
             serial = plan["serial"]
@@ -176,21 +229,26 @@ class FleetOrchestrator:
             task = asyncio.create_task(self._run_job(job, clean_url))
             self._tasks[serial] = task
             created.append(job)
+            created_tasks.append(task)
 
-        if wait and created:
-            await asyncio.gather(
-                *(self._tasks[j.serial] for j in created if j.serial in self._tasks),
-                return_exceptions=True,
-            )
+        if wait and created_tasks:
+            await asyncio.gather(*created_tasks, return_exceptions=True)
         return [self._jobs[j.serial] for j in created]
 
     async def cancel(self, serial: str) -> FleetJobState | None:
         clean = validate_serial(serial)
+        job = self._jobs.get(clean)
+        if job is None:
+            return None
+        if job.status in _TERMINAL_JOB_STATUSES:
+            return job
+
         task = self._tasks.get(clean)
         if task and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        return self._jobs.get(clean)
+        await self._finalize_cancelled_job(clean, job, task)
+        return job
 
     def list_jobs(self) -> list[FleetJobState]:
         return list(self._jobs.values())
