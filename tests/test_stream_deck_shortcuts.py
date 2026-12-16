@@ -303,6 +303,243 @@ def test_ws_cockpit_focus_opens_switches_and_closes_live_touch(
         )
 
 
+def test_ws_reconnect_delivers_focus_and_overview_clears_qa_pollution(
+    fresh_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """/ws/events reconnects after unexpected close and mode=overview clears Web QA overlays."""
+    embed_html = (
+        "<!doctype html><html><body>mock scrcpy"
+        "<script>window.parent.postMessage({type:'ws-scrcpy-web:theme-ready'},'*');</script>"
+        "</body></html>"
+    )
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    proxied_sockets: list[Any] = []
+
+    with browser_page(1440, 900) as page:
+        page.on(
+            "console",
+            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+        )
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.route(
+            "**/embed.html*",
+            lambda route: route.fulfill(status=200, content_type="text/html", body=embed_html),
+        )
+
+        def _proxy_ws(ws: Any) -> None:
+            ws.connect_to_server()
+            proxied_sockets.append(ws)
+
+        page.route_web_socket("**/ws/events*", _proxy_ws)
+
+        with page.expect_websocket(lambda s: "/ws/events" in s.url, timeout=5_000):
+            page.goto(fresh_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+        assert len(proxied_sockets) == 1
+
+        token = page.evaluate(
+            "() => document.querySelector('meta[name=\"devicelab-token\"]')"
+            "?.getAttribute('content') || ''"
+        )
+        assert token
+
+        def _post_focus(body: dict[str, Any]) -> dict[str, Any]:
+            return page.evaluate(
+                """async ({ body, token }) => {
+                    const res = await fetch('/api/cockpit/focus', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            Authorization: `Bearer ${token}`,
+                        },
+                        body: JSON.stringify(body),
+                    });
+                    return { status: res.status, data: await res.json() };
+                }""",
+                {"body": body, "token": token},
+            )
+
+        # Simulate an unexpected server-side WS drop and wait deterministically for reconnect
+        # plus the post-reconnect refresh triggered by setupWebSocket().
+        with (
+            page.expect_websocket(lambda s: "/ws/events" in s.url, timeout=5_000),
+            page.expect_response(
+                lambda r: r.request.method == "GET" and "/api/devices" in r.url,
+                timeout=5_000,
+            ),
+        ):
+            proxied_sockets[0].close(code=1011, reason="simulated backend restart")
+        assert len(proxied_sockets) == 2
+
+        # Verify POST /api/cockpit/focus works over the replacement WebSocket connection
+        r_open = _post_focus({"action": "live_touch", "serial": "mock-android-01"})
+        assert r_open["status"] == 200
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        assert "mock-android-01" in (page.get_attribute("#liveTouchIframe", "src") or "")
+
+        r_close = _post_focus({"action": "close_live_touch"})
+        assert r_close["status"] == 200
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        # Enter qa mode, generate Visual QA overlays, switch to Compare view
+        r_qa = _post_focus({"action": "mode", "mode": "qa", "layout": "grid-2x2"})
+        assert r_qa["status"] == 200
+        page.wait_for_function(
+            "() => document.body.dataset.cockpitMode === 'qa'",
+            timeout=5_000,
+        )
+        assert page.locator("#urlForm").is_visible()
+        assert page.locator("#qaBar").is_visible()
+        assert page.locator('[data-view="compare"]').is_visible()
+
+        page.fill("#targetUrlInput", "http://localhost:3000/checkout")
+        page.click("#btnVisualQa")
+        page.wait_for_selector("#gridView .qa-bbox", timeout=10_000)
+        assert page.locator("#gridView .qa-bbox").count() > 0
+
+        page.click('[data-view="compare"]')
+        page.wait_for_selector("#compareView", state="visible", timeout=5_000)
+        assert not page.locator("#gridView").is_visible()
+
+        # Return to Core 1 overview over WS and verify full Web QA cleanup
+        r_overview = _post_focus({"action": "mode", "mode": "overview"})
+        assert r_overview["status"] == 200
+        page.wait_for_function(
+            "() => document.body.dataset.cockpitMode === 'overview' && "
+            "document.querySelectorAll('#gridView .qa-bbox').length === 0",
+            timeout=5_000,
+        )
+        assert page.locator("#gridView").is_visible()
+        assert not page.locator("#urlForm").is_visible()
+        assert not page.locator("#qaBar").is_visible()
+        assert not page.locator('[data-view="compare"]').is_visible()
+        assert not page.locator("#compareView").is_visible()
+        assert page.locator("#gridView .qa-bbox").count() == 0
+        live_touch_tab = page.locator('[data-tab="live-touch"]')
+        assert "is-active" in (live_touch_tab.get_attribute("class") or "")
+        assert live_touch_tab.get_attribute("aria-pressed") == "true"
+
+        assert page_errors == []
+        assert not any(
+            "Content Security Policy" in msg or "Refused to" in msg for msg in console_errors
+        ), json.dumps(console_errors)
+        page.unroute_all(behavior="ignoreErrors")
+
+
+def test_ws_close_1008_and_pagehide_cancel_reconnect(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Close code 1008 and pagehide unload must not schedule or keep a reconnect timer."""
+    ws_spy_init_script = """
+    (() => {
+      const OrigWS = window.WebSocket;
+      const origSetTimeout = window.setTimeout.bind(window);
+      const origClearTimeout = window.clearTimeout.bind(window);
+      const activeTimers = new Map();
+      const sockets = [];
+      let closeEvents = 0;
+
+      window.__wsTestSpy = {
+        getSocketCount: () => sockets.length,
+        getCloseCount: () => closeEvents,
+        getPendingReconnectTimers: () =>
+          Array.from(activeTimers.values()).filter((d) => d === 500).length,
+      };
+
+      window.setTimeout = (fn, delay, ...args) => {
+        const id = origSetTimeout(() => {
+          activeTimers.delete(id);
+          return typeof fn === 'function' ? fn(...args) : undefined;
+        }, delay);
+        activeTimers.set(id, delay);
+        return id;
+      };
+
+      window.clearTimeout = (id) => {
+        activeTimers.delete(id);
+        return origClearTimeout(id);
+      };
+
+      window.WebSocket = function (...args) {
+        const ws = new OrigWS(...args);
+        sockets.push(ws);
+        ws.addEventListener('close', () => {
+          closeEvents += 1;
+        });
+        return ws;
+      };
+      window.WebSocket.prototype = OrigWS.prototype;
+      window.WebSocket.CONNECTING = OrigWS.CONNECTING;
+      window.WebSocket.OPEN = OrigWS.OPEN;
+      window.WebSocket.CLOSING = OrigWS.CLOSING;
+      window.WebSocket.CLOSED = OrigWS.CLOSED;
+    })();
+    """
+
+    # 1. Close code 1008 (invalid/expired token) schedules no reconnect timer
+    with browser_page(1440, 900) as page:
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        page.on(
+            "console",
+            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+        )
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        intercepted_1008: list[Any] = []
+        page.route_web_socket("**/ws/events*", lambda ws: intercepted_1008.append(ws))
+        page.add_init_script(ws_spy_init_script)
+
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_function("() => window.__wsTestSpy.getSocketCount() === 1", timeout=5_000)
+        assert len(intercepted_1008) == 1
+
+        intercepted_1008[0].close(code=1008, reason="invalid token")
+        page.wait_for_function("() => window.__wsTestSpy.getCloseCount() === 1", timeout=5_000)
+        assert page.evaluate("() => window.__wsTestSpy.getPendingReconnectTimers()") == 0
+        assert page.evaluate("() => window.__wsTestSpy.getSocketCount()") == 1
+        assert page_errors == []
+        assert not any(
+            "Content Security Policy" in msg or "Refused to" in msg for msg in console_errors
+        ), json.dumps(console_errors)
+        page.unroute_all(behavior="ignoreErrors")
+
+    # 2. pagehide cancels a pending reconnect timer scheduled after a transient close
+    with browser_page(1440, 900) as page:
+        console_errors = []
+        page_errors = []
+        page.on(
+            "console",
+            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+        )
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        intercepted_unload: list[Any] = []
+        page.route_web_socket("**/ws/events*", lambda ws: intercepted_unload.append(ws))
+        page.add_init_script(ws_spy_init_script)
+
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_function("() => window.__wsTestSpy.getSocketCount() === 1", timeout=5_000)
+        assert len(intercepted_unload) == 1
+
+        intercepted_unload[0].close(code=1011, reason="transient drop")
+        page.wait_for_function(
+            "() => window.__wsTestSpy.getCloseCount() === 1 && "
+            "window.__wsTestSpy.getPendingReconnectTimers() === 1",
+            timeout=5_000,
+        )
+        page.evaluate("() => window.dispatchEvent(new Event('pagehide'))")
+        assert page.evaluate("() => window.__wsTestSpy.getPendingReconnectTimers()") == 0
+        assert page.evaluate("() => window.__wsTestSpy.getSocketCount()") == 1
+        assert page_errors == []
+        assert not any(
+            "Content Security Policy" in msg or "Refused to" in msg for msg in console_errors
+        ), json.dumps(console_errors)
+        page.unroute_all(behavior="ignoreErrors")
+
+
 def test_url_deep_link_focus_opens_live_touch_once(
     live_server_url: str,
     browser_page: BrowserPageFactory,

@@ -5773,86 +5773,181 @@ function applyInitialUrlFocusOnce() {
 }
 
 function setupWebSocket() {
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${location.host}/ws/events?token=${encodeURIComponent(apiToken)}`);
-  ws.addEventListener('message', (evt) => {
-    try {
-      const msg = JSON.parse(evt.data);
-      if (!msg.type || msg.type === 'heartbeat') return;
-      if (msg.type === 'cockpit_focus') {
-        handleCockpitFocusEvent(msg.payload);
-        return;
-      }
-      if (msg.type === 'lock_changed') {
-        const lock = msg.payload;
-        const dev = state.devices.find((d) => d.serial === lock?.serial);
-        if (dev) {
-          dev.lock_state = lock;
-          if (state.mode === 'fleet') {
-            crossViewCoordinator.requestRenderOrDefer();
-          }
-        }
-        return;
-      }
-      if (msg.type === 'job_updated') {
-        const status = msg.payload?.status;
-        const serial = msg.payload?.serial;
-        if ((status === 'completed' || status === 'hitl_required') && serial) {
-          crossViewCoordinator.requestRefresh({ shotSerials: [serial] });
-        } else {
-          crossViewCoordinator.requestRefresh();
-        }
-        return;
-      }
-      if (msg.type === 'qa_sync_completed') {
-        if (
-          refreshScheduler.localQaSyncInFlight > 0 ||
-          Date.now() - refreshScheduler.lastLocalQaSyncAt < 500
-        ) {
-          return;
-        }
-        const syncedSerials = msg.payload?.serials;
-        const selectedAffected =
-          Boolean(state.selectedSerial) &&
-          (!Array.isArray(syncedSerials) || syncedSerials.includes(state.selectedSerial));
-        const recentlyHydratedLocally =
-          refreshScheduler.localQaSyncInFlight > 0 ||
-          (state.selectedSerial &&
-            Date.now() - (refreshScheduler.lastLocalInspectHydrateAt[state.selectedSerial] || 0) <
-              500);
-        const options = {
-          forceInspectSelected: Boolean(selectedAffected && !recentlyHydratedLocally),
-        };
-        if (Array.isArray(syncedSerials) && syncedSerials.length > 0) {
-          options.shotSerials = syncedSerials;
-        } else {
-          options.refreshShots = true;
-        }
-        crossViewCoordinator.requestRefresh(options);
-        return;
-      }
-      if (msg.type === 'visual_qa_completed') {
-        if (
-          refreshScheduler.localQaSyncInFlight > 0 ||
-          Date.now() - refreshScheduler.lastLocalQaVisualAt < 500
-        ) {
-          return;
-        }
-        const issuesBySerial = msg.payload?.issues_by_serial;
-        const serials =
-          issuesBySerial && typeof issuesBySerial === 'object' ? Object.keys(issuesBySerial) : [];
-        if (serials.length > 0) {
-          crossViewCoordinator.requestRefresh({ shotSerials: serials });
-        } else {
-          crossViewCoordinator.requestRefresh({ refreshShots: true });
-        }
-        return;
-      }
-      crossViewCoordinator.requestRefresh();
-    } catch {
-      // Ignore malformed websocket messages
+  const BASE_RECONNECT_DELAY_MS = 500;
+  const MAX_RECONNECT_DELAY_MS = 15000;
+  const WS_POLICY_VIOLATION_CODE = 1008;
+
+  let activeWs = null;
+  let reconnectTimer = null;
+  let reconnectAttempts = 0;
+  let hasOpenedOnce = false;
+  let isUnloading = false;
+
+  const clearReconnectTimer = () => {
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
     }
-  });
+  };
+
+  const getReconnectDelayMs = (attempt) =>
+    Math.min(MAX_RECONNECT_DELAY_MS, BASE_RECONNECT_DELAY_MS * 2 ** Math.min(attempt, 10));
+
+  const scheduleReconnect = () => {
+    if (isUnloading || reconnectTimer !== null) return;
+    const delayMs = getReconnectDelayMs(reconnectAttempts);
+    reconnectAttempts += 1;
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delayMs);
+  };
+
+  const handleUnload = () => {
+    isUnloading = true;
+    clearReconnectTimer();
+    const ws = activeWs;
+    activeWs = null;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      try {
+        ws.close();
+      } catch {
+        // Ignore close errors during page unload
+      }
+    }
+  };
+
+  window.addEventListener('pagehide', handleUnload);
+  window.addEventListener('beforeunload', handleUnload);
+
+  const connect = () => {
+    if (isUnloading) return;
+    clearReconnectTimer();
+    if (
+      activeWs &&
+      (activeWs.readyState === WebSocket.OPEN || activeWs.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws/events?token=${encodeURIComponent(apiToken)}`);
+    activeWs = ws;
+
+    ws.addEventListener('open', () => {
+      if (ws !== activeWs) return;
+      const isReconnect = hasOpenedOnce;
+      hasOpenedOnce = true;
+      reconnectAttempts = 0;
+      clearReconnectTimer();
+      if (isReconnect) {
+        crossViewCoordinator.requestRefresh();
+      }
+    });
+
+    ws.addEventListener('error', () => {
+      if (ws !== activeWs) return;
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore close errors after WebSocket error
+        }
+      }
+    });
+
+    ws.addEventListener('close', (evt) => {
+      if (ws !== activeWs) return;
+      activeWs = null;
+      if (isUnloading || evt.code === WS_POLICY_VIOLATION_CODE) {
+        clearReconnectTimer();
+        return;
+      }
+      scheduleReconnect();
+    });
+
+    ws.addEventListener('message', (evt) => {
+      if (ws !== activeWs) return;
+      try {
+        const msg = JSON.parse(evt.data);
+        if (!msg.type || msg.type === 'heartbeat') return;
+        if (msg.type === 'cockpit_focus') {
+          handleCockpitFocusEvent(msg.payload);
+          return;
+        }
+        if (msg.type === 'lock_changed') {
+          const lock = msg.payload;
+          const dev = state.devices.find((d) => d.serial === lock?.serial);
+          if (dev) {
+            dev.lock_state = lock;
+            if (state.mode === 'fleet') {
+              crossViewCoordinator.requestRenderOrDefer();
+            }
+          }
+          return;
+        }
+        if (msg.type === 'job_updated') {
+          const status = msg.payload?.status;
+          const serial = msg.payload?.serial;
+          if ((status === 'completed' || status === 'hitl_required') && serial) {
+            crossViewCoordinator.requestRefresh({ shotSerials: [serial] });
+          } else {
+            crossViewCoordinator.requestRefresh();
+          }
+          return;
+        }
+        if (msg.type === 'qa_sync_completed') {
+          if (
+            refreshScheduler.localQaSyncInFlight > 0 ||
+            Date.now() - refreshScheduler.lastLocalQaSyncAt < 500
+          ) {
+            return;
+          }
+          const syncedSerials = msg.payload?.serials;
+          const selectedAffected =
+            Boolean(state.selectedSerial) &&
+            (!Array.isArray(syncedSerials) || syncedSerials.includes(state.selectedSerial));
+          const recentlyHydratedLocally =
+            refreshScheduler.localQaSyncInFlight > 0 ||
+            (state.selectedSerial &&
+              Date.now() - (refreshScheduler.lastLocalInspectHydrateAt[state.selectedSerial] || 0) <
+                500);
+          const options = {
+            forceInspectSelected: Boolean(selectedAffected && !recentlyHydratedLocally),
+          };
+          if (Array.isArray(syncedSerials) && syncedSerials.length > 0) {
+            options.shotSerials = syncedSerials;
+          } else {
+            options.refreshShots = true;
+          }
+          crossViewCoordinator.requestRefresh(options);
+          return;
+        }
+        if (msg.type === 'visual_qa_completed') {
+          if (
+            refreshScheduler.localQaSyncInFlight > 0 ||
+            Date.now() - refreshScheduler.lastLocalQaVisualAt < 500
+          ) {
+            return;
+          }
+          const issuesBySerial = msg.payload?.issues_by_serial;
+          const serials =
+            issuesBySerial && typeof issuesBySerial === 'object' ? Object.keys(issuesBySerial) : [];
+          if (serials.length > 0) {
+            crossViewCoordinator.requestRefresh({ shotSerials: serials });
+          } else {
+            crossViewCoordinator.requestRefresh({ refreshShots: true });
+          }
+          return;
+        }
+        crossViewCoordinator.requestRefresh();
+      } catch {
+        // Ignore malformed websocket messages
+      }
+    });
+  };
+
+  connect();
 }
 
 function installDialogFallback() {
