@@ -383,3 +383,129 @@ def test_ios_run_visual_qa_executes_dom_inspection_via_two_hop_ws(
     assert len(issues) == 1
     assert issues[0].id == "ios-horizontal-overflow-1"
     assert issues[0].selector == ".wide-code"
+
+
+def test_ios_foregrounds_safari_via_wda_before_ws_navigate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call_order: list[str] = []
+
+    async def _activate(bundle_id: str) -> dict[str, str]:
+        call_order.append(f"activate:{bundle_id}")
+        return {"status": "ok", "bundle_id": bundle_id}
+
+    wda_client = SimpleNamespace(
+        activate_app=AsyncMock(side_effect=_activate),
+        open_url=AsyncMock(),
+    )
+    driver = IosWebKitDriver(proxy_port=9221, wda_client=wda_client)
+
+    async def _fake_fetch_json_list(endpoint: str) -> list[dict[str, Any]]:
+        if endpoint == "http://127.0.0.1:9221/json":
+            return [{"deviceId": "ios-udid-1", "url": "127.0.0.1:9222"}]
+        if endpoint == "http://127.0.0.1:9222/json":
+            return [
+                {
+                    "url": "https://gist.github.com/example",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/6",
+                }
+            ]
+        return []
+
+    async def _fake_inspector_cmds(
+        ws_url: str, commands: list[tuple[str, dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        call_order.append(f"ws:{ws_url}")
+        return [
+            {"id": 1, "result": {}},
+            {
+                "id": 2,
+                "result": {
+                    "result": {
+                        "value": {
+                            "scrollWidth": 390,
+                            "innerWidth": 390,
+                            "lcpSec": 0.4,
+                        }
+                    }
+                },
+            },
+        ]
+
+    async def _fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(driver, "_fetch_json_list", _fake_fetch_json_list)
+    monkeypatch.setattr(driver, "_send_inspector_commands", _fake_inspector_cmds)
+    monkeypatch.setattr(driver, "take_screenshot", AsyncMock(return_value=_TINY_PNG))
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    result = asyncio.run(
+        driver.web_open_and_inspect("ios-udid-1", "https://gist.github.com/example")
+    )
+
+    wda_client.activate_app.assert_awaited_once_with("com.apple.mobilesafari")
+    wda_client.open_url.assert_not_awaited()
+    assert call_order == [
+        "activate:com.apple.mobilesafari",
+        "ws:ws://127.0.0.1:9222/devtools/page/6",
+    ]
+    dumped = result.model_dump()
+    assert dumped["navigated"] is True
+    assert dumped["navigation_method"] == "webkit_inspector"
+
+
+def test_ios_continues_ws_navigate_even_when_wda_foreground_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wda_client = SimpleNamespace(
+        activate_app=AsyncMock(side_effect=WdaUnavailableError("WDA down")),
+        open_url=AsyncMock(),
+    )
+    driver = IosWebKitDriver(proxy_port=9221, wda_client=wda_client)
+
+    async def _fake_fetch_json_list(endpoint: str) -> list[dict[str, Any]]:
+        if endpoint == "http://127.0.0.1:9221/json":
+            return [{"deviceId": "ios-udid-1", "url": "127.0.0.1:9222"}]
+        if endpoint == "http://127.0.0.1:9222/json":
+            return [
+                {
+                    "url": "https://gist.github.com/example",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/6",
+                }
+            ]
+        return []
+
+    async def _fake_inspector_cmds(
+        ws_url: str, commands: list[tuple[str, dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        return [
+            {"id": 1, "result": {}},
+            {
+                "id": 2,
+                "result": {
+                    "result": {
+                        "value": {
+                            "scrollWidth": 390,
+                            "innerWidth": 390,
+                            "lcpSec": 0.4,
+                        }
+                    }
+                },
+            },
+        ]
+
+    monkeypatch.setattr(driver, "_fetch_json_list", _fake_fetch_json_list)
+    monkeypatch.setattr(driver, "_send_inspector_commands", _fake_inspector_cmds)
+    monkeypatch.setattr(driver, "take_screenshot", AsyncMock(return_value=_TINY_PNG))
+
+    result = asyncio.run(
+        driver.web_open_and_inspect("ios-udid-1", "https://gist.github.com/example")
+    )
+
+    wda_client.activate_app.assert_awaited_once_with("com.apple.mobilesafari")
+    wda_client.open_url.assert_not_awaited()
+    dumped = result.model_dump()
+    assert dumped["navigated"] is True
+    assert dumped["navigation_method"] == "webkit_inspector"
+    assert dumped["navigation_error"] is None

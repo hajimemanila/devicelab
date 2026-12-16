@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import os
 import re
 import shutil
@@ -31,6 +32,8 @@ from backend.core.models import (
 )
 from backend.core.security import validate_keycode, validate_serial, validate_url
 from backend.wda_proxy import WdaProxyClient
+
+logger = logging.getLogger(__name__)
 
 
 class _IosWebInspectResult(WebInspectResult):
@@ -256,6 +259,27 @@ class IosWebKitDriver:
         if self._wda_client is None:
             self._wda_client = WdaProxyClient()
         return self._wda_client
+
+    async def _ensure_safari_foreground(self, serial: str) -> bool:
+        """Best-effort bring Safari to foreground via WDA without resetting tabs."""
+        try:
+            wda = self._get_wda_client()
+            if hasattr(wda, "_get_http_client") and hasattr(wda, "wda_url"):
+                try:
+                    client = wda._get_http_client()
+                    resp = await client.get(f"{wda.wda_url}/wda/activeAppInfo", timeout=1.5)
+                    if resp.status_code == 200:
+                        bundle_id = (resp.json().get("value") or {}).get("bundleId")
+                        if bundle_id == "com.apple.mobilesafari":
+                            return True
+                except Exception:
+                    pass
+            await wda.activate_app("com.apple.mobilesafari")
+            await asyncio.sleep(0.3)
+            return True
+        except Exception as exc:
+            logger.debug("Best-effort Safari foreground failed for %s: %s", serial, exc)
+            return False
 
     async def list_devices(self) -> list[DeviceInfo]:
         def _query() -> list[DeviceInfo]:
@@ -519,6 +543,7 @@ class IosWebKitDriver:
 
         ws_url = await self._resolve_debugger_ws_url(clean, target_url=clean_url)
         if ws_url:
+            await self._ensure_safari_foreground(clean)
             cmds: list[tuple[str, dict[str, Any]]] = []
             if clear_cache:
                 cmds.append(("Network.clearBrowserCache", {}))

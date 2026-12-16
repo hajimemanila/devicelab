@@ -445,6 +445,14 @@ class WdaProxyClient:
         )
         return {"status": "ok", "bundle_id": bundle_id}
 
+    async def activate_app(self, bundle_id: str) -> dict[str, Any]:
+        await self._request_with_session(
+            "POST",
+            "/session/{sid}/wda/apps/activate",
+            json_body={"bundleId": bundle_id},
+        )
+        return {"status": "ok", "bundle_id": bundle_id}
+
     async def open_url(self, url: str) -> dict[str, Any]:
         clean_url = validate_url(url)
         await self._request_with_session(
