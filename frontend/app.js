@@ -9,10 +9,19 @@ const DEFAULT_TARGET_URL = 'http://localhost:3000';
 const MAX_URL_HISTORY = 12;
 const VALID_GRID_LAYOUTS = new Set(['row-scroll', 'grid-2x2', 'fit-all']);
 const VALID_COCKPIT_MODES = new Set(['overview', 'qa', 'fleet']);
+const VALID_COCKPIT_FOCUS_ACTIONS = new Set([
+  'live_touch',
+  'close_live_touch',
+  'select',
+  'mode',
+  'layout',
+]);
 
 function loadInitialCockpitMode() {
   try {
-    const mode = new URLSearchParams(window.location.search).get('mode');
+    const mode = (new URLSearchParams(window.location.search).get('mode') || '')
+      .trim()
+      .toLowerCase();
     if (mode && VALID_COCKPIT_MODES.has(mode)) {
       return mode;
     }
@@ -3137,7 +3146,7 @@ function setCockpitMode(nextMode) {
   if (targetBtn) {
     syncToggleGroupButtons('[data-mode]', targetBtn);
   }
-  if (prevMode === 'qa' && nextMode !== 'qa') {
+  if (nextMode !== 'qa') {
     if (state.view === 'compare') {
       state.view = 'grid';
       const gridBtn = document.querySelector('[data-view="grid"]');
@@ -3145,7 +3154,9 @@ function setCockpitMode(nextMode) {
         syncToggleGroupButtons('[data-view]', gridBtn);
       }
     }
-    clearVisualQaOverlays(null, { localOnly: true, silent: true });
+    if (prevMode === 'qa') {
+      clearVisualQaOverlays(null, { localOnly: true, silent: true });
+    }
   }
   if (prevMode !== nextMode) {
     if (nextMode === 'overview') {
@@ -5652,11 +5663,17 @@ async function runVisualQaScan({ serials = null, successMessage, errorPrefix }) 
 
 function resolveDeviceFromFocusPayload(payload) {
   if (!payload || typeof payload !== 'object') return null;
-  if (typeof payload.serial === 'string' && payload.serial) {
-    const bySerial = state.devices.find((d) => d.serial === payload.serial);
-    if (bySerial) return bySerial;
+  if (typeof payload.serial === 'string' && payload.serial.trim()) {
+    const targetSerial = payload.serial.trim();
+    return state.devices.find((d) => d.serial === targetSerial) || null;
   }
-  const slot = Number(payload.slot);
+  if (typeof payload.slot === 'boolean') return null;
+  let slot = NaN;
+  if (typeof payload.slot === 'number') {
+    slot = payload.slot;
+  } else if (typeof payload.slot === 'string' && /^[1-9]$/.test(payload.slot.trim())) {
+    slot = Number(payload.slot.trim());
+  }
   if (Number.isInteger(slot) && slot >= 1 && slot <= 9) {
     return state.devices[slot - 1] || null;
   }
@@ -5672,7 +5689,10 @@ function handleCockpitFocusEvent(payload) {
     setGridLayout(payload.layout);
   }
 
-  const action = payload.action || 'live_touch';
+  const action = payload.action === undefined || payload.action === null ? 'live_touch' : payload.action;
+  if (typeof action !== 'string' || !VALID_COCKPIT_FOCUS_ACTIONS.has(action)) {
+    return;
+  }
   if (action === 'close_live_touch') {
     if (els.liveTouchModal?.open) {
       closeLiveTouchModal();
@@ -5722,8 +5742,8 @@ function applyInitialUrlFocusOnce() {
   const focusSerial = (params.get('focus') || '').trim();
   const rawSlot = params.get('slot');
   const trimmedSlot = rawSlot !== null ? rawSlot.trim() : '';
-  const slotNum = trimmedSlot !== '' ? Number(trimmedSlot) : NaN;
-  const hasValidSlot = Number.isInteger(slotNum) && slotNum >= 1 && slotNum <= 9;
+  const hasValidSlot = /^[1-9]$/.test(trimmedSlot);
+  const slotNum = hasValidSlot ? Number(trimmedSlot) : NaN;
   if (!focusSerial && !hasValidSlot) {
     return;
   }

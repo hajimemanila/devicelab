@@ -30,7 +30,7 @@ from fastapi import (
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -355,6 +355,13 @@ class CockpitFocusRequest(BaseModel):
     slot: int | None = Field(default=None, ge=1, le=9)
     mode: Literal["overview", "qa", "fleet"] | None = None
     layout: Literal["fit-all", "grid-2x2", "row-scroll"] | None = None
+
+    @field_validator("slot", mode="before")
+    @classmethod
+    def _reject_bool_slot(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("slot must be an integer between 1 and 9, not a boolean")
+        return value
 
 
 async def _execute_device_route(
@@ -1055,7 +1062,23 @@ def create_app(
             raise HTTPException(status_code=422, detail="'layout' is required for action='layout'")
 
         resolved_serial: str | None = None
-        if body.serial is not None:
+        if body.serial is not None and body.slot is not None:
+            clean_serial = _safe_serial(body.serial)
+            devices = await runtime.fleet.list_devices()
+            if not any(d.serial == clean_serial for d in devices):
+                raise HTTPException(status_code=404, detail=f"Unknown device: {clean_serial}")
+            if body.slot > len(devices):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Device slot {body.slot} not available (connected: {len(devices)})",
+                )
+            if devices[body.slot - 1].serial != clean_serial:
+                raise HTTPException(
+                    status_code=422,
+                    detail="'serial' and 'slot' refer to different devices",
+                )
+            resolved_serial = clean_serial
+        elif body.serial is not None:
             clean_serial = _safe_serial(body.serial)
             devices = await runtime.fleet.list_devices()
             if not any(d.serial == clean_serial for d in devices):

@@ -162,3 +162,40 @@ def test_cockpit_focus_validation_and_error_codes(tmp_path: Path) -> None:
         ).status_code
         == 400
     )
+
+    # Bool slot must be rejected with 422 rather than coerced to 1
+    assert (
+        client.post(
+            "/api/cockpit/focus",
+            json={"action": "live_touch", "slot": True},
+            headers=headers,
+        ).status_code
+        == 422
+    )
+
+    # Conflicting serial + slot rejected with 422; matching serial + slot succeeds with 200
+    devices = client.get("/api/devices").json()
+    assert len(devices) >= 2
+    assert (
+        client.post(
+            "/api/cockpit/focus",
+            json={"action": "live_touch", "serial": devices[0]["serial"], "slot": 2},
+            headers=headers,
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/cockpit/focus",
+            json={"action": "live_touch", "serial": devices[0]["serial"], "slot": 9},
+            headers=headers,
+        ).status_code
+        == 404
+    )
+    ok_both = client.post(
+        "/api/cockpit/focus",
+        json={"action": "live_touch", "serial": devices[0]["serial"], "slot": 1},
+        headers=headers,
+    )
+    assert ok_both.status_code == 200
+    assert ok_both.json()["serial"] == devices[0]["serial"]

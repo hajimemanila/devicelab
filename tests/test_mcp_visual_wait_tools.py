@@ -288,6 +288,37 @@ async def test_wait_for_element_releases_session_lock_during_sleep(
     assert result["attempts"] == 2
 
 
+async def test_wait_for_element_honors_timeout_when_hitl_holds_lock(tmp_path: Path) -> None:
+    _, fleet, _ = _make_stack(tmp_path)
+    hitl_acquired = asyncio.Event()
+    release_hitl = asyncio.Event()
+
+    async def _hold_hitl() -> None:
+        async with fleet.session("mock-android-01", "hitl_long"):
+            hitl_acquired.set()
+            await release_hitl.wait()
+
+    hitl_task = asyncio.create_task(_hold_hitl())
+    await asyncio.wait_for(hitl_acquired.wait(), timeout=0.5)
+
+    res = await asyncio.wait_for(
+        fleet.wait_for_element(
+            "mock-android-01",
+            text="Pay Now",
+            timeout_sec=0.15,
+            poll_interval_sec=0.05,
+        ),
+        timeout=0.6,
+    )
+    assert res["found"] is False
+    assert res["element"] is None
+    assert fleet.get_lock_state("mock-android-01")["locked"] is True
+
+    release_hitl.set()
+    await asyncio.wait_for(hitl_task, timeout=0.5)
+    assert fleet._locks == {}
+
+
 async def test_mcp_tool_registration_and_fleet_tag_filtering(tmp_path: Path) -> None:
     assert mcp_server_module.TOOL_TAGS["get_screenshot"] == "fleet"
     assert mcp_server_module.TOOL_TAGS["wait_for_element"] == "fleet"

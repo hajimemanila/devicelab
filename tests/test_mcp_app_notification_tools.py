@@ -304,3 +304,105 @@ async def test_mcp_app_notification_registration_and_tags(tmp_path: Path) -> Non
         "run_visual_qa",
         "export_audit_bundle",
     }
+
+
+def test_android_parsers_edge_cases() -> None:
+    pm_weird = (
+        "WARNING: linker unused\n"
+        "package:/data/app/~~abc==/com.devicelab.app-xyz/base.apk="
+        "com.devicelab.app versionCode:12\n"
+        "package:com.example.shop installer=com.android.vending\n"
+        "package:not valid package!!\n"
+        "package:\n"
+    )
+    assert parse_pm_list_packages(pm_weird) == ["com.devicelab.app", "com.example.shop"]
+
+    dumpsys_weird = (
+        "  NotificationRecord(0x1: pkg=com.devicelab.app user=UserHandle{0})\r\n"
+        "    android.title=SpannableStringBuilder[11] (Hello (QA))\r\n"
+        "    android.text=CharSequence (null)\r\n"
+        "  NotificationRecord(0x2: pkg=com.example.shop)\r\n"
+        "    android.title=\r\n"
+    )
+    parsed = parse_dumpsys_notifications(dumpsys_weird, limit=10)
+    assert parsed == [
+        {"pkg": "com.devicelab.app", "title": "Hello (QA)", "text": ""},
+        {"pkg": "com.example.shop", "title": "", "text": ""},
+    ]
+    with pytest.raises(ValueError, match="limit"):
+        parse_dumpsys_notifications(dumpsys_weird, limit=True)  # type: ignore[arg-type]
+
+
+async def test_android_adb_driver_failure_and_timeout_handling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = AndroidAdbDriver(adb_bin="adb")
+
+    async def _nonzero_adb(
+        _serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ("shell", "monkey"):
+            return subprocess.CompletedProcess(args, 0, stdout="monkey aborted cleanly", stderr="")
+        return subprocess.CompletedProcess(args, 1, stdout="", stderr="device offline")
+
+    monkeypatch.setattr(driver, "_adb", _nonzero_adb)
+    apps_err = await driver.list_apps("mock-android-01")
+    assert apps_err["ok"] is False
+    assert apps_err["apps"] == []
+    assert "device offline" in apps_err["error"]
+
+    notifs_err = await driver.get_notifications("mock-android-01")
+    assert notifs_err["ok"] is False
+    assert notifs_err["notifications"] == []
+    assert "device offline" in notifs_err["error"]
+
+    monkey_aborted = await driver.open_app("mock-android-01", "com.devicelab.app")
+    assert monkey_aborted["ok"] is False
+
+    async def _timeout_adb(
+        _serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=["adb", *args], timeout=timeout)
+
+    monkeypatch.setattr(driver, "_adb", _timeout_adb)
+    assert (await driver.list_apps("mock-android-01"))["ok"] is False
+    assert (await driver.open_app("mock-android-01", "com.devicelab.app"))["returncode"] == -1
+    assert (await driver.get_notifications("mock-android-01"))["ok"] is False
+
+
+async def test_ios_wda_fallback_and_mock_direct_validation() -> None:
+    class _FallbackWda:
+        def __init__(self) -> None:
+            self.activated: list[str] = []
+
+        async def launch_app(self, _bundle_id: str) -> dict[str, Any]:
+            raise RuntimeError("launch_app unsupported")
+
+        async def activate_app(self, bundle_id: str) -> dict[str, Any]:
+            self.activated.append(bundle_id)
+            return {"status": "ok", "via": "activate_app"}
+
+    fb_wda = _FallbackWda()
+    ios_fb = IosWebKitDriver(wda_client=fb_wda)
+    fb_res = await ios_fb.open_app("mock-ios-01", "com.apple.mobilesafari")
+    assert fb_res["ok"] is True
+    assert fb_res["wda_result"] == {"status": "ok", "via": "activate_app"}
+    assert fb_wda.activated == ["com.apple.mobilesafari"]
+
+    class _FailingWda:
+        async def launch_app(self, _bundle_id: str) -> dict[str, Any]:
+            raise RuntimeError("WDA down")
+
+    ios_fail = IosWebKitDriver(wda_client=_FailingWda())
+    fail_res = await ios_fail.open_app("mock-ios-01", "com.apple.mobilesafari")
+    assert fail_res["ok"] is False
+    assert fail_res["supported"] is True
+    assert "WDA down" in fail_res["reason"]
+
+    mock = MockFleetDriver()
+    with pytest.raises(ValueError, match="include_system"):
+        await mock.list_apps("mock-android-01", include_system="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="package_or_bundle_id"):
+        await mock.open_app("mock-android-01", "bad;pkg")
+    with pytest.raises(ValueError, match="limit"):
+        await mock.get_notifications("mock-android-01", limit=True)  # type: ignore[arg-type]
