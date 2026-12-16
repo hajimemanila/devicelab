@@ -32,7 +32,9 @@ logger = logging.getLogger("devicelab.mcp")
 TOOL_TAGS: dict[str, str] = {
     "list_devices": "core",
     "batch_actions": "fleet",
+    "get_screenshot": "fleet",
     "get_ui_tree": "fleet",
+    "wait_for_element": "fleet",
     "tap_element": "fleet",
     "input_text_safe": "fleet",
     "dispatch_fleet_jobs": "fleet",
@@ -93,6 +95,22 @@ def create_mcp_server(
         ) -> dict[str, Any]:
             return await fleet.batch_actions(serial, steps, return_ui_tree=return_ui_tree)
 
+    if _enabled("get_screenshot"):
+
+        @mcp.tool(
+            name="get_screenshot",
+            description=(
+                "Capture a PNG screenshot from a device with dimensions, FLAG_SECURE "
+                "black-screen detection, and optional base64 payload."
+            ),
+            meta={"tags": ["fleet"]},
+        )
+        async def get_screenshot(
+            serial: str,
+            include_base64: bool = True,
+        ) -> dict[str, Any]:
+            return await fleet.get_screenshot_info(serial, include_base64=include_base64)
+
     if _enabled("get_ui_tree"):
 
         @mcp.tool(
@@ -107,6 +125,35 @@ def create_mcp_server(
             clean_xpath = validate_xpath(xpath)
             nodes = await fleet.get_ui_tree(serial, xpath=clean_xpath)
             return [n.model_dump(by_alias=True) for n in nodes]
+
+    if _enabled("wait_for_element"):
+
+        @mcp.tool(
+            name="wait_for_element",
+            description=(
+                "Poll UI hierarchy without holding Fleet.session during sleeps until a "
+                "matching element appears or timeout_sec elapses."
+            ),
+            meta={"tags": ["fleet"]},
+        )
+        async def wait_for_element(
+            serial: str,
+            text: str | None = None,
+            resource_id: str | None = None,
+            desc: str | None = None,
+            xpath: str | None = None,
+            timeout_sec: float = 10.0,
+            poll_interval_sec: float = 0.5,
+        ) -> dict[str, Any]:
+            return await fleet.wait_for_element(
+                serial,
+                text=text,
+                resource_id=resource_id,
+                desc=desc,
+                xpath=xpath,
+                timeout_sec=timeout_sec,
+                poll_interval_sec=poll_interval_sec,
+            )
 
     if _enabled("tap_element"):
 

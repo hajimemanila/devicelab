@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import logging
 import math
+import time
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -61,6 +63,60 @@ def _validate_bounded_int(name: str, value: int, *, minimum: int, maximum: int) 
             f"Invalid {name}: {value!r} (must be between {minimum} and {maximum})"
         )
     return value
+
+
+def _validate_bounded_float(
+    name: str, value: float, *, minimum: float, maximum: float
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(
+            f"Invalid {name}: {value!r} (must be a finite number between {minimum} and {maximum})"
+        )
+    val = float(value)
+    if not math.isfinite(val) or val < minimum or val > maximum:
+        raise ValueError(
+            f"Invalid {name}: {value!r} (must be between {minimum} and {maximum})"
+        )
+    return val
+
+
+def _validate_optional_matcher(name: str, value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid {name}: {value!r} (must be a string)")
+    stripped = value.strip()
+    return stripped or None
+
+
+def _inspect_screenshot_png(png_bytes: bytes) -> tuple[int | None, int | None, bool]:
+    flag_secure = is_black_screen(png_bytes)
+    width: int | None = None
+    height: int | None = None
+    if png_bytes:
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(png_bytes)) as img:
+                w, h = img.size
+                width, height = int(w), int(h)
+        except Exception:
+            width, height = None, None
+    return width, height, flag_secure
+
+
+def _matches_ui_node(
+    node: UiNode,
+    *,
+    text: str | None,
+    resource_id: str | None,
+    desc: str | None,
+) -> bool:
+    if text is not None and text not in node.text:
+        return False
+    if resource_id is not None and node.resource_id != resource_id:
+        return False
+    return desc is None or desc in node.desc
 
 
 @dataclass
@@ -479,11 +535,100 @@ class Fleet:
         async with self.session(serial, "take_screenshot") as sess:
             return await sess.take_screenshot()
 
+    async def get_screenshot_info(
+        self, serial: str, *, include_base64: bool = True
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        if not isinstance(include_base64, bool):
+            raise ValueError(
+                f"Invalid include_base64: {include_base64!r} (must be a boolean)"
+            )
+        png_bytes = await self.take_screenshot(clean)
+        width, height, flag_secure_suspected = await asyncio.to_thread(
+            _inspect_screenshot_png, png_bytes
+        )
+        image_base64 = (
+            await asyncio.to_thread(_b64_encode_ascii, png_bytes)
+            if include_base64
+            else None
+        )
+        return {
+            "serial": clean,
+            "mime_type": "image/png",
+            "byte_length": len(png_bytes),
+            "width": width,
+            "height": height,
+            "flag_secure_suspected": flag_secure_suspected,
+            "image_base64": image_base64,
+        }
+
     async def get_ui_tree(self, serial: str, xpath: str | None = None) -> list[UiNode]:
         clean = validate_serial(serial)
         clean_xpath = validate_xpath(xpath)
         async with self.session(clean, "get_ui_tree") as sess:
             return await sess.get_ui_tree(xpath=clean_xpath)
+
+    async def wait_for_element(
+        self,
+        serial: str,
+        *,
+        text: str | None = None,
+        resource_id: str | None = None,
+        desc: str | None = None,
+        xpath: str | None = None,
+        timeout_sec: float = 10.0,
+        poll_interval_sec: float = 0.5,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        clean_text = _validate_optional_matcher("text", text)
+        clean_resource_id = _validate_optional_matcher("resource_id", resource_id)
+        clean_desc = _validate_optional_matcher("desc", desc)
+        raw_xpath = _validate_optional_matcher("xpath", xpath)
+        clean_xpath = validate_xpath(raw_xpath) if raw_xpath is not None else None
+        if not any((clean_text, clean_resource_id, clean_desc, clean_xpath)):
+            raise ValueError(
+                "wait_for_element requires at least one non-empty selector: "
+                "text, resource_id, desc, or xpath"
+            )
+        clean_timeout = _validate_bounded_float(
+            "timeout_sec", timeout_sec, minimum=0.1, maximum=30.0
+        )
+        clean_poll = _validate_bounded_float(
+            "poll_interval_sec", poll_interval_sec, minimum=0.05, maximum=5.0
+        )
+
+        start = time.monotonic()
+        deadline = start + clean_timeout
+        attempts = 0
+        while True:
+            attempts += 1
+            nodes = await self.get_ui_tree(clean, xpath=clean_xpath)
+            for node in nodes:
+                if _matches_ui_node(
+                    node,
+                    text=clean_text,
+                    resource_id=clean_resource_id,
+                    desc=clean_desc,
+                ):
+                    elapsed = time.monotonic() - start
+                    return {
+                        "found": True,
+                        "serial": clean,
+                        "attempts": attempts,
+                        "elapsed_sec": round(elapsed, 3),
+                        "element": node.model_dump(by_alias=True),
+                    }
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                elapsed = time.monotonic() - start
+                return {
+                    "found": False,
+                    "serial": clean,
+                    "attempts": attempts,
+                    "elapsed_sec": round(elapsed, 3),
+                    "element": None,
+                }
+            await asyncio.sleep(min(clean_poll, remaining))
 
     async def tap_element(
         self,
