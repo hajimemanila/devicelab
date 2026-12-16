@@ -1,115 +1,218 @@
-# DeviceLab 技術仕様書（v2.0 / Home Device Fleet ＆ Web実機検証コックピット）
+# DeviceLab 技術仕様書（v2.1 / 俯瞰・即応 HITL コックピット ＆ 異 OS・多台数 MCP / Fleet 基盤）
 
-- **作成日**: 2026-12-10
-- **ステータス**: MVP実装準備完了（Antigravity スクラッチ開発 → 公開GitHub → Stitch Loop 継続改善対応）
-- **ベース知見**: `phone_farm_specification_v1.md`（実機PoC完了知見）＋ 2026-12-10 Deep Research 検証結果
-- **対象リポジトリ（予定）**: `devicelab`（公開GitHubリポジトリ・MIT / Apache-2.0 準拠構成）
-
----
-
-## 1. プロダクトコンセプトと設計思想
-
-### 1.1 ポジショニング：「羊の皮をかぶった狼」アーキテクチャ
-- **表の顔（初期ターゲット・1〜10台）**: 引き出しに眠る旧スマホ・タブレット（Android / iPhone / iPad）を自宅Macの市販USBハブに繋ぐだけで、AIコーディングと並走して `localhost` の実機検証・監査バンドル生成を行う **ローカル実機検証コックピット（Web QA Mode）**。
-- **裏の基盤（汎用フリート・〜60台拡張可能）**: 自然言語の指示から複数端末へ異なるジョブ（Web検証・アプリ巡回・データ収集・通知監視）を並列割り当てできる **3層ハイブリッド・デバイスフリート基盤（Fleet Dispatch Mode）**。
-
-### 1.2 コア設計原則（Anti-Drift SSOT）
-1. **Layer A：決定論的制御層（主軸・90%）**
-   - Androidは `adbutils` + `uiautomator2 v3.x (u2.jar)` + `Playwright (CDP)`、iOS/iPadOSは `pymobiledevice3` + WebKit Inspector ラッパーにより、ミリ秒単位・APIコストゼロ・100%再現性で操作・データ収集を行う。
-2. **Layer B：VLMフォールバック ＆ Visual QA層（例外・視覚監査・10%）**
-   - ネイティブ操作の例外突破だけでなく、Web検証時は実機スクショからレイアウト崩れ・`safe-area`干渉・文字切れを検出する **Visual QAレビュアー** として機能する。ローカルSoM前処理に `microsoft/OmniParser`（v3 MIT YOLOv9-E）を任意採用可能。
-3. **Layer C：端末エッジ ＆ 物理復旧層（Device Edge）**
-   - 非rootのまま動作する Android 17 (SDK 37) 対応 Shizuku フォーク（`ShizukuPlus` / `Shizuku-Next`）、`scrcpy-server v5.0.1`、および `uhubctl` + PPPS対応USBハブによる物理VBUS電源リセット・80%充電制御を組み合わせる。
-4. **Cloud-Sandbox Testability（Stitch Loop 対応境界）**
-   - 物理端末・USBハブへ依存する処理をすべて `DeviceDriver` / `PowerDriver` インターフェース配下へ隔離し、**実機ゼロのクラウドサンドボックスでも全UI・MCP・監査バンドル生成・並列ロック試験が完走する `MockFleetDriver`** をMVP段階から同梱する。
+- **初版作成日**: 2026-12-10
+- **改訂日**: 2026-12-16（Core 2本柱 ＋ Modules 構造への再定義）
+- **ステータス**: Phase 1–2 完了（実機 Android / iOS 対応・Fleet 堅牢化 PR #83〜#86・Visual QA ライフサイクル修正 PR #87 マージ済み）→ Phase 3 移行
+- **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
+- **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
 
 ---
 
-## 2. ホスト環境・ポート規約・リポジトリ構成
+## 1. Positioning & Core Value（優位性の再定義）
 
-### 2.1 ホスト環境（Mac mini / Apple Silicon 基準）
+### 1.1 DeviceLab が解く課題と固有の価値
+DeviceLab は「単体 Android の軽量 MCP ラッパー」を目指さない。単体端末の簡易操作であれば既存ツールと差別化できず、実運用でボトルネックとなる「複数端末の同時把握」と「自動化の例外・認証・決済等に対する人間の即時介入（HITL）」を解決できない。
+
+DeviceLab 固有の優位性は、以下の **2 つの柱を単一のローカル基盤上で両立すること** にある。
+
+1. **俯瞰 & 即応 HITL Web UI（人間の操作・監視コックピット）**
+   - 複数台・異 OS（Android / iOS / iPadOS）の物理スマホ・タブレットを **1 画面で俯瞰監視** し、異常・認証要求・確認が必要な瞬間に **Stream Deck / ホットキー起点で Live Touch の HITL 介入へ 0 遅延で切り込める Web UI**。
+2. **並列・堅牢な異 OS・多台数 MCP / Fleet 実行基盤（AI エージェントの実行面）**
+   - 複数端末・異 OS に対して、排他ロック・ライフサイクル保護・部分失敗隔離を備えた並列操作を提供する **エージェントファーストな MCP / Fleet 実行基盤**。
+
+### 1.2 設計原則（Anti-Drift SSOT）
+1. **決定論的制御の徹底（主軸）**:
+   - Android は `adbutils` + `uiautomator2 v3.x (u2.jar)` + `Playwright (CDP)`、iOS/iPadOS は `pymobiledevice3` + `ios-webkit-debug-proxy` / WDA ブリッジにより、ミリ秒単位・API コストゼロ・高再現性で制御する。
+2. **コア非汚染（Core Purity）**:
+   - コアの俯瞰 Web UI と MCP / Fleet 基盤をシンプルかつ高応答に保ち、Web QA / Visual QA・ネイティブ自動化・物理電源制御といった専門機能は **明示的に起動・選択する Modules** として分離する。
+3. **Cloud-Sandbox Testability（Stitch Loop 対応境界）**:
+   - 物理端末・USB ハブ・OS 固有プロトコルへ依存する処理はすべて `DeviceDriver` / `PowerDriver` インターフェース配下（`backend/core/drivers/`）へ隔離し、**実機ゼロのクラウドサンドボックスでも `MockFleetDriver` により全自動テスト（`pytest` / `ruff`）が 100% パスする構成** を維持する。
+
+---
+
+## 2. 2 層アーキテクチャ（Core ＋ Modules）
+
+DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態を汚染せず明示的に呼び出される **Modules** の 2 層で構成する。
+
+```text
++-----------------------------------------------------------------------+
+|  Modules（専門ツール・MCP セット / コア非汚染・明示的起動）             |
+|  - Web QA / Visual QA モジュール (URL同期, 5-check QA, Compare, Bundle)|
+|  - ネイティブ自動化 / 通知処理モジュール (Phase 4 拡張領域)             |
+|  - ハードウェア / 電源制御モジュール (PPPS USBハブ, VBUS, 80%充電制御)  |
++-----------------------------------+-----------------------------------+
+                                    | 明示的起動・タグ絞込 (--include-tags)
++-----------------------------------v-----------------------------------+
+|  Core 1: 俯瞰 & 即応 HITL Web UI   |  Core 2: 異OS・多台数 MCP / Fleet  |
+|  - 多台数・異OS 俯瞰グリッド       |  - Fleet.session(serial) 排他ロック |
+|  - Stream Deck / ホットキー連携    |  - 並列ディスパッチ・部分失敗隔離   |
+|  - Live Touch 即時介入・安全ロック |  - エージェント基礎 MCP ツール群    |
+|  - 介入終了後のクリーンな状態復帰  |  - DeviceDriver / MockFleetDriver  |
++-----------------------------------+-----------------------------------+
+                                    |
++-----------------------------------v-----------------------------------+
+|  Drivers & Local Bridges (Android ADB/CDP/scrcpy, iOS WebKit/WDA, USB)|
++-----------------------------------------------------------------------+
+```
+
+### 2.1 Core 1：俯瞰 & 即応 HITL Web UI
+- **多台数・異 OS 俯瞰グリッド（1〜10 台ホームフリート基準）**:
+  - Android / iOS / iPadOS の端末カード（スマホ縦長・タブレット横長の比率差を崩さない配置）を 1 画面で一覧し、ライブ画面と最小限の健全性・ロック状態を即座に把握する。
+  - ローカル配信ブリッジ（例：`ws-scrcpy-web` ポート `8805` 等の低負荷ライブ映像・WebCodecs / WebRTC）と連携し、全タイルを低遅延で監視可能とする。
+- **Stream Deck / ホットキー起点の即応 HITL 介入**:
+  - 任意の端末を Stream Deck ボタンや決定論的ホットキー 1 発でフォーカスし、**Live Touch 操作へ 0 遅延で切り込める** 導線を最優先で整備する（Phase 3 優先事項）。
+- **安全なロック制御と状態復帰**:
+  - HITL 介入時は `Fleet.session(serial)` の排他境界と整合させ、AI エージェントの自動操作と人間のタッチ入力が競合しないように保護する。
+  - 介入終了時・モード切替時には一時オーバーレイや介入状態を残留させず、確実に通常俯瞰状態へ復帰する（PR #87 のオーバーレイライフサイクル修正を原則として継承）。
+- **UI 投資の厳格な限定（非汚染ルール）**:
+  - コア UI への投資は **「俯瞰性」「Live Touch 応答性」「ホットキー / Stream Deck 連携」** の 3 点に限定する。
+  - コア俯瞰画面を汚染する装飾 UI や常駐オーバーレイを増やさない。
+
+### 2.2 Core 2：異 OS・多台数 MCP / Fleet 基盤
+- **排他制御・堅牢化（実装済み・PR #83〜#86）**:
+  - すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 経由で実行し、「同一 `serial` は直列化、異なる `serial` は非ブロック並列実行」を保証する。
+  - **PR #83**: `Fleet` および `FleetOrchestrator` への事前入力検証・境界チェック（pre-lock input & bound validation）。
+  - **PR #84**: 全退出経路でのアイドル状態 per-serial セッションロックの自動回収（idle lock eviction）。
+  - **PR #85**: `FleetOrchestrator` の明示的ライフサイクル状態遷移・所有権ガード（lifecycle transition & ownership guards）。
+  - **PR #86**: 並列 Fleet 操作における per-serial 部分失敗隔離（1 端末の失敗が他端末の並列実行を巻き込まない設計）。
+- **エージェントファーストな基礎 MCP ツール群**:
+  - 既存の決定論操作ツール（`list_devices`, `batch_actions`, `get_ui_tree`, `tap_element`, `input_text_safe`, `dispatch_fleet_jobs`）を核に、Phase 3 で AI エージェントが日常的に必要とする基礎プリミティブ（`get_screenshot`, `wait_for_element`, `list_apps` / `open_app`, 通知取得等）を拡充する。
+- **ドライバ抽象化**:
+  - `DeviceDriver` / `PowerDriver` プロトコル、`CompositeDriver`（Android + iOS 混在統合）、`MockFleetDriver` により、コア基盤が OS 固有詳細へ直接依存しない構造を維持する。
+
+### 2.3 Modules：専門ツール・MCP セット（コア非汚染・明示的起動）
+モジュールはすべて **明示的なユーザー操作・タブ/ビュー選択・MCP タグ指定（`--include-tags`）** によってのみ起動し、コア俯瞰画面へ常駐させない。
+
+1. **Web QA / Visual QA モジュール（タグ: `qa`）**:
+   - URL 同期・ブラウザメトリクス収集（`web_sync_and_inspect`）、5-check Visual QA（`run_visual_qa`）、Compare View（横並び比較・同期スクロール）、Audit Bundle 出力（`export_audit_bundle` / `devicelab.audit_bundle.v1`）。
+   - Visual QA オーバーレイは QA 実行・確認セッション中のみ表示し、URL 同期・Fleet モード切替・Live Touch 介入時には適切にクリア・隔離する（PR #87 実装済み）。
+2. **ネイティブ自動化 / 通知処理モジュール（Phase 4 拡張領域）**:
+   - アプリ横断巡回、通知トリアージ・自動応答、特定ドメイン向けネイティブワークフローを独立モジュールとして段階追加する。
+3. **ハードウェア / 電源制御モジュール（タグ: `hardware`）**:
+   - PPPS 対応 USB ハブによる VBUS 物理電源サイクル（`hardware_vbus_cycle`）、80% 充電カットオフ制御、熱ヘッドルーム監視（`thermalservice headroom`）および Shizuku 状態診断。
+
+---
+
+## 3. ホスト環境・ポート規約・リポジトリ構成
+
+### 3.1 ホスト環境（Mac mini / Apple Silicon 基準）
 | レイヤー | 推奨構成 | 役割・備考 |
 | :--- | :--- | :--- |
-| **ホストOS / ADB** | macOS (Apple Silicon) / `adb 37.0.1` | 端末接続管理・`adb reverse` |
+| **ホスト OS / ADB** | macOS (Apple Silicon) / `adb 37.0.1` | 端末接続管理・`adb reverse` |
 | **Core 自動化 venv** | Python 3.9+ (`~/.venvs/android-auto`) | `adbutils 2.12+`, `uiautomator2 3.10+`, `playwright 1.60+`, `Pillow` |
 | **MCP / API サーバー venv** | Python 3.12 (`~/.venvs/phone-farm-mcp`) | `mcp<2` (FastMCP), `fastapi`, `uvicorn`, `websockets` |
 | **物理電源復旧** | `uhubctl` (`brew install uhubctl`) | **macOS 26+ では `libusb >= 1.0.30` 必須** |
-| **iOS/iPadOS ブリッジ（Tier 2）** | `pymobiledevice3` / `ios-webkit-debug-proxy` | 非脱獄iOS実機のSafari検証・スクショ取得 |
+| **Android ライブ配信ブリッジ** | `ws-scrcpy-web`（ポート `8805`） | 俯瞰グリッド・Live Touch 向け低遅延映像/タッチ中継 |
+| **iOS / iPadOS ブリッジ** | `pymobiledevice3` / `ios-webkit-debug-proxy`（`9221`） / WDA（`8100`） | 非脱獄 iOS 実機の Safari 検証・スクショ・Live Touch 操作 |
 
-### 2.2 ポート・セキュリティ制約（厳守）
+### 3.2 ポート・セキュリティ制約（厳守）
 - **`127.0.0.1:8799` は使用禁止**（既存サービス `ffp.devserver` が占有）。
-- **DeviceLab サーバーポート**: **`8801` 以降**を使用（デフォルト: `127.0.0.1:8801` にダッシュボード＋WebSocket＋REST API、`8802` に MCP Streamable HTTP / SSE）。
-- **ローカルAPI保護**: 公開リポジトリ基準として、変更系APIおよびシェル実行系ツールには起動時生成の **Bearerトークン認証** と環境変数ゲート（`DEVICELAB_ALLOW_WRITE=1`, `DEVICELAB_ALLOW_SHELL=0` デフォルト無効）を必須とする。
-- **公開リポジトリ衛生**: `~/.android/adbkey`、端末固有シリアル、実機スクショ、ローカルIP、`.env` は `.gitignore` で完全除外する。
+- **DeviceLab 標準ポート**:
+  - **`127.0.0.1:8801`**: ダッシュボード UI ＋ WebSocket ＋ REST API
+  - **`127.0.0.1:8802`**: MCP Streamable HTTP / SSE
+  - 補助ローカルブリッジ（参考・非干渉運用）: `ws-scrcpy-web` (`8805`), WDA (`8100`), `ios_webkit_debug_proxy` (`9221`)
+- **ローカル API 保護**: 変更系 REST API および破壊的・電源・シェル系ツールには起動時生成の **Bearer トークン認証** と環境変数ゲート（`DEVICELAB_ALLOW_WRITE=1`, `DEVICELAB_ALLOW_SHELL=0` デフォルト無効）を必須とする。
+- **コマンドインジェクション防止**: `adb` / `uhubctl` / `scrcpy` の呼び出しに `shell=True` や文字列結合を使用せず、必ず引数リスト（`shell=False`）と入力バリデーションを通す。
+- **公開リポジトリ衛生**: `~/.android/adbkey`、`adbkey.pub`、端末の実シリアル、実機スクショ、ローカル LAN IP、`.env` は `.gitignore` で完全除外し、テストでは常にダミーシリアル（`mock-android-01`, `mock-ios-01` 等）を用いる。
 
-### 2.3 推奨ディレクトリ構成（Antigravity MVP ＆ Stitch Loop 最適化）
+### 3.3 ディレクトリ構成（実装済み基準）
 ```text
 devicelab/
 ├── SPEC.md                          # 本仕様書（SSOT）
-├── pyproject.toml                   # Python 3.12 パッケージ・pytest・ruff設定
+├── AGENTS.md                        # AI コーディングエージェント憲法・ガードレール
+├── pyproject.toml                   # Python 3.12 パッケージ・pytest・ruff 設定
 ├── backend/
 │   ├── core/
-│   │   ├── fleet.py                 # Fleet.session(serial) asyncio.Lock 排他管理
-│   │   ├── orchestrator.py          # 自然言語タスク分解・混在並列ジョブ実行
-│   │   ├── audit_bundle.py          # コンタクトシートPNG生成(Pillow)・MD/JSON出力
+│   │   ├── fleet.py                 # Fleet.session(serial) 排他ロック・eviction・失敗隔離
+│   │   ├── orchestrator.py          # 並列ジョブ実行・ライフサイクル遷移/所有権ガード
+│   │   ├── audit_bundle.py          # コンタクトシート PNG 生成(Pillow)・MD/JSON 出力
+│   │   ├── models.py                # 共通データモデル
+│   │   ├── runtime.py               # ランタイム設定・ドライバ初期化
+│   │   ├── security.py              # Bearer 認証・環境変数ゲート・入力検証
 │   │   └── drivers/
 │   │       ├── base.py              # DeviceDriver / PowerDriver 抽象プロトコル
-│   │       ├── mock_driver.py       # クラウドCI / Stitch Loop 用モックドライバ
-│   │       ├── android_adb.py       # adbutils + u2 v3.x + Playwright CDP + HyperOS規約
-│   │       ├── ios_webkit.py        # pymobiledevice3 + Safari WebKit Inspector
-│   │       └── uhubctl_power.py     # PPPSハブ VBUSリセット・80%充電制御
-│   ├── mcp_server.py                # FastMCP サーバー（タグ絞込・batch_actions対応）
-│   └── api_server.py                # FastAPI + WebSocket（ポート8801+ 配信・UIホスト）
-├── frontend/                        # ダッシュボードUI（Web QA / Fleet Dispatch / 監査バンドル）
-└── tests/
-    ├── test_fleet_locking.py        # 同一serial直列化・異serial並列化テスト
-    ├── test_audit_bundle.py         # コンタクトシートPNG・JSONスキーマ検証
-    └── test_mcp_tools.py            # MockFleetDriver によるMCP契約テスト
+│   │       ├── composite.py         # Android / iOS 異 OS 統合ドライバ
+│   │       ├── mock_driver.py       # クラウド CI / Stitch Loop 用モックドライバ
+│   │       ├── android_adb.py       # adbutils + u2 v3.x + Playwright CDP + HyperOS 規約
+│   │       ├── ios_webkit.py        # pymobiledevice3 + WebKit Inspector / WDA 連携
+│   │       └── uhubctl_power.py     # PPPS ハブ VBUS リセット・80% 充電制御
+│   ├── mcp_server.py                # FastMCP サーバー（タグ絞込・batch_actions 対応）
+│   └── api_server.py                # FastAPI + WebSocket（ポート 8801 配信・UI ホスト）
+├── frontend/                        # コア俯瞰/HITL UI ＋ モジュールパネル（QA / Fleet / Hardware）
+└── tests/                           # MockFleetDriver による全自動テスト群
 ```
 
 ---
 
-## 3. 実機制御・HyperOS 4 ガードレール・Layer C 技術規約
+## 4. 実機制御ガードレール（Android / HyperOS 4 / iOS / ハードウェア）
 
-PoC（Xiaomi 15 / `<device-serial>` / HyperOS `OS4.0.5.0.XOCCNXM` / Android SDK 37）および Deep Research で確定した必須規約を `android_adb.py` へ組み込む。
+実機 PoC（Xiaomi 15 / `<device-serial>` / HyperOS `OS4.0.5.0.XOCCNXM` / Android SDK 37）および実機運用で確定した以下の制約は `backend/core/drivers/` に隔離し、実機検証なしに変更してはならない。
 
-### 3.1 Android 決定論制御の絶対ルール
-1. **ロック解除**: `u2` 標準の `d.unlock()` は禁止（HyperOSで成功率0/5）。`KEYCODE_WAKEUP` + 縦スワイプ2回（実測2.4s・5/5）を使用する。
-2. **テキスト入力・消去**: `d.send_keys()` は禁止（IME導入で26秒ハング）。要素指定の `el.set_text()` を使用し、消去は `clear_text()` ではなく `keyevent 67` を5回ごとに分割送信する `clear_by_keys()` を使う。
-3. **UIツリー圧縮とFlutter/HyperOS欠落対策**: `d.dump_hierarchy()`（50–62KB）をそのままLLMへ渡さず、フラットJSON（`ref`, `class`, `text`, `desc`, `resource_id`, `bounds`, `clickable`, `editable`）＋任意XPathフィルタで **2〜5KB** に圧縮する。ただし `uiautomator dump` が `hintText` を落とす既知バグ（`mobile-mcp#340`）対策として、**`text`/`content-desc` が空でも `android.widget.EditText`・`Switch`・`RadioButton` は必ずホワイトリスト保持する**。
+### 4.1 Android 決定論制御の絶対ルール（`android_adb.py`）
+1. **ロック解除**: `u2` 標準の `d.unlock()` は禁止（HyperOS で成功率 0/5）。`KEYCODE_WAKEUP` + 縦スワイプ 2 回（実測 2.4s・5/5）を使用する。
+2. **テキスト入力・消去**: `d.send_keys()` は禁止（IME 導入で 26 秒ハング）。要素指定の `el.set_text()` を使用し、消去は `clear_text()` ではなく `keyevent 67` を 5 回ごとに分割送信する `clear_by_keys()` を使う。
+3. **UI ツリー圧縮と Flutter/HyperOS 欠落対策**: `d.dump_hierarchy()`（50–62KB）をそのまま LLM へ渡さず、フラット JSON（`ref`, `class`, `text`, `desc`, `resource_id`, `bounds`, `clickable`, `editable`）＋任意 XPath フィルタで **2〜5KB** に圧縮する。ただし `uiautomator dump` が `hintText` を落とす既知バグ対策として、**`text`/`content-desc` が空でも `android.widget.EditText`・`Switch`・`RadioButton` は必ずホワイトリスト保持する**。
 4. **Chrome CDP 接続規約**:
-   - 接続前に必ず `am start -n com.android.chrome/com.google.android.apps.chrome.Main` で前面化する（バックグラウンドでは `:9222/json` が0バイトハング）。
+   - 接続前に必ず `am start -n com.android.chrome/com.google.android.apps.chrome.Main` で前面化する（バックグラウンドでは `:9222/json` が 0 バイトハング）。
    - タブ作成は `browser.new_page()` ではなく必ず **`context.new_page()`** を使う。
-   - 操作前に `page.evaluate("!!document.querySelector(...)")`（1–4ms）で存在確認し、30秒タイムアウトを防止する。
-   - 検証済みCSS/XPathセレクタは `(domain, intent)` キーでローカルキャッシュ（`.cache.yaml` 発想）し、失効時のみVLMへフォールバックする。
-5. **`FLAG_SECURE` 黒画面の即時HITL遷移**: スクショ取得後に平均輝度・分散で黒画面（決済/認証/CAPTCHA等）を判定し、9.87秒のVLM推論を空振りせず即座に `hitl_required` 状態へ遷移させる。
+   - 操作前に `page.evaluate("!!document.querySelector(...)")`（1–4ms）で存在確認し、30 秒タイムアウトを防止する。
+5. **`FLAG_SECURE` 黒画面の即時 HITL 遷移**: スクショ取得後に平均輝度・分散で黒画面（決済/認証/CAPTCHA 等）を判定し、VLM 推論を空振りせず即座に `hitl_required` 状態へ遷移させて人間の Live Touch 介入へ引き継ぐ。
 
-### 3.2 Android 17 (SDK 37) Shizuku・権限・UHID・物理電源規約
-- **Shizuku移行**: 本家 `RikkaApps/Shizuku` は Android 17 (SDK 37) でアプリ管理が破損するため、**`ShizukuPlus`** または **`Shizuku-Next`** を推奨標準とする。権限付与は `cmd appops get` による **Verify-after-Write（読み戻し検証）** を必須とする。
-- **UHID補助入力**: `INJECT_EVENTS` をブロックするアプリやIME入力の補助として `scrcpy --no-video --no-audio -KM`（`/dev/uhid`）をオプション対応する（※HyperOS 4実機での `/dev/uhid` SELinux許可は起動診断で自動チェック）。
-- **物理Watchdog ＆ 80%充電制御**: 非rootでは `dumpsys battery unplug` が物理充電を止められないため、`uhubctl`（`libusb >= 1.0.30`）＋ PPPS対応USBハブ（10台規模: **Plugable `USB3-HUB7BC`**、拡張時: Coolgear `CG-16PU3MGD` 等）で以下を自動実行する。
-  - バッテリー残量 >= 80% で対象ポートのVBUS遮断（膨張防止）、<= 50% で再給電。
-  - ADB心拍途絶時に `uhubctl -a cycle -d 3`（Apple Silicon IOKit遅延対策で3〜5秒待機＋USB3.0ハブはUSB2/USB3両仮想ハブを切替）。
-  - 熱監視は Android 15+ 標準の `adb shell cmd thermalservice headroom 10` を定期収集。
+### 4.2 Android 17 (SDK 37) Shizuku・権限・UHID・物理電源規約
+- **Shizuku 移行**: 本家 `RikkaApps/Shizuku` は Android 17 (SDK 37) で破損するため、**`ShizukuPlus`** または **`Shizuku-Next`** 互換を前提とする。権限付与（`pm grant` / `cmd appops set`）はサイレント失敗を前提に `cmd appops get` による **Verify-after-Write（読み戻し検証）** を必須とする。
+- **UHID 補助入力**: `INJECT_EVENTS` をブロックするアプリや IME 入力の補助として `scrcpy --no-video --no-audio -KM`（`/dev/uhid`）をオプション対応する。
+- **物理 Watchdog ＆ 80% 充電制御（ハードウェアモジュール）**: `uhubctl`（`libusb >= 1.0.30`）＋ PPPS 対応 USB ハブ（例: Plugable `USB3-HUB7BC` 等）により、バッテリー残量 >= 80% で VBUS 遮断・<= 50% で再給電、ADB 心拍途絶時に `uhubctl -a cycle -d 3` による復旧、および `adb shell cmd thermalservice headroom 10` による熱監視を行う。
 
-### 3.3 iOS / iPadOS（Tier 2：Web実機検証スコープ）
-- 7日ごとの再署名負担を避けるため、v1のiOS/iPadOS対応は **Web実機検証（Safari）** に特化する。
-- `pymobiledevice3`（トンネル・スクショ）＋ `ios-webkit-debug-proxy`（WebKit Inspector プロトコル）を `IosWebKitDriver` で抽象化し、Androidの `Playwright CDP` と共通のインターフェース（URL遷移・リロード・Console/Networkログ取得・スクショ）でフロントエンドおよびMCPへ提供する。
+### 4.3 iOS / iPadOS（異 OS 統合制御）
+- `pymobiledevice3`（トンネル・スクショ）＋ `ios-webkit-debug-proxy`（WebKit Inspector・ポート `9221`）および WDA（ポート `8100`）を `IosWebKitDriver` で抽象化し、`CompositeDriver` 経由で Android と共通のインターフェース（俯瞰監視・Live Touch・URL 検証・スクショ）としてコア UI および MCP へ提供する。
 
 ---
 
-## 4. 監査バンドル（Audit Bundle）仕様
+## 5. FastMCP サーバー仕様（`backend/mcp_server.py`）
 
-開発作業中のAIエージェントへ直接MCP送信する運用と、**エージェント利用枠（トークン/回数）を節約するためにチャットアプリ（Gemini / Claude / ChatGPT等）へ手動投入する運用**の双方を1クリックで満たすポータブル出力仕様。
+ツールスキーマ肥大化を防ぐため、高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持する。すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 内で実行する。
 
-### 4.1 バンドル構成物
+### 5.1 現行実装ツール（Core / Module 分類）
+| ツール名 | レイヤー / タグ | 機能概要 |
+| :--- | :--- | :--- |
+| `list_devices()` | Core (`core`) | 接続端末一覧・OS/ブラウザ・ポート・バッテリー・熱予兆・現在ジョブ状態を取得。 |
+| `batch_actions(serial, steps, return_ui_tree=True)` | Core (`fleet`) | 1 回のロック取得内で複数の決定論操作（タップ・安全入力・待機・遷移）を直列実行し LLM 往復を削減。 |
+| `get_ui_tree(serial, xpath=None)` | Core (`fleet`) | 圧縮フラット JSON 形式で UI ツリーを取得（空 `EditText` / `Switch` / `RadioButton` 保持）。 |
+| `tap_element(serial, text=None, resource_id=None, desc=None)` | Core (`fleet`) | 決定論タップ。未検出時は `{status:"not_found", screenshot_path, black_screen_detected}` を返却。 |
+| `input_text_safe(serial, text, resource_id=None, clear_first=True)` | Core (`fleet`) | `clear_by_keys()` + `set_text()` による安全テキスト入力。 |
+| `dispatch_fleet_jobs(instruction, assignments)` | Core (`fleet`) | 自然言語または構造化割り当てに基づき、複数端末へ異なるジョブを部分失敗隔離付きで並列投入。 |
+| `web_sync_and_inspect(serials, url, clear_cache=False)` | Module (`qa`) | 指定端末（または全端末）で URL を開き、Console Error・Network 4xx/5xx・LCP・スクショを並列収集。 |
+| `run_visual_qa(serials, url)` | Module (`qa`) | 全端末スクショから 5-check Visual QA（レイアウト崩れ・オーバーフロー・safe-area 干渉等）を構造化検知。 |
+| `export_audit_bundle(scope="issues", sheet_mode="single")` | Module (`qa`) | コンタクトシート PNG・`audit-bundle.json`・`fix-plan.md` の 3 点セットを生成。 |
+| `hardware_vbus_cycle(serial, delay_sec=3)` | Module (`hardware`) | `DEVICELAB_ALLOW_WRITE=1` 時のみ、`uhubctl` で対象ポートの VBUS を物理サイクル。 |
+
+### 5.2 Phase 3 で追加予定の Core 基礎 MCP ツール群
+AI エージェントが異 OS・多台数環境で自律作業する際の基礎プリミティブとして以下を優先拡充する（タグ衛生・`batch_actions` 統合を維持）：
+- `get_screenshot`: 指定端末の現在画面取得（`FLAG_SECURE` 黒画面判定結果を含む）。
+- `wait_for_element`: 指定要素の出現／消失・条件成立をタイムアウト付きで決定論待機。
+- `list_apps` / `open_app`: インストール済みアプリの列挙およびパッケージ名／Bundle ID 指定での前面起動。
+- 通知取得ツール（例：`get_notifications`）: OTP・確認通知・システムアラート等の読み取りによるエージェント自動化・HITL 判定支援。
+
+---
+
+## 6. Web QA / Visual QA モジュール ＆ 監査バンドル仕様
+
+Web QA / Visual QA は DeviceLab コアに常駐させず、Web 実機検証を行う際に明示的に使用する **1 モジュール** として提供する。
+
+### 6.1 モジュール機能とライフサイクル規約
+- **URL 同期 ＆ 5-check Visual QA**: 指定 URL の並列オープン、コンソール／ネットワーク異常収集、5 観点のレイアウト検証。
+- **Compare View**: 任意 3 台までの横並び比較・同期スクロール・監査バンドル化。
+- **オーバーレイ非汚染ライフサイクル（PR #87 確定仕様）**: Visual QA の崩れ枠オーバーレイは QA 確認文脈に閉じ、URL 再同期・Fleet モード切替・Live Touch 介入時には自動クリア・非表示としてコア俯瞰画面やタッチ操作を妨げない。
+
+### 6.2 監査バンドル（Audit Bundle / `devicelab.audit_bundle.v1`）
+AI エージェントへの MCP 直接返却と、チャットアプリへの手動貼り付け運用の双方を 1 クリックで満たす 3 点セットを維持する。
+
 | ファイル名 | 形式 | 内容・用途 |
 | :--- | :--- | :--- |
-| `contact-sheet-all.png`（または `sheet-<device>.png`） | PNG画像 | 対象端末（異常端末のみ／全端末）の実機スクショに、端末名・ブラウザ・ビューポート・LCP・VLM崩れバウンディングボックス（`QA-01`等）を焼き込んだ1枚または複数枚のコンタクトシート。 |
-| `audit-bundle.json` | JSON | 機械可読な完全監査データ（MCP直送・CI保存・回帰比較用）。 |
-| `fix-plan.md` | Markdown | チャットアプリ貼り付け用の圧縮レポート（実機サマリー表＋検知セレクタ＋Console Error＋最小修正方針＋指示プロンプト）。 |
+| `contact-sheet-all.png`（または `sheet-<device>.png`） | PNG 画像 | 対象端末の実機スクショに端末名・ブラウザ・ビューポート・LCP・崩れバウンディングボックスを焼き込んだコンタクトシート。 |
+| `audit-bundle.json` | JSON | `devicelab.audit_bundle.v1` 準拠の機械可読データ（MCP 直送・CI 保存・回帰比較用）。 |
+| `fix-plan.md` | Markdown | チャットアプリ貼り付け用の圧縮修正レポート（サマリー表＋検知セレクタ＋Console Error＋修正方針）。 |
 
-### 4.2 `audit-bundle.json` スキーマ（v1）
 ```json
 {
   "schema": "devicelab.audit_bundle.v1",
@@ -149,64 +252,37 @@ PoC（Xiaomi 15 / `<device-serial>` / HyperOS `OS4.0.5.0.XOCCNXM` / Android SDK 
 
 ---
 
-## 5. FastMCP サーバー仕様（`backend/mcp_server.py`）
+## 7. Non-Goals / 凍結・削減項目（旧 Phase 3 の整理）
 
-ツールスキーマ肥大化を防ぐため、高シグナルなツール群に絞り、タグによるフィルタリング（`--include-tags qa,fleet,hardware`）に対応する。すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 内で実行する。
+開発リソースを **Core 2 本柱（俯瞰・即応 HITL Web UI ＆ 異 OS・多台数 MCP / Fleet 基盤）** に集中するため、旧仕様の Phase 3 に含まれていた以下は **当面凍結・スコープ外（Non-Goals）** とする。
 
-| ツール名 | タグ | 機能概要 |
-| :--- | :--- | :--- |
-| `list_devices()` | `core` | 接続端末一覧・OS/ブラウザ・ポート・バッテリー・熱予兆・現在ジョブ状態を取得。 |
-| `batch_actions(serial, steps, return_ui_tree=True)` | `fleet` | 1回のロック取得内で複数の決定論操作（タップ・安全入力・待機・遷移）を直列実行しLLM往復を削減。 |
-| `get_ui_tree(serial, xpath=None)` | `fleet` | 圧縮フラットJSON形式でUIツリーを取得（空 `EditText` / `Switch` / `RadioButton` 保持）。 |
-| `tap_element(serial, text=None, resource_id=None, desc=None)` | `fleet` | 決定論タップ。未検出時は `{status:"not_found", screenshot_path, black_screen_detected}` を返却。 |
-| `input_text_safe(serial, text, resource_id=None, clear_first=True)` | `fleet` | `clear_by_keys()` + `set_text()` による安全テキスト入力。 |
-| `web_sync_and_inspect(serials, url, clear_cache=False)` | `qa` | 指定端末（または全端末）でURLを開き、Console Error・Network 4xx/5xx・LCP・スクショを並列収集。 |
-| `run_visual_qa(serials, url)` | `qa` | 全端末スクショからレイアウト崩れ・オーバーフロー・safe-area干渉を構造化検知。 |
-| `export_audit_bundle(scope="issues", sheet_mode="single")` | `qa` | コンタクトシートPNG・`audit-bundle.json`・`fix-plan.md` を生成しパスとMarkdownを返却。 |
-| `dispatch_fleet_jobs(instruction, assignments)` | `fleet` | 自然言語または構造化割り当てに基づき、複数端末へ異なるジョブを非ブロック並列投入。 |
-| `hardware_vbus_cycle(serial, delay_sec=3)` | `hardware` | `DEVICELAB_ALLOW_WRITE=1` 時のみ、`uhubctl` で対象ポートのVBUSを物理サイクル。 |
+- **`mobilerun-portal` 連携**: 端末側追加エージェント依存・保守負荷を避けるため凍結。
+- **11 台以上前提の自動サムネイルフォールバック（11〜60 台向け大規模ファーム自動切替）**: 現行ターゲットは自宅デスク上の 1〜10 台ホームフリートであり、大規模ファーム向け動的品質縮退はスコープ外とする。
+- **`OmniParser v3` ローカル SoM 統合**: ローカル推論モデルの常駐コスト・複雑性を避け、決定論的 UI ツリー＋必要時の即時 HITL 介入を優先するため凍結。
 
 ---
 
-## 6. フロントエンドUI ＆ 画面配信仕様（ポート `8801+`）
+## 8. 開発ワークフローと改訂ロードマップ
 
-### 6.1 ワークスペース構成（プロトタイプ準拠）
-- **トップコマンドバー**: `Web QA` / `Fleet Dispatch` モード切替、検証対象URL＋ルートプリセット、`全端末リロード`、`Visual QA`、`監査バンドル`、`Grid` / `Compare` 切替、リアルタイムサマリー（`PASS / QA / ERR` または `RUN / VLM / ERR`）。
-- **Grid View**: 端末カード一覧（ライブ画面＋VLM崩れ枠オーバーレイ＋主要4メトリクスまたは実行中ジョブ表示）。スマホ縦長・タブレット横長の比率差を崩さず収容。
-- **Compare View**: 任意3台までの横並び実機比較＋**同期スクロールスライダー**＋「この比較を監査バンドル化」。
-- **Fleet Dispatch バー**: 自然言語プロンプト入力＋プリセットから、全端末または指定端末へ混在ジョブを並列振り分け。
-- **下部インスペクタードロワー（5タブ）**:
-  1. `Visual QA`: 崩れ一覧・枠強調・監査バンドル出力・修正再検証
-  2. `Fleet Job`: 割り当てジョブ・実行層（決定論Python / VLM）・`Fleet.session(serial)` ロック状態・実行ログ・個別停止/切替
-  3. `Console & Net`: 実機ブラウザのConsoleログ（Errorフィルタ付）＋Network ステータス一覧
-  4. `Live Touch`: 実機解像度マッピング付きクリック操作・`WebCodecs (WS)` / `WebRTC (外部HITL)` 切替・ソフトキーボード表示テスト
-  5. `Hardware`: USBハブポート・`adb reverse`・Shizuku状態・80%充電カットオフ切替・VBUS 3秒リセット
-
-### 6.2 スケール適応型・画面配信エンジン
-- **1〜10台（ホーム・デバイス・フリート標準）**: 全タイル低負荷ライブ表示（`scrcpy-server v5.0.1` → 自前WSリレー → `@yume-chan/scrcpy-decoder-webcodecs`）または外部HITL向け軽量WebRTC。
-- **11〜60台（ファーム拡張時・自動切替）**: 俯瞰グリッドは0.5〜1fpsのWebPサムネイル、フォーカス拡大・HITL操作中の1〜4台のみオンデマンドでWebCodecsストリームを接続。
-
----
-
-## 7. 開発ワークフロー（Antigravity → 公開GitHub → Stitch Loop）とロードマップ
-
-### 7.1 役割分担と境界設計
+### 8.1 役割分担（Local Mac mini vs Cloud Sandbox）
 | 担当 | 実行環境 | 担当領域 |
 | :--- | :--- | :--- |
-| **Antigravity（初期MVP＋実機検証）** | ローカル Mac mini（実機USB接続） | ① MVPスクラッチ実装（`backend/` + `frontend/` + `MockFleetDriver` + `pytest` CI）、② 実機ドライバ（`android_adb.py` / `ios_webkit.py` / `uhubctl_power.py`）のハードウェア実測検証、③ 公開GitHubプッシュとPR最終マージ判断。 |
-| **Stitch Loop（24/7 自律改善）** | クラウドサンドボックス（GitHub PR自動生成） | ① セキュリティ自動監査（CodeMenderによるローカルAPI認証・コマンド注入対策）、② UI/UX・アクセシビリティ・レイテンシ改善、③ `MockFleetDriver`＋契約テストに基づく監査バンドル機能やFleet UIの継続強化。 |
+| **Antigravity（ローカル実機検証・主導）** | ローカル Mac mini（実機 USB 接続） | 実機ドライバ（`android_adb.py` / `ios_webkit.py` / `uhubctl_power.py`）とブリッジ連携の実測検証、Stream Deck / HITL 体験の実機ドッグフーディング、PR 最終マージ。 |
+| **Stitch Loop（自律改善）** | クラウドサンドボックス（GitHub PR 自動生成） | `MockFleetDriver`＋`pytest` / `ruff` で自動検証可能な範囲の堅牢化・セキュリティ監査・UI/UX・契約テスト改善（実機ドライバの OS 固有ワークアラウンドは実機検証なしに改変しない）。 |
 
-### 7.2 段階的実装ロードマップ
-- **Phase 1：Antigravity による MVP 構築 ＆ 公開GitHubプッシュ**
-  1. `Fleet.session(serial)` の並列排他検証（`mock-android-01` + `emulator-5554`）と `MockFleetDriver` の同時実装。
-  2. `android_adb.py`（v1.0実測知見＋`ShizukuPlus`対応）と `audit_bundle.py`（Pillow製コンタクトシートPNG＋JSON＋MD生成）の実装。
-  3. `mcp_server.py`（FastMCP）と `api_server.py`（ポート8801+）＋確定プロトタイプUIの結線。
-  4. GitHub Actions（`pytest` / `ruff` / フロントエンドビルド）を通し、秘密情報除外を確認して公開リポジトリへプッシュ。
-- **Phase 2：Stitch Loop 接続 ＆ 仕様駆動の継続進化**
-  1. 公開GitHubリポジトリを Stitch Loop へ接続し、Built-in Loops（Cybersecurity / Latency / Accessibility）およびカスタムゴール（例：監査バンドル生成速度・Compare View UX改善）を設定。
-  2. 必要に応じ `.stitch/SITE.md` / `.stitch/DESIGN.md` をリポジトリへ配置し、UI反復ループも併用。
-  3. Stitch Loopが生成したPRをローカルMac miniへ引き、Antigravity＋実機で最終確認してマージ。
-- **Phase 3：Tier 2（iOS Safari）＆ 物理Watchdog・拡張対応**
-  1. `ios_webkit.py`（`pymobiledevice3` + WebKit Inspector）の実装とAndroid/iOS混在のCompare View実機検証。
-  2. `uhubctl_power.py`（PPPSハブ80%充電制御・VBUS自動復旧）および `OmniParser v3` ローカルSoMオプションの統合。
-  3. 11台以上接続時の自動サムネイル配信フォールバックと、端末側 `mobilerun-portal`（MIT）連携の追加。
+### 8.2 改訂ロードマップ
+- **Phase 1–2（完了）**:
+  - MVP コックピット構築（`backend/` + `frontend/` + `MockFleetDriver` + `pytest` / `ruff` CI）。
+  - Android / iOS 実機対応（`CompositeDriver`, `ios_webkit.py`, `ws-scrcpy-web` / WDA / `ios_webkit_debug_proxy` 連携）。
+  - Fleet 基盤の堅牢化：
+    - PR #83: `Fleet` / `FleetOrchestrator` の事前入力・境界検証。
+    - PR #84: 全退出経路でのアイドル per-serial ロック回収。
+    - PR #85: `FleetOrchestrator` の明示的ライフサイクル遷移・所有権ガード。
+    - PR #86: 並列 Fleet 操作における per-serial 部分失敗隔離。
+  - PR #87: URL 同期・Fleet モード・Live Touch を横断する Visual QA オーバーレイライフサイクル修正。
+- **Phase 3（次期優先）**:
+  1. **エージェント向け基礎 MCP ツール拡充**: `get_screenshot`, `wait_for_element`, `list_apps` / `open_app`, 通知取得など、異 OS・多台数エージェント運用の基礎プリミティブ整備。
+  2. **Stream Deck / ホットキー連携の決定論化**: 端末番号・シリアル指定の決定論的ショートカット、端末フォーカス / Live Touch 即時起動 API、およびキーバインド体系の整備（ロック協調・状態復帰を含む）。
+- **Phase 4（将来）**:
+  - Core と各 Modules の境界（UI ルーティング・MCP タグ／登録・状態管理）のさらなる明確化。
+  - ネイティブ自動化 / 通知処理モジュールセットの拡充。
