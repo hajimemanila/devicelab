@@ -1,8 +1,8 @@
 # DeviceLab 技術仕様書（v2.1 / 俯瞰・即応 HITL コックピット ＆ 異 OS・多台数 MCP / Fleet 基盤）
 
 - **初版作成日**: 2026-12-10
-- **改訂日**: 2026-12-16（Core 2本柱 ＋ Modules 構造への再定義）
-- **ステータス**: Phase 1–2 完了（実機 Android / iOS 対応・Fleet 堅牢化 PR #83〜#86・Visual QA ライフサイクル修正 PR #87 マージ済み）→ Phase 3 移行
+- **改訂日**: 2026-12-17（Phase 3 完了・UI 2層化 / フォーカス API / MCP 15ツール反映）
+- **ステータス**: Phase 1–3 完了（PR #92〜#97 マージ済み）→ Phase 4 移行
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
 
@@ -56,27 +56,32 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
 ```
 
 ### 2.1 Core 1：俯瞰 & 即応 HITL Web UI
+- **デフォルト `overview` モードと 2 層モジュール分離（PR #92）**:
+  - 初期ロード時のデフォルトモードは **`overview`**（Core 1：俯瞰グリッド `#gridView`・Live Touch モーダル導線）とし、`Web QA` ツールバー（`#urlForm` / `#qaBar` / Compare View）や `Fleet` バー（`#fleetBar`）は常駐表示せず非表示とする。
+  - モジュール切替は `?mode=overview|qa|fleet` の URL クエリ、トップバーのモードボタン、または決定論的グローバルホットキー **`Ctrl+Alt+Shift+O`**（`overview`）・**`Ctrl+Alt+Shift+Q`**（`qa`）・**`Ctrl+Alt+Shift+D`**（`fleet`）で明示的に行う。
 - **多台数・異 OS 俯瞰グリッド（1〜10 台ホームフリート基準）**:
   - Android / iOS / iPadOS の端末カード（スマホ縦長・タブレット横長の比率差を崩さない配置）を 1 画面で一覧し、ライブ画面と最小限の健全性・ロック状態を即座に把握する。
   - ローカル配信ブリッジ（例：`ws-scrcpy-web` ポート `8805` 等の低負荷ライブ映像・WebCodecs / WebRTC）と連携し、全タイルを低遅延で監視可能とする。
-- **Stream Deck / ホットキー起点の即応 HITL 介入**:
-  - 任意の端末を Stream Deck ボタンや決定論的ホットキー 1 発でフォーカスし、**Live Touch 操作へ 0 遅延で切り込める** 導線を最優先で整備する（Phase 3 優先事項）。
+- **Stream Deck / ホットキー / 外部フォーカス API 起点の即応 HITL 介入（PR #94・#97）**:
+  - **外部フォーカス API（`POST /api/cockpit/focus`）**: Bearer トークン認証付きで `action`（`live_touch` | `close_live_touch` | `select` | `mode` | `layout`）、`serial`、`slot`（1〜9）、`mode`、`layout` を受け付け、`WS /ws/events` へ `cockpit_focus` を即時ブロードキャストしてブラウザ側の端末フォーカス・Live Touch・モード／レイアウトを制御する（`serial` + `slot` 競合や `bool` 型は 422 拒否）。
+  - **初期 URL ディープリンク**: `/?focus=<serial>&live_touch=1` または `/?slot=<1-9>&live_touch=1` での初回ロード時に、該当端末の Live Touch モーダルを 1 回のみ自動起動する。
 - **安全なロック制御と状態復帰**:
   - HITL 介入時は `Fleet.session(serial)` の排他境界と整合させ、AI エージェントの自動操作と人間のタッチ入力が競合しないように保護する。
-  - 介入終了時・モード切替時には一時オーバーレイや介入状態を残留させず、確実に通常俯瞰状態へ復帰する（PR #87 のオーバーレイライフサイクル修正を原則として継承）。
+  - 介入終了時・モード切替時（特に `qa` から `overview` / `fleet` への離脱時）は Compare View を `grid` へ戻し、`clearVisualQaOverlays` により一時オーバーレイや介入状態を残留させず確実に通常俯瞰状態へ復帰する（PR #87・#92・#97）。
 - **UI 投資の厳格な限定（非汚染ルール）**:
   - コア UI への投資は **「俯瞰性」「Live Touch 応答性」「ホットキー / Stream Deck 連携」** の 3 点に限定する。
   - コア俯瞰画面を汚染する装飾 UI や常駐オーバーレイを増やさない。
 
 ### 2.2 Core 2：異 OS・多台数 MCP / Fleet 基盤
-- **排他制御・堅牢化（実装済み・PR #83〜#86）**:
+- **排他制御・堅牢化（実装済み・PR #83〜#86・#95〜#97）**:
   - すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 経由で実行し、「同一 `serial` は直列化、異なる `serial` は非ブロック並列実行」を保証する。
   - **PR #83**: `Fleet` および `FleetOrchestrator` への事前入力検証・境界チェック（pre-lock input & bound validation）。
   - **PR #84**: 全退出経路でのアイドル状態 per-serial セッションロックの自動回収（idle lock eviction）。
   - **PR #85**: `FleetOrchestrator` の明示的ライフサイクル状態遷移・所有権ガード（lifecycle transition & ownership guards）。
   - **PR #86**: 並列 Fleet 操作における per-serial 部分失敗隔離（1 端末の失敗が他端末の並列実行を巻き込まない設計）。
-- **エージェントファーストな基礎 MCP ツール群**:
-  - 既存の決定論操作ツール（`list_devices`, `batch_actions`, `get_ui_tree`, `tap_element`, `input_text_safe`, `dispatch_fleet_jobs`）を核に、Phase 3 で AI エージェントが日常的に必要とする基礎プリミティブ（`get_screenshot`, `wait_for_element`, `list_apps` / `open_app`, 通知取得等）を拡充する。
+  - **PR #95〜#97**: `wait_for_element` におけるスリープ中のロック非保持＋`timeout_sec` デッドライン遵守、ADB パーサ／タイムアウト隔離、iOS 非対応レスポンス契約と WDA フォールバック。
+- **エージェントファーストな基礎 MCP ツール群（15 ツール実装済み）**:
+  - 既存の決定論操作ツール（`list_devices`, `batch_actions`, `get_ui_tree`, `tap_element`, `input_text_safe`, `dispatch_fleet_jobs`）に加え、Phase 3 で `get_screenshot`, `wait_for_element`, `list_apps`, `open_app`, `get_notifications`（すべて `fleet` タグ）を実装し、全 15 ツール構成を完了。
 - **ドライバ抽象化**:
   - `DeviceDriver` / `PowerDriver` プロトコル、`CompositeDriver`（Android + iOS 混在統合）、`MockFleetDriver` により、コア基盤が OS 固有詳細へ直接依存しない構造を維持する。
 
@@ -139,6 +144,8 @@ devicelab/
 │   ├── mcp_server.py                # FastMCP サーバー（タグ絞込・batch_actions 対応）
 │   └── api_server.py                # FastAPI + WebSocket（ポート 8801 配信・UI ホスト）
 ├── frontend/                        # コア俯瞰/HITL UI ＋ モジュールパネル（QA / Fleet / Hardware）
+├── scripts/
+│   └── run_ui_smoke.sh              # 2 層 UI スモークランナー（core: 83件 / qa: 53件）
 └── tests/                           # MockFleetDriver による全自動テスト群
 ```
 
@@ -172,26 +179,27 @@ devicelab/
 
 ツールスキーマ肥大化を防ぐため、高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持する。すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 内で実行する。
 
-### 5.1 現行実装ツール（Core / Module 分類）
+### 5.1 現行実装ツール（全 15 ツール / Core・Module 分類）
 | ツール名 | レイヤー / タグ | 機能概要 |
 | :--- | :--- | :--- |
 | `list_devices()` | Core (`core`) | 接続端末一覧・OS/ブラウザ・ポート・バッテリー・熱予兆・現在ジョブ状態を取得。 |
 | `batch_actions(serial, steps, return_ui_tree=True)` | Core (`fleet`) | 1 回のロック取得内で複数の決定論操作（タップ・安全入力・待機・遷移）を直列実行し LLM 往復を削減。 |
+| `get_screenshot(serial, include_base64=True)` | Core (`fleet`) | PNG スクリーンショット・解像度・バイト長・`FLAG_SECURE` 黒画面検知フラグを取得（PR #95）。 |
 | `get_ui_tree(serial, xpath=None)` | Core (`fleet`) | 圧縮フラット JSON 形式で UI ツリーを取得（空 `EditText` / `Switch` / `RadioButton` 保持）。 |
+| `wait_for_element(serial, text=None, resource_id=None, desc=None, xpath=None, timeout_sec=10.0, poll_interval_sec=0.5)` | Core (`fleet`) | ポーリング間隔中は `Fleet.session` ロックを解放したまま `timeout_sec` 上限内で指定要素を待機（PR #95・#97）。 |
 | `tap_element(serial, text=None, resource_id=None, desc=None)` | Core (`fleet`) | 決定論タップ。未検出時は `{status:"not_found", screenshot_path, black_screen_detected}` を返却。 |
 | `input_text_safe(serial, text, resource_id=None, clear_first=True)` | Core (`fleet`) | `clear_by_keys()` + `set_text()` による安全テキスト入力。 |
+| `list_apps(serial, include_system=False)` | Core (`fleet`) | Android 端末のインストール済みパッケージ一覧を取得（iOS は明示的に `supported: False` を返却）（PR #96）。 |
+| `open_app(serial, package_or_bundle_id)` | Core (`fleet`) | Android パッケージ名（`monkey`）または iOS Bundle ID（WDA `launch_app` / `activate_app`）でアプリ起動（PR #96・#97）。 |
+| `get_notifications(serial, limit=20)` | Core (`fleet`) | Android の通知レコード（`dumpsys notification --noredact`）を取得（iOS は明示的に `supported: False` を返却）（PR #96）。 |
 | `dispatch_fleet_jobs(instruction, assignments)` | Core (`fleet`) | 自然言語または構造化割り当てに基づき、複数端末へ異なるジョブを部分失敗隔離付きで並列投入。 |
 | `web_sync_and_inspect(serials, url, clear_cache=False)` | Module (`qa`) | 指定端末（または全端末）で URL を開き、Console Error・Network 4xx/5xx・LCP・スクショを並列収集。 |
 | `run_visual_qa(serials, url)` | Module (`qa`) | 全端末スクショから 5-check Visual QA（レイアウト崩れ・オーバーフロー・safe-area 干渉等）を構造化検知。 |
 | `export_audit_bundle(scope="issues", sheet_mode="single")` | Module (`qa`) | コンタクトシート PNG・`audit-bundle.json`・`fix-plan.md` の 3 点セットを生成。 |
 | `hardware_vbus_cycle(serial, delay_sec=3)` | Module (`hardware`) | `DEVICELAB_ALLOW_WRITE=1` 時のみ、`uhubctl` で対象ポートの VBUS を物理サイクル。 |
 
-### 5.2 Phase 3 で追加予定の Core 基礎 MCP ツール群
-AI エージェントが異 OS・多台数環境で自律作業する際の基礎プリミティブとして以下を優先拡充する（タグ衛生・`batch_actions` 統合を維持）：
-- `get_screenshot`: 指定端末の現在画面取得（`FLAG_SECURE` 黒画面判定結果を含む）。
-- `wait_for_element`: 指定要素の出現／消失・条件成立をタイムアウト付きで決定論待機。
-- `list_apps` / `open_app`: インストール済みアプリの列挙およびパッケージ名／Bundle ID 指定での前面起動。
-- 通知取得ツール（例：`get_notifications`）: OTP・確認通知・システムアラート等の読み取りによるエージェント自動化・HITL 判定支援。
+### 5.2 タグ分離と公開衛生
+- `TOOL_TAGS` は単一タグ構成を維持し、`core` は `list_devices` のみ、`fleet`（10 ツール）は基礎操作・待機・スクショ・アプリ・通知・並列ディスパッチ、`qa`（3 ツール）と `hardware`（1 ツール）は明示的起動モジュールとして `--include-tags` で分離可能としている。
 
 ---
 
@@ -270,19 +278,26 @@ AI エージェントへの MCP 直接返却と、チャットアプリへの手
 | **Antigravity（ローカル実機検証・主導）** | ローカル Mac mini（実機 USB 接続） | 実機ドライバ（`android_adb.py` / `ios_webkit.py` / `uhubctl_power.py`）とブリッジ連携の実測検証、Stream Deck / HITL 体験の実機ドッグフーディング、PR 最終マージ。 |
 | **Stitch Loop（自律改善）** | クラウドサンドボックス（GitHub PR 自動生成） | `MockFleetDriver`＋`pytest` / `ruff` で自動検証可能な範囲の堅牢化・セキュリティ監査・UI/UX・契約テスト改善（実機ドライバの OS 固有ワークアラウンドは実機検証なしに改変しない）。 |
 
-### 8.2 改訂ロードマップ
+### 8.2 ローカル検証コマンド（2 層 UI スモーク対応）
+```bash
+# バックエンド静的解析・非 UI テスト（実機不要 / MockFleetDriver）
+ruff check backend tests
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"
+
+# 2 層 UI スモークテスト（3 シャード並列）
+./scripts/run_ui_smoke.sh core 3   # Core 1 UI (ui_core: 83 tests)
+./scripts/run_ui_smoke.sh qa 3     # Web QA Module UI (ui_qa: 53 tests)
+```
+
+### 8.3 改訂ロードマップ
 - **Phase 1–2（完了）**:
   - MVP コックピット構築（`backend/` + `frontend/` + `MockFleetDriver` + `pytest` / `ruff` CI）。
   - Android / iOS 実機対応（`CompositeDriver`, `ios_webkit.py`, `ws-scrcpy-web` / WDA / `ios_webkit_debug_proxy` 連携）。
-  - Fleet 基盤の堅牢化：
-    - PR #83: `Fleet` / `FleetOrchestrator` の事前入力・境界検証。
-    - PR #84: 全退出経路でのアイドル per-serial ロック回収。
-    - PR #85: `FleetOrchestrator` の明示的ライフサイクル遷移・所有権ガード。
-    - PR #86: 並列 Fleet 操作における per-serial 部分失敗隔離。
-  - PR #87: URL 同期・Fleet モード・Live Touch を横断する Visual QA オーバーレイライフサイクル修正。
-- **Phase 3（次期優先）**:
-  1. **エージェント向け基礎 MCP ツール拡充**: `get_screenshot`, `wait_for_element`, `list_apps` / `open_app`, 通知取得など、異 OS・多台数エージェント運用の基礎プリミティブ整備。
-  2. **Stream Deck / ホットキー連携の決定論化**: 端末番号・シリアル指定の決定論的ショートカット、端末フォーカス / Live Touch 即時起動 API、およびキーバインド体系の整備（ロック協調・状態復帰を含む）。
-- **Phase 4（将来）**:
+  - Fleet 基盤の堅牢化（PR #83〜#86）および Visual QA オーバーレイライフサイクル修正（PR #87）。
+- **Phase 3（完了・PR #92〜#97）**:
+  1. **Core 1 UI 2 層化 & CI 分離（PR #92・#93）**: `overview` デフォルト化、`Web QA` / `Fleet` 明示起動（`?mode=overview|qa|fleet`、`Ctrl+Alt+Shift+O/Q/D`）、および `ui_core`（83 件）/ `ui_qa`（53 件）2 層スモーク化。
+  2. **Stream Deck / 外部ホットキー即応フォーカス（PR #94・#97）**: `POST /api/cockpit/focus` → `WS /ws/events`（`cockpit_focus`）および `/?focus=<serial>&live_touch=1` / `/?slot=<1-9>&live_touch=1` ディープリンク実装。
+  3. **エージェント向け基礎 MCP ツール拡充（PR #95〜#97）**: `get_screenshot`, `wait_for_element`, `list_apps`, `open_app`, `get_notifications`（すべて `fleet` タグ）を追加し計 15 ツール化＋エッジケース堅牢化。
+- **Phase 4（次期・将来）**:
   - Core と各 Modules の境界（UI ルーティング・MCP タグ／登録・状態管理）のさらなる明確化。
   - ネイティブ自動化 / 通知処理モジュールセットの拡充。
