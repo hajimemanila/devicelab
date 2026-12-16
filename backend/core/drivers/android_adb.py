@@ -878,8 +878,24 @@ class AndroidAdbDriver:
                     context = (
                         browser.contexts[0] if browser.contexts else await browser.new_context()
                     )
-                    # Always create tabs on context, never browser.new_page()
-                    page = await context.new_page()
+                    normalized_target = clean_url.rstrip("/")
+                    existing_pages = list(getattr(context, "pages", []) or [])
+                    matched_page = next(
+                        (
+                            candidate
+                            for candidate in existing_pages
+                            if str(getattr(candidate, "url", "") or "").rstrip("/")
+                            == normalized_target
+                        ),
+                        None,
+                    )
+                    if matched_page is not None:
+                        page = matched_page
+                    elif existing_pages:
+                        page = existing_pages[-1]
+                    else:
+                        # Always create tabs on context, never browser.new_page()
+                        page = await context.new_page()
                     if console_logs is not None:
                         page.on(
                             "console",
@@ -899,14 +915,12 @@ class AndroidAdbDriver:
                         )
                     if clear_cache:
                         await context.clear_cookies()
-                    await page.goto(clean_url, wait_until="domcontentloaded", timeout=20000)
-                    with suppress(Exception):
-                        await page.wait_for_load_state("load", timeout=5000)
+                    if matched_page is None:
+                        await page.goto(clean_url, wait_until="domcontentloaded", timeout=20000)
+                        with suppress(Exception):
+                            await page.wait_for_load_state("load", timeout=5000)
                     yield page
                 finally:
-                    if page is not None:
-                        with suppress(Exception):
-                            await page.close()
                     with suppress(Exception):
                         await browser.close()
         finally:

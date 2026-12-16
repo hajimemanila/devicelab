@@ -30,6 +30,15 @@ from backend.core.models import (
     WebInspectResult,
 )
 from backend.core.security import validate_keycode, validate_serial, validate_url
+from backend.wda_proxy import WdaProxyClient
+
+
+class _IosWebInspectResult(WebInspectResult):
+    """WebInspectResult extended with navigation outcome metadata."""
+
+    navigated: bool = True
+    navigation_method: str = "webkit_inspector"
+    navigation_error: str | None = None
 
 _DEFAULT_PHONE_VIEWPORT = (390, 844)
 _DEFAULT_TABLET_VIEWPORT = (820, 1180)
@@ -238,9 +247,15 @@ def _clamp_bbox(raw_box: Any) -> BBox:
 class IosWebKitDriver:
     """pymobiledevice3 + ios-webkit-debug-proxy wrapper isolated in drivers/."""
 
-    def __init__(self, proxy_port: int = 9221) -> None:
+    def __init__(self, proxy_port: int = 9221, wda_client: Any = None) -> None:
         self.proxy_port = int(proxy_port)
         self._current_urls: dict[str, str] = {}
+        self._wda_client = wda_client
+
+    def _get_wda_client(self) -> Any:
+        if self._wda_client is None:
+            self._wda_client = WdaProxyClient()
+        return self._wda_client
 
     async def list_devices(self) -> list[DeviceInfo]:
         def _query() -> list[DeviceInfo]:
@@ -416,10 +431,14 @@ class IosWebKitDriver:
     ) -> WebInspectResult:
         clean = validate_serial(serial)
         clean_url = validate_url(url)
-        self._current_urls[clean] = clean_url
 
         t0 = time.monotonic()
         eval_metrics: dict[str, Any] | None = None
+        navigated = False
+        navigation_method = "none"
+        navigation_error: str | None = None
+        inspector_error: str | None = None
+
         ws_url = await self._resolve_debugger_ws_url(clean)
         if ws_url:
             cmds: list[tuple[str, dict[str, Any]]] = []
@@ -429,12 +448,32 @@ class IosWebKitDriver:
             cmds.append(
                 ("Runtime.evaluate", {"expression": _IOS_INSPECT_JS, "returnByValue": True})
             )
-            with suppress(Exception):
+            try:
                 replies = await self._send_inspector_commands(ws_url, cmds)
                 last_reply = replies[-1] if replies else {}
                 val = last_reply.get("result", {}).get("result", {}).get("value")
                 if isinstance(val, dict):
                     eval_metrics = val
+                navigated = True
+                navigation_method = "webkit_inspector"
+            except Exception as exc:
+                inspector_error = f"WebKit Inspector failed: {exc}"
+        else:
+            inspector_error = "WebKit Inspector target unavailable"
+
+        if not navigated:
+            try:
+                wda = self._get_wda_client()
+                await wda.open_url(clean_url)
+                await asyncio.sleep(0.8)
+                navigated = True
+                navigation_method = "wda"
+            except Exception as exc:
+                wda_error = f"WDA open_url failed: {exc}"
+                navigation_error = f"{inspector_error}; {wda_error}"
+
+        if navigated:
+            self._current_urls[clean] = clean_url
 
         png = await self.take_screenshot(clean)
         black = is_black_screen(png)
@@ -468,10 +507,10 @@ class IosWebKitDriver:
             lcp_sec = raw_lcp if raw_lcp > 0 else round(elapsed_ms / 1000.0, 2)
             latency_ms = elapsed_ms
         else:
-            lcp_sec = 1.1
-            latency_ms = 80
+            lcp_sec = 1.1 if navigated else round(elapsed_ms / 1000.0, 2)
+            latency_ms = 80 if navigated else elapsed_ms
 
-        return WebInspectResult(
+        return _IosWebInspectResult(
             serial=clean,
             url=clean_url,
             latency_ms=latency_ms,
@@ -479,6 +518,9 @@ class IosWebKitDriver:
             screenshot_b64=base64.b64encode(png).decode("ascii"),
             black_screen_detected=black,
             qa_issues=qa_issues,
+            navigated=navigated,
+            navigation_method=navigation_method,
+            navigation_error=navigation_error,
         )
 
     async def run_visual_qa(self, serial: str, url: str) -> list[QaIssue]:
