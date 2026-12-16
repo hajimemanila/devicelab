@@ -321,7 +321,43 @@ async function apiGet(path, { signal } = {}) {
   return res.json();
 }
 
-async function apiPost(path, body = {}, { signal } = {}) {
+const DEFAULT_API_POST_TIMEOUT_MS = 30000;
+const QA_API_POST_TIMEOUT_MS = 45000;
+
+function setButtonBusy(btn, busy) {
+  if (!btn) return;
+  btn.disabled = Boolean(busy);
+  btn.classList.toggle('is-loading', Boolean(busy));
+  if (busy) {
+    btn.setAttribute('aria-busy', 'true');
+  } else {
+    btn.removeAttribute('aria-busy');
+  }
+}
+
+async function apiPost(path, body = {}, { signal, timeoutMs = DEFAULT_API_POST_TIMEOUT_MS } = {}) {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timerId = null;
+  const onExternalAbort = () => {
+    controller.abort(signal?.reason);
+  };
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort(signal.reason);
+    } else {
+      signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const overrideTimeout = Number(window.__DEVICELAB_API_POST_TIMEOUT_MS);
+  const effectiveTimeoutMs =
+    Number.isFinite(overrideTimeout) && overrideTimeout > 0 ? overrideTimeout : timeoutMs;
+  if (Number.isFinite(effectiveTimeoutMs) && effectiveTimeoutMs > 0) {
+    timerId = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error('Request timed out'));
+    }, effectiveTimeoutMs);
+  }
   const init = {
     method: 'POST',
     headers: {
@@ -329,16 +365,28 @@ async function apiPost(path, body = {}, { signal } = {}) {
       Authorization: `Bearer ${apiToken}`,
     },
     body: JSON.stringify(body),
+    signal: controller.signal,
   };
-  if (signal) {
-    init.signal = signal;
+  try {
+    const res = await fetch(path, init);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(err.detail || `${res.status}`);
+    }
+    return await res.json();
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`Request timed out (${Math.round(effectiveTimeoutMs / 1000)}s)`);
+    }
+    throw err;
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+    if (signal) {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
   }
-  const res = await fetch(path, init);
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || `${res.status}`);
-  }
-  return res.json();
 }
 
 const crossViewCoordinator = (() => {
@@ -4849,6 +4897,8 @@ function renderAuditModalBody() {
 
 async function generateAndShowAuditModal(serials = state.auditSerials) {
   const pendingReturnFocus = !els.auditModal?.open ? captureFocusTarget() : null;
+  const auditBtn = document.getElementById('btnAuditBundle');
+  setButtonBusy(auditBtn, true);
   try {
     const normalizedSerials =
       Array.isArray(serials) && serials.filter(Boolean).length
@@ -4858,12 +4908,16 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
     renderAuditFilterChip();
 
     const url = els.targetUrlInput.value.trim();
-    const bundle = await apiPost('/api/audit-bundle', {
-      url,
-      scope: state.auditScope,
-      sheet_mode: state.auditSheetMode,
-      serials: state.auditSerials,
-    });
+    const bundle = await apiPost(
+      '/api/audit-bundle',
+      {
+        url,
+        scope: state.auditScope,
+        sheet_mode: state.auditSheetMode,
+        serials: state.auditSerials,
+      },
+      { timeoutMs: QA_API_POST_TIMEOUT_MS }
+    );
     state.lastBundle = bundle;
     state.auditDiff = null;
     state.auditDiffError = null;
@@ -4887,6 +4941,8 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
     }
   } catch (err) {
     showToast(`監査バンドル生成失敗: ${err.message}`, 'fail');
+  } finally {
+    setButtonBusy(auditBtn, false);
   }
 }
 
@@ -5261,10 +5317,16 @@ async function syncAllDevices(url) {
     return;
   }
   const clearCache = Boolean(els.qaClearCache?.checked);
+  const reloadBtn = document.getElementById('btnReloadAll');
+  setButtonBusy(reloadBtn, true);
   try {
     refreshScheduler.localQaSyncInFlight += 1;
     try {
-      const results = await apiPost('/api/qa/sync', { url: targetUrl, clear_cache: clearCache });
+      const results = await apiPost(
+        '/api/qa/sync',
+        { url: targetUrl, clear_cache: clearCache },
+        { timeoutMs: QA_API_POST_TIMEOUT_MS }
+      );
       const now = Date.now();
       for (const res of results) {
         state.inspectSeq[res.serial] = (state.inspectSeq[res.serial] || 0) + 1;
@@ -5280,8 +5342,26 @@ async function syncAllDevices(url) {
       recordUrlHistory(targetUrl);
       clearPreviewEtags(results.map((res) => res.serial));
       await scheduleRefresh({ refreshShots: true, immediate: true });
-      showToast(`${results.length}台で ${targetUrl} を同期検証しました`, 'pass');
+      const failedEntries = (Array.isArray(results) ? results : []).filter(
+        (res) => res && (res.navigated === false || Boolean(res.navigation_error) || Boolean(res.error))
+      );
+      if (failedEntries.length > 0) {
+        const nameOf = (serial) => {
+          const matched = state.devices.find((d) => d.serial === serial);
+          return matched?.name || serial;
+        };
+        const summary = failedEntries
+          .map((res) => `${nameOf(res.serial)}: ${res.navigation_error || res.error || '遷移失敗'}`)
+          .join(' / ');
+        showToast(
+          `一部端末で ${targetUrl} を開けませんでした (${failedEntries.length}/${results.length}台): ${summary}`,
+          'warn'
+        );
+      } else {
+        showToast(`${results.length}台で ${targetUrl} を同期検証しました`, 'pass');
+      }
     } finally {
+      setButtonBusy(reloadBtn, false);
       refreshScheduler.localQaSyncInFlight = Math.max(0, refreshScheduler.localQaSyncInFlight - 1);
     }
   } catch (err) {
@@ -5290,12 +5370,16 @@ async function syncAllDevices(url) {
 }
 
 async function runVisualQaScan({ serials = null, successMessage, errorPrefix }) {
+  const qaBtn = document.getElementById(serials ? 'btnCompareVisualQa' : 'btnVisualQa');
+  setButtonBusy(qaBtn, true);
   try {
     refreshScheduler.localQaSyncInFlight += 1;
     try {
       const url = els.targetUrlInput.value.trim();
       const payload = serials ? { url, serials } : { url };
-      const visualMap = await apiPost('/api/qa/visual', payload);
+      const visualMap = await apiPost('/api/qa/visual', payload, {
+        timeoutMs: QA_API_POST_TIMEOUT_MS,
+      });
       recordUrlHistory(url);
       if (visualMap && typeof visualMap === 'object') {
         for (const dev of state.devices) {
@@ -5329,6 +5413,7 @@ async function runVisualQaScan({ serials = null, successMessage, errorPrefix }) 
       );
       showToast(successMessage, 'warn');
     } finally {
+      setButtonBusy(qaBtn, false);
       refreshScheduler.localQaSyncInFlight = Math.max(0, refreshScheduler.localQaSyncInFlight - 1);
     }
   } catch (err) {
