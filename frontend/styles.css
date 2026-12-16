@@ -899,7 +899,6 @@ body {
     gap: 6px;
   }
 
-  body.is-mobile-chrome-expanded .qa-bar__label,
   body.is-mobile-chrome-expanded .grid-toolbar .control-label {
     display: none;
   }
@@ -1009,6 +1008,10 @@ body {
 
   .workspace {
     padding: 8px calc(10px + var(--sar)) calc(12px + var(--sab)) calc(10px + var(--sal));
+  }
+
+  body.is-mobile-chrome-expanded .qa-bar__label {
+    display: none;
   }
 }
 
@@ -1151,6 +1154,10 @@ body {
   body.is-mobile-chrome-expanded .qa-bar,
   body.is-mobile-chrome-expanded .fleet-bar {
     padding: 2px calc(10px + var(--sar)) 2px calc(10px + var(--sal));
+  }
+
+  body.is-mobile-chrome-expanded .qa-bar__label {
+    display: none;
   }
 
   body.is-mobile-chrome-expanded .grid-toolbar {
@@ -3277,7 +3284,6 @@ dialog.audit-modal::backdrop {
     gap: 6px;
   }
 
-  body.is-mobile-chrome-expanded .qa-bar__label,
   body.is-mobile-chrome-expanded .grid-toolbar .control-label {
     display: none;
   }
@@ -4244,7 +4250,6 @@ dialog.live-touch-modal::backdrop {
     gap: 6px;
   }
 
-  body.is-mobile-chrome-expanded .qa-bar__label,
   body.is-mobile-chrome-expanded .grid-toolbar .control-label {
     display: none;
   }
@@ -4332,6 +4337,10 @@ dialog.live-touch-modal::backdrop {
   body.is-mobile-chrome-expanded .qa-bar,
   body.is-mobile-chrome-expanded .fleet-bar {
     padding: 2px calc(10px + var(--sar)) 2px calc(10px + var(--sal));
+  }
+
+  body.is-mobile-chrome-expanded .qa-bar__label {
+    display: none;
   }
 
   body.is-mobile-chrome-expanded .workspace {

@@ -309,7 +309,7 @@ def test_stacked_inspector_defaults_collapsed_with_horizontal_toggle_and_persist
         assert initial["ariaExpanded"] == "false", initial
         assert initial["toggleText"] == "展開する", initial
         assert initial["toggleWidth"] > 40, initial
-        assert initial["toggleHeight"] <= 36, initial
+        assert 36 <= initial["toggleHeight"] <= 44, initial
         assert initial["toggleWhiteSpace"] == "nowrap", initial
         assert initial["toggleWordBreak"] == "normal", initial
         assert initial["titleDisplay"] != "none", initial

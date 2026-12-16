@@ -500,14 +500,24 @@ def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(
         )
 
         # Switch row-scroll -> fit-all -> grid-2x2 -> compare -> grid
+        def _expand_if_compact() -> None:
+            btn = page.locator("#btnToggleMobileChrome")
+            if btn.is_visible() and btn.get_attribute("aria-expanded") == "false":
+                btn.click()
+
+        _expand_if_compact()
         page.click('[data-grid-layout="fit-all"]')
         assert page.get_attribute("#gridView", "data-layout") == "fit-all"
+        _expand_if_compact()
         page.click('[data-grid-layout="grid-2x2"]')
         assert page.get_attribute("#gridView", "data-layout") == "grid-2x2"
+        _expand_if_compact()
         page.click('[data-view="compare"]')
         page.wait_for_selector("#compareSlots .compare-slot", timeout=10_000)
+        _expand_if_compact()
         page.click('[data-view="grid"]')
         page.wait_for_selector("#gridView .device-card", timeout=10_000)
+        _expand_if_compact()
         page.click('[data-grid-layout="fit-all"]')
         page.wait_for_timeout(300)
 
@@ -1739,6 +1749,9 @@ def test_paused_grid_observer_skips_cached_reentry_and_compare_switch_but_loads_
         page.click('[data-view="compare"]')
         page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
         page.wait_for_timeout(250)
+        toggle_btn = page.locator("#btnToggleMobileChrome")
+        if toggle_btn.is_visible() and toggle_btn.get_attribute("aria-expanded") == "false":
+            toggle_btn.click()
         page.click('[data-view="grid"]')
         page.wait_for_selector("#gridView .device-card", timeout=5_000)
         page.wait_for_timeout(600)
