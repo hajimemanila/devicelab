@@ -961,13 +961,13 @@ def test_live_touch_modal_responsive_aspect_fit_width(
                 };
             }"""
         )
-        assert phone_metrics["cssVar"].startswith("clamp(340px,"), phone_metrics
+        assert phone_metrics["cssVar"].startswith("clamp(260px,"), phone_metrics
         assert phone_metrics["orientation"] == "portrait", phone_metrics
         assert 340 <= phone_metrics["width"] <= 460, phone_metrics
         assert abs(phone_metrics["iframeHeight"] - phone_metrics["stageHeight"]) <= 1, (
             phone_metrics
         )
-        expected_stream_w = phone_metrics["stageHeight"] * (412 / 915)
+        expected_stream_w = max(1, phone_metrics["stageHeight"] - 32) * (412 / 915)
         assert abs(phone_metrics["iframeWidth"] - expected_stream_w) <= 3, phone_metrics
         assert phone_metrics["iframePadTop"] == 0 and phone_metrics["iframePadBottom"] == 0
         assert (
@@ -987,7 +987,7 @@ def test_live_touch_modal_responsive_aspect_fit_width(
             "document.getElementById('liveTouchModal')"
             ".style.getPropertyValue('--live-touch-modal-width').trim()"
         )
-        assert resized_css_var.startswith("clamp(340px,"), resized_css_var
+        assert resized_css_var.startswith("clamp(260px,"), resized_css_var
         page.set_viewport_size({"width": 1440, "height": 900})
 
         # Close via button resets --live-touch-modal-width
@@ -1016,7 +1016,7 @@ def test_live_touch_modal_responsive_aspect_fit_width(
                 };
             }"""
         )
-        assert tablet_metrics["cssVar"].startswith("clamp(340px,"), tablet_metrics
+        assert tablet_metrics["cssVar"].startswith("clamp(260px,"), tablet_metrics
         assert tablet_metrics["orientation"] == "landscape", tablet_metrics
         assert tablet_metrics["cssVar"] != phone_metrics["cssVar"]
         assert tablet_metrics["width"] > phone_metrics["width"] + 400, (

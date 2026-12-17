@@ -626,9 +626,14 @@ def _install_show_modal_probe(page: Any) -> None:
     )
 
 
-def _measure_settled_live_touch_geometry(page: Any, aspect_ratio: float) -> dict[str, Any]:
+def _measure_settled_live_touch_geometry(
+    page: Any,
+    aspect_ratio: float,
+    *,
+    status_bar_offset: int = 32,
+) -> dict[str, Any]:
     return page.evaluate(
-        """async (aspectRatio) => {
+        """async ({ aspectRatio, statusBarOffset }) => {
           await new Promise((resolve) =>
             requestAnimationFrame(() => requestAnimationFrame(resolve))
           );
@@ -644,9 +649,12 @@ def _measure_settled_live_touch_geometry(page: Any, aspect_ratio: float) -> dict
             (parseFloat(stageStyle.paddingBottom) || 0);
           const stageHeight = Math.max(0, stageRect.height - padY);
           const toolbarWidth = toolbar ? toolbar.getBoundingClientRect().width : 48;
-          const expectedUnclamped = Math.round(stageHeight * aspectRatio + toolbarWidth + 10);
+          const effectiveStreamHeight = Math.max(1, stageHeight - statusBarOffset);
+          const expectedUnclamped = Math.round(
+            effectiveStreamHeight * aspectRatio + toolbarWidth + 2
+          );
           const maxWidth = window.innerWidth * 0.94;
-          const expectedWidth = Math.max(340, Math.min(expectedUnclamped, maxWidth));
+          const expectedWidth = Math.max(260, Math.min(expectedUnclamped, maxWidth));
           return {
             modalWidth: modalRect.width,
             stageHeight,
@@ -660,7 +668,7 @@ def _measure_settled_live_touch_geometry(page: Any, aspect_ratio: float) -> dict
             noticeHeight: notice ? notice.getBoundingClientRect().height : 0,
           };
         }""",
-        aspect_ratio,
+        {"aspectRatio": aspect_ratio, "statusBarOffset": status_bar_offset},
     )
 
 
@@ -684,7 +692,7 @@ def test_live_touch_preapplies_width_and_metadata_before_show_modal(
         snapshots = page.evaluate("() => window.__showModalSnapshots")
         assert len(snapshots) == 1, snapshots
         pre_show = snapshots[0]
-        assert pre_show["cssWidthVar"].startswith("clamp(340px,"), pre_show
+        assert pre_show["cssWidthVar"].startswith("clamp(260px,"), pre_show
         assert pre_show["formFactor"] == "phone", pre_show
         assert pre_show["orientation"] == "portrait", pre_show
         assert pre_show["transition"] == "none", pre_show
@@ -732,7 +740,9 @@ def test_live_touch_tablet_to_phone_switch_refines_width_without_stale_offset(
         # Open landscape tablet first.
         page.click('.device-card[data-serial="mock-ipad-01"] .btn-open-fullscreen')
         page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
-        tablet_geo = _measure_settled_live_touch_geometry(page, 1180 / 820)
+        tablet_geo = _measure_settled_live_touch_geometry(
+            page, 1180 / 820, status_bar_offset=0
+        )
         assert tablet_geo["formFactor"] == "tablet", tablet_geo
         assert tablet_geo["orientation"] == "landscape", tablet_geo
 
@@ -802,7 +812,7 @@ def test_live_touch_https_notice_wrap_reflow_refines_modal_width(
 
         snapshots = page.evaluate("() => window.__showModalSnapshots")
         assert len(snapshots) == 1, snapshots
-        assert snapshots[0]["cssWidthVar"].startswith("clamp(340px,"), snapshots[0]
+        assert snapshots[0]["cssWidthVar"].startswith("clamp(260px,"), snapshots[0]
 
         fresh_geo = _measure_settled_live_touch_geometry(page, phone_aspect)
         assert not fresh_geo["noticeHidden"], fresh_geo
@@ -835,4 +845,197 @@ def test_live_touch_https_notice_wrap_reflow_refines_modal_width(
             "fresh": fresh_geo,
             "switched": switched_geo,
         }
+
+
+def test_android_live_touch_stage_has_zero_gap_and_tight_aspect_width(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """1200x2670 Android portrait aligns flush with toolbar without overflow or iOS regression."""
+    android_aspect = 1200 / 2670
+    ios_aspect = 393 / 852
+
+    for viewport_w, viewport_h in ((1440, 900), (1280, 720), (375, 667)):
+        with browser_page(viewport_w, viewport_h) as page:
+            _route_mock_embed(page)
+            _route_custom_android_phone_device(page, width=1200, height=2670)
+            _route_ios_wda_ready(page, serial="mock-ios-01", width=393, height=852)
+
+            page.goto(live_server_url, wait_until="networkidle")
+            page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+            if viewport_w >= 1025:
+                page.click("#btnLiveMonitor")
+
+            # 1. Android 1200x2670 portrait: flush stage, tight iframe width, no header overflow.
+            page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+            android_geo = page.evaluate(
+                """async (aspectRatio) => {
+                  await new Promise((resolve) =>
+                    requestAnimationFrame(() => requestAnimationFrame(resolve))
+                  );
+                  const modal = document.getElementById('liveTouchModal');
+                  const header = modal.querySelector('.live-touch-modal__header');
+                  const stage = document.getElementById('liveTouchStage');
+                  const iframe = document.getElementById('liveTouchIframe');
+                  const toolbar = document.getElementById('liveTouchToolbar');
+                  const nativeBarBtn = document.getElementById('btnLiveTouchNativeBar');
+                  const externalLink = document.getElementById('liveTouchExternalLink');
+                  const closeBtn = document.getElementById('btnCloseLiveTouch');
+                  const modalRect = modal.getBoundingClientRect();
+                  const headerRect = header.getBoundingClientRect();
+                  const stageRect = stage.getBoundingClientRect();
+                  const iframeRect = iframe.getBoundingClientRect();
+                  const toolbarRect = toolbar.getBoundingClientRect();
+                  const stageStyle = getComputedStyle(stage);
+                  const toolbarStyle = getComputedStyle(toolbar);
+                  const effectiveStreamHeight = Math.max(1, stageRect.height - 32);
+                  const expectedIframeWidth = effectiveStreamHeight * aspectRatio;
+                  const controls = [nativeBarBtn, externalLink, closeBtn].map((el) => {
+                    const r = el.getBoundingClientRect();
+                    return {
+                      id: el.id,
+                      hidden: el.hidden,
+                      width: r.width,
+                      height: r.height,
+                      left: r.left,
+                      right: r.right,
+                      insideHeader:
+                        r.left >= headerRect.left - 1 && r.right <= headerRect.right + 1,
+                    };
+                  });
+                  return {
+                    cssWidthVar: modal.style.getPropertyValue('--live-touch-modal-width').trim(),
+                    modalWidth: modalRect.width,
+                    stageHeight: stageRect.height,
+                    stageGap: stageStyle.columnGap || stageStyle.gap,
+                    toolbarBorderLeftWidth: toolbarStyle.borderLeftWidth,
+                    iframeWidth: iframeRect.width,
+                    expectedIframeWidth,
+                    iframeToToolbarGap: toolbarRect.left - iframeRect.right,
+                    headerOverflow: header.scrollWidth > header.clientWidth + 1,
+                    controls,
+                  };
+                }""",
+                android_aspect,
+            )
+
+            assert android_geo["cssWidthVar"].startswith("clamp(260px,"), (
+                viewport_w,
+                viewport_h,
+                android_geo,
+            )
+            assert android_geo["stageGap"] in ("0px", "normal"), (
+                viewport_w,
+                viewport_h,
+                android_geo,
+            )
+            assert abs(android_geo["iframeToToolbarGap"]) <= 1.0, (
+                viewport_w,
+                viewport_h,
+                android_geo,
+            )
+            assert android_geo["toolbarBorderLeftWidth"] == "1px", (
+                viewport_w,
+                viewport_h,
+                android_geo,
+            )
+            assert abs(android_geo["iframeWidth"] - android_geo["expectedIframeWidth"]) <= 2.0, (
+                viewport_w,
+                viewport_h,
+                android_geo,
+            )
+            assert not android_geo["headerOverflow"], (viewport_w, viewport_h, android_geo)
+            for ctrl in android_geo["controls"]:
+                assert not ctrl["hidden"] and ctrl["width"] > 0 and ctrl["insideHeader"], (
+                    viewport_w,
+                    viewport_h,
+                    ctrl,
+                    android_geo,
+                )
+
+            if viewport_w == 1280 and viewport_h == 720:
+                assert android_geo["modalWidth"] < 340, android_geo
+            if viewport_w == 375 and viewport_h == 667:
+                assert android_geo["modalWidth"] < 300, android_geo
+
+            # On desktop, toggling native bar preserves NATIVE_BAR_WIDTH (+60px) and zero gap.
+            if viewport_w == 1440 and viewport_h == 900:
+                page.click("#btnLiveTouchNativeBar")
+                page.wait_for_function(
+                    "() => document.getElementById('btnLiveTouchNativeBar')"
+                    ".getAttribute('aria-pressed') === 'true'",
+                    timeout=5_000,
+                )
+                native_bar_geo = page.evaluate(
+                    """async () => {
+                      await new Promise((resolve) =>
+                        requestAnimationFrame(() => requestAnimationFrame(resolve))
+                      );
+                      const modal = document.getElementById('liveTouchModal');
+                      const iframe = document.getElementById('liveTouchIframe');
+                      const toolbar = document.getElementById('liveTouchToolbar');
+                      const cssVar = modal.style
+                        .getPropertyValue('--live-touch-modal-width')
+                        .trim();
+                      return {
+                        cssVar,
+                        targetWidth: parseFloat(cssVar.split(',')[1].trim().replace('px', '')),
+                        iframeToToolbarGap:
+                          toolbar.getBoundingClientRect().left -
+                          iframe.getBoundingClientRect().right,
+                      };
+                    }"""
+                )
+                base_target = float(
+                    android_geo["cssWidthVar"].split(",")[1].strip().removesuffix("px")
+                )
+                assert abs((native_bar_geo["targetWidth"] - base_target) - 60) <= 2.0, {
+                    "base": android_geo,
+                    "native_bar": native_bar_geo,
+                }
+                assert abs(native_bar_geo["iframeToToolbarGap"]) <= 1.0, native_bar_geo
+
+            page.click("#btnCloseLiveTouch")
+            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+            # 2. iOS WDA keeps zero status-bar offset, flush toolbar, and object-fit: contain.
+            if viewport_w in (1440, 375):
+                page.click('.device-card[data-serial="mock-ios-01"] .btn-open-fullscreen')
+                page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+                page.wait_for_selector(".live-touch-wda__img", timeout=5_000)
+
+                ios_geo = page.evaluate(
+                    """async (aspectRatio) => {
+                      await new Promise((resolve) =>
+                        requestAnimationFrame(() => requestAnimationFrame(resolve))
+                      );
+                      const stage = document.getElementById('liveTouchStage');
+                      const wda = document.getElementById('liveTouchWdaContainer');
+                      const img = document.querySelector('.live-touch-wda__img');
+                      const toolbar = document.getElementById('liveTouchToolbar');
+                      const header = document.querySelector('.live-touch-modal__header');
+                      const stageRect = stage.getBoundingClientRect();
+                      const wdaRect = wda.getBoundingClientRect();
+                      const toolbarRect = toolbar.getBoundingClientRect();
+                      return {
+                        wdaWidth: wdaRect.width,
+                        expectedWdaWidth: stageRect.height * aspectRatio,
+                        wdaToToolbarGap: toolbarRect.left - wdaRect.right,
+                        imgObjectFit: getComputedStyle(img).objectFit,
+                        headerOverflow: header.scrollWidth > header.clientWidth + 1,
+                      };
+                    }""",
+                    ios_aspect,
+                )
+                assert abs(ios_geo["wdaToToolbarGap"]) <= 1.0, (viewport_w, viewport_h, ios_geo)
+                assert abs(ios_geo["wdaWidth"] - ios_geo["expectedWdaWidth"]) <= 2.0, (
+                    viewport_w,
+                    viewport_h,
+                    ios_geo,
+                )
+                assert ios_geo["imgObjectFit"] == "contain", (viewport_w, viewport_h, ios_geo)
+                assert not ios_geo["headerOverflow"], (viewport_w, viewport_h, ios_geo)
+
 
