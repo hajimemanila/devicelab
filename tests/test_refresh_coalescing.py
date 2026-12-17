@@ -4,75 +4,16 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from backend.core.models import DeviceFormFactor, DeviceInfo, DeviceStatus
-from tests.conftest import BrowserPageFactory, run_uvicorn_server
+from tests.conftest import BrowserPageFactory
+from tests.helpers import run_mock_server as _run_mock_server
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
-
-
-@contextmanager
-def _run_mock_server(
-    tmp_path: Path,
-    *,
-    device_count: int = 4,
-    scrcpy_embed_base_url: str | None = None,
-) -> Iterator[tuple[str, Any, list[int]]]:
-    """Start an isolated mock FastAPI server and instrument fleet.list_devices() calls."""
-    from backend.api_server import create_app
-
-    app = create_app(driver_mode="mock", output_dir=tmp_path)
-    runtime = app.state.runtime
-
-    if device_count > 4:
-        driver = runtime.fleet.driver
-        for idx in range(5, device_count + 1):
-            serial = f"mock-android-{idx:02d}"
-            driver._devices[serial] = DeviceInfo(
-                serial=serial,
-                name=f"Pixel Mock {idx:02d} (Mock)",
-                os="Android 15",
-                browser="Chrome 134",
-                viewport="412x915 · 2.6x",
-                width=412,
-                height=915,
-                dpr=2.6,
-                form_factor=DeviceFormFactor.PHONE,
-                protocol="Playwright CDP",
-                usb_port=f"1-1.{idx}",
-                battery_pct=75,
-                charging_cutoff_80=True,
-                thermal_headroom=0.92,
-                shizuku_status="ShizukuPlus v2 active",
-                adb_reverse="tcp:3000 -> tcp:3000",
-                status=DeviceStatus.IDLE,
-                latency_ms=48,
-                lcp_sec=1.0,
-                current_url="http://localhost:3000/checkout",
-            )
-
-    list_devices_calls: list[int] = [0]
-    original_list_devices = runtime.fleet.list_devices
-
-    async def _counted_list_devices() -> list[DeviceInfo]:
-        list_devices_calls[0] += 1
-        return await original_list_devices()
-
-    runtime.fleet.list_devices = _counted_list_devices
-
-    env_overrides: dict[str, str | None] = {"DEVICELAB_DRIVER": "mock"}
-    if scrcpy_embed_base_url is not None:
-        env_overrides["DEVICELAB_SCRCPY_EMBED_BASE_URL"] = scrcpy_embed_base_url
-
-    with run_uvicorn_server(app, env_overrides=env_overrides) as url:
-        yield url, app, list_devices_calls
 
 
 def _disable_live_monitor(page: Any) -> None:

@@ -2,32 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import dispatch_shortcut
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
-
-
-def _dispatch_shortcut(page: Any, code: str) -> None:
-    page.evaluate(
-        """(code) => {
-            const ev = new KeyboardEvent('keydown', {
-                code,
-                key: code,
-                ctrlKey: true,
-                altKey: true,
-                shiftKey: true,
-                metaKey: false,
-                bubbles: true,
-                cancelable: true,
-            });
-            document.dispatchEvent(ev);
-        }""",
-        code,
-    )
 
 
 def test_default_overview_mode_hides_web_qa_and_focuses_live_touch(
@@ -171,27 +151,27 @@ def test_stream_deck_mode_hotkeys_and_keym_auto_qa(
 
         assert page.evaluate("() => document.body.dataset.cockpitMode") == "overview"
 
-        _dispatch_shortcut(page, "KeyQ")
+        dispatch_shortcut(page, "KeyQ")
         assert page.evaluate("() => document.body.dataset.cockpitMode") == "qa"
         assert page.locator("#qaBar").is_visible()
 
-        _dispatch_shortcut(page, "KeyD")
+        dispatch_shortcut(page, "KeyD")
         assert page.evaluate("() => document.body.dataset.cockpitMode") == "fleet"
         assert page.locator("#fleetBar").is_visible()
         assert not page.locator("#qaBar").is_visible()
 
-        _dispatch_shortcut(page, "KeyO")
+        dispatch_shortcut(page, "KeyO")
         assert page.evaluate("() => document.body.dataset.cockpitMode") == "overview"
         assert not page.locator("#qaBar").is_visible()
         assert not page.locator("#fleetBar").is_visible()
 
         # KeyM from overview switches to qa and opens Compare view
-        _dispatch_shortcut(page, "KeyM")
+        dispatch_shortcut(page, "KeyM")
         assert page.evaluate("() => document.body.dataset.cockpitMode") == "qa"
         assert page.locator("#compareView").is_visible()
         assert not page.locator("#gridView").is_visible()
 
         # KeyM again returns to Grid view
-        _dispatch_shortcut(page, "KeyM")
+        dispatch_shortcut(page, "KeyM")
         assert page.locator("#gridView").is_visible()
         assert not page.locator("#compareView").is_visible()

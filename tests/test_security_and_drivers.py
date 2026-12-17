@@ -47,6 +47,7 @@ from backend.core.security import (
     validate_url,
     validate_xpath,
 )
+from tests.helpers import make_solid_png as _make_solid_png
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -706,13 +707,6 @@ def test_screenshot_preview_resize_and_cache(tmp_path: Path) -> None:
     assert mime == "image/webp"
     with Image.open(io.BytesIO(encoded)) as thumb:
         assert max(thumb.width, thumb.height) == 480
-
-
-def _make_solid_png(color: tuple[int, int, int]) -> bytes:
-    img = Image.new("RGB", (240, 460), color=color)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
 
 
 def test_live_screenshot_decoupled_from_inspect_cache_after_qa_sync(

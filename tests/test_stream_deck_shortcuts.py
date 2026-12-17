@@ -10,28 +10,9 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import dispatch_shortcut as _dispatch_shortcut
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
-
-
-def _dispatch_shortcut(page: Any, code: str, *, is_composing: bool = False) -> None:
-    page.evaluate(
-        """({ code, isComposing }) => {
-            const ev = new KeyboardEvent('keydown', {
-                code,
-                key: code,
-                ctrlKey: true,
-                altKey: true,
-                shiftKey: true,
-                metaKey: false,
-                bubbles: true,
-                cancelable: true,
-                isComposing,
-            });
-            document.dispatchEvent(ev);
-        }""",
-        {"code": code, "isComposing": is_composing},
-    )
 
 
 def test_stream_deck_live_touch_switch_close_and_no_redundant_reload(

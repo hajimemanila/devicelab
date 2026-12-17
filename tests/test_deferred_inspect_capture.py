@@ -3,28 +3,20 @@
 from __future__ import annotations
 
 import base64
-import io
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
 
 import backend.core.fleet as fleet_mod
 from backend.api_server import create_app
 from backend.core.models import DeviceStatus
 from backend.mcp_server import create_mcp_server
+from tests.helpers import make_solid_png as _make_solid_png
 
 TOKEN = "deferred-capture-test-token"
 AUTH_HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 TARGET_URL = "http://localhost:3000/checkout"
-
-
-def _make_solid_png(color: tuple[int, int, int]) -> bytes:
-    img = Image.new("RGB", (240, 460), color=color)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
 
 
 def test_scroll_and_soft_keyboard_avoid_double_capture_when_inspect_cache_warm(
