@@ -31,7 +31,7 @@ from backend.core.models import (
     WebInspectResult,
 )
 from backend.core.security import validate_keycode, validate_serial, validate_url
-from backend.wda_proxy import WdaProxyClient
+from backend.wda_proxy import WdaProxyClient, WdaProxyRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -221,20 +221,28 @@ def _clamp_bbox(raw_box: Any) -> BBox:
 class IosWebKitDriver:
     """pymobiledevice3 + ios-webkit-debug-proxy wrapper isolated in drivers/."""
 
-    def __init__(self, proxy_port: int = 9221, wda_client: Any = None) -> None:
+    def __init__(
+        self,
+        proxy_port: int = 9221,
+        wda_client: Any = None,
+        wda_registry: WdaProxyRegistry | None = None,
+    ) -> None:
         self.proxy_port = int(proxy_port)
         self._current_urls: dict[str, str] = {}
         self._wda_client = wda_client
+        self._wda_registry = wda_registry or WdaProxyRegistry()
 
-    def _get_wda_client(self) -> Any:
-        if self._wda_client is None:
-            self._wda_client = WdaProxyClient()
-        return self._wda_client
+    def _get_wda_client(self, serial: str | None = None) -> Any:
+        if self._wda_client is not None:
+            return self._wda_client
+        if serial:
+            return self._wda_registry.resolve(serial)
+        return WdaProxyClient()
 
     async def _ensure_safari_foreground(self, serial: str) -> bool:
         """Best-effort bring Safari to foreground via WDA without resetting tabs."""
         try:
-            wda = self._get_wda_client()
+            wda = self._get_wda_client(serial)
             if hasattr(wda, "_get_http_client") and hasattr(wda, "wda_url"):
                 try:
                     client = wda._get_http_client()
@@ -671,7 +679,7 @@ class IosWebKitDriver:
 
         # 1. Prefer WDA open_url to navigate Safari's foreground active tab directly.
         try:
-            wda = self._get_wda_client()
+            wda = self._get_wda_client(clean)
             await wda.open_url(clean_url)
             await asyncio.sleep(0.8)
             navigated = True

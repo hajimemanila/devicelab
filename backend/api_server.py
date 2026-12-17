@@ -49,6 +49,7 @@ from backend.core.security import (
 from backend.wda_proxy import (
     WDA_IOS_CAPABILITIES,
     WdaProxyClient,
+    WdaProxyRegistry,
     WdaUnavailableError,
     create_wda_router,
 )
@@ -443,11 +444,19 @@ def create_app(
     api_token: str | None = None,
     output_dir: Path | str = "audit_output",
     wda_client: WdaProxyClient | None = None,
+    wda_registry: WdaProxyRegistry | None = None,
 ) -> FastAPI:
     """Create configured DeviceLab FastAPI application."""
     runtime = create_fleet_runtime(driver_mode=driver_mode, output_dir=output_dir)
-    wda_ios_routing = runtime.driver_mode != "mock" or wda_client is not None
-    wda = wda_client or WdaProxyClient()
+    wda_ios_routing = (
+        runtime.driver_mode != "mock" or wda_client is not None or wda_registry is not None
+    )
+    reg = wda_registry or WdaProxyRegistry()
+
+    def _resolve_wda(serial: str) -> WdaProxyClient:
+        if wda_client is not None:
+            return wda_client
+        return reg.resolve(serial)
     token_status = (
         "configured"
         if api_token or os.environ.get("DEVICELAB_API_TOKEN", "").strip()
@@ -460,7 +469,8 @@ def create_app(
     app.add_middleware(SecurityHeadersMiddleware)
     app.state.runtime = runtime
     app.state.api_token = token
-    app.state.wda_client = wda
+    app.state.wda_client = wda_client
+    app.state.wda_registry = reg
     preview_cache: OrderedDict[tuple[str, int, str], tuple[float, bytes, str, str]] = OrderedDict()
     preview_cache_bytes = 0
     preview_locks: dict[str, asyncio.Lock] = {}
@@ -1086,7 +1096,9 @@ def create_app(
             if wda_ios_routing:
                 dev = await runtime.fleet.get_device(clean)
                 if _is_ios_device(dev):
-                    res = await wda.execute_action(body.action, params=body.params)
+                    res = await _resolve_wda(clean).execute_action(
+                        body.action, params=body.params
+                    )
                     return {"serial": clean, **res}
             return await runtime.fleet.perform_action(clean, body.action, params=body.params)
 
@@ -1108,7 +1120,9 @@ def create_app(
             if wda_ios_routing:
                 dev = await runtime.fleet.get_device(clean)
                 if _is_ios_device(dev):
-                    res = await wda.execute_input_text(body.text, clear_first=body.clear_first)
+                    res = await _resolve_wda(clean).execute_input_text(
+                        body.text, clear_first=body.clear_first
+                    )
                     return {"serial": clean, **res}
             return await runtime.fleet.input_text_safe(
                 clean, body.text, clear_first=body.clear_first
@@ -1224,7 +1238,8 @@ def create_app(
     app.include_router(
         create_wda_router(
             require_auth=require_auth,
-            client=wda,
+            client=wda_client,
+            registry=reg,
             invalidate_cache=_invalidate_preview_cache,
         )
     )
