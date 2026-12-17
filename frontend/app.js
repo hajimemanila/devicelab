@@ -1818,15 +1818,17 @@ function parsePositiveDimension(value) {
   return Number.isFinite(num) && num > 0 ? num : 0;
 }
 
+function getDeviceFormFactor(dev) {
+  return dev?.device_kind === 'tablet' || dev?.form_factor === 'tablet' ? 'tablet' : 'phone';
+}
+
 function getDeviceDefaultOrientation(dev) {
   const rawW = parsePositiveDimension(dev?.viewport_width) || parsePositiveDimension(dev?.width);
   const rawH = parsePositiveDimension(dev?.viewport_height) || parsePositiveDimension(dev?.height);
   if (rawW > 0 && rawH > 0) {
     return rawW > rawH ? 'landscape' : 'portrait';
   }
-  const deviceKind =
-    dev?.device_kind === 'tablet' || dev?.form_factor === 'tablet' ? 'tablet' : 'phone';
-  return deviceKind === 'tablet' ? 'landscape' : 'portrait';
+  return getDeviceFormFactor(dev) === 'tablet' ? 'landscape' : 'portrait';
 }
 
 function getDeviceAspectRatio(dev, orientation = null, streamDimensions = null) {
@@ -1839,8 +1841,7 @@ function getDeviceAspectRatio(dev, orientation = null, streamDimensions = null) 
   ) {
     return streamDimensions.width / streamDimensions.height;
   }
-  const deviceKind =
-    dev?.device_kind === 'tablet' || dev?.form_factor === 'tablet' ? 'tablet' : 'phone';
+  const deviceKind = getDeviceFormFactor(dev);
   const rawW = parsePositiveDimension(dev?.viewport_width) || parsePositiveDimension(dev?.width);
   const rawH = parsePositiveDimension(dev?.viewport_height) || parsePositiveDimension(dev?.height);
   const baseRatio =
@@ -1857,6 +1858,7 @@ function computeLiveTouchModalWidth(
   { nativeBar = false, orientation = null, streamDimensions = null } = {}
 ) {
   const FALLBACK_HEADER_HEIGHT = 52;
+  const FALLBACK_HTTPS_NOTICE_HEIGHT = 48;
   const DEFAULT_TOOLBAR_WIDTH = 48;
   const NATIVE_BAR_WIDTH = 60;
   // 2px modal border (1px left + 1px right) + 8px stage flex gap
@@ -1880,7 +1882,14 @@ function computeLiveTouchModalWidth(
         ? headerEl.getBoundingClientRect().height
         : 0;
     const headerHeight = measuredHeader > 0 ? measuredHeader : FALLBACK_HEADER_HEIGHT;
-    stageHeight = Math.max(200, window.innerHeight * 0.9 - headerHeight);
+    let noticeHeight = 0;
+    if (els.liveTouchHttpsNotice && !els.liveTouchHttpsNotice.hidden) {
+      const measuredNotice = els.liveTouchModal?.open
+        ? els.liveTouchHttpsNotice.getBoundingClientRect().height
+        : 0;
+      noticeHeight = measuredNotice > 0 ? measuredNotice : FALLBACK_HTTPS_NOTICE_HEIGHT;
+    }
+    stageHeight = Math.max(200, window.innerHeight * 0.9 - headerHeight - noticeHeight);
   }
 
   let customToolbarWidth = DEFAULT_TOOLBAR_WIDTH;
@@ -1908,6 +1917,7 @@ function updateLiveTouchModalWidth(dev) {
       : 'portrait'
     : state.liveTouchOrientation || getDeviceDefaultOrientation(dev);
   state.liveTouchOrientation = orientation;
+  els.liveTouchModal.dataset.formFactor = getDeviceFormFactor(dev);
   els.liveTouchModal.dataset.orientation = orientation;
   els.liveTouchModal.style.setProperty(
     '--live-touch-modal-width',
@@ -2988,6 +2998,7 @@ function resetLiveTouchModalState() {
   if (els.liveTouchModal) {
     els.liveTouchModal.style.removeProperty('--live-touch-modal-width');
     delete els.liveTouchModal.dataset.orientation;
+    delete els.liveTouchModal.dataset.formFactor;
   }
   if (els.liveTouchIframe) {
     els.liveTouchIframe.hidden = false;
@@ -3053,13 +3064,18 @@ function openLiveTouchModal(dev) {
   }
   syncLiveTouchToolbarCapabilities(dev);
   if (els.liveTouchModal) {
+    els.liveTouchModal.dataset.formFactor = getDeviceFormFactor(dev);
+    els.liveTouchModal.dataset.orientation = state.liveTouchOrientation;
     els.liveTouchModal.style.transition = 'none';
+    updateLiveTouchModalWidth(dev);
   }
   if (els.liveTouchModal && !els.liveTouchModal.open) {
     els.liveTouchModal.showModal();
   }
   applyLiveTouchEmbed(dev);
   if (els.liveTouchModal) {
+    void els.liveTouchModal.offsetWidth;
+    updateLiveTouchModalWidth(dev);
     void els.liveTouchModal.offsetWidth;
     els.liveTouchModal.style.removeProperty('transition');
     if (!els.liveTouchModal.contains(document.activeElement)) {
