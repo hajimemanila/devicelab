@@ -4,13 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from backend.api_server import create_app
+from backend.core.drivers.composite import CompositeDeviceDriver
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
+from backend.core.models import DeviceStatus
+from backend.core.orchestrator import FleetOrchestrator
 
 TARGET_URL = "http://localhost:3000/checkout"
+ANDROID_SERIALS = ("mock-android-01", "mock-android-02")
+IOS_SERIALS = ("mock-ios-01", "mock-ipad-01")
+COMPOSITE_API_TOKEN = "composite-isolation-test-token"
+COMPOSITE_AUTH_HEADERS = {"Authorization": f"Bearer {COMPOSITE_API_TOKEN}"}
 
 
 def _drain_events(queue: asyncio.Queue[dict[str, object]]) -> list[dict[str, object]]:
@@ -404,3 +415,583 @@ async def test_cancelled_error_propagates_cleanly_in_all_parallel_methods(
     task_audit_missing.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task_audit_missing
+
+
+def _make_os_mock_driver(serials: tuple[str, ...]) -> MockFleetDriver:
+    """Create a MockFleetDriver scoped exclusively to one OS family's serials."""
+    driver = MockFleetDriver()
+    allowed = set(serials)
+    driver._devices = {s: d for s, d in driver._devices.items() if s in allowed}
+    driver._scroll_positions = {s: v for s, v in driver._scroll_positions.items() if s in allowed}
+    driver._inputs = {s: v for s, v in driver._inputs.items() if s in allowed}
+    driver._tap_history = {s: v for s, v in driver._tap_history.items() if s in allowed}
+    driver._swipe_history = {s: v for s, v in driver._swipe_history.items() if s in allowed}
+    driver._soft_keyboard_visible = {
+        s: v for s, v in driver._soft_keyboard_visible.items() if s in allowed
+    }
+    return driver
+
+
+def _make_composite_fleet() -> (
+    tuple[MockFleetDriver, MockFleetDriver, CompositeDeviceDriver, Fleet]
+):
+    """Wrap separate Android and iOS child drivers inside CompositeDeviceDriver and Fleet."""
+    android_driver = _make_os_mock_driver(ANDROID_SERIALS)
+    ios_driver = _make_os_mock_driver(IOS_SERIALS)
+    composite = CompositeDeviceDriver([android_driver, ios_driver])
+    fleet = Fleet(driver=composite, power_driver=None)
+    return android_driver, ios_driver, composite, fleet
+
+
+def _make_composite_app(
+    tmp_path: Path,
+) -> tuple[MockFleetDriver, MockFleetDriver, Fleet, FleetOrchestrator, FastAPI, TestClient]:
+    """Create a FastAPI TestClient wired to a composite-backed app.state.runtime."""
+    android_driver, ios_driver, _composite, fleet = _make_composite_fleet()
+    orchestrator = FleetOrchestrator(fleet=fleet)
+    app = create_app(
+        driver_mode="mock",
+        api_token=COMPOSITE_API_TOKEN,
+        output_dir=tmp_path,
+    )
+    app.state.runtime.fleet = fleet
+    app.state.runtime.orchestrator = orchestrator
+    return android_driver, ios_driver, fleet, orchestrator, app, TestClient(app)
+
+
+def _assert_fleet_locks_empty(fleet: Fleet) -> None:
+    assert fleet._locks == {}
+    assert fleet._lock_states == {}
+    assert fleet._lock_waiters == {}
+
+
+def _assert_orchestrator_locks_empty(orchestrator: FleetOrchestrator) -> None:
+    _assert_fleet_locks_empty(orchestrator.fleet)
+    assert orchestrator._serial_locks == {}
+    assert orchestrator._serial_lock_waiters == {}
+
+
+def _select_os_pair(
+    failing_os: str,
+    android_driver: MockFleetDriver,
+    ios_driver: MockFleetDriver,
+) -> tuple[MockFleetDriver, str, str, str]:
+    """Return (failing_driver, failing_serial, healthy_serial, error_msg) for an OS outage."""
+    if failing_os == "ios":
+        return ios_driver, "mock-ios-01", "mock-android-01", "ios webkit bridge offline"
+    return android_driver, "mock-android-01", "mock-ios-01", "adb transport offline"
+
+
+@pytest.mark.parametrize("failing_os", ["ios", "android"])
+async def test_composite_web_sync_and_inspect_isolates_single_os_failure(
+    failing_os: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    android_driver, ios_driver, _composite, fleet = _make_composite_fleet()
+    failing_driver, failing_serial, healthy_serial, err_msg = _select_os_pair(
+        failing_os, android_driver, ios_driver
+    )
+
+    async def fail_inspect(serial: str, url: str, clear_cache: bool = False):
+        raise RuntimeError(err_msg)
+
+    monkeypatch.setattr(failing_driver, "web_open_and_inspect", fail_inspect)
+
+    events = fleet.subscribe()
+    try:
+        with caplog.at_level(logging.WARNING, logger="backend.core.fleet"):
+            results = await fleet.web_sync_and_inspect(
+                ["mock-android-01", "mock-ios-01"], TARGET_URL
+            )
+    finally:
+        fleet.unsubscribe(events)
+
+    assert [r.serial for r in results] == [healthy_serial]
+    assert any(
+        failing_serial in rec.getMessage() and err_msg in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    sync_events = [e for e in _drain_events(events) if e["type"] == "qa_sync_completed"]
+    assert len(sync_events) == 1
+    assert sync_events[0]["payload"] == {
+        "url": TARGET_URL,
+        "serials": [healthy_serial],
+        "count": 1,
+        "failed_serials": [failing_serial],
+        "errors": {failing_serial: err_msg},
+    }
+    _assert_fleet_locks_empty(fleet)
+
+
+@pytest.mark.parametrize("failing_os", ["ios", "android"])
+async def test_composite_run_visual_qa_isolates_single_os_failure(
+    failing_os: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    android_driver, ios_driver, _composite, fleet = _make_composite_fleet()
+    failing_driver, failing_serial, healthy_serial, err_msg = _select_os_pair(
+        failing_os, android_driver, ios_driver
+    )
+
+    async def fail_qa(serial: str, url: str):
+        raise RuntimeError(err_msg)
+
+    monkeypatch.setattr(failing_driver, "run_visual_qa", fail_qa)
+
+    events = fleet.subscribe()
+    try:
+        with caplog.at_level(logging.WARNING, logger="backend.core.fleet"):
+            mapping = await fleet.run_visual_qa(["mock-android-01", "mock-ios-01"], TARGET_URL)
+    finally:
+        fleet.unsubscribe(events)
+
+    assert list(mapping.keys()) == [healthy_serial]
+    assert any(
+        failing_serial in rec.getMessage() and err_msg in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    qa_events = [e for e in _drain_events(events) if e["type"] == "visual_qa_completed"]
+    assert len(qa_events) == 1
+    assert qa_events[0]["payload"] == {
+        "url": TARGET_URL,
+        "issues_by_serial": {healthy_serial: len(mapping[healthy_serial])},
+        "failed_serials": [failing_serial],
+        "errors": {failing_serial: err_msg},
+    }
+    _assert_fleet_locks_empty(fleet)
+
+
+async def test_composite_total_os_failure_reraises_and_releases_locks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    android_driver, ios_driver, _composite, fleet = _make_composite_fleet()
+
+    async def fail_android_inspect(serial: str, url: str, clear_cache: bool = False):
+        raise RuntimeError(f"android inspect down: {serial}")
+
+    async def fail_ios_inspect(serial: str, url: str, clear_cache: bool = False):
+        raise RuntimeError(f"ios inspect down: {serial}")
+
+    async def fail_android_qa(serial: str, url: str):
+        raise RuntimeError(f"android qa down: {serial}")
+
+    async def fail_ios_qa(serial: str, url: str):
+        raise RuntimeError(f"ios qa down: {serial}")
+
+    monkeypatch.setattr(android_driver, "web_open_and_inspect", fail_android_inspect)
+    monkeypatch.setattr(ios_driver, "web_open_and_inspect", fail_ios_inspect)
+    monkeypatch.setattr(android_driver, "run_visual_qa", fail_android_qa)
+    monkeypatch.setattr(ios_driver, "run_visual_qa", fail_ios_qa)
+
+    events = fleet.subscribe()
+    try:
+        with pytest.raises(RuntimeError, match="android inspect down: mock-android-01"):
+            await fleet.web_sync_and_inspect(["mock-android-01", "mock-ios-01"], TARGET_URL)
+        _assert_fleet_locks_empty(fleet)
+
+        with pytest.raises(RuntimeError, match="android qa down: mock-android-01"):
+            await fleet.run_visual_qa(["mock-android-01", "mock-ios-01"], TARGET_URL)
+        _assert_fleet_locks_empty(fleet)
+
+        with pytest.raises(RuntimeError, match="android inspect down: mock-android-01"):
+            await fleet.collect_inspections_for_audit(
+                TARGET_URL, ["mock-android-01", "mock-ios-01"]
+            )
+        _assert_fleet_locks_empty(fleet)
+    finally:
+        fleet.unsubscribe(events)
+
+    completion_events = [
+        e
+        for e in _drain_events(events)
+        if e["type"] in {"qa_sync_completed", "visual_qa_completed"}
+    ]
+    assert completion_events == []
+
+
+@pytest.mark.parametrize("failing_os", ["ios", "android"])
+async def test_composite_collect_inspections_for_audit_isolates_stale_refresh_failure(
+    failing_os: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    android_driver, ios_driver, _composite, fleet = _make_composite_fleet()
+    failing_driver, failing_serial, healthy_serial, err_msg = _select_os_pair(
+        failing_os, android_driver, ios_driver
+    )
+    selected = ["mock-android-01", "mock-ios-01"]
+
+    await fleet.web_sync_and_inspect(selected, TARGET_URL)
+    await fleet.set_scroll("mock-android-01", 30)
+    await fleet.set_scroll("mock-ios-01", 45)
+    assert fleet.is_inspect_screenshot_stale("mock-android-01")
+    assert fleet.is_inspect_screenshot_stale("mock-ios-01")
+
+    async def fail_screenshot(serial: str) -> bytes:
+        raise RuntimeError(err_msg)
+
+    monkeypatch.setattr(failing_driver, "take_screenshot", fail_screenshot)
+
+    with caplog.at_level(logging.WARNING, logger="backend.core.fleet"):
+        devices, inspections = await fleet.collect_inspections_for_audit(TARGET_URL, selected)
+
+    assert [d.serial for d in devices] == selected
+    assert list(inspections.keys()) == [healthy_serial]
+    assert failing_serial not in inspections
+    assert not fleet.is_inspect_screenshot_stale(healthy_serial)
+    assert any(
+        failing_serial in rec.getMessage() and err_msg in rec.getMessage()
+        for rec in caplog.records
+    )
+    _assert_fleet_locks_empty(fleet)
+
+
+@pytest.mark.parametrize("failing_os", ["ios", "android"])
+async def test_composite_collect_inspections_for_audit_isolates_missing_sync_failure(
+    failing_os: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    android_driver, ios_driver, _composite, fleet = _make_composite_fleet()
+    failing_driver, failing_serial, healthy_serial, err_msg = _select_os_pair(
+        failing_os, android_driver, ios_driver
+    )
+    selected = ["mock-android-01", "mock-ios-01"]
+
+    async def fail_inspect(serial: str, url: str, clear_cache: bool = False):
+        raise RuntimeError(err_msg)
+
+    monkeypatch.setattr(failing_driver, "web_open_and_inspect", fail_inspect)
+
+    # Case 1: Both OS devices missing from cache; healthy OS syncs, failing OS isolated
+    devices, inspections = await fleet.collect_inspections_for_audit(TARGET_URL, selected)
+    assert [d.serial for d in devices] == selected
+    assert list(inspections.keys()) == [healthy_serial]
+    _assert_fleet_locks_empty(fleet)
+
+    # Case 2: Healthy OS already cached while failing OS is still missing
+    events = fleet.subscribe()
+    try:
+        devices2, inspections2 = await fleet.collect_inspections_for_audit(TARGET_URL, selected)
+    finally:
+        fleet.unsubscribe(events)
+
+    assert [d.serial for d in devices2] == selected
+    assert list(inspections2.keys()) == [healthy_serial]
+    sync_events = [e for e in _drain_events(events) if e["type"] == "qa_sync_completed"]
+    assert sync_events == []
+    _assert_fleet_locks_empty(fleet)
+
+
+async def test_composite_fleet_session_lock_cleanup_on_runtime_key_and_list_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    android_driver, ios_driver, _composite, fleet = _make_composite_fleet()
+
+    # 1. Per-device RuntimeError inside Fleet.session() on Android and iOS child drivers
+    async def fail_android_shot(serial: str) -> bytes:
+        raise RuntimeError("adb screencap error")
+
+    async def fail_ios_shot(serial: str) -> bytes:
+        raise RuntimeError("webkit screenshot error")
+
+    monkeypatch.setattr(android_driver, "take_screenshot", fail_android_shot)
+    monkeypatch.setattr(ios_driver, "take_screenshot", fail_ios_shot)
+
+    with pytest.raises(RuntimeError, match="adb screencap error"):
+        async with fleet.session("mock-android-01", "test_android_err") as sess:
+            await sess.take_screenshot()
+    _assert_fleet_locks_empty(fleet)
+
+    with pytest.raises(RuntimeError, match="webkit screenshot error"):
+        async with fleet.session("mock-ios-01", "test_ios_err") as sess:
+            await sess.take_screenshot()
+    _assert_fleet_locks_empty(fleet)
+
+    # 2. KeyError before lock allocation (unknown serial) and mid-session (device dropped)
+    with pytest.raises(KeyError, match="Device not found: unknown-composite-99"):
+        async with fleet.session("unknown-composite-99", "test_unknown"):
+            pass
+    _assert_fleet_locks_empty(fleet)
+
+    async def drop_mid_session(serial: str) -> bytes:
+        raise KeyError(f"device vanished: {serial}")
+
+    monkeypatch.setattr(ios_driver, "take_screenshot", drop_mid_session)
+    with pytest.raises(KeyError, match="device vanished: mock-ios-01"):
+        async with fleet.session("mock-ios-01", "test_mid_drop") as sess:
+            await sess.take_screenshot()
+    _assert_fleet_locks_empty(fleet)
+
+    # 3. Child list_devices() failure on cold composite drivers (iOS, Android, or both fail)
+    for failing_os in ("ios", "android"):
+        cold_android, cold_ios, _cold_comp, cold_fleet = _make_composite_fleet()
+        failing_driver, failing_serial, healthy_serial, err_msg = _select_os_pair(
+            failing_os, cold_android, cold_ios
+        )
+
+        async def fail_list(msg: str = err_msg):
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(failing_driver, "list_devices", fail_list)
+
+        with pytest.raises(KeyError, match=f"Device not found: {failing_serial}"):
+            async with cold_fleet.session(failing_serial, "cold_fail_os"):
+                pass
+        _assert_fleet_locks_empty(cold_fleet)
+
+        async with cold_fleet.session(healthy_serial, "cold_healthy_os") as sess:
+            shot = await sess.take_screenshot()
+            assert shot.startswith(b"\x89PNG")
+        _assert_fleet_locks_empty(cold_fleet)
+
+    # Both child drivers fail list_devices()
+    dead_android, dead_ios, _dead_comp, dead_fleet = _make_composite_fleet()
+
+    async def fail_list_both():
+        raise RuntimeError("all bridges offline")
+
+    monkeypatch.setattr(dead_android, "list_devices", fail_list_both)
+    monkeypatch.setattr(dead_ios, "list_devices", fail_list_both)
+
+    with pytest.raises(KeyError, match="Device not found: mock-android-01"):
+        async with dead_fleet.session("mock-android-01", "all_down"):
+            pass
+    _assert_fleet_locks_empty(dead_fleet)
+
+
+@pytest.mark.parametrize("failing_os", ["ios", "android"])
+async def test_composite_orchestrator_dispatch_isolates_single_os_failure(
+    failing_os: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    android_driver, ios_driver, _composite, fleet = _make_composite_fleet()
+    orchestrator = FleetOrchestrator(fleet=fleet)
+    failing_driver, failing_serial, healthy_serial, err_msg = _select_os_pair(
+        failing_os, android_driver, ios_driver
+    )
+
+    async def fail_inspect(serial: str, url: str, clear_cache: bool = False):
+        raise RuntimeError(err_msg)
+
+    monkeypatch.setattr(failing_driver, "web_open_and_inspect", fail_inspect)
+
+    jobs = await orchestrator.dispatch(
+        instruction="Verify mixed-OS checkout",
+        assignments={
+            "mock-android-01": "Verify Android checkout",
+            "mock-ios-01": "Verify iOS checkout",
+        },
+        target_url=TARGET_URL,
+        wait=True,
+    )
+    jobs_by_serial = {job.serial: job for job in jobs}
+    assert set(jobs_by_serial.keys()) == {"mock-android-01", "mock-ios-01"}
+
+    failed_job = jobs_by_serial[failing_serial]
+    healthy_job = jobs_by_serial[healthy_serial]
+
+    assert failed_job.status == "failed"
+    assert any(err_msg in line for line in failed_job.logs)
+    assert healthy_job.status == "completed"
+    assert healthy_job.progress == 100
+
+    failing_dev = await fleet.get_device(failing_serial)
+    healthy_dev = await fleet.get_device(healthy_serial)
+    assert failing_dev.status == DeviceStatus.ERROR
+    assert healthy_dev.status == DeviceStatus.IDLE
+    assert failing_dev.active_job is None
+    assert healthy_dev.active_job is None
+    _assert_orchestrator_locks_empty(orchestrator)
+
+
+async def test_composite_orchestrator_dispatch_total_os_failure_cleans_up_locks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    android_driver, ios_driver, _composite, fleet = _make_composite_fleet()
+    orchestrator = FleetOrchestrator(fleet=fleet)
+
+    async def fail_android(serial: str, url: str, clear_cache: bool = False):
+        raise RuntimeError("adb bridge lost")
+
+    async def fail_ios(serial: str, url: str, clear_cache: bool = False):
+        raise RuntimeError("ios webkit lost")
+
+    monkeypatch.setattr(android_driver, "web_open_and_inspect", fail_android)
+    monkeypatch.setattr(ios_driver, "web_open_and_inspect", fail_ios)
+
+    jobs = await orchestrator.dispatch(
+        instruction="Verify total outage",
+        assignments={
+            "mock-android-01": "Verify Android checkout",
+            "mock-ios-01": "Verify iOS checkout",
+        },
+        target_url=TARGET_URL,
+        wait=True,
+    )
+    jobs_by_serial = {job.serial: job for job in jobs}
+    assert jobs_by_serial["mock-android-01"].status == "failed"
+    assert jobs_by_serial["mock-ios-01"].status == "failed"
+    assert fleet.get_status_override("mock-android-01") == DeviceStatus.ERROR
+    assert fleet.get_status_override("mock-ios-01") == DeviceStatus.ERROR
+    _assert_orchestrator_locks_empty(orchestrator)
+
+
+@pytest.mark.parametrize("failing_os", ["ios", "android"])
+def test_composite_api_qa_sync_partial_success(
+    failing_os: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    android_driver, ios_driver, fleet, _orchestrator, _app, client = _make_composite_app(tmp_path)
+    failing_driver, failing_serial, healthy_serial, err_msg = _select_os_pair(
+        failing_os, android_driver, ios_driver
+    )
+
+    async def fail_inspect(serial: str, url: str, clear_cache: bool = False):
+        raise RuntimeError(err_msg)
+
+    monkeypatch.setattr(failing_driver, "web_open_and_inspect", fail_inspect)
+
+    with caplog.at_level(logging.WARNING, logger="backend.core.fleet"):
+        resp = client.post(
+            "/api/qa/sync",
+            json={"url": TARGET_URL, "serials": ["mock-android-01", "mock-ios-01"]},
+            headers=COMPOSITE_AUTH_HEADERS,
+        )
+
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert [item["serial"] for item in payload] == [healthy_serial]
+    assert fleet.get_cached_inspect(healthy_serial) is not None
+    assert fleet.get_cached_inspect(failing_serial) is None
+    assert any(
+        failing_serial in rec.getMessage() and err_msg in rec.getMessage()
+        for rec in caplog.records
+    )
+    _assert_fleet_locks_empty(fleet)
+
+
+@pytest.mark.parametrize("failing_os", ["ios", "android"])
+def test_composite_api_qa_visual_partial_success(
+    failing_os: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    android_driver, ios_driver, fleet, _orchestrator, _app, client = _make_composite_app(tmp_path)
+    failing_driver, failing_serial, healthy_serial, err_msg = _select_os_pair(
+        failing_os, android_driver, ios_driver
+    )
+
+    async def fail_qa(serial: str, url: str):
+        raise RuntimeError(err_msg)
+
+    monkeypatch.setattr(failing_driver, "run_visual_qa", fail_qa)
+
+    with caplog.at_level(logging.WARNING, logger="backend.core.fleet"):
+        resp = client.post(
+            "/api/qa/visual",
+            json={"url": TARGET_URL, "serials": ["mock-android-01", "mock-ios-01"]},
+            headers=COMPOSITE_AUTH_HEADERS,
+        )
+
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert list(payload.keys()) == [healthy_serial]
+    assert failing_serial not in payload
+    assert any(
+        failing_serial in rec.getMessage() and err_msg in rec.getMessage()
+        for rec in caplog.records
+    )
+    _assert_fleet_locks_empty(fleet)
+
+
+@pytest.mark.parametrize("failing_os", ["ios", "android"])
+def test_composite_api_audit_bundle_partial_success(
+    failing_os: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    android_driver, ios_driver, fleet, _orchestrator, _app, client = _make_composite_app(tmp_path)
+    failing_driver, failing_serial, healthy_serial, err_msg = _select_os_pair(
+        failing_os, android_driver, ios_driver
+    )
+
+    async def fail_inspect(serial: str, url: str, clear_cache: bool = False):
+        raise RuntimeError(err_msg)
+
+    monkeypatch.setattr(failing_driver, "web_open_and_inspect", fail_inspect)
+
+    with caplog.at_level(logging.WARNING, logger="backend.core.fleet"):
+        resp = client.post(
+            "/api/audit-bundle",
+            json={
+                "url": TARGET_URL,
+                "scope": "all",
+                "sheet_mode": "single",
+                "serials": ["mock-android-01", "mock-ios-01"],
+            },
+            headers=COMPOSITE_AUTH_HEADERS,
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    bundled_serials = [d["serial"] for d in body["audit_json"]["devices"]]
+    assert bundled_serials == [healthy_serial]
+    assert failing_serial not in bundled_serials
+    assert any(
+        failing_serial in rec.getMessage() and err_msg in rec.getMessage()
+        for rec in caplog.records
+    )
+    _assert_fleet_locks_empty(fleet)
+
+
+@pytest.mark.parametrize("failing_os", ["ios", "android"])
+def test_composite_api_fleet_dispatch_partial_failure(
+    failing_os: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    android_driver, ios_driver, _fleet, orchestrator, _app, client = _make_composite_app(tmp_path)
+    failing_driver, failing_serial, healthy_serial, err_msg = _select_os_pair(
+        failing_os, android_driver, ios_driver
+    )
+
+    async def fail_inspect(serial: str, url: str, clear_cache: bool = False):
+        raise RuntimeError(err_msg)
+
+    monkeypatch.setattr(failing_driver, "web_open_and_inspect", fail_inspect)
+
+    resp = client.post(
+        "/api/fleet/dispatch",
+        json={
+            "instruction": "Verify mixed-OS checkout via API",
+            "assignments": {
+                "mock-android-01": "Verify Android checkout",
+                "mock-ios-01": "Verify iOS checkout",
+            },
+            "target_url": TARGET_URL,
+            "wait": True,
+        },
+        headers=COMPOSITE_AUTH_HEADERS,
+    )
+
+    assert resp.status_code == 200
+    jobs_by_serial = {job["serial"]: job for job in resp.json()}
+    assert set(jobs_by_serial.keys()) == {"mock-android-01", "mock-ios-01"}
+    assert jobs_by_serial[healthy_serial]["status"] == "completed"
+    assert jobs_by_serial[failing_serial]["status"] == "failed"
+    assert any(err_msg in line for line in jobs_by_serial[failing_serial]["logs"])
+
+    devices_resp = client.get("/api/devices")
+    assert devices_resp.status_code == 200
+    devices_by_serial = {dev["serial"]: dev for dev in devices_resp.json()}
+    assert devices_by_serial[healthy_serial]["status"] == "idle"
+    assert devices_by_serial[failing_serial]["status"] == "error"
+    _assert_orchestrator_locks_empty(orchestrator)
