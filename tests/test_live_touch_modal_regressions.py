@@ -1039,3 +1039,121 @@ def test_android_live_touch_stage_has_zero_gap_and_tight_aspect_width(
                 assert not ios_geo["headerOverflow"], (viewport_w, viewport_h, ios_geo)
 
 
+@pytest.mark.ui
+@pytest.mark.ui_core
+def test_android_live_touch_ignores_prestream_canvas_default_and_tracks_real_rotation(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Pre-stream 300x150 canvas defaults do not flash width; real stream & rotation work."""
+    with browser_page(1440, 900) as page:
+        _route_mock_embed(page)
+
+        def _override_devices(route: Any) -> None:
+            resp = route.fetch()
+            items = resp.json()
+            for item in items:
+                if item.get("serial") == "mock-android-01":
+                    item["width"] = 1200
+                    item["height"] = 2670
+                    item["viewport"] = "1200x2670"
+                    item["form_factor"] = "phone"
+            route.fulfill(
+                status=resp.status,
+                headers=resp.headers,
+                body=json.dumps(items),
+            )
+
+        page.route("**/api/devices", _override_devices)
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        iframe_frame = page.frame_locator("#liveTouchIframe").locator("body")
+        iframe_frame.wait_for(state="visible", timeout=5_000)
+
+        initial = page.evaluate(
+            """() => {
+              const modal = document.getElementById('liveTouchModal');
+              return {
+                orientation: modal.getAttribute('data-orientation'),
+                cssWidth: modal.style.getPropertyValue('--live-touch-modal-width'),
+                rectWidth: modal.getBoundingClientRect().width,
+              };
+            }"""
+        )
+        assert initial["orientation"] == "portrait"
+        assert initial["rectWidth"] < 600, initial
+
+        # Send pre-stream HTML5 <canvas> default (300x150) and disconnected payload.
+        iframe_el = page.locator("#liveTouchIframe").element_handle()
+        assert iframe_el is not None
+        frame = iframe_el.content_frame()
+        assert frame is not None
+        frame.evaluate(
+            """() => {
+              window.parent.postMessage(
+                { type: 'devicelab:scrcpy-dimensions', width: 300, height: 150 },
+                '*'
+              );
+              window.parent.postMessage(
+                { type: 'devicelab:scrcpy-dimensions', width: 800, height: 368, connected: false },
+                '*'
+              );
+            }"""
+        )
+        # Round-trip a rAF tick via evaluate without fixed sleep, then verify width did not jump.
+        after_prestream = page.evaluate(
+            """async () => {
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              const modal = document.getElementById('liveTouchModal');
+              return {
+                orientation: modal.getAttribute('data-orientation'),
+                cssWidth: modal.style.getPropertyValue('--live-touch-modal-width'),
+                rectWidth: modal.getBoundingClientRect().width,
+              };
+            }"""
+        )
+        assert after_prestream["orientation"] == "portrait"
+        assert after_prestream["cssWidth"] == initial["cssWidth"]
+        assert after_prestream["rectWidth"] < 600
+
+        # Real portrait stream dimensions (368x800) are accepted.
+        frame.evaluate(
+            """() => {
+              window.parent.postMessage(
+                { type: 'devicelab:scrcpy-dimensions', width: 368, height: 800 },
+                '*'
+              );
+            }"""
+        )
+        page.wait_for_function(
+            """() => {
+              const modal = document.getElementById('liveTouchModal');
+              return modal?.getAttribute('data-orientation') === 'portrait' &&
+                modal.getBoundingClientRect().width < 600;
+            }""",
+            timeout=5_000,
+        )
+
+        # Real landscape rotation (800x368) expands modal width accordingly.
+        frame.evaluate(
+            """() => {
+              window.parent.postMessage(
+                { type: 'devicelab:scrcpy-dimensions', width: 800, height: 368 },
+                '*'
+              );
+            }"""
+        )
+        page.wait_for_function(
+            """() => {
+              const modal = document.getElementById('liveTouchModal');
+              return modal?.getAttribute('data-orientation') === 'landscape' &&
+                modal.getBoundingClientRect().width > 900;
+            }""",
+            timeout=5_000,
+        )
+
+
+
