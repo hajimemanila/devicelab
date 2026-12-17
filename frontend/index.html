@@ -289,6 +289,39 @@
     </div>
   </dialog>
 
+  <dialog id="notifyModal" class="notify-modal" closedby="any" role="dialog" aria-modal="true" aria-labelledby="notifyModalTitle">
+    <div class="notify-modal__header">
+      <div class="notify-modal__title-wrap">
+        <h2 id="notifyModalTitle">Notifications</h2>
+        <span class="port-pill mono" id="notifyDeviceBadge"></span>
+      </div>
+      <button type="button" class="btn btn-ghost notify-touch-target" id="btnCloseNotifyModal" aria-label="閉じる">
+        <span aria-hidden="true">✕</span>
+      </button>
+    </div>
+    <div class="notify-modal__controls">
+      <form id="notifyFilterForm" class="notify-filter-bar">
+        <label for="notifyQueryInput" class="visually-hidden">通知を検索</label>
+        <input
+          id="notifyQueryInput"
+          class="control-input notify-query-input"
+          type="search"
+          placeholder="Search notifications (package / title / text)..."
+          autocomplete="off"
+        />
+        <button
+          type="button"
+          class="btn btn-secondary notify-touch-target"
+          id="btnNotifyOtpOnly"
+          aria-pressed="false"
+        >OTP only</button>
+        <button type="submit" class="btn btn-info notify-touch-target" id="btnNotifyRefresh">Refresh</button>
+      </form>
+      <div class="notify-meta-summary mono" id="notifyMetaSummary" role="status" aria-live="polite"></div>
+    </div>
+    <div class="notify-modal__body" id="notifyModalBody"></div>
+  </dialog>
+
   <dialog id="liveTouchModal" class="live-touch-modal" closedby="any" role="dialog" aria-modal="true" aria-labelledby="liveTouchTitle">
     <div class="live-touch-modal__header">
       <div class="live-touch-modal__title-wrap">
@@ -618,6 +651,13 @@
             data-lt-cap="statusbar"
             data-lt-label="ステータスバーを閉じる"
           >ステータスバーを閉じる</button>
+          <button
+            type="button"
+            class="lt-shortcut-item notify-touch-target"
+            id="btnLiveTouchOpenNotifications"
+            aria-haspopup="dialog"
+            aria-controls="notifyModal"
+          >Notifications (OTP / トリアージ)</button>
           <div class="lt-shortcut-row">
             <button
               type="button"
