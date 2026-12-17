@@ -160,3 +160,153 @@ def test_notify_modal_close_and_responsive_zero_overflow(
 
             page.click("#btnCloseNotifyModal")
             _expect(page.locator("#notifyModal")).to_be_hidden()
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "has_touch"),
+    [
+        (390, 844, True),
+        (844, 390, True),
+        (768, 1024, True),
+        (1280, 800, False),
+    ],
+    ids=["portrait-390x844", "landscape-844x390", "tablet-768x1024", "desktop-1280x800"],
+)
+def test_notify_modal_from_live_touch_focus_hotkeys_and_long_pill_truncation(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    width: int,
+    height: int,
+    has_touch: bool,
+) -> None:
+    """Live Touch entry preserves focus return, isolates Alt+T, and truncates long package pills."""
+    long_pkg = "com.enterprise.banking.authentication.superlong.package.name.production"
+
+    with run_mock_server(tmp_path) as handle:
+
+        async def _stub_notifications(serial: str, *, limit: int = 20) -> dict[str, Any]:
+            del limit
+            return {
+                "serial": serial,
+                "supported": True,
+                "notifications": [
+                    {
+                        "pkg": long_pkg,
+                        "title": "Security Verification",
+                        "text": "Your one-time code is 918273.",
+                    },
+                ],
+                "count": 1,
+            }
+
+        monkeypatch.setattr(
+            handle.app.state.runtime.fleet.driver,
+            "get_notifications",
+            _stub_notifications,
+        )
+
+        with browser_page(width, height, has_touch=has_touch) as page:
+            page.goto(handle.url, wait_until="networkidle")
+            fullscreen_btn = page.locator(
+                '.btn-open-fullscreen[data-fullscreen-serial="mock-android-01"]'
+            )
+            _expect(fullscreen_btn).to_be_visible()
+            fullscreen_btn.click()
+
+            _expect(page.locator("#liveTouchModal")).to_be_visible()
+            shortcuts_btn = page.locator('#liveTouchModal [data-lt-popover="shortcuts"]')
+            _expect(shortcuts_btn).to_be_visible()
+
+            def _open_notify_from_live_touch() -> None:
+                shortcuts_btn.click()
+                open_btn = page.locator("#btnLiveTouchOpenNotifications")
+                _expect(open_btn).to_be_visible()
+                with page.expect_response(
+                    lambda resp: "/api/devices/mock-android-01/notifications" in resp.url
+                    and resp.status == 200
+                ):
+                    open_btn.click()
+                _expect(page.locator("#notifyModal")).to_be_visible()
+                _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(1)
+
+            _open_notify_from_live_touch()
+
+            # Verify zero overflow on body and header, pill truncation + title, and >=44x44 targets
+            metrics = page.evaluate(
+                """() => {
+                    const doc = document.documentElement;
+                    const modal = document.getElementById('notifyModal');
+                    const body = document.getElementById('notifyModalBody');
+                    const head = document.querySelector('#notifyModalBody .notify-item__head');
+                    const pill = head ? head.querySelector('.port-pill') : null;
+                    const pillStyle = pill ? getComputedStyle(pill) : null;
+                    const targets = [
+                        '#btnCloseNotifyModal',
+                        '#btnNotifyOtpOnly',
+                        '#btnNotifyRefresh',
+                        '#notifyQueryInput',
+                        '#notifyModalBody .notify-otp-badge',
+                    ].map((sel) => {
+                        const r = document.querySelector(sel)?.getBoundingClientRect();
+                        return r ? { sel, width: r.width, height: r.height } : null;
+                    });
+                    return {
+                        docOverflow: doc.scrollWidth <= doc.clientWidth,
+                        modalOverflow: modal ? modal.scrollWidth <= modal.clientWidth + 1 : false,
+                        bodyOverflow: body ? body.scrollWidth <= body.clientWidth + 1 : false,
+                        headOverflow: head ? head.scrollWidth <= head.clientWidth + 1 : false,
+                        pillTitle: pill ? pill.getAttribute('title') : null,
+                        pillOverflow: pillStyle ? pillStyle.overflow : null,
+                        pillTextOverflow: pillStyle ? pillStyle.textOverflow : null,
+                        targets,
+                    };
+                }"""
+            )
+            assert metrics["docOverflow"] is True, (width, height, metrics)
+            assert metrics["modalOverflow"] is True, (width, height, metrics)
+            assert metrics["bodyOverflow"] is True, (width, height, metrics)
+            assert metrics["headOverflow"] is True, (width, height, metrics)
+            assert metrics["pillTitle"] == long_pkg, (width, height, metrics)
+            assert metrics["pillOverflow"] == "hidden", (width, height, metrics)
+            assert metrics["pillTextOverflow"] == "ellipsis", (width, height, metrics)
+            for target in metrics["targets"]:
+                assert target is not None, (width, height, metrics)
+                assert target["width"] >= 44, (width, height, target)
+                assert target["height"] >= 44, (width, height, target)
+
+            # Verify Alt+T is blocked while #notifyModal is open
+            native_bar_btn = page.locator("#btnLiveTouchNativeBar")
+            native_bar_before = native_bar_btn.get_attribute("aria-pressed")
+            page.keyboard.press("Alt+t")
+            assert native_bar_btn.get_attribute("aria-pressed") == native_bar_before
+
+            # Close via Escape and assert focus returns inside #liveTouchModal to shortcuts trigger
+            page.keyboard.press("Escape")
+            _expect(page.locator("#notifyModal")).to_be_hidden()
+            _expect(page.locator("#liveTouchModal")).to_be_visible()
+            _expect(shortcuts_btn).to_be_focused()
+
+            # Verify Alt+T works again once #notifyModal is closed
+            page.keyboard.press("Alt+t")
+            assert native_bar_btn.get_attribute("aria-pressed") != native_bar_before
+
+            # Re-open from Live Touch and close via backdrop click; focus must return inside modal
+            _open_notify_from_live_touch()
+            page.mouse.click(4, 4)
+            _expect(page.locator("#notifyModal")).to_be_hidden()
+            _expect(shortcuts_btn).to_be_focused()
+
+            # Edge case: disabled shortcuts trigger falls back to #btnCloseLiveTouch
+            _open_notify_from_live_touch()
+            page.evaluate(
+                """() => {
+                    const sel = '#liveTouchModal [data-lt-popover="shortcuts"]';
+                    const btn = document.querySelector(sel);
+                    if (btn) btn.disabled = true;
+                }"""
+            )
+            page.keyboard.press("Escape")
+            _expect(page.locator("#notifyModal")).to_be_hidden()
+            _expect(page.locator("#btnCloseLiveTouch")).to_be_focused()
+
