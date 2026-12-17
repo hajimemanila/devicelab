@@ -351,6 +351,9 @@ const els = {
   auditFilterChip: document.getElementById('auditFilterChip'),
   auditFilterChipLabel: document.getElementById('auditFilterChipLabel'),
   btnDownloadZip: document.getElementById('btnDownloadZip'),
+  auditMoreExports: document.getElementById('auditMoreExports'),
+  btnAuditMoreExports: document.getElementById('btnAuditMoreExports'),
+  auditMoreExportsMenu: document.getElementById('auditMoreExportsMenu'),
   btnDownloadPng: document.getElementById('btnDownloadPng'),
   btnAuditReloadLatest: document.getElementById('btnAuditReloadLatest'),
   notifyModal: document.getElementById('notifyModal'),
@@ -4868,6 +4871,27 @@ function setAuditDevicesExpanded(expanded) {
   els.btnToggleAuditDevices.setAttribute('aria-expanded', String(isExpanded));
 }
 
+function isAuditMoreExportsOpen() {
+  return Boolean(els.auditMoreExports?.classList.contains('is-open'));
+}
+
+function setAuditMoreExportsOpen(open, { focusFirst = false, restoreFocus = false } = {}) {
+  if (!els.auditMoreExports || !els.btnAuditMoreExports) return;
+  const shouldOpen = Boolean(open) && isCompactAuditViewport();
+  els.auditMoreExports.classList.toggle('is-open', shouldOpen);
+  els.btnAuditMoreExports.setAttribute('aria-expanded', String(shouldOpen));
+  if (shouldOpen && focusFirst && els.auditMoreExportsMenu) {
+    const firstItem = els.auditMoreExportsMenu.querySelector(
+      'button:not([disabled]), a[href]:not([aria-disabled="true"])'
+    );
+    if (firstItem instanceof HTMLElement) {
+      firstItem.focus({ preventScroll: true });
+    }
+  } else if (!shouldOpen && restoreFocus && !els.btnAuditMoreExports.disabled) {
+    els.btnAuditMoreExports.focus({ preventScroll: true });
+  }
+}
+
 function renderAuditOverview(bundle) {
   if (!els.auditSummaryBar || !els.auditDeviceStrip) return;
   const auditJson = bundle?.audit_json || {};
@@ -5304,6 +5328,7 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
       stopLiveMonitor();
       setAuditOptionsExpanded(!isCompactAuditViewport());
       setAuditDevicesExpanded(!isCompactAuditViewport());
+      setAuditMoreExportsOpen(false);
       if (els.auditModalContent) {
         els.auditModalContent.scrollTop = 0;
       }
@@ -6697,8 +6722,45 @@ function bindEvents() {
     setAuditDevicesExpanded(!isExpanded);
   });
 
+  els.btnAuditMoreExports?.addEventListener('click', () => {
+    const willOpen = !isAuditMoreExportsOpen();
+    setAuditMoreExportsOpen(willOpen, { focusFirst: willOpen });
+  });
+
+  els.auditMoreExportsMenu?.addEventListener('click', (e) => {
+    if (!isAuditMoreExportsOpen()) return;
+    const action = e.target instanceof Element ? e.target.closest('button, a') : null;
+    if (!action || !els.auditMoreExportsMenu.contains(action)) return;
+    if (action.hasAttribute('disabled') || action.getAttribute('aria-disabled') === 'true') {
+      return;
+    }
+    setAuditMoreExportsOpen(false);
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!isAuditMoreExportsOpen()) return;
+    if (e.target instanceof Node && els.auditMoreExports?.contains(e.target)) return;
+    setAuditMoreExportsOpen(false);
+  });
+
+  els.auditModal?.addEventListener('cancel', (e) => {
+    if (isAuditMoreExportsOpen()) {
+      e.preventDefault();
+      setAuditMoreExportsOpen(false, { restoreFocus: true });
+    }
+  });
+
+  els.auditModal?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isAuditMoreExportsOpen()) {
+      e.preventDefault();
+      e.stopPropagation();
+      setAuditMoreExportsOpen(false, { restoreFocus: true });
+    }
+  });
+
   const compactAuditMq = window.matchMedia?.(COMPACT_AUDIT_MODAL_MEDIA);
   compactAuditMq?.addEventListener?.('change', (e) => {
+    setAuditMoreExportsOpen(false);
     if (!e.matches) {
       setAuditOptionsExpanded(true);
       setAuditDevicesExpanded(true);
@@ -6709,6 +6771,7 @@ function bindEvents() {
   });
 
   els.auditModal?.addEventListener('close', () => {
+    setAuditMoreExportsOpen(false);
     const returnFocus = state.auditModalReturnFocus;
     state.auditModalReturnFocus = null;
     restoreFocusTarget(returnFocus);
