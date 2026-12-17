@@ -4008,6 +4008,8 @@ function computeInspectorSignature(dev, inspect, job) {
     dev.os,
     dev.browser,
     dev.viewport,
+    dev.width || 0,
+    dev.height || 0,
     dev.status,
     dev.console_errors || 0,
     dev.qa_issues || [],
@@ -4268,8 +4270,9 @@ function renderInspector() {
 
   // 4. Live Touch accordion
   const liveTouchBadge = `<span class="accordion-badge mono">${state.streamTransport === 'webrtc' ? 'WebRTC' : 'WS'}</span>`;
+  const liveTouchOrientation = getDeviceDefaultOrientation(dev);
   const liveTouchContent = `
-    <div class="touch-stage">
+    <div class="touch-stage" data-orientation="${liveTouchOrientation}">
       <img id="touchStageImg" class="touch-canvas-img" data-preview-serial="${escapeHtml(dev.serial)}" ${shotUrl ? `src="${shotUrl}"` : ''} alt="${escapeHtml(dev.name)} touch screen" />
       <div class="touch-stage__controls">
         <div class="seg-group" role="group" aria-label="Stream transport">
@@ -4288,7 +4291,7 @@ function renderInspector() {
             aria-controls="notifyModal"
           >Notifications</button>
         </div>
-        <div class="device-sub mono" id="touchHint">左の端末画面をクリックすると実機座標へタップを送信します。</div>
+        <div class="device-sub mono" id="touchHint">端末画面をクリックすると実機座標へタップを送信します。</div>
       </div>
     </div>
   `;
@@ -4419,7 +4422,26 @@ function renderInspector() {
     loadPreviewFrame(dev.serial);
   }
 
-  document.getElementById('touchStageImg')?.addEventListener('click', async (e) => {
+  const touchStageImgEl = document.getElementById('touchStageImg');
+  const syncTouchStageOrientation = () => {
+    const stageEl = touchStageImgEl?.closest('.touch-stage');
+    if (
+      !stageEl ||
+      !(touchStageImgEl instanceof HTMLImageElement) ||
+      touchStageImgEl.naturalWidth <= 0 ||
+      touchStageImgEl.naturalHeight <= 0
+    ) {
+      return;
+    }
+    stageEl.dataset.orientation =
+      touchStageImgEl.naturalWidth > touchStageImgEl.naturalHeight ? 'landscape' : 'portrait';
+  };
+  touchStageImgEl?.addEventListener('load', syncTouchStageOrientation);
+  if (touchStageImgEl instanceof HTMLImageElement && touchStageImgEl.complete) {
+    syncTouchStageOrientation();
+  }
+
+  touchStageImgEl?.addEventListener('click', async (e) => {
     const rect = e.target.getBoundingClientRect();
     const xPct = ((e.clientX - rect.left) / rect.width) * 100;
     const yPct = ((e.clientY - rect.top) / rect.height) * 100;
