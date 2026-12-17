@@ -4095,7 +4095,7 @@ function computeInspectorSignature(dev, inspect, job) {
     state.consoleFilter,
     state.streamTransport,
     state.openAccordions,
-    job ? [job.id, job.status, job.layer, job.progress, job.logs] : null,
+    job ? [job?.job_id ?? job?.id, job.status, job.layer, job.progress, job.logs] : null,
     inspect
       ? [inspect.url, inspect.cached, inspect.console_logs, inspect.network_logs]
       : null,
@@ -4223,16 +4223,20 @@ function renderInspector() {
           ? 'status-dot mono status-fail'
           : 'accordion-badge mono';
   const fleetJobBadge = `<span class="${jobBadgeCls}">${escapeHtml(jobStatus)}</span>`;
+  const jobId = job?.job_id ?? job?.id;
+  const canCancelJob = Boolean(
+    jobId && (job?.status === 'running' || job?.status === 'queued')
+  );
   const jobLogs = job?.logs || ['No active Fleet Dispatch job on this device.'];
   const fleetJobContent = `
     <div class="inspector-toolbar">
       <span class="device-sub mono">Status: ${escapeHtml(jobStatus)} · Layer: ${escapeHtml(job?.layer || 'deterministic')}</span>
-      ${job && job.status === 'running' ? '<div class="inspector-toolbar__actions"><button type="button" class="btn btn-danger btn-sm" id="btnCancelJob">ジョブ停止</button></div>' : ''}
+      ${canCancelJob ? '<div class="inspector-toolbar__actions"><button type="button" class="btn btn-danger btn-sm" id="btnCancelJob">ジョブ停止</button></div>' : ''}
     </div>
     <div class="fleet-summary-table">
       <div class="fleet-summary-row">
         <span class="fleet-summary-row__key">Job ID</span>
-        <span class="fleet-summary-row__val mono">${escapeHtml(job?.id || '—')}</span>
+        <span class="fleet-summary-row__val mono">${escapeHtml(jobId || '—')}</span>
       </div>
       <div class="fleet-summary-row">
         <span class="fleet-summary-row__key">Status</span>
@@ -4472,9 +4476,13 @@ function renderInspector() {
 
   // Fleet Job bindings
   document.getElementById('btnCancelJob')?.addEventListener('click', async () => {
-    await apiPost(`/api/fleet/jobs/${encodeURIComponent(dev.serial)}/cancel`);
-    showToast(`${dev.name} のジョブを停止しました`, 'warn');
-    await scheduleRefresh();
+    try {
+      await apiPost(`/api/fleet/jobs/${encodeURIComponent(dev.serial)}/cancel`);
+      showToast(`${dev.name} のジョブを停止しました`, 'warn');
+      await scheduleRefresh();
+    } catch (err) {
+      showToast(`${dev.name} のジョブ停止に失敗しました: ${err?.message || String(err)}`, 'fail');
+    }
   });
 
   // Console & Net bindings
