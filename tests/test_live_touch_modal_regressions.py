@@ -33,7 +33,13 @@ def _route_mock_embed(page: Any, html: str | None = None) -> None:
     )
 
 
-def _route_ios_wda_ready(page: Any, serial: str = "mock-ios-01") -> None:
+def _route_ios_wda_ready(
+    page: Any,
+    serial: str = "mock-ios-01",
+    *,
+    width: int = 393,
+    height: int = 852,
+) -> None:
     page.route(
         f"**/api/devices/{serial}/wda/status",
         lambda route: route.fulfill(
@@ -43,7 +49,7 @@ def _route_ios_wda_ready(page: Any, serial: str = "mock-ios-01") -> None:
                 {
                     "serial": serial,
                     "ready": True,
-                    "windowSize": {"width": 393, "height": 852},
+                    "windowSize": {"width": width, "height": height},
                 }
             ),
         ),
@@ -570,3 +576,263 @@ def test_android_scrcpy_iframe_load_without_trusted_message_times_out_to_fallbac
             "is-error"
             not in (page.locator("#liveTouchStatusPill").get_attribute("class") or "").split()
         )
+
+
+def _route_custom_android_phone_device(
+    page: Any,
+    *,
+    serial: str = "mock-android-01",
+    width: int = 1200,
+    height: int = 2670,
+) -> None:
+    def _handle_devices(route: Any) -> None:
+        resp = route.fetch()
+        payload = resp.json()
+        devices = payload.get("devices", []) if isinstance(payload, dict) else payload
+        for dev in devices:
+            if isinstance(dev, dict) and dev.get("serial") == serial:
+                dev["width"] = width
+                dev["height"] = height
+                dev["viewport"] = f"{width}x{height} · 3x"
+                dev["form_factor"] = "phone"
+        route.fulfill(
+            status=resp.status,
+            content_type="application/json",
+            body=json.dumps(payload),
+        )
+
+    page.route("**/api/devices", _handle_devices)
+
+
+def _install_show_modal_probe(page: Any) -> None:
+    page.add_init_script(
+        """
+        (() => {
+          window.__showModalSnapshots = [];
+          const origShowModal = HTMLDialogElement.prototype.showModal;
+          HTMLDialogElement.prototype.showModal = function (...args) {
+            if (this.id === 'liveTouchModal') {
+              window.__showModalSnapshots.push({
+                cssWidthVar: this.style.getPropertyValue('--live-touch-modal-width').trim(),
+                formFactor: this.dataset.formFactor ?? null,
+                orientation: this.dataset.orientation ?? null,
+                transition: this.style.transition,
+              });
+            }
+            return origShowModal.apply(this, args);
+          };
+        })();
+        """
+    )
+
+
+def _measure_settled_live_touch_geometry(page: Any, aspect_ratio: float) -> dict[str, Any]:
+    return page.evaluate(
+        """async (aspectRatio) => {
+          await new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve))
+          );
+          const modal = document.getElementById('liveTouchModal');
+          const stage = document.getElementById('liveTouchStage');
+          const toolbar = document.getElementById('liveTouchToolbar');
+          const notice = document.getElementById('liveTouchHttpsNotice');
+          const modalRect = modal.getBoundingClientRect();
+          const stageRect = stage.getBoundingClientRect();
+          const stageStyle = getComputedStyle(stage);
+          const padY =
+            (parseFloat(stageStyle.paddingTop) || 0) +
+            (parseFloat(stageStyle.paddingBottom) || 0);
+          const stageHeight = Math.max(0, stageRect.height - padY);
+          const toolbarWidth = toolbar ? toolbar.getBoundingClientRect().width : 48;
+          const expectedUnclamped = Math.round(stageHeight * aspectRatio + toolbarWidth + 10);
+          const maxWidth = window.innerWidth * 0.94;
+          const expectedWidth = Math.max(340, Math.min(expectedUnclamped, maxWidth));
+          return {
+            modalWidth: modalRect.width,
+            stageHeight,
+            toolbarWidth,
+            expectedWidth,
+            cssWidthVar: modal.style.getPropertyValue('--live-touch-modal-width').trim(),
+            inlineTransition: modal.style.transition,
+            formFactor: modal.dataset.formFactor ?? null,
+            orientation: modal.dataset.orientation ?? null,
+            noticeHidden: notice ? notice.hidden : true,
+            noticeHeight: notice ? notice.getBoundingClientRect().height : 0,
+          };
+        }""",
+        aspect_ratio,
+    )
+
+
+def test_live_touch_preapplies_width_and_metadata_before_show_modal(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Fresh 1200x2670 Android phone open sets width and metadata before showModal()."""
+    aspect_ratio = 1200 / 2670
+    with browser_page(1440, 900) as page:
+        _install_show_modal_probe(page)
+        _route_mock_embed(page)
+        _route_custom_android_phone_device(page, width=1200, height=2670)
+
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+        page.click("#btnLiveMonitor")
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        snapshots = page.evaluate("() => window.__showModalSnapshots")
+        assert len(snapshots) == 1, snapshots
+        pre_show = snapshots[0]
+        assert pre_show["cssWidthVar"].startswith("clamp(340px,"), pre_show
+        assert pre_show["formFactor"] == "phone", pre_show
+        assert pre_show["orientation"] == "portrait", pre_show
+        assert pre_show["transition"] == "none", pre_show
+
+        settled = _measure_settled_live_touch_geometry(page, aspect_ratio)
+        assert settled["inlineTransition"] == "", settled
+        assert settled["formFactor"] == "phone", settled
+        assert settled["orientation"] == "portrait", settled
+        assert abs(settled["modalWidth"] - settled["expectedWidth"]) <= 1.5, settled
+
+        pre_show_px = float(pre_show["cssWidthVar"].split(",")[1].strip().removesuffix("px"))
+        assert abs(pre_show_px - settled["modalWidth"]) <= 5.0, {
+            "pre_show": pre_show,
+            "settled": settled,
+        }
+
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+        assert page.get_attribute("#liveTouchModal", "data-form-factor") is None
+        assert page.get_attribute("#liveTouchModal", "data-orientation") is None
+        assert (
+            page.evaluate(
+                "() => document.getElementById('liveTouchModal')"
+                ".style.getPropertyValue('--live-touch-modal-width')"
+            )
+            == ""
+        )
+
+
+def test_live_touch_tablet_to_phone_switch_refines_width_without_stale_offset(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Switching from a landscape tablet to a 1200x2670 phone settles to exact phone width."""
+    phone_aspect = 1200 / 2670
+    with browser_page(1440, 900) as page:
+        _route_mock_embed(page)
+        _route_ios_wda_ready(page, serial="mock-ipad-01", width=1180, height=820)
+        _route_custom_android_phone_device(page, width=1200, height=2670)
+
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-ipad-01"]', timeout=10_000)
+        page.click("#btnLiveMonitor")
+
+        # Open landscape tablet first.
+        page.click('.device-card[data-serial="mock-ipad-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        tablet_geo = _measure_settled_live_touch_geometry(page, 1180 / 820)
+        assert tablet_geo["formFactor"] == "tablet", tablet_geo
+        assert tablet_geo["orientation"] == "landscape", tablet_geo
+
+        # Switch directly to mock-android-01 via Stream Deck hotkey (switchLiveTouchDevice).
+        page.keyboard.press("Control+Alt+Shift+Digit1")
+        page.wait_for_function(
+            "() => (document.getElementById('liveTouchTitle')?.textContent || '')"
+            ".includes('Pixel 8 Pro')",
+            timeout=5_000,
+        )
+
+        phone_geo = _measure_settled_live_touch_geometry(page, phone_aspect)
+        assert phone_geo["formFactor"] == "phone", phone_geo
+        assert phone_geo["orientation"] == "portrait", phone_geo
+        assert phone_geo["inlineTransition"] == "", phone_geo
+        assert phone_geo["modalWidth"] < tablet_geo["modalWidth"], {
+            "tablet": tablet_geo,
+            "phone": phone_geo,
+        }
+        assert abs(phone_geo["modalWidth"] - phone_geo["expectedWidth"]) <= 1.5, phone_geo
+
+
+def test_live_touch_https_notice_wrap_reflow_refines_modal_width(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Visible #liveTouchHttpsNotice wrap reflows cleanly on both fresh open and tablet switch."""
+    parsed = urlsplit(live_server_url)
+    fake_origin = f"http://devicelab.local:{parsed.port}"
+    phone_aspect = 1200 / 2670
+
+    with browser_page(1440, 900) as page:
+        _install_show_modal_probe(page)
+        _route_mock_embed(page)
+        _route_ios_wda_ready(page, serial="mock-ipad-01", width=1180, height=820)
+
+        def _proxy_fake_origin(route: Any) -> None:
+            rel = route.request.url.removeprefix(fake_origin)
+            target_url = f"{live_server_url}{rel}"
+            resp = route.fetch(url=target_url)
+            if rel == "/api/devices":
+                payload = resp.json()
+                devices = payload.get("devices", []) if isinstance(payload, dict) else payload
+                for dev in devices:
+                    if isinstance(dev, dict) and dev.get("serial") == "mock-android-01":
+                        dev["width"] = 1200
+                        dev["height"] = 2670
+                        dev["viewport"] = "1200x2670 · 3x"
+                        dev["form_factor"] = "phone"
+                route.fulfill(
+                    status=resp.status,
+                    content_type="application/json",
+                    body=json.dumps(payload),
+                )
+                return
+            route.fulfill(response=resp)
+
+        page.route(f"{fake_origin}/**", _proxy_fake_origin)
+        page.goto(f"{fake_origin}/", wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+        page.click("#btnLiveMonitor")
+
+        # 1. Fresh open on non-secure host shows #liveTouchHttpsNotice and settles accurately.
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        assert page.locator("#liveTouchHttpsNotice").is_visible()
+
+        snapshots = page.evaluate("() => window.__showModalSnapshots")
+        assert len(snapshots) == 1, snapshots
+        assert snapshots[0]["cssWidthVar"].startswith("clamp(340px,"), snapshots[0]
+
+        fresh_geo = _measure_settled_live_touch_geometry(page, phone_aspect)
+        assert not fresh_geo["noticeHidden"], fresh_geo
+        assert fresh_geo["noticeHeight"] > 0, fresh_geo
+        assert abs(fresh_geo["modalWidth"] - fresh_geo["expectedWidth"]) <= 1.5, fresh_geo
+
+        # 2. Switch from landscape tablet (notice hidden) to Android phone (notice wraps).
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        page.click('.device-card[data-serial="mock-ipad-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        assert page.locator("#liveTouchHttpsNotice").is_hidden()
+
+        page.keyboard.press("Control+Alt+Shift+Digit1")
+        page.wait_for_function(
+            "() => (document.getElementById('liveTouchTitle')?.textContent || '')"
+            ".includes('Pixel 8 Pro')",
+            timeout=5_000,
+        )
+        assert page.locator("#liveTouchHttpsNotice").is_visible()
+
+        switched_geo = _measure_settled_live_touch_geometry(page, phone_aspect)
+        assert not switched_geo["noticeHidden"], switched_geo
+        assert switched_geo["noticeHeight"] > 0, switched_geo
+        assert abs(switched_geo["modalWidth"] - switched_geo["expectedWidth"]) <= 1.5, (
+            switched_geo
+        )
+        assert abs(switched_geo["modalWidth"] - fresh_geo["modalWidth"]) <= 1.5, {
+            "fresh": fresh_geo,
+            "switched": switched_geo,
+        }
+
