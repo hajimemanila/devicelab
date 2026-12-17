@@ -3162,7 +3162,7 @@ dialog.audit-modal::backdrop {
 
   .audit-modal__controls {
     flex-shrink: 0;
-    padding: 8px 12px;
+    padding: 8px calc(12px + var(--sar)) 8px calc(12px + var(--sal));
     gap: 6px;
   }
 
@@ -3195,7 +3195,7 @@ dialog.audit-modal::backdrop {
 
   .audit-modal__overview {
     flex-shrink: 0;
-    padding: 8px 12px;
+    padding: 8px calc(12px + var(--sar)) 8px calc(12px + var(--sal));
     gap: 6px;
   }
 
@@ -4569,11 +4569,6 @@ dialog.live-touch-modal::backdrop {
     padding: calc(2px + var(--sat)) calc(12px + var(--sar)) 2px calc(12px + var(--sal));
   }
 
-  .audit-modal__controls,
-  .audit-modal__overview {
-    padding: 4px 12px;
-  }
-
   .audit-modal__footer {
     padding: 4px calc(12px + var(--sar)) calc(4px + var(--sab)) calc(12px + var(--sal));
   }
@@ -4601,7 +4596,7 @@ dialog.live-touch-modal::backdrop {
   }
 
   .audit-modal__controls {
-    padding: 2px 12px;
+    padding: 2px calc(12px + var(--sar)) 2px calc(12px + var(--sal));
     gap: 2px;
   }
 
@@ -4610,7 +4605,7 @@ dialog.live-touch-modal::backdrop {
   }
 
   .audit-modal__overview {
-    padding: 2px 12px;
+    padding: 2px calc(12px + var(--sar)) 2px calc(12px + var(--sal));
   }
 
   .audit-summary-bar__meta {
@@ -4831,4 +4826,26 @@ dialog.notify-modal::backdrop {
 .notify-empty.is-error {
   color: var(--fail-text);
   border-color: var(--control-border-fail);
+}
+
+@media (max-width: 1024px) {
+  dialog.notify-modal {
+    width: min(760px, calc(100vw - var(--sal) - var(--sar) - 24px));
+    max-width: calc(100vw - var(--sal) - var(--sar) - 16px);
+    max-height: min(86vh, calc(100vh - var(--sat) - var(--sab) - 16px));
+    max-height: min(86dvh, calc(100dvh - var(--sat) - var(--sab) - 16px));
+    margin: calc(var(--sat) + 8px) auto calc(var(--sab) + 8px);
+  }
+}
+
+@media (max-width: 1024px) and (max-height: 500px) {
+  dialog.notify-modal {
+    width: calc(100vw - var(--sal) - var(--sar) - 16px);
+    max-width: calc(100vw - var(--sal) - var(--sar) - 16px);
+    height: calc(100vh - var(--sat) - var(--sab) - 16px);
+    height: calc(100dvh - var(--sat) - var(--sab) - 16px);
+    max-height: calc(100vh - var(--sat) - var(--sab) - 16px);
+    max-height: calc(100dvh - var(--sat) - var(--sab) - 16px);
+    margin: calc(var(--sat) + 8px) calc(var(--sar) + 8px) calc(var(--sab) + 8px) calc(var(--sal) + 8px);
+  }
 }
