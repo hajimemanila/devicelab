@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -43,6 +45,13 @@ WDA_IOS_CAPABILITIES: tuple[str, ...] = (
 
 class WdaUnavailableError(RuntimeError):
     """Raised when WDA or its MJPEG server is unreachable or returns a fatal error."""
+
+
+class WdaDeviceNotConfiguredError(WdaUnavailableError):
+    """Raised when a multi-device WDA map is active and lacks an entry for the UDID."""
+
+
+DEFAULT_WDA_MAP_FILE = "/tmp/devicelab_wda_map.json"
 
 
 class WdaTapRequest(BaseModel):
@@ -567,19 +576,154 @@ def _safe_serial(serial: str) -> str:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class WdaProxyRegistry:
+    """Resolve per-UDID WdaProxyClient instances with fail-closed multi-device routing."""
+
+    def __init__(
+        self,
+        *,
+        timeout: float = 10.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._timeout = timeout
+        self._transport = transport
+        self._clients: dict[tuple[str, str, str], WdaProxyClient] = {}
+        self._map_cache_path: str | None = None
+        self._map_cache_mtime_ns: int | None = None
+        self._map_cache_size: int | None = None
+        self._map_cache_data: dict[str, dict[str, Any]] = {}
+
+    def _load_active_map(self) -> dict[str, dict[str, Any]] | None:
+        raw_env = os.environ.get("DEVICELAB_WDA_ENDPOINTS", "").strip()
+        if raw_env:
+            try:
+                parsed = json.loads(raw_env)
+            except ValueError as exc:
+                raise WdaDeviceNotConfiguredError(
+                    "Invalid DEVICELAB_WDA_ENDPOINTS JSON configuration"
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise WdaDeviceNotConfiguredError(
+                    "DEVICELAB_WDA_ENDPOINTS must be a JSON object mapping UDIDs to endpoints"
+                )
+            return {
+                str(k): v for k, v in parsed.items() if isinstance(v, dict)
+            }
+
+        map_path = (
+            os.environ.get("DEVICELAB_WDA_MAP_FILE", DEFAULT_WDA_MAP_FILE).strip()
+            or DEFAULT_WDA_MAP_FILE
+        )
+        try:
+            st = os.stat(map_path)
+        except FileNotFoundError:
+            self._map_cache_path = None
+            self._map_cache_mtime_ns = None
+            self._map_cache_size = None
+            self._map_cache_data = {}
+            return None
+
+        if (
+            map_path != self._map_cache_path
+            or st.st_mtime_ns != self._map_cache_mtime_ns
+            or st.st_size != self._map_cache_size
+        ):
+            try:
+                raw_file = Path(map_path).read_text(encoding="utf-8")
+                parsed = json.loads(raw_file)
+            except (OSError, ValueError) as exc:
+                raise WdaDeviceNotConfiguredError(
+                    f"Failed to read WDA endpoint map {map_path}: {exc}"
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise WdaDeviceNotConfiguredError(
+                    f"WDA endpoint map {map_path} must be a JSON object"
+                )
+            self._map_cache_path = map_path
+            self._map_cache_mtime_ns = st.st_mtime_ns
+            self._map_cache_size = st.st_size
+            self._map_cache_data = {
+                str(k): v for k, v in parsed.items() if isinstance(v, dict)
+            }
+
+        return self._map_cache_data
+
+    def resolve(self, serial: str) -> WdaProxyClient:
+        clean = validate_serial(serial)
+        active_map = self._load_active_map()
+        if active_map is not None:
+            entry = active_map.get(clean)
+            if not isinstance(entry, dict) or not str(entry.get("wda_url") or "").strip():
+                raise WdaDeviceNotConfiguredError(
+                    f"WDA is not running for device {clean}"
+                )
+            wda_url = str(entry["wda_url"]).strip().rstrip("/")
+            mjpeg_raw = str(entry.get("mjpeg_url") or "").strip()
+            mjpeg_url = (
+                mjpeg_raw.rstrip("/")
+                if mjpeg_raw
+                else os.environ.get("DEVICELAB_WDA_MJPEG_URL", "http://127.0.0.1:9100").rstrip("/")
+            )
+        else:
+            wda_url = os.environ.get("DEVICELAB_WDA_URL", "http://127.0.0.1:8100").rstrip("/")
+            mjpeg_url = os.environ.get(
+                "DEVICELAB_WDA_MJPEG_URL", "http://127.0.0.1:9100"
+            ).rstrip("/")
+
+        key = (clean, wda_url, mjpeg_url)
+        client = self._clients.get(key)
+        if client is None:
+            client = WdaProxyClient(
+                wda_url=wda_url,
+                mjpeg_url=mjpeg_url,
+                timeout=self._timeout,
+                transport=self._transport,
+            )
+            self._clients[key] = client
+        return client
+
+    async def aclose(self) -> None:
+        for client in list(self._clients.values()):
+            http_client = getattr(client, "_http_client", None)
+            if http_client is not None and not http_client.is_closed:
+                with suppress(Exception):
+                    await http_client.aclose()
+        self._clients.clear()
+
+
+_DEFAULT_WDA_REGISTRY = WdaProxyRegistry()
+
+
+def resolve_wda_client(
+    serial: str, *, registry: WdaProxyRegistry | None = None
+) -> WdaProxyClient:
+    """Resolve the WdaProxyClient for a specific iOS UDID."""
+    return (registry or _DEFAULT_WDA_REGISTRY).resolve(serial)
+
+
 def create_wda_router(
     *,
     require_auth: Callable[..., Any],
     client: WdaProxyClient | None = None,
+    registry: WdaProxyRegistry | None = None,
     invalidate_cache: Callable[[str], None] | None = None,
 ) -> APIRouter:
     """Create FastAPI router for WebDriverAgent iOS Live Touch proxy endpoints."""
-    wda = client or WdaProxyClient()
+    reg = registry or WdaProxyRegistry()
     router = APIRouter()
+
+    def _get_client(clean: str) -> WdaProxyClient:
+        if client is not None:
+            return client
+        try:
+            return reg.resolve(clean)
+        except WdaUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.get("/api/devices/{serial}/wda/status")
     async def wda_status(serial: str) -> dict[str, Any]:
         clean = _safe_serial(serial)
+        wda = _get_client(clean)
         try:
             status = await wda.get_status()
         except WdaUnavailableError as exc:
@@ -588,7 +732,8 @@ def create_wda_router(
 
     @router.api_route("/api/devices/{serial}/wda/mjpeg", methods=["GET", "HEAD"])
     async def wda_mjpeg(serial: str, request: Request) -> Response:
-        _safe_serial(serial)
+        clean = _safe_serial(serial)
+        wda = _get_client(clean)
         http_client = wda._make_client(
             timeout=httpx.Timeout(connect=5.0, read=30.0, write=5.0, pool=5.0)
         )
@@ -629,6 +774,7 @@ def create_wda_router(
     @router.post("/api/devices/{serial}/wda/tap", dependencies=[Depends(require_auth)])
     async def wda_tap(serial: str, body: WdaTapRequest) -> dict[str, Any]:
         clean = _safe_serial(serial)
+        wda = _get_client(clean)
         try:
             res = await wda.tap(body.x, body.y)
         except WdaUnavailableError as exc:
@@ -640,6 +786,7 @@ def create_wda_router(
     @router.post("/api/devices/{serial}/wda/swipe", dependencies=[Depends(require_auth)])
     async def wda_swipe(serial: str, body: WdaSwipeRequest) -> dict[str, Any]:
         clean = _safe_serial(serial)
+        wda = _get_client(clean)
         try:
             res = await wda.swipe(
                 body.from_x, body.from_y, body.to_x, body.to_y, duration=body.duration
@@ -653,6 +800,7 @@ def create_wda_router(
     @router.post("/api/devices/{serial}/wda/home", dependencies=[Depends(require_auth)])
     async def wda_home(serial: str) -> dict[str, Any]:
         clean = _safe_serial(serial)
+        wda = _get_client(clean)
         try:
             res = await wda.home()
         except WdaUnavailableError as exc:
@@ -664,6 +812,7 @@ def create_wda_router(
     @router.post("/api/devices/{serial}/wda/keys", dependencies=[Depends(require_auth)])
     async def wda_keys(serial: str, body: WdaKeysRequest) -> dict[str, Any]:
         clean = _safe_serial(serial)
+        wda = _get_client(clean)
         try:
             res = await wda.keys(body.text)
         except WdaUnavailableError as exc:
