@@ -1173,23 +1173,27 @@ def test_disconnected_device_prunes_blob_urls_state_and_stops_404_polling(
         # Confirm zero follow-up screenshot requests or 404 responses for disconnected serial
         screenshot_requests: list[tuple[str, dict[str, str]]] = []
         screenshot_404s: list[str] = []
+        in_flight_screenshots: set[Any] = set()
 
         def on_request(req: Any) -> None:
             path = urlparse(req.url).path
             if path.startswith("/api/devices/") and path.endswith("/screenshot"):
+                in_flight_screenshots.add(req)
                 screenshot_requests.append((path.split("/")[3], dict(req.headers)))
 
         def on_response(resp: Any) -> None:
             path = urlparse(resp.url).path
-            if (
-                path.startswith("/api/devices/")
-                and path.endswith("/screenshot")
-                and resp.status == 404
-            ):
-                screenshot_404s.append(path.split("/")[3])
+            if path.startswith("/api/devices/") and path.endswith("/screenshot"):
+                in_flight_screenshots.discard(resp.request)
+                if resp.status == 404:
+                    screenshot_404s.append(path.split("/")[3])
+
+        def on_request_failed(req: Any) -> None:
+            in_flight_screenshots.discard(req)
 
         page.on("request", on_request)
         page.on("response", on_response)
+        page.on("requestfailed", on_request_failed)
 
         page.clock.run_for(1_600)
         wait_for_page_event_until(
@@ -1256,8 +1260,20 @@ def test_disconnected_device_prunes_blob_urls_state_and_stops_404_polling(
         )
 
         # Compare View with zero devices must render cleanly and emit zero screenshot polls
+        if in_flight_screenshots:
+            wait_for_page_event_until(
+                page,
+                "response",
+                lambda: not in_flight_screenshots,
+                timeout_ms=5_000,
+            )
+        screenshot_requests.clear()
+        screenshot_404s.clear()
         page.click('[data-view="compare"]')
         page.clock.run_for(2_000)
+        assert screenshot_requests == [], (
+            f"Unexpected screenshot polls with zero devices: {screenshot_requests}"
+        )
         assert screenshot_404s == [], (
             f"Unexpected 404 screenshot polls with zero devices: {screenshot_404s}"
         )

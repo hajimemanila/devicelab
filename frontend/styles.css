@@ -4564,7 +4564,6 @@ dialog.live-touch-modal::backdrop {
 }
 
 /* Explicit Notifications Triage Modal (Phase 4 notify module) */
-.notify-trigger-btn,
 .notify-touch-target,
 .notify-query-input,
 .notify-otp-badge {
