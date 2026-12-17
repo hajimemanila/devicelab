@@ -34,6 +34,12 @@ from backend.core.security import (
     validate_url,
     validate_xpath,
 )
+from backend.modules.notifications import (
+    compile_notification_regex,
+)
+from backend.modules.notifications import (
+    triage_notifications as _triage_notifications,
+)
 
 logger = logging.getLogger(__name__)
 MAX_BATCH_STEP_WAIT_SEC = 10.0
@@ -812,6 +818,148 @@ class Fleet:
         clean_limit = _validate_bounded_int("limit", limit, minimum=1, maximum=100)
         async with self.session(clean, "get_notifications") as sess:
             return await sess.get_notifications(limit=clean_limit)
+
+    async def triage_notifications(
+        self,
+        serial: str,
+        *,
+        package: str | None = None,
+        query: str | None = None,
+        regex: str | None = None,
+        otp_only: bool = False,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        if package is not None and not isinstance(package, str):
+            raise ValueError(f"Invalid package: {package!r} (must be a string)")
+        if query is not None and not isinstance(query, str):
+            raise ValueError(f"Invalid query: {query!r} (must be a string)")
+        compile_notification_regex(regex)
+        if not isinstance(otp_only, bool):
+            raise ValueError(f"Invalid otp_only: {otp_only!r} (must be a boolean)")
+        clean_limit = _validate_bounded_int("limit", limit, minimum=1, maximum=100)
+
+        raw = await self.get_notifications(clean, limit=100)
+        triaged = _triage_notifications(
+            raw.get("notifications", []),
+            package=package,
+            query=query,
+            regex=regex,
+            otp_only=otp_only,
+            limit=clean_limit,
+        )
+        result: dict[str, Any] = {
+            "serial": clean,
+            "supported": raw.get("supported", True),
+            **triaged,
+        }
+        if "reason" in raw:
+            result["reason"] = raw["reason"]
+        if "ok" in raw:
+            result["ok"] = raw["ok"]
+        if "error" in raw:
+            result["error"] = raw["error"]
+        return result
+
+    async def wait_for_notification(
+        self,
+        serial: str,
+        *,
+        package: str | None = None,
+        query: str | None = None,
+        regex: str | None = None,
+        otp_only: bool = False,
+        timeout_s: float = 10.0,
+        poll_interval_s: float = 0.5,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        if package is not None and not isinstance(package, str):
+            raise ValueError(f"Invalid package: {package!r} (must be a string)")
+        if query is not None and not isinstance(query, str):
+            raise ValueError(f"Invalid query: {query!r} (must be a string)")
+        compile_notification_regex(regex)
+        if not isinstance(otp_only, bool):
+            raise ValueError(f"Invalid otp_only: {otp_only!r} (must be a boolean)")
+        clean_timeout = _validate_bounded_float(
+            "timeout_s", timeout_s, minimum=0.1, maximum=60.0
+        )
+        clean_poll = _validate_bounded_float(
+            "poll_interval_s", poll_interval_s, minimum=0.05, maximum=5.0
+        )
+        await self.driver.get_device(clean)
+
+        start = time.monotonic()
+        deadline = start + clean_timeout
+        attempts = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if attempts > 0 and remaining <= 0:
+                return {
+                    "found": False,
+                    "timed_out": True,
+                    "serial": clean,
+                    "elapsed_s": round(time.monotonic() - start, 3),
+                    "notification": None,
+                    "otp_codes": [],
+                }
+            attempts += 1
+            try:
+                raw = await asyncio.wait_for(
+                    self.get_notifications(clean, limit=100),
+                    timeout=max(0.01, remaining),
+                )
+            except TimeoutError:
+                return {
+                    "found": False,
+                    "timed_out": True,
+                    "serial": clean,
+                    "elapsed_s": round(time.monotonic() - start, 3),
+                    "notification": None,
+                    "otp_codes": [],
+                }
+
+            if raw.get("supported") is False:
+                return {
+                    "found": False,
+                    "timed_out": False,
+                    "supported": False,
+                    "reason": raw.get("reason", "get_notifications is not supported"),
+                    "serial": clean,
+                    "elapsed_s": round(time.monotonic() - start, 3),
+                    "notification": None,
+                    "otp_codes": [],
+                }
+
+            triaged = _triage_notifications(
+                raw.get("notifications", []),
+                package=package,
+                query=query,
+                regex=regex,
+                otp_only=otp_only,
+                limit=1,
+            )
+            if triaged["items"]:
+                matched = triaged["items"][0]
+                return {
+                    "found": True,
+                    "timed_out": False,
+                    "serial": clean,
+                    "elapsed_s": round(time.monotonic() - start, 3),
+                    "notification": matched,
+                    "otp_codes": list(matched.get("otp_codes", [])),
+                }
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {
+                    "found": False,
+                    "timed_out": True,
+                    "serial": clean,
+                    "elapsed_s": round(time.monotonic() - start, 3),
+                    "notification": None,
+                    "otp_codes": [],
+                }
+            await asyncio.sleep(min(clean_poll, remaining))
 
     async def batch_actions(
         self,

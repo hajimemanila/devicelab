@@ -364,6 +364,29 @@ class CockpitFocusRequest(BaseModel):
         return value
 
 
+class NotificationWaitRequest(BaseModel):
+    package: str | None = None
+    query: str | None = None
+    regex: str | None = None
+    otp_only: bool = False
+    timeout_s: float = Field(default=10.0, ge=0.1, le=60.0)
+    poll_interval_s: float = Field(default=0.5, ge=0.05, le=5.0)
+
+    @field_validator("otp_only", mode="before")
+    @classmethod
+    def _validate_otp_only(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("otp_only must be a boolean")
+        return value
+
+    @field_validator("timeout_s", "poll_interval_s", mode="before")
+    @classmethod
+    def _reject_bool_floats(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("timing parameter must be a number, not a boolean")
+        return value
+
+
 async def _execute_device_route(
     serial: str,
     operation: Callable[[str], Awaitable[dict[str, Any]]],
@@ -762,6 +785,49 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return [n.model_dump(by_alias=True) for n in nodes]
+
+    @app.get("/api/devices/{serial}/notifications")
+    async def device_notifications(
+        serial: str,
+        package: str | None = None,
+        query: str | None = None,
+        regex: str | None = None,
+        otp_only: bool = False,
+        limit: int = Query(default=50, ge=1, le=100),
+    ) -> dict[str, Any]:
+        return await _execute_device_route(
+            serial,
+            lambda clean: runtime.fleet.triage_notifications(
+                clean,
+                package=package,
+                query=query,
+                regex=regex,
+                otp_only=otp_only,
+                limit=limit,
+            ),
+            error_status_map={ValueError: 422, KeyError: 404, NotImplementedError: 501},
+        )
+
+    @app.post(
+        "/api/devices/{serial}/notifications/wait",
+        dependencies=[Depends(require_auth)],
+    )
+    async def device_notifications_wait(
+        serial: str, body: NotificationWaitRequest
+    ) -> dict[str, Any]:
+        return await _execute_device_route(
+            serial,
+            lambda clean: runtime.fleet.wait_for_notification(
+                clean,
+                package=body.package,
+                query=body.query,
+                regex=body.regex,
+                otp_only=body.otp_only,
+                timeout_s=body.timeout_s,
+                poll_interval_s=body.poll_interval_s,
+            ),
+            error_status_map={ValueError: 422, KeyError: 404, NotImplementedError: 501},
+        )
 
     @app.get("/api/jobs")
     async def list_jobs() -> list[dict[str, Any]]:

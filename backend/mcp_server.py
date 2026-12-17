@@ -45,6 +45,8 @@ TOOL_TAGS: dict[str, str] = {
     "run_visual_qa": "qa",
     "export_audit_bundle": "qa",
     "hardware_vbus_cycle": "hardware",
+    "triage_notifications": "notify",
+    "wait_for_notification": "notify",
 }
 
 
@@ -350,6 +352,61 @@ def create_mcp_server(
         async def hardware_vbus_cycle(serial: str, delay_sec: int = 3) -> dict[str, Any]:
             return await fleet.hardware_vbus_cycle(serial, delay_sec=delay_sec)
 
+    if _enabled("triage_notifications"):
+
+        @mcp.tool(
+            name="triage_notifications",
+            description=(
+                "Filter device notifications by package/query/regex and extract OTP codes."
+            ),
+            meta={"tags": ["notify"]},
+        )
+        async def triage_notifications(
+            serial: str,
+            package: str | None = None,
+            query: str | None = None,
+            regex: str | None = None,
+            otp_only: bool = False,
+            limit: int = 50,
+        ) -> dict[str, Any]:
+            return await fleet.triage_notifications(
+                serial,
+                package=package,
+                query=query,
+                regex=regex,
+                otp_only=otp_only,
+                limit=limit,
+            )
+
+    if _enabled("wait_for_notification"):
+
+        @mcp.tool(
+            name="wait_for_notification",
+            description=(
+                "Poll device notifications without holding Fleet.session during sleeps "
+                "until a matching notification arrives or timeout_s elapses."
+            ),
+            meta={"tags": ["notify"]},
+        )
+        async def wait_for_notification(
+            serial: str,
+            package: str | None = None,
+            query: str | None = None,
+            regex: str | None = None,
+            otp_only: bool = False,
+            timeout_s: float = 10.0,
+            poll_interval_s: float = 0.5,
+        ) -> dict[str, Any]:
+            return await fleet.wait_for_notification(
+                serial,
+                package=package,
+                query=query,
+                regex=regex,
+                otp_only=otp_only,
+                timeout_s=timeout_s,
+                poll_interval_s=poll_interval_s,
+            )
+
     return mcp
 
 
@@ -407,7 +464,7 @@ def create_mcp_http_app(
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="DeviceLab FastMCP Server")
     parser.add_argument(
-        "--include-tags", default="", help="Comma-separated tags (qa,fleet,hardware)"
+        "--include-tags", default="", help="Comma-separated tags (qa,fleet,hardware,notify)"
     )
     parser.add_argument(
         "--transport",
