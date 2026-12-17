@@ -1954,6 +1954,18 @@ function handleLiveTouchDimensionsMessage(event) {
   if (!data || typeof data !== 'object' || data.type !== 'devicelab:scrcpy-dimensions') {
     return;
   }
+  if (
+    data.connected === false ||
+    data.ready === false ||
+    data.streamReady === false ||
+    data.streaming === false ||
+    data.state === 'connecting' ||
+    data.state === 'disconnected' ||
+    data.status === 'connecting' ||
+    data.status === 'disconnected'
+  ) {
+    return;
+  }
   const { width, height } = data;
   if (
     typeof width !== 'number' ||
@@ -1965,13 +1977,49 @@ function handleLiveTouchDimensionsMessage(event) {
   ) {
     return;
   }
+  // Ignore uninitialized HTML5 <canvas> default (300x150) or implausibly tiny pre-stream sizes.
+  if ((width === 300 && height === 150) || Math.max(width, height) < 200) {
+    return;
+  }
   const activeDev = getLiveTouchDevice();
   if (!activeDev) return;
 
+  // Ignore iframe viewport dimensions leaked before the actual video stream settles.
+  const iframe = els.liveTouchIframe;
+  const iframeW = iframe?.clientWidth || 0;
+  const iframeH = iframe?.clientHeight || 0;
+  if (
+    iframeW > 0 &&
+    iframeH > 0 &&
+    Math.abs(width - iframeW) <= 4 &&
+    Math.abs(height - iframeH) <= 4
+  ) {
+    const devW = parsePositiveDimension(activeDev.viewport_width) || parsePositiveDimension(activeDev.width);
+    const devH = parsePositiveDimension(activeDev.viewport_height) || parsePositiveDimension(activeDev.height);
+    if (devW > 0 && devH > 0) {
+      const msgRatio = width / height;
+      const portraitRatio = Math.min(devW, devH) / Math.max(devW, devH);
+      const landscapeRatio = Math.max(devW, devH) / Math.min(devW, devH);
+      const matchesPortrait = Math.abs(msgRatio - portraitRatio) / portraitRatio <= 0.25;
+      const matchesLandscape = Math.abs(msgRatio - landscapeRatio) / landscapeRatio <= 0.25;
+      if (!matchesPortrait && !matchesLandscape) {
+        return;
+      }
+    }
+  }
+
+  const isInitialStreamResolution = state.liveTouchStreamDimensions === null;
   markLiveTouchEmbedReady();
   state.liveTouchStreamDimensions = { width, height };
   state.liveTouchOrientation = width > height ? 'landscape' : 'portrait';
-  updateLiveTouchModalWidth(activeDev);
+  if (isInitialStreamResolution && els.liveTouchModal) {
+    els.liveTouchModal.style.transition = 'none';
+    updateLiveTouchModalWidth(activeDev);
+    void els.liveTouchModal.offsetWidth;
+    els.liveTouchModal.style.removeProperty('transition');
+  } else {
+    updateLiveTouchModalWidth(activeDev);
+  }
 }
 
 function requestLiveTouchDimensions() {
