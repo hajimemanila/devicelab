@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -218,3 +221,110 @@ def assert_first_card_above_fold(
         )
     visible_height = min(rect["bottom"], metrics["viewportHeight"]) - rect["top"]
     assert visible_height >= min_visible_height, (visible_height, metrics)
+
+
+class FakeMonotonicClock:
+    """Controllable monotonic clock for deterministic TTL tests without mutating global time."""
+
+    def __init__(self, initial: float = 1_000.0) -> None:
+        self.now = initial
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> float:
+        self.now += seconds
+        return self.now
+
+    @classmethod
+    def install(
+        cls,
+        monkeypatch: Any,
+        target_module: Any,
+        *,
+        initial: float = 1_000.0,
+    ) -> FakeMonotonicClock:
+        clock = cls(initial=initial)
+
+        class _TimeProxy:
+            monotonic = staticmethod(clock)
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(time, name)
+
+        monkeypatch.setattr(target_module, "time", _TimeProxy())
+        return clock
+
+
+class AsyncGate:
+    """Thread-safe asyncio.Event gate for holding async server handlers until released."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._event: asyncio.Event | None = None
+        self._released = False
+
+    async def wait(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            loop = asyncio.get_running_loop()
+            if self._event is None or self._loop is not loop:
+                self._loop = loop
+                self._event = asyncio.Event()
+            event = self._event
+        await event.wait()
+
+    def release(self) -> None:
+        with self._lock:
+            self._released = True
+            loop = self._loop
+            event = self._event
+        if loop is not None and event is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(event.set)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._released = False
+            self._event = None
+            self._loop = None
+
+
+def wait_for_page_event_until(
+    page: Any,
+    event_name: str,
+    condition: Callable[[], bool],
+    *,
+    timeout_ms: float = 5_000.0,
+) -> None:
+    """Wait on Playwright page events until condition() becomes true without fixed sleeps."""
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    while not condition():
+        remaining_ms = (deadline - time.monotonic()) * 1000.0
+        if remaining_ms <= 0:
+            break
+        try:
+            page.wait_for_event(event_name, timeout=remaining_ms)
+        except Exception:
+            break
+
+
+def flush_animation_frames(page: Any, frames: int = 2) -> None:
+    """Flush browser microtasks and animation frames deterministically without fixed sleeps."""
+    page.evaluate(
+        """(count) => new Promise((resolve) => {
+            let remaining = Math.max(1, count);
+            const step = () => {
+                remaining -= 1;
+                if (remaining <= 0) {
+                    resolve();
+                } else {
+                    requestAnimationFrame(step);
+                }
+            };
+            requestAnimationFrame(step);
+        })""",
+        frames,
+    )
+

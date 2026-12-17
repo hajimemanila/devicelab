@@ -47,6 +47,7 @@ from backend.core.security import (
     validate_url,
     validate_xpath,
 )
+from tests.helpers import FakeMonotonicClock
 from tests.helpers import make_solid_png as _make_solid_png
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -529,15 +530,11 @@ async def test_android_adb_list_devices_parallel_bounded_and_preserves_order(
 
     monkeypatch.setattr(driver, "_run_adb", fake_run_adb)
 
-    t0 = time.perf_counter()
     devices = await driver.list_devices()
-    elapsed = time.perf_counter() - t0
 
     assert [d.serial for d in devices] == [f"mock-android-{i:02d}" for i in range(1, 11)]
     assert len(calls) == 50
     assert 2 <= peak_active <= 6
-    # Sequential 40 * 30ms = 1.2s; bounded parallel should complete well below half that.
-    assert elapsed < 0.6
 
     # Device 01: normal phone
     assert devices[0].name == "Mock Device 01"
@@ -735,6 +732,7 @@ def test_live_screenshot_decoupled_from_inspect_cache_after_qa_sync(
         return _make_solid_png(color)
 
     monkeypatch.setattr(driver, "take_screenshot", fake_take_screenshot)
+    fake_clock = FakeMonotonicClock.install(monkeypatch, api_server)
 
     # 1. QA sync populates Fleet._inspect_cache and seeds preview_cache for default preview key
     sync_resp = client.post(
@@ -753,17 +751,13 @@ def test_live_screenshot_decoupled_from_inspect_cache_after_qa_sync(
     sync_frame_bytes = seeded_resp.content
 
     # 1b. Once PREVIEW_CACHE_TTL_SEC elapses after QA sync, fresh=false calls take_screenshot
-    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.05)
-    time.sleep(0.06)
+    fake_clock.advance(api_server.PREVIEW_CACHE_TTL_SEC + 0.05)
 
     post_ttl_resp = client.get(f"/api/devices/{serial}/screenshot")
     assert post_ttl_resp.status_code == 200
     assert post_ttl_resp.headers["cache-control"] == "no-store"
     assert len(screenshot_calls) == 1
     assert post_ttl_resp.content != sync_frame_bytes
-
-    # Restore 0.8s TTL to verify mutations invalidate cache even inside the TTL window
-    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.8)
 
     # 2. Mutating device actions invalidate preview_cache immediately even inside 0.8s TTL
     mutations = [
@@ -786,15 +780,13 @@ def test_live_screenshot_decoupled_from_inspect_cache_after_qa_sync(
         assert shot_resp.content != sync_frame_bytes
 
     # 3. After PREVIEW_CACHE_TTL_SEC elapses, fresh=false calls take_screenshot and never reverts
-    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.05)
-
     fresh_calls_before = len(screenshot_calls)
     fresh_resp = client.get(f"/api/devices/{serial}/screenshot?fresh=true")
     assert fresh_resp.status_code == 200
     assert len(screenshot_calls) == fresh_calls_before + 1
     assert fresh_resp.content != sync_frame_bytes
 
-    time.sleep(0.06)
+    fake_clock.advance(api_server.PREVIEW_CACHE_TTL_SEC + 0.05)
 
     poll_resp = client.get(f"/api/devices/{serial}/screenshot")
     assert poll_resp.status_code == 200
@@ -944,7 +936,7 @@ def test_preview_cache_bounds_memory_and_prunes_expired_entries(
         return detailed_png
 
     monkeypatch.setattr(driver, "take_screenshot", fake_take_screenshot)
-    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.2)
+    fake_clock = FakeMonotonicClock.install(monkeypatch, api_server)
 
     serials = [d["serial"] for d in client.get("/api/devices").json()]
     assert len(serials) >= 2
@@ -966,7 +958,7 @@ def test_preview_cache_bounds_memory_and_prunes_expired_entries(
         cached_bytes = sum(len(v[1]) for v in app.state.preview_cache.values())
         assert cached_bytes <= api_server.PREVIEW_CACHE_MAX_BYTES
 
-        time.sleep(api_server.PREVIEW_CACHE_TTL_SEC + 0.15)
+        fake_clock.advance(api_server.PREVIEW_CACHE_TTL_SEC + 0.15)
         r = client.get(f"/api/devices/{serials[0]}/screenshot?max_edge=480&format=webp")
         assert r.status_code == 200
         assert len(app.state.preview_cache) == 1

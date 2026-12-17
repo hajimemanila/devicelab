@@ -11,6 +11,7 @@ import pytest
 
 from tests.conftest import BrowserPageFactory
 from tests.helpers import dispatch_shortcut as _dispatch_shortcut
+from tests.helpers import flush_animation_frames
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -64,7 +65,7 @@ def test_stream_deck_live_touch_switch_close_and_no_redundant_reload(
 
         # Out-of-range Digit9 is a safe no-op
         _dispatch_shortcut(page, "Digit9")
-        page.wait_for_timeout(80)
+        flush_animation_frames(page)
         assert "mock-android-01" in (page.get_attribute("#liveTouchIframe", "src") or "")
         assert len(embed_requests) == 1
 
@@ -81,7 +82,7 @@ def test_stream_deck_live_touch_switch_close_and_no_redundant_reload(
 
         # 3. Repeating Digit2 on the same device does NOT trigger a redundant reload
         _dispatch_shortcut(page, "Digit2")
-        page.wait_for_timeout(120)
+        flush_animation_frames(page)
         assert len(embed_requests) == 2
         assert "mock-android-02" in (page.get_attribute("#liveTouchIframe", "src") or "")
 
@@ -183,7 +184,7 @@ def test_stream_deck_postmessage_bridge_origin_validation(
                 }));
             }"""
         )
-        page.wait_for_timeout(100)
+        flush_animation_frames(page)
         assert "mock-android-01" in (page.get_attribute("#liveTouchIframe", "src") or "")
 
         # Trusted iframe origin switches to 2nd device (mock-android-02)
@@ -231,10 +232,15 @@ def test_ws_cockpit_focus_opens_switches_and_closes_live_touch(
             "**/embed.html*",
             lambda route: route.fulfill(status=200, content_type="text/html", body=embed_html),
         )
-        with page.expect_websocket(timeout=5_000):
+        proxied_sockets: list[Any] = []
+        page.route_web_socket(
+            "**/ws/events*",
+            lambda ws: (ws.connect_to_server(), proxied_sockets.append(ws)),
+        )
+        with page.expect_websocket(lambda s: "/ws/events" in s.url, timeout=5_000):
             page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
-        page.wait_for_timeout(150)
+        assert len(proxied_sockets) == 1
 
         token = page.evaluate(
             "() => document.querySelector('meta[name=\"devicelab-token\"]')"
@@ -282,6 +288,7 @@ def test_ws_cockpit_focus_opens_switches_and_closes_live_touch(
             "document.getElementById('gridView')?.getAttribute('data-layout') === 'grid-2x2'",
             timeout=5_000,
         )
+        page.unroute_all(behavior="ignoreErrors")
 
 
 def test_ws_reconnect_delivers_focus_and_overview_clears_qa_pollution(
@@ -533,6 +540,7 @@ def test_url_deep_link_focus_opens_live_touch_once(
     )
 
     with browser_page(1440, 900) as page:
+        page.clock.install()
         page.route(
             "**/embed.html*",
             lambda route: route.fulfill(status=200, content_type="text/html", body=embed_html),
@@ -548,7 +556,7 @@ def test_url_deep_link_focus_opens_live_touch_once(
         # Closing modal must NOT re-open on subsequent Live Monitor ticks
         page.click("#btnCloseLiveTouch")
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
-        page.wait_for_timeout(1800)
+        page.clock.run_for(2_000)
         assert not page.locator("#liveTouchModal[open]").is_visible()
 
         # Deep-link via 1-indexed ?slot=1
@@ -581,6 +589,6 @@ def test_url_deep_link_focus_opens_live_touch_once(
             {"action": "unknown_action", "serial": "mock-android-01"},
         ):
             ws_route.send(json.dumps({"type": "cockpit_focus", "payload": payload}))
-        page.wait_for_timeout(150)
+        page.clock.run_for(200)
         assert not page.locator("#liveTouchModal[open]").is_visible()
         page.unroute_all(behavior="ignoreErrors")
