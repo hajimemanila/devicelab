@@ -278,10 +278,23 @@
       <div class="audit-modal__actions">
         <a id="btnDownloadZip" class="btn btn-zip" download="audit-bundle.zip" href="#">ZIP ダウンロード</a>
         <button type="button" class="btn btn-accent" id="btnCopyMd">Markdown コピー</button>
-        <button type="button" class="btn btn-secondary" id="btnAuditReloadLatest">最新履歴から再表示</button>
-        <a id="btnDownloadPng" class="btn btn-secondary" download="contact-sheet.png" href="#">PNG保存</a>
-        <button type="button" class="btn btn-secondary" id="btnDownloadJson">JSON保存</button>
-        <button type="button" class="btn btn-info" id="btnSendMcp">MCPペイロードをコピー</button>
+        <div class="audit-more-exports" id="auditMoreExports">
+          <button
+            type="button"
+            class="btn btn-secondary audit-more-exports__toggle"
+            id="btnAuditMoreExports"
+            aria-controls="auditMoreExportsMenu"
+            aria-expanded="false"
+            aria-haspopup="true"
+            aria-label="その他の出力オプション"
+          >その他 <span class="audit-more-exports__chevron" aria-hidden="true">▾</span></button>
+          <div class="audit-more-exports__menu" id="auditMoreExportsMenu" role="group" aria-label="その他の出力オプション">
+            <button type="button" class="btn btn-secondary" id="btnAuditReloadLatest">最新履歴から再表示</button>
+            <a id="btnDownloadPng" class="btn btn-secondary" download="contact-sheet.png" href="#">PNG保存</a>
+            <button type="button" class="btn btn-secondary" id="btnDownloadJson">JSON保存</button>
+            <button type="button" class="btn btn-info" id="btnSendMcp">MCPペイロードをコピー</button>
+          </div>
+        </div>
       </div>
       <form method="dialog">
         <button type="submit" class="btn btn-ghost">閉じる</button>
