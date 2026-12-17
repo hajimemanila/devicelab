@@ -4579,6 +4579,7 @@ dialog.notify-modal {
   padding: 0;
   width: min(760px, calc(100vw - 24px));
   max-width: calc(100vw - 16px);
+  max-height: 86vh;
   max-height: 86dvh;
   overflow: hidden;
 }
@@ -4670,6 +4671,16 @@ dialog.notify-modal::backdrop {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
+}
+
+.notify-modal__title-wrap .port-pill,
+.notify-item__head .port-pill {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .notify-item__otps {

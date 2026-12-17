@@ -5357,7 +5357,7 @@ function renderNotifyModalBody() {
       return `
         <article class="notify-item">
           <div class="notify-item__head">
-            <span class="port-pill mono">${pkg}</span>
+            <span class="port-pill mono" title="${pkg}">${pkg}</span>
             ${otpBadges ? `<div class="notify-item__otps">${otpBadges}</div>` : ''}
           </div>
           <div class="notify-item__title">${title}</div>
@@ -5405,7 +5405,7 @@ async function loadNotificationsForModal() {
   }
 }
 
-async function openNotifyModal(serialOverride = null) {
+async function openNotifyModal(serialOverride = null, { returnFocusEl = null } = {}) {
   if (!els.notifyModal) return;
   const target = serialOverride || getSelectedDevice()?.serial || state.devices[0]?.serial;
   if (!target) {
@@ -5418,14 +5418,16 @@ async function openNotifyModal(serialOverride = null) {
   state.notifyData = null;
   state.notifyError = null;
   if (els.notifyDeviceBadge) {
-    els.notifyDeviceBadge.textContent = dev ? `${dev.name} (${target})` : target;
+    const badgeLabel = dev ? `${dev.name} (${target})` : target;
+    els.notifyDeviceBadge.textContent = badgeLabel;
+    els.notifyDeviceBadge.title = badgeLabel;
   }
   if (els.notifyQueryInput) {
     els.notifyQueryInput.value = state.notifyQuery;
   }
   if (!els.notifyModal.open) {
     stopLiveMonitor();
-    state.notifyModalReturnFocus = captureFocusTarget();
+    state.notifyModalReturnFocus = captureFocusTarget(returnFocusEl ?? document.activeElement);
     els.notifyModal.showModal();
     if (!els.notifyModal.contains(document.activeElement)) {
       els.btnCloseNotifyModal?.focus();
@@ -6621,8 +6623,16 @@ function bindEvents() {
   });
 
   document.getElementById('btnLiveTouchOpenNotifications')?.addEventListener('click', () => {
-    closeLiveTouchPopovers();
-    openNotifyModal(state.liveTouchSerial);
+    const shortcutsTrigger = els.liveTouchModal?.querySelector('[data-lt-popover="shortcuts"]');
+    const fallbackTrigger = document.getElementById('btnCloseLiveTouch');
+    const returnFocusEl =
+      shortcutsTrigger instanceof HTMLElement &&
+      !shortcutsTrigger.disabled &&
+      !shortcutsTrigger.hidden
+        ? shortcutsTrigger
+        : fallbackTrigger;
+    closeLiveTouchPopovers({ restoreFocus: true });
+    openNotifyModal(state.liveTouchSerial, { returnFocusEl });
   });
 
   els.btnCloseNotifyModal?.addEventListener('click', () => {
@@ -6635,6 +6645,12 @@ function bindEvents() {
     const returnFocus = state.notifyModalReturnFocus;
     state.notifyModalReturnFocus = null;
     restoreFocusTarget(returnFocus);
+    if (els.liveTouchModal?.open && !els.liveTouchModal.contains(document.activeElement)) {
+      const closeBtn = document.getElementById('btnCloseLiveTouch');
+      if (closeBtn instanceof HTMLElement && !closeBtn.hasAttribute('disabled')) {
+        closeBtn.focus({ preventScroll: true });
+      }
+    }
     if (!isBlockingModalOpen()) {
       crossViewCoordinator.flushDeferredRefresh();
     }
@@ -6898,6 +6914,7 @@ function bindEvents() {
 
   document.addEventListener('keydown', (e) => {
     if (!els.liveTouchModal?.open) return;
+    if (els.notifyModal?.open || els.auditModal?.open) return;
 
     if (e.key === 'Escape' && state.liveTouchOpenPopover) {
       e.preventDefault();
