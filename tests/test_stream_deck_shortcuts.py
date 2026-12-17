@@ -592,3 +592,200 @@ def test_url_deep_link_focus_opens_live_touch_once(
         page.clock.run_for(200)
         assert not page.locator("#liveTouchModal[open]").is_visible()
         page.unroute_all(behavior="ignoreErrors")
+
+
+def test_stream_deck_shortcuts_blocked_by_modals_popovers_and_inputs(
+    fresh_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Global Stream Deck shortcuts are ignored while dialogs, popovers, or inputs are active."""
+    embed_html = (
+        "<!doctype html><html><body>mock scrcpy"
+        "<script>window.parent.postMessage({type:'ws-scrcpy-web:theme-ready'},'*');</script>"
+        "</body></html>"
+    )
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+
+    with browser_page(1440, 900) as page:
+        page.on(
+            "console",
+            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+        )
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.route(
+            "**/embed.html*",
+            lambda route: route.fulfill(status=200, content_type="text/html", body=embed_html),
+        )
+
+        page.goto(fresh_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+
+        # 1. Switch to qa mode, open #auditModal: KeyO and Digit1 must be blocked
+        _dispatch_shortcut(page, "KeyQ")
+        page.wait_for_function(
+            "() => document.body.dataset.cockpitMode === 'qa'",
+            timeout=5_000,
+        )
+        page.click("#btnAuditBundle")
+        page.wait_for_selector("#auditModal[open]", timeout=10_000)
+
+        page.keyboard.press("Control+Alt+Shift+KeyO")
+        page.keyboard.press("Control+Alt+Shift+Digit1")
+        flush_animation_frames(page)
+        assert page.evaluate("() => document.body.dataset.cockpitMode") == "qa"
+        assert page.evaluate("() => Boolean(document.getElementById('auditModal')?.open)")
+        assert not page.evaluate("() => Boolean(document.getElementById('liveTouchModal')?.open)")
+
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
+
+        # 2. Focus #targetUrlInput in qa mode: KeyD must be blocked
+        page.locator("#targetUrlInput").focus()
+        page.wait_for_function(
+            "() => document.activeElement?.id === 'targetUrlInput'",
+            timeout=5_000,
+        )
+        page.keyboard.press("Control+Alt+Shift+KeyD")
+        flush_animation_frames(page)
+        assert page.evaluate("() => document.body.dataset.cockpitMode") == "qa"
+
+        # Blur input and return to overview mode
+        page.evaluate("() => document.activeElement?.blur?.()")
+        _dispatch_shortcut(page, "KeyO")
+        page.wait_for_function(
+            "() => document.body.dataset.cockpitMode === 'overview'",
+            timeout=5_000,
+        )
+
+        # 3. Open #notifyModal and focus #notifyQueryInput: KeyD and Digit1 must be blocked
+        page.click("#btnOpenNotifications")
+        page.wait_for_selector("#notifyModal[open]", timeout=5_000)
+        page.locator("#notifyQueryInput").focus()
+        page.wait_for_function(
+            "() => document.activeElement?.id === 'notifyQueryInput'",
+            timeout=5_000,
+        )
+
+        page.keyboard.press("Control+Alt+Shift+KeyD")
+        page.keyboard.press("Control+Alt+Shift+Digit1")
+        flush_animation_frames(page)
+        assert page.evaluate("() => document.body.dataset.cockpitMode") == "overview"
+        assert page.evaluate("() => Boolean(document.getElementById('notifyModal')?.open)")
+        assert not page.evaluate("() => Boolean(document.getElementById('liveTouchModal')?.open)")
+
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#notifyModal", state="hidden", timeout=5_000)
+
+        # 4. Open #liveTouchModal and #liveTouchTextPopover: KeyQ and Digit0 must be blocked
+        _dispatch_shortcut(page, "Digit1")
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        page.click('[data-lt-popover="text"]')
+        page.wait_for_selector("#liveTouchTextPopover", state="visible", timeout=5_000)
+        page.wait_for_function(
+            "() => document.activeElement?.id === 'liveTouchTextInput'",
+            timeout=5_000,
+        )
+
+        page.keyboard.press("Control+Alt+Shift+KeyQ")
+        page.keyboard.press("Control+Alt+Shift+Digit0")
+        flush_animation_frames(page)
+        assert page.evaluate("() => document.body.dataset.cockpitMode") == "overview"
+        assert page.evaluate("() => Boolean(document.getElementById('liveTouchModal')?.open)")
+        assert page.locator("#liveTouchTextPopover").is_visible()
+
+        assert page_errors == []
+        assert not any(
+            "Content Security Policy" in msg or "Refused to" in msg for msg in console_errors
+        ), json.dumps(console_errors)
+
+
+def test_stream_deck_postmessage_blocked_by_popover_and_modal_then_recovers(
+    fresh_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Trusted devicelab:hotkey postMessage is ignored during popover/modal and works after."""
+    embed_html = (
+        "<!doctype html><html><body>mock scrcpy"
+        "<script>window.parent.postMessage({type:'ws-scrcpy-web:theme-ready'},'*');</script>"
+        "</body></html>"
+    )
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+
+    with browser_page(1440, 900) as page:
+        page.on(
+            "console",
+            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+        )
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.route(
+            "**/embed.html*",
+            lambda route: route.fulfill(status=200, content_type="text/html", body=embed_html),
+        )
+
+        page.goto(fresh_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+
+        _dispatch_shortcut(page, "Digit1")
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        assert "mock-android-01" in (page.get_attribute("#liveTouchIframe", "src") or "")
+
+        iframe_handle = page.locator("#liveTouchIframe").element_handle()
+        assert iframe_handle is not None
+        iframe_frame = iframe_handle.content_frame()
+        assert iframe_frame is not None
+        iframe_frame.wait_for_load_state("domcontentloaded")
+
+        def _send_iframe_digit2() -> None:
+            iframe_frame.evaluate(
+                """() => {
+                    window.parent.postMessage({
+                        type: 'devicelab:hotkey',
+                        code: 'Digit2',
+                        ctrlKey: true,
+                        altKey: true,
+                        shiftKey: true,
+                        metaKey: false,
+                    }, '*');
+                }"""
+            )
+
+        # 1. Blocked while #liveTouchTextPopover is open
+        page.click('[data-lt-popover="text"]')
+        page.wait_for_selector("#liveTouchTextPopover", state="visible", timeout=5_000)
+        _send_iframe_digit2()
+        flush_animation_frames(page)
+        assert "mock-android-01" in (page.get_attribute("#liveTouchIframe", "src") or "")
+
+        # Close popover via Escape
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#liveTouchTextPopover", state="hidden", timeout=5_000)
+
+        # 2. Blocked while #notifyModal is open over #liveTouchModal
+        page.click('[data-lt-popover="shortcuts"]')
+        page.wait_for_selector("#btnLiveTouchOpenNotifications", state="visible", timeout=5_000)
+        page.click("#btnLiveTouchOpenNotifications")
+        page.wait_for_selector("#notifyModal[open]", timeout=5_000)
+        _send_iframe_digit2()
+        flush_animation_frames(page)
+        assert "mock-android-01" in (page.get_attribute("#liveTouchIframe", "src") or "")
+
+        # Close #notifyModal -> Live Touch is unobstructed again
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#notifyModal", state="hidden", timeout=5_000)
+        page.evaluate("() => document.activeElement?.blur?.()")
+
+        # 3. Unobstructed trusted postMessage switches to mock-android-02
+        _send_iframe_digit2()
+        page.wait_for_function(
+            "() => (document.getElementById('liveTouchIframe')?.getAttribute('src') || '')"
+            ".includes('mock-android-02')",
+            timeout=5_000,
+        )
+
+        assert page_errors == []
+        assert not any(
+            "Content Security Policy" in msg or "Refused to" in msg for msg in console_errors
+        ), json.dumps(console_errors)
+
