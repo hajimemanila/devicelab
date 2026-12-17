@@ -34,6 +34,16 @@ from backend.core.security import (
     validate_url,
     validate_xpath,
 )
+from backend.modules.native_workflow import (
+    render_otp_template,
+    validate_native_workflow_steps,
+)
+from backend.modules.notifications import (
+    compile_notification_regex,
+)
+from backend.modules.notifications import (
+    triage_notifications as _triage_notifications,
+)
 
 logger = logging.getLogger(__name__)
 MAX_BATCH_STEP_WAIT_SEC = 10.0
@@ -812,6 +822,319 @@ class Fleet:
         clean_limit = _validate_bounded_int("limit", limit, minimum=1, maximum=100)
         async with self.session(clean, "get_notifications") as sess:
             return await sess.get_notifications(limit=clean_limit)
+
+    async def triage_notifications(
+        self,
+        serial: str,
+        *,
+        package: str | None = None,
+        query: str | None = None,
+        regex: str | None = None,
+        otp_only: bool = False,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        if package is not None and not isinstance(package, str):
+            raise ValueError(f"Invalid package: {package!r} (must be a string)")
+        if query is not None and not isinstance(query, str):
+            raise ValueError(f"Invalid query: {query!r} (must be a string)")
+        compile_notification_regex(regex)
+        if not isinstance(otp_only, bool):
+            raise ValueError(f"Invalid otp_only: {otp_only!r} (must be a boolean)")
+        clean_limit = _validate_bounded_int("limit", limit, minimum=1, maximum=100)
+
+        raw = await self.get_notifications(clean, limit=100)
+        triaged = _triage_notifications(
+            raw.get("notifications", []),
+            package=package,
+            query=query,
+            regex=regex,
+            otp_only=otp_only,
+            limit=clean_limit,
+        )
+        result: dict[str, Any] = {
+            "serial": clean,
+            "supported": raw.get("supported", True),
+            **triaged,
+        }
+        if "reason" in raw:
+            result["reason"] = raw["reason"]
+        if "ok" in raw:
+            result["ok"] = raw["ok"]
+        if "error" in raw:
+            result["error"] = raw["error"]
+        return result
+
+    async def wait_for_notification(
+        self,
+        serial: str,
+        *,
+        package: str | None = None,
+        query: str | None = None,
+        regex: str | None = None,
+        otp_only: bool = False,
+        timeout_s: float = 10.0,
+        poll_interval_s: float = 0.5,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        if package is not None and not isinstance(package, str):
+            raise ValueError(f"Invalid package: {package!r} (must be a string)")
+        if query is not None and not isinstance(query, str):
+            raise ValueError(f"Invalid query: {query!r} (must be a string)")
+        compile_notification_regex(regex)
+        if not isinstance(otp_only, bool):
+            raise ValueError(f"Invalid otp_only: {otp_only!r} (must be a boolean)")
+        clean_timeout = _validate_bounded_float(
+            "timeout_s", timeout_s, minimum=0.1, maximum=60.0
+        )
+        clean_poll = _validate_bounded_float(
+            "poll_interval_s", poll_interval_s, minimum=0.05, maximum=5.0
+        )
+        await self.driver.get_device(clean)
+
+        start = time.monotonic()
+        deadline = start + clean_timeout
+        attempts = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if attempts > 0 and remaining <= 0:
+                return {
+                    "found": False,
+                    "timed_out": True,
+                    "serial": clean,
+                    "elapsed_s": round(time.monotonic() - start, 3),
+                    "notification": None,
+                    "otp_codes": [],
+                }
+            attempts += 1
+            try:
+                raw = await asyncio.wait_for(
+                    self.get_notifications(clean, limit=100),
+                    timeout=max(0.01, remaining),
+                )
+            except TimeoutError:
+                return {
+                    "found": False,
+                    "timed_out": True,
+                    "serial": clean,
+                    "elapsed_s": round(time.monotonic() - start, 3),
+                    "notification": None,
+                    "otp_codes": [],
+                }
+
+            if raw.get("supported") is False:
+                return {
+                    "found": False,
+                    "timed_out": False,
+                    "supported": False,
+                    "reason": raw.get("reason", "get_notifications is not supported"),
+                    "serial": clean,
+                    "elapsed_s": round(time.monotonic() - start, 3),
+                    "notification": None,
+                    "otp_codes": [],
+                }
+
+            triaged = _triage_notifications(
+                raw.get("notifications", []),
+                package=package,
+                query=query,
+                regex=regex,
+                otp_only=otp_only,
+                limit=1,
+            )
+            if triaged["items"]:
+                matched = triaged["items"][0]
+                return {
+                    "found": True,
+                    "timed_out": False,
+                    "serial": clean,
+                    "elapsed_s": round(time.monotonic() - start, 3),
+                    "notification": matched,
+                    "otp_codes": list(matched.get("otp_codes", [])),
+                }
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {
+                    "found": False,
+                    "timed_out": True,
+                    "serial": clean,
+                    "elapsed_s": round(time.monotonic() - start, 3),
+                    "notification": None,
+                    "otp_codes": [],
+                }
+            await asyncio.sleep(min(clean_poll, remaining))
+
+    async def run_native_workflow(
+        self,
+        serial: str,
+        steps: list[dict[str, Any]],
+        *,
+        hitl_on_failure: bool = True,
+        workflow_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Run validated native steps sequentially without holding a monolithic lock."""
+        clean = validate_serial(serial)
+        if not isinstance(hitl_on_failure, bool):
+            raise ValueError(
+                f"Invalid hitl_on_failure: {hitl_on_failure!r} (must be a boolean)"
+            )
+        if workflow_name is not None and not isinstance(workflow_name, str):
+            raise ValueError(
+                f"Invalid workflow_name: {workflow_name!r} (must be a string)"
+            )
+        normalized_steps = validate_native_workflow_steps(steps)
+        await self.driver.get_device(clean)
+
+        captured_otp: str | None = None
+        completed_steps = 0
+        step_results: list[dict[str, Any]] = []
+
+        async def _fail_workflow(idx: int, action: str, error: str) -> dict[str, Any]:
+            step_results.append(
+                {"step_index": idx, "action": action, "status": "failed", "error": error}
+            )
+            hitl_triggered = False
+            if hitl_on_failure:
+                self.mark_status(clean, DeviceStatus.HITL_REQUIRED)
+                await self.broadcast(
+                    "cockpit_focus",
+                    {
+                        "action": "live_touch",
+                        "mode": "live_touch",
+                        "serial": clean,
+                        "source": "native_workflow",
+                        "reason": error,
+                        "workflow_name": workflow_name,
+                        "failed_step_index": idx,
+                        "failed_action": action,
+                    },
+                )
+                hitl_triggered = True
+            return {
+                "status": "hitl_required" if hitl_triggered else "failed",
+                "serial": clean,
+                "workflow_name": workflow_name,
+                "completed_steps": completed_steps,
+                "failed_step_index": idx,
+                "failed_action": action,
+                "error": error,
+                "hitl_triggered": hitl_triggered,
+                "captured_otp": captured_otp,
+                "step_results": step_results,
+            }
+
+        for idx, step in enumerate(normalized_steps):
+            action = step["action"]
+            try:
+                if action == "open_app":
+                    res = await self.open_app(clean, step["package"])
+                    if res.get("ok") is False:
+                        err = str(
+                            res.get("reason")
+                            or res.get("output")
+                            or f"open_app failed for {step['package']}"
+                        )
+                        return await _fail_workflow(idx, action, err)
+                elif action == "wait_for_element":
+                    res = await self.wait_for_element(
+                        clean,
+                        text=step["text"],
+                        resource_id=step["resource_id"],
+                        desc=step["content_desc"],
+                        timeout_sec=step["timeout_s"],
+                        poll_interval_sec=step["poll_interval_s"],
+                    )
+                    if not res.get("found"):
+                        return await _fail_workflow(
+                            idx,
+                            action,
+                            f"Timed out waiting for element after {step['timeout_s']}s",
+                        )
+                elif action == "tap_element":
+                    res = await self.tap_element(
+                        clean,
+                        text=step["text"],
+                        resource_id=step["resource_id"],
+                        desc=step["content_desc"],
+                    )
+                    if res.get("ok") is False or res.get("status") in {
+                        "not_found",
+                        "error",
+                        "failed",
+                    }:
+                        return await _fail_workflow(
+                            idx,
+                            action,
+                            str(res.get("reason") or "tap_element target not found"),
+                        )
+                elif action == "input_text":
+                    rendered = render_otp_template(step["text"], captured_otp)
+                    res = await self.input_text_safe(
+                        clean,
+                        rendered,
+                        resource_id=step["resource_id"],
+                        clear_first=step["clear_first"],
+                    )
+                    if res.get("ok") is False or res.get("status") in {
+                        "not_found",
+                        "error",
+                        "failed",
+                    }:
+                        return await _fail_workflow(
+                            idx,
+                            action,
+                            str(res.get("reason") or "input_text failed"),
+                        )
+                elif action == "wait_for_notification":
+                    res = await self.wait_for_notification(
+                        clean,
+                        package=step["package"],
+                        query=step["query"],
+                        regex=step["regex"],
+                        otp_only=step["otp_only"],
+                        timeout_s=step["timeout_s"],
+                        poll_interval_s=step["poll_interval_s"],
+                    )
+                    if not res.get("found"):
+                        err = str(
+                            res.get("reason")
+                            or f"Timed out waiting for notification after {step['timeout_s']}s"
+                        )
+                        return await _fail_workflow(idx, action, err)
+                    otp_codes = res.get("otp_codes") or []
+                    if step["save_otp"] and otp_codes:
+                        captured_otp = str(otp_codes[0])
+                elif action == "keyevent":
+                    res = await self.keyevent(clean, step["key"])
+                    if res.get("ok") is False or res.get("status") in {"error", "failed"}:
+                        return await _fail_workflow(
+                            idx,
+                            action,
+                            str(res.get("reason") or f"keyevent {step['key']} failed"),
+                        )
+                else:  # pragma: no cover
+                    raise ValueError(f"Unsupported action: {action}")
+            except Exception as exc:
+                return await _fail_workflow(idx, action, str(exc))
+
+            completed_steps += 1
+            step_results.append(
+                {"step_index": idx, "action": action, "status": "ok", "result": res}
+            )
+
+        return {
+            "status": "completed",
+            "serial": clean,
+            "workflow_name": workflow_name,
+            "completed_steps": completed_steps,
+            "failed_step_index": None,
+            "failed_action": None,
+            "error": None,
+            "hitl_triggered": False,
+            "captured_otp": captured_otp,
+            "step_results": step_results,
+        }
 
     async def batch_actions(
         self,

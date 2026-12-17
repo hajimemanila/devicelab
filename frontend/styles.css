@@ -4562,3 +4562,154 @@ dialog.live-touch-modal::backdrop {
     animation-duration: 0.01ms !important;
   }
 }
+
+/* Explicit Notifications Triage Modal (Phase 4 notify module) */
+.notify-trigger-btn,
+.notify-touch-target,
+.notify-query-input,
+.notify-otp-badge {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+dialog.notify-modal {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 0;
+  width: min(760px, calc(100vw - 24px));
+  max-width: calc(100vw - 16px);
+  max-height: 86dvh;
+  overflow: hidden;
+}
+
+dialog.notify-modal[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.notify-modal::backdrop {
+  background: rgba(9, 13, 22, 0.78);
+  backdrop-filter: blur(3px);
+}
+
+.notify-modal__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  background: var(--surface-elevated);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.notify-modal__title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.notify-modal__title-wrap h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.notify-modal__controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.notify-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.notify-query-input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.notify-meta-summary {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.notify-modal__body {
+  padding: 14px 16px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.notify-item {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--surface-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.notify-item__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.notify-item__otps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.notify-otp-badge {
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid var(--control-border-pass);
+  color: var(--pass-text);
+  padding: 6px 12px;
+}
+
+.notify-otp-badge.is-copied {
+  border-color: var(--info);
+  color: var(--info);
+}
+
+.notify-item__title {
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.notify-item__text {
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.notify-empty {
+  padding: 18px 12px;
+  text-align: center;
+  color: var(--text-muted);
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+}
+
+.notify-empty.is-error {
+  color: var(--fail-text);
+  border-color: var(--control-border-fail);
+}

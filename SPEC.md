@@ -1,8 +1,8 @@
 # DeviceLab 技術仕様書（v2.1 / 俯瞰・即応 HITL コックピット ＆ 異 OS・多台数 MCP / Fleet 基盤）
 
 - **初版作成日**: 2026-12-10
-- **改訂日**: 2026-12-17（Phase 3 完了・UI 2層化 / フォーカス API / MCP 15ツール反映）
-- **ステータス**: Phase 1–3 完了（PR #92〜#97 マージ済み）→ Phase 4 移行
+- **改訂日**: 2026-12-17（Phase 4 完了・`notify` / `native` モジュール・通知トリアージ UI・MCP 18ツール反映）
+- **ステータス**: Phase 1–4 完了（PR #92〜#98 ＋ Phase 4 `notify` / `native` / 通知 UI 実装済み）→ 運用・拡張準備完了
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
 
@@ -91,9 +91,14 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
 1. **Web QA / Visual QA モジュール（タグ: `qa`）**:
    - URL 同期・ブラウザメトリクス収集（`web_sync_and_inspect`）、5-check Visual QA（`run_visual_qa`）、Compare View（横並び比較・同期スクロール）、Audit Bundle 出力（`export_audit_bundle` / `devicelab.audit_bundle.v1`）。
    - Visual QA オーバーレイは QA 実行・確認セッション中のみ表示し、URL 同期・Fleet モード切替・Live Touch 介入時には適切にクリア・隔離する（PR #87 実装済み）。
-2. **ネイティブ自動化 / 通知処理モジュール（Phase 4 拡張領域）**:
-   - アプリ横断巡回、通知トリアージ・自動応答、特定ドメイン向けネイティブワークフローを独立モジュールとして段階追加する。
-3. **ハードウェア / 電源制御モジュール（タグ: `hardware`）**:
+2. **通知トリアージ＆待機モジュール（タグ: `notify` / Phase 4 完了）**:
+   - `backend/modules/notifications.py`（`extract_otp_codes`, `triage_notifications`）および `Fleet.wait_for_notification`（ポーリング間隔中はセッションロック解放＋`timeout_s` 厳守）を提供。
+   - HTTP API：`GET /api/devices/{serial}/notifications`、`POST /api/devices/{serial}/notifications/wait`（Bearer 認証必須）。
+   - 明示的起動 UI：Core 1 の通常俯瞰画面（`overview`）には常駐させず、Live Touch インスペクタ／ショートカットポップオーバーの `Notifications` ボタンから `#notifyModal` を開いたときのみ取得・表示（`OTP only` フィルタ・検索・OTP クリックコピー対応）。
+3. **ネイティブ巡回ワークフロー＋HITL 自動引き渡しモジュール（タグ: `native` / Phase 4 完了）**:
+   - `backend/modules/native_workflow.py` の宣言的ステップ（最大 20 ステップ：`open_app`, `wait_for_element`, `tap_element`, `input_text`, `wait_for_notification`, `keyevent`）を `Fleet.run_native_workflow` で実行し、`{{otp}}` テンプレート展開に対応。
+   - 失敗・タイムアウト時はすべてのセッションロックを解放した上で `WS /ws/events` へ `cockpit_focus`（`mode: "live_touch"`）を自動発火し人間の HITL 介入へ引き渡す。HTTP API：`POST /api/devices/{serial}/native-workflow`（Bearer 認証必須）。
+4. **ハードウェア / 電源制御モジュール（タグ: `hardware`）**:
    - PPPS 対応 USB ハブによる VBUS 物理電源サイクル（`hardware_vbus_cycle`）、80% 充電カットオフ制御、熱ヘッドルーム監視（`thermalservice headroom`）および Shizuku 状態診断。
 
 ---
@@ -141,7 +146,10 @@ devicelab/
 │   │       ├── android_adb.py       # adbutils + u2 v3.x + Playwright CDP + HyperOS 規約
 │   │       ├── ios_webkit.py        # pymobiledevice3 + WebKit Inspector / WDA 連携
 │   │       └── uhubctl_power.py     # PPPS ハブ VBUS リセット・80% 充電制御
-│   ├── mcp_server.py                # FastMCP サーバー（タグ絞込・batch_actions 対応）
+│   ├── modules/                     # Phase 4 明示的拡張モジュール（notify / native）
+│   │   ├── notifications.py         # OTP 抽出・通知トリアージ純粋関数群
+│   │   └── native_workflow.py       # 宣言的ネイティブ巡回ステップ検証・OTP 展開
+│   ├── mcp_server.py                # FastMCP サーバー（タグ絞込・18ツール・batch_actions 対応）
 │   └── api_server.py                # FastAPI + WebSocket（ポート 8801 配信・UI ホスト）
 ├── frontend/                        # コア俯瞰/HITL UI ＋ モジュールパネル（QA / Fleet / Hardware）
 ├── scripts/
@@ -179,7 +187,7 @@ devicelab/
 
 ツールスキーマ肥大化を防ぐため、高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持する。すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 内で実行する。
 
-### 5.1 現行実装ツール（全 15 ツール / Core・Module 分類）
+### 5.1 現行実装ツール（全 18 ツール / Core・Module 分類）
 | ツール名 | レイヤー / タグ | 機能概要 |
 | :--- | :--- | :--- |
 | `list_devices()` | Core (`core`) | 接続端末一覧・OS/ブラウザ・ポート・バッテリー・熱予兆・現在ジョブ状態を取得。 |
@@ -197,9 +205,12 @@ devicelab/
 | `run_visual_qa(serials, url)` | Module (`qa`) | 全端末スクショから 5-check Visual QA（レイアウト崩れ・オーバーフロー・safe-area 干渉等）を構造化検知。 |
 | `export_audit_bundle(scope="issues", sheet_mode="single")` | Module (`qa`) | コンタクトシート PNG・`audit-bundle.json`・`fix-plan.md` の 3 点セットを生成。 |
 | `hardware_vbus_cycle(serial, delay_sec=3)` | Module (`hardware`) | `DEVICELAB_ALLOW_WRITE=1` 時のみ、`uhubctl` で対象ポートの VBUS を物理サイクル。 |
+| `triage_notifications(serial, package=None, query=None, regex=None, otp_only=False, limit=50)` | Module (`notify`) | `package` / `query` / `regex` / `otp_only` で通知を絞り込み、4–8 桁の OTP コードを抽出。 |
+| `wait_for_notification(serial, package=None, query=None, regex=None, otp_only=False, timeout_s=10.0, poll_interval_s=0.5)` | Module (`notify`) | ポーリング間隔中は `Fleet.session` を解放し、`timeout_s` 厳守で一致通知・OTP を待機。 |
+| `run_native_workflow(serial, steps, hitl_on_failure=True, workflow_name=None)` | Module (`native`) | 最大 20 ステップの宣言的ネイティブ操作（`{{otp}}` 展開対応）を実行し、失敗・タイムアウト時は `cockpit_focus` HITL を自動発火。 |
 
 ### 5.2 タグ分離と公開衛生
-- `TOOL_TAGS` は単一タグ構成を維持し、`core` は `list_devices` のみ、`fleet`（10 ツール）は基礎操作・待機・スクショ・アプリ・通知・並列ディスパッチ、`qa`（3 ツール）と `hardware`（1 ツール）は明示的起動モジュールとして `--include-tags` で分離可能としている。
+- `TOOL_TAGS` は単一タグ構成を維持し、`core`（1 ツール：`list_devices`）、`fleet`（10 ツール）、`qa`（3 ツール）、`hardware`（1 ツール）、`notify`（2 ツール：`triage_notifications`, `wait_for_notification`）、`native`（1 ツール：`run_native_workflow`）として `--include-tags` で独立分離可能としている。
 
 ---
 
@@ -298,6 +309,7 @@ DEVICELAB_DRIVER=mock pytest -q -m "not ui"
   1. **Core 1 UI 2 層化 & CI 分離（PR #92・#93）**: `overview` デフォルト化、`Web QA` / `Fleet` 明示起動（`?mode=overview|qa|fleet`、`Ctrl+Alt+Shift+O/Q/D`）、および `ui_core`（83 件）/ `ui_qa`（53 件）2 層スモーク化。
   2. **Stream Deck / 外部ホットキー即応フォーカス（PR #94・#97）**: `POST /api/cockpit/focus` → `WS /ws/events`（`cockpit_focus`）および `/?focus=<serial>&live_touch=1` / `/?slot=<1-9>&live_touch=1` ディープリンク実装。
   3. **エージェント向け基礎 MCP ツール拡充（PR #95〜#97）**: `get_screenshot`, `wait_for_element`, `list_apps`, `open_app`, `get_notifications`（すべて `fleet` タグ）を追加し計 15 ツール化＋エッジケース堅牢化。
-- **Phase 4（次期・将来）**:
-  - Core と各 Modules の境界（UI ルーティング・MCP タグ／登録・状態管理）のさらなる明確化。
-  - ネイティブ自動化 / 通知処理モジュールセットの拡充。
+- **Phase 4（完了）**:
+  1. **Batch 4-1 通知トリアージ＆待機モジュール（`notify` タグ）**: `extract_otp_codes` / `triage_notifications` / `Fleet.wait_for_notification`、`GET /api/devices/{serial}/notifications`・`POST /api/devices/{serial}/notifications/wait`、および MCP 2 ツールを追加。
+  2. **Batch 4-2 ネイティブ巡回ワークフロー＋HITL 自動引き渡し（`native` タグ）**: 6 種の宣言的ステップ、`{{otp}}` テンプレート展開、失敗・タイムアウト時のロック解放後 `cockpit_focus` 自動発火、`POST /api/devices/{serial}/native-workflow`、および MCP `run_native_workflow`（計 18 ツール体制）を追加。
+  3. **Batch 4-3 コア非汚染 通知トリアージ UI & ドキュメント同期**: Live Touch インスペクタ／ショートカットからの明示起動型 `#notifyModal`（`OTP only`・検索・OTP クリックコピー）を追加し、`SPEC.md` / `README.md` を同期。

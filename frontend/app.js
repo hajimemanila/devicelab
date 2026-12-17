@@ -246,6 +246,14 @@ const state = {
   liveTouchEmbedHost: '',
   liveTouchReturnFocus: null,
   auditModalReturnFocus: null,
+  notifyModalReturnFocus: null,
+  notifySerial: null,
+  notifyOtpOnly: false,
+  notifyQuery: '',
+  notifyData: null,
+  notifyError: null,
+  notifyLoading: false,
+  notifyRequestSeq: 0,
 };
 
 function captureFocusTarget(el = document.activeElement) {
@@ -345,6 +353,15 @@ const els = {
   btnDownloadZip: document.getElementById('btnDownloadZip'),
   btnDownloadPng: document.getElementById('btnDownloadPng'),
   btnAuditReloadLatest: document.getElementById('btnAuditReloadLatest'),
+  notifyModal: document.getElementById('notifyModal'),
+  notifyDeviceBadge: document.getElementById('notifyDeviceBadge'),
+  notifyFilterForm: document.getElementById('notifyFilterForm'),
+  notifyQueryInput: document.getElementById('notifyQueryInput'),
+  btnNotifyOtpOnly: document.getElementById('btnNotifyOtpOnly'),
+  btnNotifyRefresh: document.getElementById('btnNotifyRefresh'),
+  notifyMetaSummary: document.getElementById('notifyMetaSummary'),
+  notifyModalBody: document.getElementById('notifyModalBody'),
+  btnCloseNotifyModal: document.getElementById('btnCloseNotifyModal'),
   toastStack: document.getElementById('toastStack'),
   syncScrollSlider: document.getElementById('syncScrollSlider'),
   syncScrollValue: document.getElementById('syncScrollValue'),
@@ -4194,6 +4211,13 @@ function renderInspector() {
           <button type="button" class="btn btn-info btn-sm" id="btnOpenFullscreenTouch">全画面で操作</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshTouchShot">プレビュー更新</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btnTestSoftKbd">ソフトキーボード表示テスト</button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm notify-trigger-btn"
+            id="btnOpenNotifications"
+            aria-haspopup="dialog"
+            aria-controls="notifyModal"
+          >Notifications</button>
         </div>
         <div class="device-sub mono" id="touchHint">左の端末画面をクリックすると実機座標へタップを送信します。</div>
       </div>
@@ -4340,6 +4364,10 @@ function renderInspector() {
 
   document.getElementById('btnOpenFullscreenTouch')?.addEventListener('click', () => {
     openLiveTouchModal(getSelectedDevice() || dev);
+  });
+
+  document.getElementById('btnOpenNotifications')?.addEventListener('click', () => {
+    openNotifyModal((getSelectedDevice() || dev)?.serial);
   });
 
   document.getElementById('btnRefreshTouchShot')?.addEventListener('click', () => {
@@ -5186,7 +5214,155 @@ function isLiveModalOpen() {
 }
 
 function isBlockingModalOpen() {
-  return Boolean(els.liveTouchModal?.open || els.auditModal?.open);
+  return Boolean(
+    els.liveTouchModal?.open || els.auditModal?.open || els.notifyModal?.open
+  );
+}
+
+function renderNotifyModalBody() {
+  if (!els.notifyModalBody || !els.notifyMetaSummary) return;
+
+  if (els.btnNotifyOtpOnly) {
+    els.btnNotifyOtpOnly.classList.toggle('is-active', state.notifyOtpOnly);
+    els.btnNotifyOtpOnly.setAttribute('aria-pressed', String(state.notifyOtpOnly));
+  }
+
+  if (state.notifyLoading) {
+    els.notifyMetaSummary.textContent = 'Loading notifications...';
+    els.notifyModalBody.innerHTML =
+      '<div class="notify-empty mono">Loading device notifications...</div>';
+    return;
+  }
+
+  if (state.notifyError) {
+    els.notifyMetaSummary.textContent = 'Error';
+    els.notifyModalBody.innerHTML = `<div class="notify-empty is-error">${escapeHtml(
+      state.notifyError
+    )}</div>`;
+    return;
+  }
+
+  const data = state.notifyData;
+  if (!data) {
+    els.notifyMetaSummary.textContent = '';
+    els.notifyModalBody.innerHTML = '<div class="notify-empty mono">No data loaded.</div>';
+    return;
+  }
+
+  if (data.supported === false) {
+    els.notifyMetaSummary.textContent = 'Unsupported OS';
+    els.notifyModalBody.innerHTML = `<div class="notify-empty">${escapeHtml(
+      data.reason || 'Notifications are not supported on this device.'
+    )}</div>`;
+    return;
+  }
+
+  const items = Array.isArray(data.items) ? data.items : [];
+  const total = Number.isFinite(Number(data.total)) ? Number(data.total) : items.length;
+  const matched = Number.isFinite(Number(data.matched)) ? Number(data.matched) : items.length;
+  const otpCount = Array.isArray(data.otp_candidates) ? data.otp_candidates.length : 0;
+  els.notifyMetaSummary.textContent = `${matched}/${total} matched · ${otpCount} OTP`;
+
+  if (!items.length) {
+    els.notifyModalBody.innerHTML =
+      '<div class="notify-empty mono">No matching notifications found.</div>';
+    return;
+  }
+
+  els.notifyModalBody.innerHTML = items
+    .map((item) => {
+      const pkg = escapeHtml(item.pkg || 'unknown');
+      const title = escapeHtml(item.title || '(No title)');
+      const text = escapeHtml(item.text || '');
+      const otps = Array.isArray(item.otp_codes) ? item.otp_codes : [];
+      const otpBadges = otps
+        .map(
+          (code) =>
+            `<button type="button" class="btn btn-sm notify-otp-badge mono" data-otp-code="${escapeHtml(
+              code
+            )}" title="Click to copy OTP"><span class="notify-otp-label">OTP</span> <span>${escapeHtml(
+              code
+            )}</span></button>`
+        )
+        .join('');
+      return `
+        <article class="notify-item">
+          <div class="notify-item__head">
+            <span class="port-pill mono">${pkg}</span>
+            ${otpBadges ? `<div class="notify-item__otps">${otpBadges}</div>` : ''}
+          </div>
+          <div class="notify-item__title">${title}</div>
+          ${text ? `<div class="notify-item__text">${text}</div>` : ''}
+        </article>
+      `;
+    })
+    .join('');
+}
+
+async function loadNotificationsForModal() {
+  const serial = state.notifySerial;
+  if (!serial) return;
+  const reqId = ++state.notifyRequestSeq;
+  state.notifyLoading = true;
+  state.notifyError = null;
+  setButtonBusy(els.btnNotifyRefresh, true);
+  renderNotifyModalBody();
+
+  const qs = new URLSearchParams({
+    otp_only: String(state.notifyOtpOnly),
+    limit: '50',
+  });
+  const q = state.notifyQuery.trim();
+  if (q) {
+    qs.set('query', q);
+  }
+
+  try {
+    const data = await apiGet(
+      `/api/devices/${encodeURIComponent(serial)}/notifications?${qs.toString()}`
+    );
+    if (reqId !== state.notifyRequestSeq) return;
+    state.notifyData = data;
+  } catch (err) {
+    if (reqId !== state.notifyRequestSeq) return;
+    state.notifyError = err.message || 'Failed to load notifications';
+    state.notifyData = null;
+  } finally {
+    if (reqId === state.notifyRequestSeq) {
+      state.notifyLoading = false;
+      setButtonBusy(els.btnNotifyRefresh, false);
+      renderNotifyModalBody();
+    }
+  }
+}
+
+async function openNotifyModal(serialOverride = null) {
+  if (!els.notifyModal) return;
+  const target = serialOverride || getSelectedDevice()?.serial || state.devices[0]?.serial;
+  if (!target) {
+    showToast('利用可能な端末がありません', 'warn');
+    return;
+  }
+
+  const dev = state.devices.find((d) => d.serial === target);
+  state.notifySerial = target;
+  state.notifyData = null;
+  state.notifyError = null;
+  if (els.notifyDeviceBadge) {
+    els.notifyDeviceBadge.textContent = dev ? `${dev.name} (${target})` : target;
+  }
+  if (els.notifyQueryInput) {
+    els.notifyQueryInput.value = state.notifyQuery;
+  }
+  if (!els.notifyModal.open) {
+    stopLiveMonitor();
+    state.notifyModalReturnFocus = captureFocusTarget();
+    els.notifyModal.showModal();
+    if (!els.notifyModal.contains(document.activeElement)) {
+      els.btnCloseNotifyModal?.focus();
+    }
+  }
+  await loadNotificationsForModal();
 }
 
 function scheduleLiveMonitor({ immediate = false } = {}) {
@@ -5975,6 +6151,7 @@ function installDialogFallback() {
       });
     };
     bindLightDismiss(els.auditModal, () => els.auditModal.close());
+    bindLightDismiss(els.notifyModal, () => els.notifyModal.close());
     bindLightDismiss(els.liveTouchModal, () => closeLiveTouchModal());
   }
 }
@@ -6372,6 +6549,61 @@ function bindEvents() {
     if (state.liveMonitorEnabled && !document.hidden && !isBlockingModalOpen()) {
       scheduleLiveMonitor({ immediate: true });
     }
+  });
+
+  document.getElementById('btnLiveTouchOpenNotifications')?.addEventListener('click', () => {
+    closeLiveTouchPopovers();
+    openNotifyModal(state.liveTouchSerial);
+  });
+
+  els.btnCloseNotifyModal?.addEventListener('click', () => {
+    els.notifyModal?.close();
+  });
+
+  els.notifyModal?.addEventListener('close', () => {
+    state.notifyRequestSeq += 1;
+    state.notifyLoading = false;
+    const returnFocus = state.notifyModalReturnFocus;
+    state.notifyModalReturnFocus = null;
+    restoreFocusTarget(returnFocus);
+    if (!isBlockingModalOpen()) {
+      crossViewCoordinator.flushDeferredRefresh();
+    }
+    if (state.liveMonitorEnabled && !document.hidden && !isBlockingModalOpen()) {
+      scheduleLiveMonitor({ immediate: true });
+    }
+  });
+
+  els.btnNotifyOtpOnly?.addEventListener('click', () => {
+    state.notifyOtpOnly = !state.notifyOtpOnly;
+    loadNotificationsForModal();
+  });
+
+  els.notifyFilterForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    state.notifyQuery = els.notifyQueryInput?.value || '';
+    loadNotificationsForModal();
+  });
+
+  els.notifyModalBody?.addEventListener('click', async (e) => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+    const badge = target.closest('.notify-otp-badge');
+    if (!badge || !els.notifyModalBody.contains(badge)) return;
+    const code = badge.getAttribute('data-otp-code');
+    if (!code) return;
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(code);
+      copied = true;
+    } catch {
+      copied = false;
+    }
+    badge.innerHTML = `<span class="notify-otp-label">${copied ? 'Copied' : 'OTP'}</span> <span>${escapeHtml(
+      code
+    )}</span>`;
+    badge.classList.add('is-copied');
+    showToast(copied ? `Copied OTP: ${code}` : `OTP: ${code}`, copied ? 'pass' : 'info');
   });
 
   els.auditBaselineSelect?.addEventListener('change', (e) => {
