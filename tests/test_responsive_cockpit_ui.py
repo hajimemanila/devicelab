@@ -1094,3 +1094,270 @@ def test_live_touch_modal_guards_ios_from_scrcpy(
 
         page.click("#btnCloseLiveTouch")
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+
+LANDSCAPE_NOTCH_SAFE_AREA_INSETS: dict[str, int] = {
+    "top": 0,
+    "right": 59,
+    "bottom": 21,
+    "left": 59,
+}
+
+
+def _open_notify_modal(page: Any) -> bool:
+    """Open #notifyModal deterministically; returns True if opened via #liveTouchModal."""
+    open_btn = page.locator("#btnOpenNotifications")
+    if open_btn.is_visible():
+        with page.expect_response(
+            lambda resp: "/api/devices/" in resp.url
+            and "/notifications" in resp.url
+            and resp.status == 200,
+            timeout=10_000,
+        ):
+            open_btn.click()
+        page.wait_for_selector("#notifyModal[open]", timeout=10_000)
+        page.wait_for_function(
+            """() => {
+                const modal = document.getElementById('notifyModal');
+                return Boolean(modal && modal.open && modal.getBoundingClientRect().height > 0);
+            }""",
+            timeout=10_000,
+        )
+        return False
+
+    page.locator('.btn-open-fullscreen[data-fullscreen-serial="mock-android-01"]').click()
+    page.wait_for_selector("#liveTouchModal[open]", timeout=10_000)
+    page.locator('#liveTouchModal [data-lt-popover="shortcuts"]').click()
+    page.wait_for_selector("#btnLiveTouchOpenNotifications", state="visible", timeout=5_000)
+    with page.expect_response(
+        lambda resp: "/api/devices/mock-android-01/notifications" in resp.url
+        and resp.status == 200,
+        timeout=10_000,
+    ):
+        page.click("#btnLiveTouchOpenNotifications")
+    page.wait_for_selector("#notifyModal[open]", timeout=10_000)
+    page.wait_for_function(
+        """() => {
+            const modal = document.getElementById('notifyModal');
+            return Boolean(modal && modal.open && modal.getBoundingClientRect().height > 0);
+        }""",
+        timeout=10_000,
+    )
+    return True
+
+
+def test_notify_modal_safe_area_bounds_and_desktop_regression(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """#notifyModal respects safe-area insets on landscape/portrait phones and desktop."""
+    handheld_cases = [
+        (844, 390, True, LANDSCAPE_NOTCH_SAFE_AREA_INSETS),
+        (390, 844, True, STANDALONE_SAFE_AREA_INSETS),
+    ]
+    for width, height, standalone, safe_area in handheld_cases:
+        with browser_page(
+            width,
+            height,
+            has_touch=True,
+            standalone=standalone,
+            safe_area_insets=safe_area,
+        ) as page:
+            page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            _pause_live_monitor(page)
+            _open_notify_modal(page)
+
+            metrics = page.evaluate(
+                """() => {
+                    const modal = document.getElementById('notifyModal');
+                    const r = modal.getBoundingClientRect();
+                    return {
+                        viewportWidth: window.innerWidth,
+                        viewportHeight: window.innerHeight,
+                        docScrollWidth: document.documentElement.scrollWidth,
+                        modalScrollWidth: modal.scrollWidth,
+                        modalClientWidth: modal.clientWidth,
+                        rect: {
+                            left: r.left,
+                            right: r.right,
+                            top: r.top,
+                            bottom: r.bottom,
+                            width: r.width,
+                            height: r.height,
+                        },
+                    };
+                }"""
+            )
+            rect = metrics["rect"]
+            assert metrics["docScrollWidth"] <= metrics["viewportWidth"], (
+                width,
+                height,
+                metrics,
+            )
+            assert metrics["modalScrollWidth"] <= metrics["modalClientWidth"] + 1, (
+                width,
+                height,
+                metrics,
+            )
+            assert rect["left"] >= safe_area["left"], (width, height, safe_area, metrics)
+            assert rect["right"] <= metrics["viewportWidth"] - safe_area["right"], (
+                width,
+                height,
+                safe_area,
+                metrics,
+            )
+            assert rect["top"] >= safe_area["top"], (width, height, safe_area, metrics)
+            assert rect["bottom"] <= metrics["viewportHeight"] - safe_area["bottom"], (
+                width,
+                height,
+                safe_area,
+                metrics,
+            )
+
+            page.click("#btnCloseNotifyModal")
+            page.wait_for_selector("#notifyModal", state="hidden", timeout=5_000)
+
+    # Desktop 1280x800 regression: retains default 760px width and centered framing
+    with browser_page(1280, 800) as desktop_page:
+        desktop_page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
+        desktop_page.wait_for_selector(".device-card", timeout=10_000)
+        _open_notify_modal(desktop_page)
+        dm = desktop_page.evaluate(
+            """() => {
+                const modal = document.getElementById('notifyModal');
+                const r = modal.getBoundingClientRect();
+                return {
+                    viewportWidth: window.innerWidth,
+                    docScrollWidth: document.documentElement.scrollWidth,
+                    left: r.left,
+                    right: r.right,
+                    width: r.width,
+                };
+            }"""
+        )
+        assert dm["docScrollWidth"] <= dm["viewportWidth"], dm
+        assert abs(dm["width"] - 760) <= 2, dm
+        assert abs(dm["left"] - (dm["viewportWidth"] - dm["right"])) <= 2, dm
+        desktop_page.click("#btnCloseNotifyModal")
+        desktop_page.wait_for_selector("#notifyModal", state="hidden", timeout=5_000)
+
+
+def test_audit_modal_safe_area_strip_padding_and_desktop_regression(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """#auditModal controls and overview strips match header safe-area padding on handhelds."""
+    handheld_cases = [
+        (844, 390, True, LANDSCAPE_NOTCH_SAFE_AREA_INSETS),
+        (390, 844, True, STANDALONE_SAFE_AREA_INSETS),
+    ]
+    for width, height, standalone, safe_area in handheld_cases:
+        with browser_page(
+            width,
+            height,
+            has_touch=True,
+            standalone=standalone,
+            safe_area_insets=safe_area,
+        ) as page:
+            page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+            _pause_live_monitor(page)
+
+            if not page.locator("#btnAuditBundle").is_visible():
+                _set_mobile_chrome_expanded(page, expanded=True)
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+                timeout=10_000,
+            ):
+                page.click("#btnAuditBundle")
+            page.wait_for_selector("#auditModal[open]", timeout=10_000)
+            page.wait_for_function(
+                """() => {
+                    const body = document.getElementById('auditModalBody');
+                    return Boolean(body && body.getBoundingClientRect().height > 0);
+                }""",
+                timeout=10_000,
+            )
+
+            metrics = page.evaluate(
+                """() => {
+                    const modal = document.getElementById('auditModal');
+                    const pads = (sel) => {
+                        const el = modal.querySelector(sel);
+                        const cs = getComputedStyle(el);
+                        return {
+                            left: parseFloat(cs.paddingLeft),
+                            right: parseFloat(cs.paddingRight),
+                        };
+                    };
+                    return {
+                        viewportWidth: window.innerWidth,
+                        docScrollWidth: document.documentElement.scrollWidth,
+                        modalScrollWidth: modal.scrollWidth,
+                        modalClientWidth: modal.clientWidth,
+                        header: pads('.audit-modal__header'),
+                        controls: pads('.audit-modal__controls'),
+                        overview: pads('.audit-modal__overview'),
+                    };
+                }"""
+            )
+            assert metrics["docScrollWidth"] <= metrics["viewportWidth"], (
+                width,
+                height,
+                metrics,
+            )
+            assert metrics["modalScrollWidth"] <= metrics["modalClientWidth"] + 1, (
+                width,
+                height,
+                metrics,
+            )
+            expected_left = 12 + safe_area["left"]
+            expected_right = 12 + safe_area["right"]
+            for section in ("header", "controls", "overview"):
+                assert metrics[section]["left"] == pytest.approx(expected_left, abs=0.5), (
+                    width,
+                    height,
+                    section,
+                    metrics,
+                )
+                assert metrics[section]["right"] == pytest.approx(expected_right, abs=0.5), (
+                    width,
+                    height,
+                    section,
+                    metrics,
+                )
+            assert metrics["controls"] == metrics["header"], (width, height, metrics)
+            assert metrics["overview"] == metrics["header"], (width, height, metrics)
+
+            page.click("#btnCloseAuditModal")
+            page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
+
+    # Desktop 1280x800 regression: centered dialog with unchanged desktop width
+    with browser_page(1280, 800) as desktop_page:
+        desktop_page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
+        desktop_page.wait_for_selector(".device-card", timeout=10_000)
+        with desktop_page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
+            timeout=10_000,
+        ):
+            desktop_page.click("#btnAuditBundle")
+        desktop_page.wait_for_selector("#auditModal[open]", timeout=10_000)
+        dm = desktop_page.evaluate(
+            """() => {
+                const modal = document.getElementById('auditModal');
+                const r = modal.getBoundingClientRect();
+                return {
+                    viewportWidth: window.innerWidth,
+                    docScrollWidth: document.documentElement.scrollWidth,
+                    left: r.left,
+                    right: r.right,
+                    width: r.width,
+                };
+            }"""
+        )
+        assert dm["docScrollWidth"] <= dm["viewportWidth"], dm
+        assert dm["width"] < 1000, dm
+        assert abs(dm["left"] - (dm["viewportWidth"] - dm["right"])) <= 2, dm
+        desktop_page.click("#btnCloseAuditModal")
+        desktop_page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
