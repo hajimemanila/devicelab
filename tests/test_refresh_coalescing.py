@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -11,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import flush_animation_frames, wait_for_page_event_until
 from tests.helpers import run_mock_server as _run_mock_server
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
@@ -48,6 +48,7 @@ def test_health_cached_at_startup_and_zero_health_calls_after_load(
             if path.startswith("/api/"):
                 api_paths.append(path)
 
+        page.clock.install()
         page.on("request", on_request)
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
@@ -75,7 +76,7 @@ def test_health_cached_at_startup_and_zero_health_calls_after_load(
             ".some((el) => el.textContent.includes('同期検証しました'))",
             timeout=5_000,
         )
-        page.wait_for_timeout(300)
+        page.clock.run_for(350)
 
         assert api_paths.count("/api/health") == 0
 
@@ -89,10 +90,11 @@ def test_sync_all_devices_coalesces_to_single_refresh(
         _run_mock_server(tmp_path, device_count=4) as (base_url, _app, list_calls),
         browser_page(1280, 800) as page,
     ):
+        page.clock.install()
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         _disable_live_monitor(page)
-        page.wait_for_timeout(200)
+        page.clock.run_for(250)
 
         follow_up_paths: list[str] = []
         list_calls[0] = 0
@@ -116,7 +118,13 @@ def test_sync_all_devices_coalesces_to_single_refresh(
             ".some((el) => el.textContent.includes('同期検証しました'))",
             timeout=5_000,
         )
-        page.wait_for_timeout(350)
+        wait_for_page_event_until(
+            page,
+            "request",
+            lambda: sum(1 for p in follow_up_paths if p.endswith("/screenshot")) >= 4,
+            timeout_ms=5_000,
+        )
+        page.clock.run_for(400)
 
         counts = Counter(follow_up_paths)
         shot_paths = [path for path in follow_up_paths if path.endswith("/screenshot")]
@@ -138,6 +146,7 @@ def test_fleet_dispatch_4_devices_coalesces_and_matches_server_state(
         _run_mock_server(tmp_path, device_count=4) as (base_url, _app, list_calls),
         browser_page(1280, 800) as page,
     ):
+        page.clock.install()
         page.goto(base_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         _disable_live_monitor(page)
@@ -146,7 +155,7 @@ def test_fleet_dispatch_4_devices_coalesces_and_matches_server_state(
         page.click('[data-mode="fleet"]')
         page.click('[data-tab="fleet-job"]')
         page.fill("#fleetInstruction", "チェックアウト画面の回帰テスト")
-        page.wait_for_timeout(200)
+        page.clock.run_for(250)
 
         follow_up_paths: list[str] = []
         list_calls[0] = 0
@@ -174,7 +183,13 @@ def test_fleet_dispatch_4_devices_coalesces_and_matches_server_state(
             }""",
             timeout=10_000,
         )
-        page.wait_for_timeout(350)
+        wait_for_page_event_until(
+            page,
+            "request",
+            lambda: sum(1 for p in follow_up_paths if p.endswith("/screenshot")) >= 4,
+            timeout_ms=5_000,
+        )
+        page.clock.run_for(400)
 
         counts = Counter(follow_up_paths)
         shot_paths = [path for path in follow_up_paths if path.endswith("/screenshot")]
@@ -222,7 +237,11 @@ def test_fleet_dispatch_4_devices_coalesces_and_matches_server_state(
             }""",
             timeout=10_000,
         )
-        page.wait_for_timeout(300)
+        page.wait_for_function(
+            "() => (document.getElementById('inspectorBody')?.innerText || '')"
+            ".includes('Status: hitl_required')",
+            timeout=5_000,
+        )
 
         for job in server_jobs:
             card = page.locator(f'.device-card[data-serial="{job["serial"]}"]')
@@ -243,6 +262,7 @@ def test_fleet_dispatch_10_devices_coalesces_with_scoped_screenshots(
         _run_mock_server(tmp_path, device_count=10) as (base_url, _app, list_calls),
         browser_page(1280, 800) as page,
     ):
+        page.clock.install()
         page.goto(base_url, wait_until="networkidle")
         page.wait_for_function(
             "() => document.querySelectorAll('.device-card').length === 10",
@@ -252,7 +272,7 @@ def test_fleet_dispatch_10_devices_coalesces_with_scoped_screenshots(
 
         page.click('[data-mode="fleet"]')
         page.fill("#fleetInstruction", "全10台ヘルス巡回テスト")
-        page.wait_for_timeout(200)
+        page.clock.run_for(250)
 
         follow_up_paths: list[str] = []
         list_calls[0] = 0
@@ -279,7 +299,13 @@ def test_fleet_dispatch_10_devices_coalesces_with_scoped_screenshots(
             }""",
             timeout=10_000,
         )
-        page.wait_for_timeout(400)
+        wait_for_page_event_until(
+            page,
+            "request",
+            lambda: sum(1 for p in follow_up_paths if p.endswith("/screenshot")) >= 10,
+            timeout_ms=5_000,
+        )
+        page.clock.run_for(450)
 
         counts = Counter(follow_up_paths)
         shot_paths = [path for path in follow_up_paths if path.endswith("/screenshot")]
@@ -311,6 +337,7 @@ def test_reverify_device_deduplicates_screenshot_and_flushes_immediately(
         runtime.fleet.take_screenshot = _counted_take_screenshot
 
         with browser_page(1280, 800) as page:
+            page.clock.install()
             page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
             page.wait_for_selector(".device-card", timeout=10_000)
             _disable_live_monitor(page)
@@ -334,7 +361,7 @@ def test_reverify_device_deduplicates_screenshot_and_flushes_immediately(
             )
             before_src = img_locator.get_attribute("src") or ""
             assert before_src.startswith("blob:")
-            page.wait_for_timeout(200)
+            page.clock.run_for(250)
 
             shot_requests: list[str] = []
             shot_statuses: list[int] = []
@@ -370,7 +397,13 @@ def test_reverify_device_deduplicates_screenshot_and_flushes_immediately(
                 ".some((el) => el.textContent.includes('再検証完了'))",
                 timeout=5_000,
             )
-            page.wait_for_timeout(350)
+            wait_for_page_event_until(
+                page,
+                "response",
+                lambda: len(shot_statuses) >= 1,
+                timeout_ms=5_000,
+            )
+            page.clock.run_for(400)
 
             assert len(shot_requests) == 1, f"Expected 1 screenshot request, got {shot_requests}"
             shot_query = parse_qs(urlparse(shot_requests[0]).query)
@@ -394,15 +427,16 @@ def test_interactive_qa_actions_flush_immediately_without_duplicate_cycles(
     tmp_path: Path,
     browser_page: BrowserPageFactory,
 ) -> None:
-    """syncAllDevices, btnVisualQa, and btnCompareVisualQa flush within 50ms with 0 extra cycles."""
+    """syncAllDevices, btnVisualQa, and btnCompareVisualQa flush immediately without debounce."""
     with (
         _run_mock_server(tmp_path, device_count=4) as (base_url, _app, _list_calls),
         browser_page(1280, 800) as page,
     ):
+        page.clock.install()
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         _disable_live_monitor(page)
-        page.wait_for_timeout(200)
+        page.clock.run_for(250)
 
         def run_and_assert_immediate(
             *,
@@ -412,28 +446,44 @@ def test_interactive_qa_actions_flush_immediately_without_duplicate_cycles(
             toast_substring: str,
         ) -> None:
             page.evaluate("document.querySelectorAll('.toast').forEach((el) => el.remove())")
-            post_response_ts: list[float] = []
-            devices_request_ts: list[float] = []
+            devices_request_count = [0]
             jobs_request_count = [0]
+            post_response_count = [0]
 
             def on_request(req: Any) -> None:
                 path = urlparse(req.url).path
                 if req.method == "GET" and path == "/api/devices":
-                    devices_request_ts.append(time.perf_counter() * 1000.0)
+                    devices_request_count[0] += 1
                 elif req.method == "GET" and path == "/api/jobs":
                     jobs_request_count[0] += 1
 
             def on_response(res: Any) -> None:
                 path = urlparse(res.url).path
                 if res.request.method == "POST" and path == post_path:
-                    post_response_ts.append(time.perf_counter() * 1000.0)
+                    post_response_count[0] += 1
 
             page.on("request", on_request)
             page.on("response", on_response)
+            # Pause browser timers so a debounced setTimeout(120ms) cannot fire;
+            # immediate flush must dispatch GET /api/devices and GET /api/jobs at 0ms virtual time.
+            paused_now_sec = (page.evaluate("() => Date.now()") / 1000.0) + 1.0
+            page.clock.pause_at(paused_now_sec)
             try:
-                with page.expect_response(
-                    lambda r: r.request.method == "POST" and r.url.endswith(post_path),
-                    timeout=5_000,
+                with (
+                    page.expect_response(
+                        lambda r: r.request.method == "POST" and r.url.endswith(post_path),
+                        timeout=5_000,
+                    ),
+                    page.expect_response(
+                        lambda r: (
+                            r.request.method == "GET" and urlparse(r.url).path == "/api/devices"
+                        ),
+                        timeout=5_000,
+                    ),
+                    page.expect_response(
+                        lambda r: r.request.method == "GET" and urlparse(r.url).path == "/api/jobs",
+                        timeout=5_000,
+                    ),
                 ):
                     page.click(click_selector)
 
@@ -442,21 +492,28 @@ def test_interactive_qa_actions_flush_immediately_without_duplicate_cycles(
                     f".some((el) => el.textContent.includes({toast_substring!r}))",
                     timeout=5_000,
                 )
-                page.wait_for_timeout(350)
+                assert devices_request_count[0] == 1, (
+                    f"{action_name}: expected immediate GET /api/devices while clock paused, "
+                    f"got {devices_request_count[0]}"
+                )
+                assert jobs_request_count[0] == 1, (
+                    f"{action_name}: expected immediate GET /api/jobs while clock paused, "
+                    f"got {jobs_request_count[0]}"
+                )
+
+                # Advance virtual time past REFRESH_DEBOUNCE_MS (120ms) to verify zero duplicates
+                page.clock.run_for(500)
             finally:
+                page.clock.resume()
                 page.remove_listener("request", on_request)
                 page.remove_listener("response", on_response)
 
-            assert len(post_response_ts) == 1, f"{action_name}: expected 1 POST response"
-            assert len(devices_request_ts) == 1, (
-                f"{action_name}: expected 1 GET /api/devices, got {len(devices_request_ts)}"
+            assert post_response_count[0] == 1, f"{action_name}: expected 1 POST response"
+            assert devices_request_count[0] == 1, (
+                f"{action_name}: expected 1 GET /api/devices, got {devices_request_count[0]}"
             )
             assert jobs_request_count[0] == 1, (
                 f"{action_name}: expected 1 GET /api/jobs, got {jobs_request_count[0]}"
-            )
-            delay_ms = devices_request_ts[0] - post_response_ts[0]
-            assert delay_ms <= 50.0, (
-                f"{action_name}: GET /api/devices started after {delay_ms:.2f}ms (> 50ms)"
             )
 
         # 1. syncAllDevices
@@ -479,7 +536,7 @@ def test_interactive_qa_actions_flush_immediately_without_duplicate_cycles(
         page.click('[data-view="compare"]')
         page.wait_for_selector("#compareView:not([hidden])", timeout=5_000)
         page.wait_for_selector("#btnCompareVisualQa", timeout=5_000)
-        page.wait_for_timeout(150)
+        flush_animation_frames(page)
 
         run_and_assert_immediate(
             action_name="btnCompareVisualQa",

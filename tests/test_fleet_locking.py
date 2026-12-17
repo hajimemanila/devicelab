@@ -36,19 +36,30 @@ async def test_same_serial_serialized() -> None:
     assert spans[0][1] <= spans[1][0] + 0.001
 
 
-async def test_distinct_serials_run_in_parallel() -> None:
-    driver = MockFleetDriver(simulated_delay_sec=0.15)
+async def test_distinct_serials_run_in_parallel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = MockFleetDriver(simulated_delay_sec=0.0)
     fleet = Fleet(driver=driver, power_driver=driver)
+    overlap_barrier = asyncio.Barrier(2)
+    entered_serials: list[str] = []
+    original_web_open = driver.web_open_and_inspect
 
-    t0 = time.monotonic()
+    async def _barrier_web_open(serial: str, url: str, clear_cache: bool = False):
+        entered_serials.append(serial)
+        # Both serials must enter concurrently before either can proceed.
+        await asyncio.wait_for(overlap_barrier.wait(), timeout=2.0)
+        return await original_web_open(serial, url, clear_cache=clear_cache)
+
+    monkeypatch.setattr(driver, "web_open_and_inspect", _barrier_web_open)
+
     results = await fleet.web_sync_and_inspect(
         ["mock-android-01", "mock-ios-01"],
         "http://localhost:3000/checkout",
     )
-    elapsed = time.monotonic() - t0
 
     assert len(results) == 2
-    assert elapsed < 0.25
+    assert set(entered_serials) == {"mock-android-01", "mock-ios-01"}
 
 
 async def test_batch_actions_single_lock() -> None:

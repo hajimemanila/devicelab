@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
+import threading
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -19,7 +19,12 @@ import backend.core.fleet as fleet_mod
 from backend.api_server import create_app
 from backend.core.models import DeviceFormFactor, DeviceInfo, DeviceStatus
 from tests.conftest import BrowserPageFactory, run_uvicorn_server
-from tests.helpers import run_mock_server
+from tests.helpers import (
+    AsyncGate,
+    flush_animation_frames,
+    run_mock_server,
+    wait_for_page_event_until,
+)
 
 TOKEN = "perf-polling-test-token"
 AUTH_HEADERS = {"Authorization": f"Bearer {TOKEN}"}
@@ -192,6 +197,7 @@ def test_live_polling_preserves_dom_nodes_and_uses_304_not_modified(
             if path.endswith("/screenshot"):
                 shot_statuses.append((path, resp.status))
 
+        page.clock.install()
         page.on("response", on_response)
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
@@ -220,10 +226,14 @@ def test_live_polling_preserves_dom_nodes_and_uses_304_not_modified(
         )
         shot_statuses.clear()
 
-        # Wait for at least one Live polling sweep (~1.5s interval)
-        deadline = time.monotonic() + 5.0
-        while len(shot_statuses) < 4 and time.monotonic() < deadline:
-            page.wait_for_timeout(150)
+        # Advance virtual clock past Live Monitor interval (~1.5s) and await sweep
+        page.clock.run_for(1_600)
+        wait_for_page_event_until(
+            page,
+            "response",
+            lambda: len(shot_statuses) >= 4,
+            timeout_ms=5_000,
+        )
 
         assert len(shot_statuses) >= 4, f"Expected Live tick screenshots, got {shot_statuses}"
         assert all(status == 304 for _, status in shot_statuses), (
@@ -266,7 +276,12 @@ def test_live_polling_preserves_dom_nodes_and_uses_304_not_modified(
             ".some((el) => el.textContent.includes('同期検証しました'))",
             timeout=5_000,
         )
-        page.wait_for_timeout(300)
+        wait_for_page_event_until(
+            page,
+            "response",
+            lambda: sum(1 for _, st in shot_statuses if st == 200) >= 4,
+            timeout_ms=5_000,
+        )
         sync_200s = [p for p, st in shot_statuses if st == 200]
         assert len(sync_200s) >= 4, (
             f"Expected 200 OK shots after explicit sync, got {shot_statuses}"
@@ -283,6 +298,7 @@ def test_compare_view_live_polling_only_fetches_visible_slots(
         run_mock_server(tmp_path, device_count=6) as (base_url, _, _),
         browser_page(1280, 800) as page,
     ):
+        page.clock.install()
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
             "() => document.querySelectorAll('#gridView .device-card').length === 6",
@@ -320,10 +336,14 @@ def test_compare_view_live_polling_only_fetches_visible_slots(
 
         page.on("request", on_request)
 
-        # Wait for at least one Live polling sweep in Compare View
-        deadline = time.monotonic() + 5.0
-        while len(polled_serials) < 3 and time.monotonic() < deadline:
-            page.wait_for_timeout(150)
+        # Advance virtual clock past Live Monitor interval in Compare View
+        page.clock.run_for(1_600)
+        wait_for_page_event_until(
+            page,
+            "request",
+            lambda: len(polled_serials) >= 3,
+            timeout_ms=5_000,
+        )
 
         assert len(polled_serials) >= 3, (
             f"Expected Live ticks in Compare View, got {polled_serials}"
@@ -359,6 +379,7 @@ def test_audit_modal_pauses_live_monitor_and_resumes_on_close(
         run_mock_server(tmp_path, device_count=4) as (base_url, _, _),
         browser_page(1280, 800) as page,
     ):
+        page.clock.install()
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
             """() => {
@@ -372,8 +393,7 @@ def test_audit_modal_pauses_live_monitor_and_resumes_on_close(
         # Open auditModal while Live Monitor is active
         page.click("#btnAuditBundle")
         page.wait_for_selector("#auditModal[open]", timeout=10_000)
-        # Allow any in-flight screenshot request started before modal open to finish
-        page.wait_for_timeout(250)
+        flush_animation_frames(page)
 
         polled_serials: list[str] = []
 
@@ -385,7 +405,7 @@ def test_audit_modal_pauses_live_monitor_and_resumes_on_close(
         page.on("request", on_request)
 
         # Live Monitor must emit zero screenshot requests while auditModal is open
-        page.wait_for_timeout(3500)
+        page.clock.run_for(3_500)
         assert polled_serials == [], (
             f"Expected zero screenshot requests while auditModal is open, got {polled_serials}"
         )
@@ -394,9 +414,13 @@ def test_audit_modal_pauses_live_monitor_and_resumes_on_close(
         page.click("#btnCloseAuditModal")
         page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
 
-        deadline = time.monotonic() + 5.0
-        while len(polled_serials) < 4 and time.monotonic() < deadline:
-            page.wait_for_timeout(150)
+        page.clock.run_for(1_600)
+        wait_for_page_event_until(
+            page,
+            "request",
+            lambda: len(polled_serials) >= 4,
+            timeout_ms=5_000,
+        )
 
         assert len(polled_serials) >= 4, (
             f"Expected Live Monitor to resume polling after auditModal close, "
@@ -414,6 +438,7 @@ def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(
         run_mock_server(tmp_path, device_count=4) as (base_url, _, _),
         browser_page(800, 600) as page,
     ):
+        page.clock.install()
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
             "() => document.querySelectorAll('#gridView .device-card').length === 4",
@@ -426,7 +451,7 @@ def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(
             toggle.click()
         page.click('[data-grid-layout="row-scroll"]')
         assert page.get_attribute("#gridView", "data-layout") == "row-scroll"
-        page.wait_for_timeout(300)
+        flush_animation_frames(page)
 
         offscreen_serials = page.evaluate(
             """() => {
@@ -452,7 +477,14 @@ def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(
         page.on("request", on_request)
 
         # Offscreen card must receive zero screenshot requests across Live ticks
-        page.wait_for_timeout(3500)
+        page.clock.run_for(1_600)
+        wait_for_page_event_until(
+            page,
+            "request",
+            lambda: len([s for s in polled_serials if s != "mock-ipad-01"]) >= 3,
+            timeout_ms=5_000,
+        )
+        page.clock.run_for(2_000)
         assert "mock-ipad-01" not in polled_serials, (
             f"Offscreen card mock-ipad-01 should not be polled, got {polled_serials}"
         )
@@ -471,9 +503,19 @@ def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(
         )
 
         # Newly revealed card should load immediately and keep polling on Live ticks
-        deadline = time.monotonic() + 5.0
-        while polled_serials.count("mock-ipad-01") < 2 and time.monotonic() < deadline:
-            page.wait_for_timeout(150)
+        wait_for_page_event_until(
+            page,
+            "request",
+            lambda: polled_serials.count("mock-ipad-01") >= 1,
+            timeout_ms=5_000,
+        )
+        page.clock.run_for(1_600)
+        wait_for_page_event_until(
+            page,
+            "request",
+            lambda: polled_serials.count("mock-ipad-01") >= 2,
+            timeout_ms=5_000,
+        )
 
         assert polled_serials.count("mock-ipad-01") >= 2, (
             f"Expected revealed mock-ipad-01 to load and poll, got {polled_serials}"
@@ -499,11 +541,18 @@ def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(
         page.wait_for_selector("#gridView .device-card", timeout=10_000)
         _expand_if_compact()
         page.click('[data-grid-layout="fit-all"]')
-        page.wait_for_timeout(300)
+        flush_animation_frames(page)
 
         # Confirm visible cards resume polling cleanly without duplicate timers
         polled_serials.clear()
-        page.wait_for_timeout(2200)
+        page.clock.run_for(1_600)
+        wait_for_page_event_until(
+            page,
+            "request",
+            lambda: len(polled_serials) >= 4,
+            timeout_ms=5_000,
+        )
+        page.clock.run_for(600)
         assert len(polled_serials) >= 4, (
             f"Expected visible cards to resume polling after switches, got {polled_serials}"
         )
@@ -524,84 +573,96 @@ def test_live_touch_open_aborts_in_flight_grid_screenshots(
     fleet = app.state.runtime.fleet
     real_take_screenshot = fleet.take_screenshot
     slow_mode = {"enabled": False}
+    shot_gate = AsyncGate()
 
     async def delayed_take_screenshot(serial: str, *args: Any, **kwargs: Any) -> bytes:
         if slow_mode["enabled"]:
-            await asyncio.sleep(2.5)
+            await shot_gate.wait()
         return await real_take_screenshot(serial, *args, **kwargs)
 
     fleet.take_screenshot = delayed_take_screenshot
 
-    with (
-        run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
-        browser_page(1280, 800) as page,
-    ):
-        page.goto(base_url, wait_until="networkidle")
-        page.wait_for_function(
-            """() => {
-                const sel = '#gridView img[data-preview-serial]';
-                const imgs = [...document.querySelectorAll(sel)];
-                return imgs.length === 4 && imgs.every((img) => img.src.startsWith('blob:'));
-            }""",
-            timeout=10_000,
-        )
+    try:
+        with (
+            run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
+            browser_page(1280, 800) as page,
+        ):
+            page.clock.install()
+            page.goto(base_url, wait_until="networkidle")
+            page.wait_for_function(
+                """() => {
+                    const sel = '#gridView img[data-preview-serial]';
+                    const imgs = [...document.querySelectorAll(sel)];
+                    return imgs.length === 4 && imgs.every((img) => img.src.startsWith('blob:'));
+                }""",
+                timeout=10_000,
+            )
 
-        # Slow down subsequent Grid screenshot fetches so Live Monitor ticks stay in flight
-        slow_mode["enabled"] = True
-        in_flight_shots: list[Any] = []
-        failed_shots: list[tuple[str, str]] = []
-        post_open_responses: list[tuple[str, int]] = []
-        modal_opened = {"value": False}
+            # Gate subsequent Grid screenshot fetches so Live Monitor ticks stay in flight
+            slow_mode["enabled"] = True
+            in_flight_shots: list[Any] = []
+            failed_shots: list[tuple[str, str]] = []
+            post_open_responses: list[tuple[str, int]] = []
+            modal_opened = {"value": False}
 
-        def on_request(req: Any) -> None:
-            path = urlparse(req.url).path
-            if path.endswith("/screenshot") and not modal_opened["value"]:
-                in_flight_shots.append(req)
+            def on_request(req: Any) -> None:
+                path = urlparse(req.url).path
+                if path.endswith("/screenshot") and not modal_opened["value"]:
+                    in_flight_shots.append(req)
 
-        def on_request_failed(req: Any) -> None:
-            path = urlparse(req.url).path
-            if path.endswith("/screenshot"):
-                failed_shots.append((path, req.failure or ""))
+            def on_request_failed(req: Any) -> None:
+                path = urlparse(req.url).path
+                if path.endswith("/screenshot"):
+                    failed_shots.append((path, req.failure or ""))
 
-        def on_response(resp: Any) -> None:
-            path = urlparse(resp.url).path
-            if path.endswith("/screenshot") and modal_opened["value"]:
-                post_open_responses.append((path, resp.status))
+            def on_response(resp: Any) -> None:
+                path = urlparse(resp.url).path
+                if path.endswith("/screenshot") and modal_opened["value"]:
+                    post_open_responses.append((path, resp.status))
 
-        page.on("request", on_request)
-        page.on("requestfailed", on_request_failed)
-        page.on("response", on_response)
+            page.on("request", on_request)
+            page.on("requestfailed", on_request_failed)
+            page.on("response", on_response)
 
-        # Wait until Live Monitor starts a sweep with all 4 screenshot requests in flight
-        deadline = time.monotonic() + 5.0
-        while len(in_flight_shots) < 4 and time.monotonic() < deadline:
-            page.wait_for_timeout(50)
-        assert len(in_flight_shots) == 4, (
-            f"Expected 4 in-flight Grid screenshot requests, got {len(in_flight_shots)}"
-        )
+            # Advance virtual clock so Live Monitor starts a sweep with all 4 requests in flight
+            page.clock.run_for(1_600)
+            wait_for_page_event_until(
+                page,
+                "request",
+                lambda: len(in_flight_shots) >= 4,
+                timeout_ms=5_000,
+            )
+            assert len(in_flight_shots) == 4, (
+                f"Expected 4 in-flight Grid screenshot requests, got {len(in_flight_shots)}"
+            )
 
-        # Open Live Touch while those 4 Grid screenshot requests are still pending
-        modal_opened["value"] = True
-        page.click('.btn-open-fullscreen[data-fullscreen-serial="mock-android-01"]')
-        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+            # Open Live Touch while those 4 Grid screenshot requests are still pending
+            modal_opened["value"] = True
+            page.click('.btn-open-fullscreen[data-fullscreen-serial="mock-android-01"]')
+            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
 
-        # Every pre-open Grid screenshot request must abort immediately
-        abort_deadline = time.monotonic() + 2.0
-        while len(failed_shots) < 4 and time.monotonic() < abort_deadline:
-            page.wait_for_timeout(50)
+            # Every pre-open Grid screenshot request must abort immediately
+            wait_for_page_event_until(
+                page,
+                "requestfailed",
+                lambda: len(failed_shots) >= 4,
+                timeout_ms=5_000,
+            )
 
-        assert len(failed_shots) == 4, (
-            f"Expected all 4 pre-open screenshot requests to abort, got {failed_shots}"
-        )
-        assert all("ERR_ABORTED" in reason for _, reason in failed_shots), (
-            f"Expected net::ERR_ABORTED failures, got {failed_shots}"
-        )
+            assert len(failed_shots) == 4, (
+                f"Expected all 4 pre-open screenshot requests to abort, got {failed_shots}"
+            )
+            assert all("ERR_ABORTED" in reason for _, reason in failed_shots), (
+                f"Expected net::ERR_ABORTED failures, got {failed_shots}"
+            )
 
-        # Wait briefly and verify zero pre-open or new Grid screenshots complete while open
-        page.wait_for_timeout(600)
-        assert post_open_responses == [], (
-            f"Expected zero Grid screenshot completions after open, got {post_open_responses}"
-        )
+            # Advance virtual clock and verify zero Grid screenshots complete while open
+            page.clock.run_for(2_000)
+            assert post_open_responses == [], (
+                f"Expected zero Grid screenshot completions after open, got {post_open_responses}"
+            )
+    finally:
+        shot_gate.release()
 
 
 @pytest.mark.ui
@@ -614,6 +675,7 @@ def test_live_touch_defers_websocket_refreshes_and_replays_coalesced_on_close(
         run_mock_server(tmp_path, device_count=4) as (base_url, _, _),
         browser_page(1280, 800) as page,
     ):
+        page.clock.install()
         ws_holder: dict[str, Any] = {"ws": None}
 
         def handle_ws(ws: Any) -> None:
@@ -671,8 +733,8 @@ def test_live_touch_defers_websocket_refreshes_and_replays_coalesced_on_close(
         for event in ws_events:
             ws_holder["ws"].send(json.dumps(event))
 
-        # Wait past debounce and polling windows; zero Grid traffic may fire while open
-        page.wait_for_timeout(800)
+        # Advance virtual clock past debounce and polling windows; zero Grid traffic may fire
+        page.clock.run_for(2_000)
         assert while_open_requests == [], (
             f"Expected zero Grid requests while Live Touch is open, got {while_open_requests}"
         )
@@ -682,16 +744,19 @@ def test_live_touch_defers_websocket_refreshes_and_replays_coalesced_on_close(
         page.click("#btnCloseLiveTouch")
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
 
-        deadline = time.monotonic() + 4.0
-        while (
-            after_close_requests.count("/api/devices") < 1
-            or after_close_requests.count("/api/jobs") < 1
-            or sum(1 for p in after_close_requests if p.endswith("/screenshot")) < 4
-        ) and time.monotonic() < deadline:
-            page.wait_for_timeout(100)
+        wait_for_page_event_until(
+            page,
+            "request",
+            lambda: (
+                after_close_requests.count("/api/devices") >= 1
+                and after_close_requests.count("/api/jobs") >= 1
+                and sum(1 for p in after_close_requests if p.endswith("/screenshot")) >= 4
+            ),
+            timeout_ms=5_000,
+        )
 
-        # Wait past another debounce window to ensure no duplicate replays occurred
-        page.wait_for_timeout(300)
+        # Advance past another debounce window to ensure no duplicate replays occurred
+        page.clock.run_for(400)
         assert after_close_requests.count("/api/devices") == 1, (
             f"Expected 1 coalesced /api/devices refresh after close, got {after_close_requests}"
         )
@@ -713,14 +778,15 @@ def test_live_touch_close_aborts_wda_requests_cleanly_with_zero_stale_toasts(
     class SlowMockWdaClient:
         def __init__(self) -> None:
             self.delay_status = False
+            self.gate = AsyncGate()
 
         async def get_status(self) -> dict[str, Any]:
             if self.delay_status:
-                await asyncio.sleep(2.5)
+                await self.gate.wait()
             return {"ready": True, "windowSize": {"width": 390, "height": 844}}
 
         async def tap(self, x: float, y: float) -> dict[str, Any]:
-            await asyncio.sleep(2.5)
+            await self.gate.wait()
             return {"status": "ok", "x": x, "y": y}
 
         async def swipe(
@@ -731,7 +797,7 @@ def test_live_touch_close_aborts_wda_requests_cleanly_with_zero_stale_toasts(
             to_y: float,
             duration: float = 0.25,
         ) -> dict[str, Any]:
-            await asyncio.sleep(2.5)
+            await self.gate.wait()
             return {
                 "status": "ok",
                 "from_x": from_x,
@@ -744,13 +810,13 @@ def test_live_touch_close_aborts_wda_requests_cleanly_with_zero_stale_toasts(
         async def execute_action(
             self, action: str, params: dict[str, Any] | None = None
         ) -> dict[str, Any]:
-            await asyncio.sleep(2.5)
+            await self.gate.wait()
             return {"status": "ok", "action": action, "params": params or {}}
 
         async def execute_input_text(
             self, text: str, *, clear_first: bool = False
         ) -> dict[str, Any]:
-            await asyncio.sleep(2.5)
+            await self.gate.wait()
             return {"status": "ok", "text": text, "clear_first": clear_first}
 
     wda_mock = SlowMockWdaClient()
@@ -887,112 +953,124 @@ def test_live_touch_close_aborts_wda_requests_cleanly_with_zero_stale_toasts(
         page.fill("#liveTouchTextInput", "hello")
         page.click('#liveTouchTextForm button[type="submit"]')
 
-        deadline = time.monotonic() + 3.0
-        while len(started_paths) < 4 and time.monotonic() < deadline:
-            page.wait_for_timeout(50)
-        assert any(p.endswith("/wda/tap") for p in started_paths)
-        assert any(p.endswith("/wda/swipe") for p in started_paths)
-        assert any(p.endswith("/action") for p in started_paths)
-        assert any(p.endswith("/input-text") for p in started_paths)
+        try:
+            wait_for_page_event_until(
+                page,
+                "request",
+                lambda: len(started_paths) >= 4,
+                timeout_ms=5_000,
+            )
+            assert any(p.endswith("/wda/tap") for p in started_paths)
+            assert any(p.endswith("/wda/swipe") for p in started_paths)
+            assert any(p.endswith("/action") for p in started_paths)
+            assert any(p.endswith("/input-text") for p in started_paths)
 
-        page.click("#btnCloseLiveTouch")
-        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+            page.click("#btnCloseLiveTouch")
+            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
 
-        abort_deadline = time.monotonic() + 2.0
-        while len(failed_paths) < 4 and time.monotonic() < abort_deadline:
-            page.wait_for_timeout(50)
+            wait_for_page_event_until(
+                page,
+                "requestfailed",
+                lambda: len(failed_paths) >= 4,
+                timeout_ms=5_000,
+            )
 
-        assert len(failed_paths) == 4, f"Expected 4 aborted Live Touch requests, got {failed_paths}"
-        assert all("ERR_ABORTED" in reason for _, reason in failed_paths), (
-            f"Expected net::ERR_ABORTED on close, got {failed_paths}"
-        )
+            assert len(failed_paths) == 4, (
+                f"Expected 4 aborted Live Touch requests, got {failed_paths}"
+            )
+            assert all("ERR_ABORTED" in reason for _, reason in failed_paths), (
+                f"Expected net::ERR_ABORTED on close, got {failed_paths}"
+            )
 
-        # Verify img.src = '' was never set and teardown ran exactly once
-        teardown_stats = page.evaluate(
-            """() => ({
-                emptySrcSets: window.__wdaImgEmptySrcSets,
-                removeSrcCalls: window.__wdaImgRemoveSrcCalls,
-                containerRemovals: window.__wdaContainerRemovals,
-                toastCount: document.querySelectorAll('#toastStack .toast').length,
-            })"""
-        )
-        assert teardown_stats["emptySrcSets"] == 0, (
-            f"teardownLiveTouchWdaView must not assign img.src = '', got {teardown_stats}"
-        )
-        assert teardown_stats["removeSrcCalls"] == 1, (
-            f"Expected img.removeAttribute('src') once on close, got {teardown_stats}"
-        )
-        assert teardown_stats["containerRemovals"] == 1, (
-            f"Expected single teardown on #btnCloseLiveTouch, got {teardown_stats}"
-        )
-        assert teardown_stats["toastCount"] == 0, (
-            f"Expected zero stale toasts on #toastStack after close, got {teardown_stats}"
-        )
+            # Verify img.src = '' was never set and teardown ran exactly once
+            teardown_stats = page.evaluate(
+                """() => ({
+                    emptySrcSets: window.__wdaImgEmptySrcSets,
+                    removeSrcCalls: window.__wdaImgRemoveSrcCalls,
+                    containerRemovals: window.__wdaContainerRemovals,
+                    toastCount: document.querySelectorAll('#toastStack .toast').length,
+                })"""
+            )
+            assert teardown_stats["emptySrcSets"] == 0, (
+                f"teardownLiveTouchWdaView must not assign img.src = '', got {teardown_stats}"
+            )
+            assert teardown_stats["removeSrcCalls"] == 1, (
+                f"Expected img.removeAttribute('src') once on close, got {teardown_stats}"
+            )
+            assert teardown_stats["containerRemovals"] == 1, (
+                f"Expected single teardown on #btnCloseLiveTouch, got {teardown_stats}"
+            )
+            assert teardown_stats["toastCount"] == 0, (
+                f"Expected zero stale toasts on #toastStack after close, got {teardown_stats}"
+            )
 
-        # 2) Dismiss via Escape while /wda/status is in flight
-        wda_mock.delay_status = True
-        started_paths.clear()
-        failed_paths.clear()
-        open_ios_live_touch()
+            # 2) Dismiss via Escape while /wda/status is in flight
+            wda_mock.delay_status = True
+            started_paths.clear()
+            failed_paths.clear()
+            open_ios_live_touch()
 
-        deadline = time.monotonic() + 3.0
-        while (
-            not any(p.endswith("/wda/status") for p in started_paths)
-            and time.monotonic() < deadline
-        ):
-            page.wait_for_timeout(50)
-        assert any(p.endswith("/wda/status") for p in started_paths)
+            wait_for_page_event_until(
+                page,
+                "request",
+                lambda: any(p.endswith("/wda/status") for p in started_paths),
+                timeout_ms=5_000,
+            )
+            assert any(p.endswith("/wda/status") for p in started_paths)
 
-        page.keyboard.press("Escape")
-        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+            page.keyboard.press("Escape")
+            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
 
-        abort_deadline = time.monotonic() + 2.0
-        while (
-            not any(p.endswith("/wda/status") for p, _ in failed_paths)
-            and time.monotonic() < abort_deadline
-        ):
-            page.wait_for_timeout(50)
-        assert any(
-            p.endswith("/wda/status") and "ERR_ABORTED" in reason for p, reason in failed_paths
-        ), f"Expected /wda/status abort on Escape, got {failed_paths}"
-        assert page.locator("#toastStack .toast").count() == 0
+            wait_for_page_event_until(
+                page,
+                "requestfailed",
+                lambda: any(p.endswith("/wda/status") for p, _ in failed_paths),
+                timeout_ms=5_000,
+            )
+            assert any(
+                p.endswith("/wda/status") and "ERR_ABORTED" in reason
+                for p, reason in failed_paths
+            ), f"Expected /wda/status abort on Escape, got {failed_paths}"
+            assert page.locator("#toastStack .toast").count() == 0
 
-        # 3) Dismiss via backdrop click while /wda/tap is in flight
-        wda_mock.delay_status = False
-        started_paths.clear()
-        failed_paths.clear()
-        open_ios_live_touch()
-        page.wait_for_selector("#liveTouchWdaImg", timeout=5_000)
-        box = page.locator("#liveTouchWdaImg").bounding_box()
-        assert box is not None
-        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-        page.mouse.down()
-        page.mouse.up()
+            # 3) Dismiss via backdrop click while /wda/tap is in flight
+            wda_mock.delay_status = False
+            started_paths.clear()
+            failed_paths.clear()
+            open_ios_live_touch()
+            page.wait_for_selector("#liveTouchWdaImg", timeout=5_000)
+            box = page.locator("#liveTouchWdaImg").bounding_box()
+            assert box is not None
+            page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            page.mouse.down()
+            page.mouse.up()
 
-        deadline = time.monotonic() + 3.0
-        while (
-            not any(p.endswith("/wda/tap") for p in started_paths)
-            and time.monotonic() < deadline
-        ):
-            page.wait_for_timeout(50)
-        assert any(p.endswith("/wda/tap") for p in started_paths)
+            wait_for_page_event_until(
+                page,
+                "request",
+                lambda: any(p.endswith("/wda/tap") for p in started_paths),
+                timeout_ms=5_000,
+            )
+            assert any(p.endswith("/wda/tap") for p in started_paths)
 
-        # Click backdrop outside the dialog bounds (top-left corner of viewport)
-        page.mouse.click(4, 4)
-        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+            # Click backdrop outside the dialog bounds (top-left corner of viewport)
+            page.mouse.click(4, 4)
+            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
 
-        abort_deadline = time.monotonic() + 2.0
-        while (
-            not any(p.endswith("/wda/tap") for p, _ in failed_paths)
-            and time.monotonic() < abort_deadline
-        ):
-            page.wait_for_timeout(50)
-        assert any(
-            p.endswith("/wda/tap") and "ERR_ABORTED" in reason for p, reason in failed_paths
-        ), f"Expected /wda/tap abort on backdrop click, got {failed_paths}"
+            wait_for_page_event_until(
+                page,
+                "requestfailed",
+                lambda: any(p.endswith("/wda/tap") for p, _ in failed_paths),
+                timeout_ms=5_000,
+            )
+            assert any(
+                p.endswith("/wda/tap") and "ERR_ABORTED" in reason for p, reason in failed_paths
+            ), f"Expected /wda/tap abort on backdrop click, got {failed_paths}"
 
-        page.wait_for_timeout(300)
-        assert page.locator("#toastStack .toast").count() == 0
+            flush_animation_frames(page)
+            assert page.locator("#toastStack .toast").count() == 0
+        finally:
+            wda_mock.gate.release()
 
 
 @pytest.mark.ui
@@ -1016,6 +1094,7 @@ def test_disconnected_device_prunes_blob_urls_state_and_stops_404_polling(
         run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
         browser_page(1280, 800) as page,
     ):
+        page.clock.install()
         page_errors: list[str] = []
         page.on("pageerror", lambda exc: page_errors.append(str(exc)))
         page.add_init_script(
@@ -1112,7 +1191,14 @@ def test_disconnected_device_prunes_blob_urls_state_and_stops_404_polling(
         page.on("request", on_request)
         page.on("response", on_response)
 
-        page.wait_for_timeout(3500)
+        page.clock.run_for(1_600)
+        wait_for_page_event_until(
+            page,
+            "request",
+            lambda: len(screenshot_requests) >= 3,
+            timeout_ms=5_000,
+        )
+        page.clock.run_for(2_000)
         assert not any(serial == "mock-android-01" for serial, _ in screenshot_requests), (
             f"Disconnected device was still polled: {screenshot_requests}"
         )
@@ -1171,7 +1257,7 @@ def test_disconnected_device_prunes_blob_urls_state_and_stops_404_polling(
 
         # Compare View with zero devices must render cleanly and emit zero screenshot polls
         page.click('[data-view="compare"]')
-        page.wait_for_timeout(2000)
+        page.clock.run_for(2_000)
         assert screenshot_404s == [], (
             f"Unexpected 404 screenshot polls with zero devices: {screenshot_404s}"
         )
@@ -1391,6 +1477,7 @@ def test_fit_all_12_devices_caps_concurrent_screenshots_at_4(
             if urlparse(resp.url).path.endswith("/screenshot"):
                 total_completed += 1
 
+        page.clock.install()
         page.on("response", on_response)
 
         page.goto(base_url, wait_until="domcontentloaded")
@@ -1403,10 +1490,14 @@ def test_fit_all_12_devices_caps_concurrent_screenshots_at_4(
         )
         assert page.get_attribute("#gridView", "data-layout") == "fit-all"
 
-        # Wait for at least one subsequent Live Monitor sweep across all 12 cards
-        deadline = time.monotonic() + 6.0
-        while total_completed < 24 and time.monotonic() < deadline:
-            page.wait_for_timeout(150)
+        # Advance virtual clock for at least one subsequent Live Monitor sweep across all 12 cards
+        page.clock.run_for(1_600)
+        wait_for_page_event_until(
+            page,
+            "response",
+            lambda: total_completed >= 24,
+            timeout_ms=10_000,
+        )
 
         peak_fetch = page.evaluate("() => window.__shotFetchPeak")
         assert total_completed >= 24, f"Expected >=24 completed screenshots, got {total_completed}"
@@ -1474,6 +1565,7 @@ def test_hung_and_failing_device_times_out_enters_backoff_without_stalling_fleet
             if path.startswith("/api/devices/") and path.endswith("/screenshot"):
                 failed_serials.append((path.split("/")[3], req.failure or ""))
 
+        page.clock.install()
         page.on("request", on_request)
         page.on("requestfailed", on_request_failed)
 
@@ -1497,13 +1589,14 @@ def test_hung_and_failing_device_times_out_enters_backoff_without_stalling_fleet
                 timeout=4_000,
             )
 
-            # Hung mock-android-01 must abort at the 5000ms frontend timeout and enter backoff
-            timeout_deadline = time.monotonic() + 7.5
-            while (
-                not any(s == "mock-android-01" for s, _ in failed_serials)
-                and time.monotonic() < timeout_deadline
-            ):
-                page.wait_for_timeout(100)
+            # Advance virtual clock past the 5000ms frontend timeout so mock-android-01 aborts
+            page.clock.run_for(5_100)
+            wait_for_page_event_until(
+                page,
+                "requestfailed",
+                lambda: any(s == "mock-android-01" for s, _ in failed_serials),
+                timeout_ms=5_000,
+            )
 
             assert any(
                 s == "mock-android-01" and "ERR_ABORTED" in reason for s, reason in failed_serials
@@ -1513,12 +1606,13 @@ def test_hung_and_failing_device_times_out_enters_backoff_without_stalling_fleet
             # backoff; the 11 healthy devices must refresh while mock-android-01 is skipped.
             requested_serials.clear()
             page.evaluate("() => fetch('/_test/emit-refresh-shots', { method: 'POST' })")
-            refresh_deadline = time.monotonic() + 2.0
-            while (
-                len([s for s in requested_serials if s != "mock-android-01"]) < 11
-                and time.monotonic() < refresh_deadline
-            ):
-                page.wait_for_timeout(50)
+            page.clock.run_for(200)
+            wait_for_page_event_until(
+                page,
+                "request",
+                lambda: len([s for s in requested_serials if s != "mock-android-01"]) >= 11,
+                timeout_ms=5_000,
+            )
 
             healthy_refreshed = [s for s in requested_serials if s != "mock-android-01"]
             assert len(healthy_refreshed) >= 11, (
@@ -1530,8 +1624,9 @@ def test_hung_and_failing_device_times_out_enters_backoff_without_stalling_fleet
                 f"got {requested_serials}"
             )
 
-            # Once mock-android-01 recovers, subsequent Live Monitor ticks load its preview
+            # Once mock-android-01 recovers, advance past backoff/tick so its preview loads
             page.evaluate("() => fetch('/_test/recover-hung-device', { method: 'POST' })")
+            page.clock.run_for(2_500)
             page.wait_for_function(
                 """() => {
                     const img = document.querySelector(
@@ -1558,90 +1653,109 @@ def test_live_touch_open_aborts_queued_and_active_12_device_grid_screenshots(
     fleet = app.state.runtime.fleet
     real_take_screenshot = fleet.take_screenshot
     slow_mode = {"enabled": False}
+    shot_gate = AsyncGate()
 
     async def delayed_take_screenshot(serial: str, *args: Any, **kwargs: Any) -> bytes:
         if slow_mode["enabled"]:
-            await asyncio.sleep(2.5)
+            await shot_gate.wait()
         return await real_take_screenshot(serial, *args, **kwargs)
 
     fleet.take_screenshot = delayed_take_screenshot
 
-    with (
-        run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
-        browser_page(1440, 900) as page,
-    ):
-        page.goto(base_url, wait_until="networkidle")
-        page.wait_for_function(
-            """() => {
-                const imgs = [...document.querySelectorAll('#gridView img[data-preview-serial]')];
-                return imgs.length === 12 && imgs.every((img) => img.src.startsWith('blob:'));
-            }""",
-            timeout=15_000,
-        )
+    try:
+        with (
+            run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
+            browser_page(1440, 900) as page,
+        ):
+            page.clock.install()
+            page.goto(base_url, wait_until="networkidle")
+            page.wait_for_function(
+                """() => {
+                    const sel = '#gridView img[data-preview-serial]';
+                    const imgs = [...document.querySelectorAll(sel)];
+                    return imgs.length === 12 && imgs.every((img) => img.src.startsWith('blob:'));
+                }""",
+                timeout=15_000,
+            )
 
-        slow_mode["enabled"] = True
-        pre_open_shots: list[str] = []
-        post_open_shots: list[str] = []
-        failed_shots: list[tuple[str, str]] = []
-        modal_opened = {"value": False}
+            slow_mode["enabled"] = True
+            pre_open_shots: list[str] = []
+            post_open_shots: list[str] = []
+            failed_shots: list[tuple[str, str]] = []
+            modal_opened = {"value": False}
 
-        def on_request(req: Any) -> None:
-            path = urlparse(req.url).path
-            if path.endswith("/screenshot"):
-                if modal_opened["value"]:
-                    post_open_shots.append(path)
-                else:
-                    pre_open_shots.append(path)
+            def on_request(req: Any) -> None:
+                path = urlparse(req.url).path
+                if path.endswith("/screenshot"):
+                    if modal_opened["value"]:
+                        post_open_shots.append(path)
+                    else:
+                        pre_open_shots.append(path)
 
-        def on_request_failed(req: Any) -> None:
-            path = urlparse(req.url).path
-            if path.endswith("/screenshot"):
-                failed_shots.append((path, req.failure or ""))
+            def on_request_failed(req: Any) -> None:
+                path = urlparse(req.url).path
+                if path.endswith("/screenshot"):
+                    failed_shots.append((path, req.failure or ""))
 
-        page.on("request", on_request)
-        page.on("requestfailed", on_request_failed)
+            page.on("request", on_request)
+            page.on("requestfailed", on_request_failed)
 
-        # Wait until the 4-slot pool fills for the 12-device Live Monitor sweep
-        deadline = time.monotonic() + 5.0
-        while len(pre_open_shots) < 4 and time.monotonic() < deadline:
-            page.wait_for_timeout(50)
-        assert len(pre_open_shots) == 4, (
-            f"Expected 4 in-flight grid screenshots before Live Touch open, got {pre_open_shots}"
-        )
+            # Advance virtual clock so the 4-slot pool fills for the 12-device Live Monitor sweep
+            page.clock.run_for(1_600)
+            wait_for_page_event_until(
+                page,
+                "request",
+                lambda: len(pre_open_shots) >= 4,
+                timeout_ms=5_000,
+            )
+            assert len(pre_open_shots) == 4, (
+                f"Expected 4 in-flight grid screenshots before Live Touch open, "
+                f"got {pre_open_shots}"
+            )
 
-        # Open Live Touch Modal while 4 requests are active and 8 are queued
-        modal_opened["value"] = True
-        page.click('.btn-open-fullscreen[data-fullscreen-serial="mock-android-01"]')
-        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+            # Open Live Touch Modal while 4 requests are active and 8 are queued
+            modal_opened["value"] = True
+            page.click('.btn-open-fullscreen[data-fullscreen-serial="mock-android-01"]')
+            page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
 
-        abort_deadline = time.monotonic() + 2.0
-        while len(failed_shots) < 4 and time.monotonic() < abort_deadline:
-            page.wait_for_timeout(50)
+            wait_for_page_event_until(
+                page,
+                "requestfailed",
+                lambda: len(failed_shots) >= 4,
+                timeout_ms=5_000,
+            )
 
-        assert len(failed_shots) == 4, (
-            f"Expected all 4 active grid screenshots to abort, got {failed_shots}"
-        )
-        assert all("ERR_ABORTED" in reason for _, reason in failed_shots), (
-            f"Expected net::ERR_ABORTED failures, got {failed_shots}"
-        )
+            assert len(failed_shots) == 4, (
+                f"Expected all 4 active grid screenshots to abort, got {failed_shots}"
+            )
+            assert all("ERR_ABORTED" in reason for _, reason in failed_shots), (
+                f"Expected net::ERR_ABORTED failures, got {failed_shots}"
+            )
 
-        # Zero queued or new grid screenshot requests may be emitted while Live Touch is open
-        page.wait_for_timeout(1800)
-        assert post_open_shots == [], (
-            f"Expected zero new grid screenshot requests while Live Touch is open, "
-            f"got {post_open_shots}"
-        )
+            # Zero queued or new grid screenshot requests may be emitted while Live Touch is open
+            page.clock.run_for(2_000)
+            assert post_open_shots == [], (
+                f"Expected zero new grid screenshot requests while Live Touch is open, "
+                f"got {post_open_shots}"
+            )
 
-        # Closing Live Touch Modal resumes grid screenshot polling cleanly
-        slow_mode["enabled"] = False
-        page.click("#btnCloseLiveTouch")
-        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
-        resume_deadline = time.monotonic() + 5.0
-        while len(post_open_shots) < 4 and time.monotonic() < resume_deadline:
-            page.wait_for_timeout(100)
-        assert len(post_open_shots) >= 4, (
-            f"Expected grid polling to resume after Live Touch close, got {post_open_shots}"
-        )
+            # Closing Live Touch Modal resumes grid screenshot polling cleanly
+            slow_mode["enabled"] = False
+            shot_gate.release()
+            page.click("#btnCloseLiveTouch")
+            page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+            page.clock.run_for(1_600)
+            wait_for_page_event_until(
+                page,
+                "request",
+                lambda: len(post_open_shots) >= 4,
+                timeout_ms=5_000,
+            )
+            assert len(post_open_shots) >= 4, (
+                f"Expected grid polling to resume after Live Touch close, got {post_open_shots}"
+            )
+    finally:
+        shot_gate.release()
 
 
 @pytest.mark.ui
@@ -1654,6 +1768,7 @@ def test_paused_grid_observer_skips_cached_reentry_and_compare_switch_but_loads_
         run_mock_server(tmp_path, device_count=4) as (base_url, _, _),
         browser_page(800, 600) as page,
     ):
+        page.clock.install()
         page.add_init_script("localStorage.setItem('devicelab.gridLayout', 'row-scroll');")
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_function(
@@ -1689,7 +1804,7 @@ def test_paused_grid_observer_skips_cached_reentry_and_compare_switch_but_loads_
                 ?.getAttribute('aria-pressed') === 'false'""",
             timeout=5_000,
         )
-        page.wait_for_timeout(250)
+        flush_animation_frames(page)
 
         polled_serials: list[str] = []
 
@@ -1723,14 +1838,15 @@ def test_paused_grid_observer_skips_cached_reentry_and_compare_switch_but_loads_
         # 2) Re-entering already-cached cards via horizontal scroll must emit zero fetches
         polled_serials.clear()
         page.evaluate("() => { document.getElementById('gridView').scrollLeft = 0; }")
-        page.wait_for_timeout(350)
+        flush_animation_frames(page)
         page.evaluate(
             """() => {
                 const grid = document.getElementById('gridView');
                 grid.scrollLeft = grid.scrollWidth;
             }"""
         )
-        page.wait_for_timeout(350)
+        flush_animation_frames(page)
+        page.clock.run_for(400)
         assert polled_serials == [], (
             f"Expected zero screenshot fetches on cached card scroll re-entry while paused, "
             f"got {polled_serials}"
@@ -1738,17 +1854,18 @@ def test_paused_grid_observer_skips_cached_reentry_and_compare_switch_but_loads_
 
         # 3) Switching Grid -> Compare -> Grid while paused must emit zero fetches for cached cards
         page.evaluate("() => { document.getElementById('gridView').scrollLeft = 0; }")
-        page.wait_for_timeout(200)
+        flush_animation_frames(page)
         polled_serials.clear()
         page.click('[data-view="compare"]')
         page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
-        page.wait_for_timeout(250)
+        flush_animation_frames(page)
         toggle_btn = page.locator("#btnToggleMobileChrome")
         if toggle_btn.is_visible() and toggle_btn.get_attribute("aria-expanded") == "false":
             toggle_btn.click()
         page.click('[data-view="grid"]')
         page.wait_for_selector("#gridView .device-card", timeout=5_000)
-        page.wait_for_timeout(600)
+        flush_animation_frames(page)
+        page.clock.run_for(600)
         assert polled_serials == [], (
             f"Expected zero screenshot fetches on Compare-to-Grid switch while paused, "
             f"got {polled_serials}"
@@ -1765,6 +1882,7 @@ def test_zero_dimension_grid_fallback_returns_empty_and_avoids_full_fleet_fetch(
         run_mock_server(tmp_path, device_count=6) as (base_url, _, _),
         browser_page(1280, 800) as page,
     ):
+        page.clock.install()
         # Keep gridVisibilityObserverReady false and force #gridView to 0x0 before layout settles
         page.add_init_script(
             """(() => {
@@ -1799,8 +1917,8 @@ def test_zero_dimension_grid_fallback_returns_empty_and_avoids_full_fleet_fetch(
             timeout=10_000,
         )
 
-        # Wait across a full Live Monitor interval while #gridView has 0x0 dimensions
-        page.wait_for_timeout(2200)
+        # Advance virtual clock across a full Live Monitor interval while #gridView is 0x0
+        page.clock.run_for(2_200)
         assert polled_serials == [], (
             f"Expected zero screenshot fetches while #gridView has 0x0 dimensions, "
             f"got {polled_serials}"
@@ -1808,9 +1926,13 @@ def test_zero_dimension_grid_fallback_returns_empty_and_avoids_full_fleet_fetch(
 
         # Once #gridView regains real dimensions, fallback detects visible cards and fetches them
         page.evaluate("() => document.getElementById('zero-dim-grid-test-style')?.remove()")
-        deadline = time.monotonic() + 5.0
-        while len(set(polled_serials)) < 6 and time.monotonic() < deadline:
-            page.wait_for_timeout(150)
+        page.clock.run_for(1_600)
+        wait_for_page_event_until(
+            page,
+            "request",
+            lambda: len(set(polled_serials)) >= 6,
+            timeout_ms=5_000,
+        )
 
         assert len(set(polled_serials)) == 6, (
             f"Expected visible cards to fetch once #gridView has non-zero dimensions, "
@@ -1842,6 +1964,8 @@ def test_clear_preview_etags_invalidates_in_flight_pre_mutation_screenshot(
     fleet = app.state.runtime.fleet
     real_take_screenshot = fleet.take_screenshot
 
+    pre_entered = threading.Event()
+    pre_finished = threading.Event()
     phase: dict[str, Any] = {
         "mode": "normal",
         "release_pre": None,
@@ -1869,7 +1993,11 @@ def test_clear_preview_etags_invalidates_in_flight_pre_mutation_screenshot(
             phase["pre_count"] += 1
             if phase["release_pre"] is None:
                 phase["release_pre"] = asyncio.Event()
-            await phase["release_pre"].wait()
+            pre_entered.set()
+            try:
+                await phase["release_pre"].wait()
+            finally:
+                pre_finished.set()
             return response
         return await call_next(request)
 
@@ -1891,6 +2019,7 @@ def test_clear_preview_etags_invalidates_in_flight_pre_mutation_screenshot(
         browser_page(1280, 800) as page,
     ):
         try:
+            page.clock.install()
             page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
             page.wait_for_function(
                 """() => {
@@ -1903,9 +2032,8 @@ def test_clear_preview_etags_invalidates_in_flight_pre_mutation_screenshot(
 
             # Gate the next Live Monitor screenshot for mock-android-01 so it stays in flight
             page.evaluate("() => fetch('/_test/set-phase/gate_pre', { method: 'POST' })")
-            start_deadline = time.monotonic() + 5.0
-            while phase["pre_count"] < 1 and time.monotonic() < start_deadline:
-                page.wait_for_timeout(50)
+            page.clock.run_for(1_600)
+            assert pre_entered.wait(timeout=5.0), "Expected pre-mutation screenshot to be in flight"
             assert phase["pre_count"] == 1, "Expected pre-mutation screenshot to be in flight"
 
             # Pause Live Monitor so no extra ticks interfere, then switch backend to post-mutation
@@ -1952,7 +2080,9 @@ def test_clear_preview_etags_invalidates_in_flight_pre_mutation_screenshot(
 
             # Release the stale pre-mutation (red) response and confirm it is discarded
             page.evaluate("() => fetch('/_test/set-phase/release_pre', { method: 'POST' })")
-            page.wait_for_timeout(500)
+            assert pre_finished.wait(timeout=5.0), "Expected pre-mutation handler to finish"
+            flush_animation_frames(page)
+            page.clock.run_for(500)
 
             after_state = page.evaluate(
                 """() => {
@@ -1989,6 +2119,7 @@ def test_corrupt_screenshot_blob_decode_failure_preserves_valid_preview_and_etag
         run_mock_server(tmp_path, device_count=4) as (base_url, _, _),
         browser_page(1280, 800) as page,
     ):
+        page.clock.install()
         initial_etags: list[str] = []
 
         def on_response(resp: Any) -> None:
@@ -2038,12 +2169,25 @@ def test_corrupt_screenshot_blob_decode_failure_preserves_valid_preview_and_etag
 
         page.route("**/api/devices/mock-android-01/screenshot*", intercept_screenshot)
 
-        # Wait for the corrupt 200 response AND one subsequent poll carrying If-None-Match
-        deadline = time.monotonic() + 6.0
-        while (
-            not route_state["corrupt_sent"] or not route_state["after_if_none_match"]
-        ) and time.monotonic() < deadline:
-            page.wait_for_timeout(150)
+        # Advance virtual clock for corrupt 200 response AND one subsequent poll with If-None-Match
+        page.clock.run_for(1_600)
+        wait_for_page_event_until(
+            page,
+            "response",
+            lambda: route_state["corrupt_sent"],
+            timeout_ms=5_000,
+        )
+        for _ in range(3):
+            if route_state["after_if_none_match"]:
+                break
+            flush_animation_frames(page)
+            page.clock.run_for(1_600)
+            wait_for_page_event_until(
+                page,
+                "response",
+                lambda: bool(route_state["after_if_none_match"]),
+                timeout_ms=2_000,
+            )
 
         assert route_state["corrupt_sent"] is True
         assert route_state["after_if_none_match"], (
