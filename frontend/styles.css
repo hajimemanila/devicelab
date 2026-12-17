@@ -3456,7 +3456,7 @@ dialog.live-touch-modal::backdrop {
 }
 
 .live-touch-modal__title-wrap .port-pill {
-  flex-shrink: 1;
+  flex-shrink: 10;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3470,7 +3470,7 @@ dialog.live-touch-modal::backdrop {
   display: flex;
   flex-direction: row;
   align-items: stretch;
-  gap: 8px;
+  gap: 0;
   padding: 0;
 }
 

@@ -1861,8 +1861,11 @@ function computeLiveTouchModalWidth(
   const FALLBACK_HTTPS_NOTICE_HEIGHT = 48;
   const DEFAULT_TOOLBAR_WIDTH = 48;
   const NATIVE_BAR_WIDTH = 60;
-  // 2px modal border (1px left + 1px right) + 8px stage flex gap
-  const BORDER_AND_GAP_SLACK = 10;
+  // 2px modal border (1px left + 1px right); stage flex gap is 0
+  const BORDER_AND_GAP_SLACK = 2;
+  // ws-scrcpy-web renders an internal status bar inside the Android iframe
+  const SCRCPY_STATUS_BAR_HEIGHT = 32;
+  const MIN_MODAL_WIDTH = 260;
 
   const aspectRatio = getDeviceAspectRatio(dev, orientation, streamDimensions);
 
@@ -1900,12 +1903,14 @@ function computeLiveTouchModalWidth(
     }
   }
 
-  const streamWidth = stageHeight * aspectRatio;
+  const scrcpyStatusBarOffset = isIosDevice(dev) ? 0 : SCRCPY_STATUS_BAR_HEIGHT;
+  const effectiveStreamHeight = Math.max(1, stageHeight - scrcpyStatusBarOffset);
+  const streamWidth = effectiveStreamHeight * aspectRatio;
   const nativeBarWidth = nativeBar ? NATIVE_BAR_WIDTH : 0;
   const totalWidth = Math.round(
     streamWidth + customToolbarWidth + nativeBarWidth + BORDER_AND_GAP_SLACK
   );
-  return `clamp(340px, ${totalWidth}px, 94vw)`;
+  return `clamp(${MIN_MODAL_WIDTH}px, ${totalWidth}px, 94vw)`;
 }
 
 function updateLiveTouchModalWidth(dev) {
