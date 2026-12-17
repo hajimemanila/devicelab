@@ -1156,4 +1156,341 @@ def test_android_live_touch_ignores_prestream_canvas_default_and_tracks_real_rot
         )
 
 
+def test_live_touch_popover_tab_trap_and_escape_focus_restoration(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Tab/Shift+Tab wrap inside all Live Touch popovers and Escape restores trigger focus."""
+    with browser_page(1440, 900) as page:
+        _route_mock_embed(page)
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+        page.click("#btnLiveMonitor")
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        popovers = (
+            ("text", "liveTouchTextPopover"),
+            ("shortcuts", "liveTouchShortcutsPopover"),
+            ("hotkeys", "liveTouchHotkeysPopover"),
+        )
+        for name, panel_id in popovers:
+            trigger_sel = f'#liveTouchModal [data-lt-popover="{name}"]'
+            page.click(trigger_sel)
+            page.wait_for_selector(f"#{panel_id}", state="visible", timeout=5_000)
+            page.wait_for_function(
+                """(id) => {
+                  const panel = document.getElementById(id);
+                  return Boolean(panel && panel.contains(document.activeElement));
+                }""",
+                arg=panel_id,
+                timeout=5_000,
+            )
+
+            focusable_count = page.evaluate(
+                """(id) => {
+                  const panel = document.getElementById(id);
+                  const sel = [
+                    'a[href]',
+                    'button:not(:disabled)',
+                    'input:not(:disabled):not([type="hidden"])',
+                    'select:not(:disabled)',
+                    'textarea:not(:disabled)',
+                    '[tabindex]:not([tabindex="-1"])',
+                  ].join(', ');
+                  return Array.from(panel.querySelectorAll(sel)).filter((el) =>
+                    !el.hidden &&
+                    !el.closest('[hidden]') &&
+                    !el.matches(':disabled') &&
+                    el.getClientRects().length > 0
+                  ).length;
+                }""",
+                panel_id,
+            )
+            assert focusable_count >= 2, (name, focusable_count)
+
+            # Forward Tab wraps without ever escaping the open popover panel.
+            forward_indices: list[int] = []
+            for _ in range(focusable_count + 2):
+                page.keyboard.press("Tab")
+                state_after = page.evaluate(
+                    """(id) => {
+                      const panel = document.getElementById(id);
+                      const sel = [
+                        'a[href]',
+                        'button:not(:disabled)',
+                        'input:not(:disabled):not([type="hidden"])',
+                        'select:not(:disabled)',
+                        'textarea:not(:disabled)',
+                        '[tabindex]:not([tabindex="-1"])',
+                      ].join(', ');
+                      const items = Array.from(panel.querySelectorAll(sel)).filter((el) =>
+                        !el.hidden &&
+                        !el.closest('[hidden]') &&
+                        !el.matches(':disabled') &&
+                        el.getClientRects().length > 0
+                      );
+                      return {
+                        inside: panel.contains(document.activeElement),
+                        tag: document.activeElement?.tagName || null,
+                        index: items.indexOf(document.activeElement),
+                      };
+                    }""",
+                    panel_id,
+                )
+                assert state_after["inside"], (name, "Tab", state_after)
+                assert state_after["index"] >= 0, (name, "Tab", state_after)
+                forward_indices.append(state_after["index"])
+            assert set(forward_indices) == set(range(focusable_count)), (name, forward_indices)
+            assert any(
+                forward_indices[i] == focusable_count - 1 and forward_indices[i + 1] == 0
+                for i in range(len(forward_indices) - 1)
+            ), (name, forward_indices)
+
+            # Backward Shift+Tab wraps without escaping the open popover panel.
+            backward_indices: list[int] = []
+            for _ in range(focusable_count + 2):
+                page.keyboard.press("Shift+Tab")
+                state_after = page.evaluate(
+                    """(id) => {
+                      const panel = document.getElementById(id);
+                      const sel = [
+                        'a[href]',
+                        'button:not(:disabled)',
+                        'input:not(:disabled):not([type="hidden"])',
+                        'select:not(:disabled)',
+                        'textarea:not(:disabled)',
+                        '[tabindex]:not([tabindex="-1"])',
+                      ].join(', ');
+                      const items = Array.from(panel.querySelectorAll(sel)).filter((el) =>
+                        !el.hidden &&
+                        !el.closest('[hidden]') &&
+                        !el.matches(':disabled') &&
+                        el.getClientRects().length > 0
+                      );
+                      return {
+                        inside: panel.contains(document.activeElement),
+                        index: items.indexOf(document.activeElement),
+                      };
+                    }""",
+                    panel_id,
+                )
+                assert state_after["inside"], (name, "Shift+Tab", state_after)
+                assert state_after["index"] >= 0, (name, "Shift+Tab", state_after)
+                backward_indices.append(state_after["index"])
+            assert set(backward_indices) == set(range(focusable_count)), (name, backward_indices)
+            assert any(
+                backward_indices[i] == 0 and backward_indices[i + 1] == focusable_count - 1
+                for i in range(len(backward_indices) - 1)
+            ), (name, backward_indices)
+
+            # If focus lands outside the active panel, Tab moves to first and Shift+Tab to last.
+            page.evaluate("() => document.getElementById('btnCloseLiveTouch')?.focus()")
+            page.keyboard.press("Tab")
+            assert page.evaluate(
+                """(id) => {
+                  const panel = document.getElementById(id);
+                  return document.activeElement === panel.querySelector('[data-lt-close-popover]');
+                }""",
+                panel_id,
+            ), name
+
+            page.evaluate("() => document.getElementById('btnCloseLiveTouch')?.focus()")
+            page.keyboard.press("Shift+Tab")
+            assert page.evaluate(
+                """(id) => {
+                  const panel = document.getElementById(id);
+                  const sel = [
+                    'a[href]',
+                    'button:not(:disabled)',
+                    'input:not(:disabled):not([type="hidden"])',
+                    'select:not(:disabled)',
+                    'textarea:not(:disabled)',
+                    '[tabindex]:not([tabindex="-1"])',
+                  ].join(', ');
+                  const items = Array.from(panel.querySelectorAll(sel)).filter((el) =>
+                    !el.hidden &&
+                    !el.closest('[hidden]') &&
+                    !el.matches(':disabled') &&
+                    el.getClientRects().length > 0
+                  );
+                  return document.activeElement === items[items.length - 1];
+                }""",
+                panel_id,
+            ), name
+
+            # Escape closes the popover and restores focus to its toolbar trigger button.
+            page.keyboard.press("Escape")
+            page.wait_for_selector(f"#{panel_id}", state="hidden", timeout=5_000)
+            assert page.evaluate(
+                "(sel) => document.activeElement === document.querySelector(sel)",
+                trigger_sel,
+            ), name
+
+        # Single-control popover stays focused on its lone enabled control for Tab and Shift+Tab.
+        page.click('#liveTouchModal [data-lt-popover="shortcuts"]')
+        page.wait_for_selector("#liveTouchShortcutsPopover", state="visible", timeout=5_000)
+        page.evaluate(
+            """() => {
+              for (const btn of document.querySelectorAll(
+                '#liveTouchShortcutsPopover .lt-shortcut-item'
+              )) {
+                btn.disabled = true;
+              }
+              document.querySelector('#liveTouchShortcutsPopover [data-lt-close-popover]')?.focus();
+            }"""
+        )
+        for key in ("Tab", "Shift+Tab"):
+            page.keyboard.press(key)
+            assert page.evaluate(
+                """() => document.activeElement === document.querySelector(
+                  '#liveTouchShortcutsPopover [data-lt-close-popover]'
+                )"""
+            ), key
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#liveTouchShortcutsPopover", state="hidden", timeout=5_000)
+
+
+def test_live_touch_popover_blocks_alt_hotkeys_until_closed(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Alt device hotkeys do not fire behind open popovers and resume once closed."""
+    dispatched_actions: list[str] = []
+
+    with browser_page(1440, 900) as page:
+        _route_mock_embed(page)
+
+        def _record_device_action(req: Any) -> None:
+            if req.method == "POST" and "/api/devices/mock-android-01/" in req.url:
+                dispatched_actions.append(req.url)
+
+        page.on("request", _record_device_action)
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+        page.click("#btnLiveMonitor")
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        assert page.get_attribute("#btnLiveTouchNativeBar", "aria-pressed") == "false"
+
+        for name, panel_id in (
+            ("shortcuts", "liveTouchShortcutsPopover"),
+            ("hotkeys", "liveTouchHotkeysPopover"),
+        ):
+            page.click(f'#liveTouchModal [data-lt-popover="{name}"]')
+            page.wait_for_selector(f"#{panel_id}", state="visible", timeout=5_000)
+            page.wait_for_function(
+                "(id) => document.getElementById(id)?.contains(document.activeElement)",
+                arg=panel_id,
+                timeout=5_000,
+            )
+
+            page.keyboard.press("Alt+t")
+            page.keyboard.press("Alt+h")
+            page.keyboard.press("Alt+i")
+            page.evaluate(
+                "() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+            )
+
+            assert page.get_attribute("#btnLiveTouchNativeBar", "aria-pressed") == "false", name
+            assert page.locator(f"#{panel_id}").is_visible(), name
+            assert page.locator("#liveTouchTextPopover").is_hidden(), name
+            assert dispatched_actions == [], (name, dispatched_actions)
+
+            page.keyboard.press("Escape")
+            page.wait_for_selector(f"#{panel_id}", state="hidden", timeout=5_000)
+
+        # Once the popover is closed, Alt+t toggles #btnLiveTouchNativeBar normally.
+        page.keyboard.press("Alt+t")
+        page.wait_for_function(
+            "() => document.getElementById('btnLiveTouchNativeBar')"
+            "?.getAttribute('aria-pressed') === 'true'",
+            timeout=5_000,
+        )
+
+
+def test_live_touch_hotkeys_popover_keyboard_scrolling_on_short_landscape(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """At 844x390, #liveTouchHotkeysPopover .lt-popover__body is Tab-focusable and scrolls."""
+    with browser_page(844, 390) as page:
+        _route_mock_embed(page)
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        page.click('#liveTouchModal [data-lt-popover="hotkeys"]')
+        page.wait_for_selector("#liveTouchHotkeysPopover", state="visible", timeout=5_000)
+        page.wait_for_function(
+            """() => document.activeElement === document.querySelector(
+              '#liveTouchHotkeysPopover [data-lt-close-popover]'
+            )""",
+            timeout=5_000,
+        )
+
+        body_metrics = page.evaluate(
+            """() => {
+              const body = document.querySelector('#liveTouchHotkeysPopover .lt-popover__body');
+              return {
+                tabIndexAttr: body?.getAttribute('tabindex'),
+                scrollTop: body?.scrollTop ?? -1,
+                scrollHeight: body?.scrollHeight ?? 0,
+                clientHeight: body?.clientHeight ?? 0,
+              };
+            }"""
+        )
+        assert body_metrics["tabIndexAttr"] == "0", body_metrics
+        assert body_metrics["scrollHeight"] > body_metrics["clientHeight"], body_metrics
+        assert body_metrics["scrollTop"] == 0, body_metrics
+
+        page.keyboard.press("Tab")
+        focus_info = page.evaluate(
+            """() => {
+              const body = document.querySelector('#liveTouchHotkeysPopover .lt-popover__body');
+              const cs = body ? getComputedStyle(body) : null;
+              return {
+                isActive: document.activeElement === body,
+                matchesFocusVisible: body ? body.matches(':focus-visible') : false,
+                outlineStyle: cs?.outlineStyle || null,
+                outlineWidth: cs?.outlineWidth || null,
+              };
+            }"""
+        )
+        assert focus_info["isActive"], focus_info
+        assert focus_info["matchesFocusVisible"], focus_info
+        assert focus_info["outlineStyle"] == "solid", focus_info
+        assert focus_info["outlineWidth"] == "2px", focus_info
+
+        page.keyboard.press("PageDown")
+        page.wait_for_function(
+            """() => {
+              const body = document.querySelector('#liveTouchHotkeysPopover .lt-popover__body');
+              return Boolean(body && body.scrollTop > 0);
+            }""",
+            timeout=5_000,
+        )
+        scroll_after_pgdn = page.evaluate(
+            "() => document.querySelector('#liveTouchHotkeysPopover .lt-popover__body').scrollTop"
+        )
+        assert scroll_after_pgdn > 0, scroll_after_pgdn
+
+        # ArrowDown also scrolls when starting from top.
+        page.evaluate(
+            "() => { document.querySelector('#liveTouchHotkeysPopover .lt-popover__body')"
+            ".scrollTop = 0; }"
+        )
+        page.keyboard.press("ArrowDown")
+        page.wait_for_function(
+            """() => {
+              const body = document.querySelector('#liveTouchHotkeysPopover .lt-popover__body');
+              return Boolean(body && body.scrollTop > 0);
+            }""",
+            timeout=5_000,
+        )
+
+
+
 

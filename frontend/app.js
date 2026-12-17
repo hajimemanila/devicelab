@@ -2115,6 +2115,61 @@ function syncLiveTouchToolbarCapabilities(dev) {
   }
 }
 
+const LIVE_TOUCH_POPOVER_FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not(:disabled)',
+  'input:not(:disabled):not([type="hidden"])',
+  'select:not(:disabled)',
+  'textarea:not(:disabled)',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+function getLiveTouchPopoverFocusableElements(panel) {
+  if (!(panel instanceof HTMLElement) || panel.hidden) return [];
+  return Array.from(panel.querySelectorAll(LIVE_TOUCH_POPOVER_FOCUSABLE_SELECTOR)).filter((el) => {
+    if (!(el instanceof HTMLElement)) return false;
+    if (el.hidden || el.closest('[hidden]')) return false;
+    if (el.getAttribute('aria-hidden') === 'true') return false;
+    if (el.matches(':disabled')) return false;
+    if (el.getClientRects().length === 0) return false;
+    return getComputedStyle(el).visibility !== 'hidden';
+  });
+}
+
+function trapLiveTouchPopoverTab(event, popoverName) {
+  if (!els.liveTouchModal || !popoverName) return;
+  const panel = els.liveTouchModal.querySelector(
+    `[data-lt-popover-panel="${CSS.escape(popoverName)}"]`
+  );
+  if (!(panel instanceof HTMLElement) || panel.hidden) return;
+  const focusables = getLiveTouchPopoverFocusableElements(panel);
+  if (focusables.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  if (focusables.length === 1) {
+    event.preventDefault();
+    focusables[0].focus();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  const activeIndex = focusables.indexOf(active);
+  if (activeIndex === -1) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+    return;
+  }
+  if (event.shiftKey && active === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && active === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 function closeLiveTouchPopovers({ restoreFocus = false } = {}) {
   const prevPopover = state.liveTouchOpenPopover;
   state.liveTouchOpenPopover = null;
@@ -6951,10 +7006,19 @@ function bindEvents() {
     if (!els.liveTouchModal?.open) return;
     if (els.notifyModal?.open || els.auditModal?.open) return;
 
-    if (e.key === 'Escape' && state.liveTouchOpenPopover) {
-      e.preventDefault();
-      e.stopPropagation();
-      closeLiveTouchPopovers({ restoreFocus: true });
+    if (state.liveTouchOpenPopover) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeLiveTouchPopovers({ restoreFocus: true });
+        return;
+      }
+
+      if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        trapLiveTouchPopoverTab(e, state.liveTouchOpenPopover);
+        return;
+      }
+
       return;
     }
 
