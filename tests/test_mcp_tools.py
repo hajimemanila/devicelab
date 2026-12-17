@@ -8,10 +8,12 @@ import logging
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
+from mcp.server.fastmcp.exceptions import ToolError
 
 import backend.mcp_server as mcp_server_module
 from backend.core.audit_bundle import AuditBundleGenerator
@@ -20,6 +22,7 @@ from backend.core.fleet import Fleet
 from backend.core.orchestrator import FleetOrchestrator
 from backend.core.security import MAX_SERIALS_PER_REQUEST
 from backend.mcp_server import (
+    TOOL_TAGS,
     BearerAuthMiddleware,
     create_mcp_http_app,
     create_mcp_server,
@@ -35,19 +38,131 @@ def _build_mcp(tmp_path: Path, include_tags: set[str] | None = None):
     return create_mcp_server(fleet, orchestrator, bundle_gen, include_tags=include_tags)
 
 
-async def test_mcp_tag_filtering(tmp_path: Path) -> None:
-    qa_only = _build_mcp(tmp_path, include_tags={"qa"})
-    qa_names = {t.name for t in await qa_only.list_tools()}
-    assert qa_names == {
-        "list_devices",
-        "web_sync_and_inspect",
-        "run_visual_qa",
-        "export_audit_bundle",
-    }
+@pytest.mark.parametrize(
+    "include_tags",
+    [
+        pytest.param({"qa"}, id="qa"),
+        pytest.param({"fleet"}, id="fleet"),
+        pytest.param({"qa", "fleet"}, id="qa-fleet"),
+        pytest.param({"hardware"}, id="hardware"),
+        pytest.param({"core"}, id="core"),
+        pytest.param({"unknown"}, id="unknown"),
+        pytest.param(None, id="none"),
+        pytest.param(set(), id="empty-set"),
+    ],
+)
+async def test_mcp_tag_filtering(
+    tmp_path: Path, include_tags: set[str] | None
+) -> None:
+    mcp = _build_mcp(tmp_path, include_tags=include_tags)
+    tools = {t.name: t for t in await mcp.list_tools()}
 
-    full = _build_mcp(tmp_path, include_tags=None)
-    full_names = {t.name for t in await full.list_tools()}
-    assert len(full_names) == 15
+    if not include_tags:
+        expected_names = set(TOOL_TAGS)
+    else:
+        expected_names = {
+            name for name, tag in TOOL_TAGS.items() if tag == "core" or tag in include_tags
+        }
+
+    assert set(tools) == expected_names
+    for name, tool in tools.items():
+        assert (tool.meta or {}).get("tags") == [TOOL_TAGS[name]]
+
+
+@pytest.mark.parametrize(
+    ("include_tags", "tool_name", "arguments"),
+    [
+        pytest.param(
+            {"qa"},
+            "hardware_vbus_cycle",
+            {"serial": "mock-android-01", "delay_sec": 3},
+            id="qa-excludes-hardware_vbus_cycle",
+        ),
+        pytest.param(
+            {"fleet"},
+            "hardware_vbus_cycle",
+            {"serial": "mock-android-01", "delay_sec": 3},
+            id="fleet-excludes-hardware_vbus_cycle",
+        ),
+        pytest.param(
+            {"qa"},
+            "batch_actions",
+            {"serial": "mock-android-01", "steps": [{"action": "wait", "seconds": 0.01}]},
+            id="qa-excludes-batch_actions",
+        ),
+        pytest.param(
+            {"fleet"},
+            "web_sync_and_inspect",
+            {"serials": ["mock-ios-01"], "url": "http://localhost:3000/checkout"},
+            id="fleet-excludes-web_sync_and_inspect",
+        ),
+    ],
+)
+async def test_mcp_excluded_tool_call_raises_tool_error(
+    tmp_path: Path,
+    include_tags: set[str],
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> None:
+    mcp = _build_mcp(tmp_path, include_tags=include_tags)
+    with pytest.raises(ToolError, match="Unknown tool"):
+        await mcp.call_tool(tool_name, arguments)
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_tags"),
+    [
+        pytest.param(["--include-tags", " qa , fleet "], {"qa", "fleet"}, id="csv-trimmed"),
+        pytest.param(["--include-tags", ""], None, id="empty-flag"),
+        pytest.param(["--include-tags", "  ,   "], None, id="whitespace-only-flag"),
+        pytest.param([], None, id="default-omitted"),
+    ],
+)
+def test_mcp_main_include_tags_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    expected_tags: set[str] | None,
+) -> None:
+    fake_runtime = SimpleNamespace(
+        fleet=object(),
+        orchestrator=object(),
+        bundle_gen=object(),
+    )
+    captured_tags: list[set[str] | None] = []
+    stdio_calls: list[str] = []
+
+    monkeypatch.setattr(
+        mcp_server_module,
+        "create_fleet_runtime",
+        lambda driver_mode=None: fake_runtime,
+    )
+
+    def _fake_create_mcp_server(
+        fleet: Any,
+        orchestrator: Any,
+        bundle_gen: Any,
+        *,
+        include_tags: set[str] | None = None,
+        host: str = "127.0.0.1",
+        port: int = 8802,
+    ) -> mcp_server_module.FastMCP:
+        assert fleet is fake_runtime.fleet
+        assert orchestrator is fake_runtime.orchestrator
+        assert bundle_gen is fake_runtime.bundle_gen
+        captured_tags.append(include_tags)
+        return mcp_server_module.FastMCP("devicelab", host=host, port=port)
+
+    monkeypatch.setattr(mcp_server_module, "create_mcp_server", _fake_create_mcp_server)
+    monkeypatch.setattr(
+        mcp_server_module.FastMCP,
+        "run",
+        lambda self, transport="stdio", mount_path=None: stdio_calls.append(transport),
+    )
+
+    mcp_server_module.main(argv)
+
+    assert captured_tags == [expected_tags]
+    assert stdio_calls == ["stdio"]
 
 
 async def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from backend import mcp_server as mcp_server_module
 from backend.core.models import DeviceStatus, UiNode
 from tests.helpers import black_png_bytes as _black_png_bytes
 from tests.helpers import make_mcp_stack as _make_stack
@@ -295,26 +294,3 @@ async def test_wait_for_element_honors_timeout_when_hitl_holds_lock(tmp_path: Pa
     release_hitl.set()
     await asyncio.wait_for(hitl_task, timeout=0.5)
     assert fleet._locks == {}
-
-
-async def test_mcp_tool_registration_and_fleet_tag_filtering(tmp_path: Path) -> None:
-    assert mcp_server_module.TOOL_TAGS["get_screenshot"] == "fleet"
-    assert mcp_server_module.TOOL_TAGS["wait_for_element"] == "fleet"
-
-    _, _, fleet_mcp = _make_stack(tmp_path, include_tags={"fleet"})
-    fleet_tools = {t.name: t for t in await fleet_mcp.list_tools()}
-    assert "get_screenshot" in fleet_tools
-    assert "wait_for_element" in fleet_tools
-    assert (fleet_tools["get_screenshot"].meta or {}).get("tags") == ["fleet"]
-    assert (fleet_tools["wait_for_element"].meta or {}).get("tags") == ["fleet"]
-
-    _, _, qa_mcp = _make_stack(tmp_path, include_tags={"qa"})
-    qa_names = {t.name for t in await qa_mcp.list_tools()}
-    assert "get_screenshot" not in qa_names
-    assert "wait_for_element" not in qa_names
-    assert qa_names == {
-        "list_devices",
-        "web_sync_and_inspect",
-        "run_visual_qa",
-        "export_audit_bundle",
-    }
