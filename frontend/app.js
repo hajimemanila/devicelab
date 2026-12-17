@@ -3279,6 +3279,19 @@ function setViewMode(nextView) {
   renderAll();
 }
 
+function shouldBlockGlobalStreamDeckShortcut() {
+  if (els.auditModal?.open || els.notifyModal?.open) return true;
+  if (state.liveTouchOpenPopover) return true;
+  const activeEl = document.activeElement;
+  if (
+    activeEl instanceof Element &&
+    (activeEl.matches('input, textarea, select') || activeEl.isContentEditable)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function handleGlobalStreamDeckShortcut(payload) {
   if (!payload || typeof payload !== 'object') return false;
   const { code, ctrlKey, altKey, shiftKey, metaKey } = payload;
@@ -6997,6 +7010,7 @@ function bindEvents() {
   document.addEventListener('keydown', (e) => {
     if (e.repeat || e.isComposing) return;
     if (e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey) {
+      if (shouldBlockGlobalStreamDeckShortcut()) return;
       if (handleGlobalStreamDeckShortcut(e)) {
         e.preventDefault();
         e.stopPropagation();
@@ -7059,6 +7073,9 @@ function bindEvents() {
   window.addEventListener('message', (event) => {
     if (event.data?.type === 'devicelab:hotkey') {
       if (!isTrustedLiveTouchMessage(event)) {
+        return;
+      }
+      if (shouldBlockGlobalStreamDeckShortcut()) {
         return;
       }
       handleGlobalStreamDeckShortcut(event.data);
