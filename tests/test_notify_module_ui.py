@@ -6,12 +6,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from playwright.sync_api import expect
 
 from tests.conftest import BrowserPageFactory
 from tests.helpers import run_mock_server
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
+
+
+def _expect(target: Any) -> Any:
+    return pytest.importorskip("playwright.sync_api").expect(target)
 
 
 def test_overview_initial_load_keeps_notify_modal_closed_without_fetching(
@@ -29,8 +32,8 @@ def test_overview_initial_load_keeps_notify_modal_closed_without_fetching(
             else None,
         )
         page.goto(live_server_url, wait_until="networkidle")
-        expect(page.locator('.device-card[data-serial="mock-android-01"]')).to_be_visible()
-        expect(page.locator("#notifyModal")).to_be_hidden()
+        _expect(page.locator('.device-card[data-serial="mock-android-01"]')).to_be_visible()
+        _expect(page.locator("#notifyModal")).to_be_hidden()
         assert notification_requests == []
 
 
@@ -71,7 +74,7 @@ def test_notify_modal_explicit_open_otp_filter_and_copy_feedback(
         with browser_page(1440, 900) as page:
             page.context.grant_permissions(["clipboard-read", "clipboard-write"])
             page.goto(handle.url, wait_until="networkidle")
-            expect(page.locator("#btnOpenNotifications")).to_be_visible()
+            _expect(page.locator("#btnOpenNotifications")).to_be_visible()
 
             with page.expect_response(
                 lambda resp: "/api/devices/mock-android-01/notifications" in resp.url
@@ -79,11 +82,11 @@ def test_notify_modal_explicit_open_otp_filter_and_copy_feedback(
             ):
                 page.click("#btnOpenNotifications")
 
-            expect(page.locator("#notifyModal")).to_be_visible()
-            expect(page.locator("#notifyModalBody .notify-item")).to_have_count(2)
-            expect(page.locator("#notifyModalBody")).to_contain_text("Order Shipped")
+            _expect(page.locator("#notifyModal")).to_be_visible()
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(2)
+            _expect(page.locator("#notifyModalBody")).to_contain_text("Order Shipped")
             otp_badge = page.locator("#notifyModalBody .notify-otp-badge").first
-            expect(otp_badge).to_contain_text("482913")
+            _expect(otp_badge).to_contain_text("482913")
 
             with page.expect_response(
                 lambda resp: "/api/devices/mock-android-01/notifications" in resp.url
@@ -92,15 +95,15 @@ def test_notify_modal_explicit_open_otp_filter_and_copy_feedback(
             ):
                 page.click("#btnNotifyOtpOnly")
 
-            expect(page.locator("#btnNotifyOtpOnly")).to_have_attribute("aria-pressed", "true")
-            expect(page.locator("#notifyModalBody .notify-item")).to_have_count(1)
-            expect(page.locator("#notifyModalBody")).not_to_contain_text("Order Shipped")
-            expect(page.locator("#notifyModalBody .notify-otp-badge").first).to_contain_text(
+            _expect(page.locator("#btnNotifyOtpOnly")).to_have_attribute("aria-pressed", "true")
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(1)
+            _expect(page.locator("#notifyModalBody")).not_to_contain_text("Order Shipped")
+            _expect(page.locator("#notifyModalBody .notify-otp-badge").first).to_contain_text(
                 "482913"
             )
 
             page.click("#notifyModalBody .notify-otp-badge")
-            expect(page.locator("#notifyModalBody .notify-otp-badge").first).to_contain_text(
+            _expect(page.locator("#notifyModalBody .notify-otp-badge").first).to_contain_text(
                 "Copied"
             )
 
@@ -113,11 +116,11 @@ def test_notify_modal_close_and_responsive_zero_overflow(
     for width, height, has_touch in ((1440, 900, False), (390, 844, True)):
         with browser_page(width, height, has_touch=has_touch) as page:
             page.goto(live_server_url, wait_until="networkidle")
-            expect(page.locator('.device-card[data-serial="mock-android-01"]')).to_be_visible()
+            _expect(page.locator('.device-card[data-serial="mock-android-01"]')).to_be_visible()
 
             if page.locator("#btnToggleDrawer").get_attribute("aria-expanded") == "false":
                 page.click("#btnToggleDrawer")
-            expect(page.locator("#btnOpenNotifications")).to_be_visible()
+            _expect(page.locator("#btnOpenNotifications")).to_be_visible()
 
             with page.expect_response(
                 lambda resp: "/api/devices/mock-android-01/notifications" in resp.url
@@ -125,8 +128,8 @@ def test_notify_modal_close_and_responsive_zero_overflow(
             ):
                 page.click("#btnOpenNotifications")
 
-            expect(page.locator("#notifyModal")).to_be_visible()
-            expect(page.locator("#notifyModalBody .notify-item").first).to_be_visible()
+            _expect(page.locator("#notifyModal")).to_be_visible()
+            _expect(page.locator("#notifyModalBody .notify-item").first).to_be_visible()
 
             layout_info = page.evaluate(
                 """() => {
@@ -156,4 +159,4 @@ def test_notify_modal_close_and_responsive_zero_overflow(
                 assert target["height"] >= 44, (width, target)
 
             page.click("#btnCloseNotifyModal")
-            expect(page.locator("#notifyModal")).to_be_hidden()
+            _expect(page.locator("#notifyModal")).to_be_hidden()
