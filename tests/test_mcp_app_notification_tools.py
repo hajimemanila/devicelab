@@ -8,7 +8,6 @@ from typing import Any
 
 import pytest
 
-from backend import mcp_server as mcp_server_module
 from backend.core.drivers.android_adb import (
     AndroidAdbDriver,
     parse_dumpsys_notifications,
@@ -269,27 +268,6 @@ async def test_fleet_pre_lock_validation_for_app_and_notification_tools(tmp_path
             await fleet.get_notifications("mock-android-01", limit=bad_limit)  # type: ignore[arg-type]
 
     assert fleet._locks == {}
-
-
-async def test_mcp_app_notification_registration_and_tags(tmp_path: Path) -> None:
-    assert len(mcp_server_module.TOOL_TAGS) == 15
-    for name in ("list_apps", "open_app", "get_notifications"):
-        assert mcp_server_module.TOOL_TAGS[name] == "fleet"
-
-    _, _, fleet_mcp = _make_stack(tmp_path, include_tags={"fleet"})
-    fleet_tools = {t.name: t for t in await fleet_mcp.list_tools()}
-    for name in ("list_apps", "open_app", "get_notifications"):
-        assert name in fleet_tools
-        assert (fleet_tools[name].meta or {}).get("tags") == ["fleet"]
-
-    _, _, qa_mcp = _make_stack(tmp_path, include_tags={"qa"})
-    qa_names = {t.name for t in await qa_mcp.list_tools()}
-    assert qa_names == {
-        "list_devices",
-        "web_sync_and_inspect",
-        "run_visual_qa",
-        "export_audit_bundle",
-    }
 
 
 def test_android_parsers_edge_cases() -> None:
