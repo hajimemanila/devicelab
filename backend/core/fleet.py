@@ -35,6 +35,9 @@ from backend.core.security import (
     validate_xpath,
 )
 from backend.modules.native_workflow import (
+    OTP_REDACTED_VALUE,
+    redact_otp_payload,
+    redact_otp_text,
     render_otp_template,
     validate_native_workflow_steps,
 )
@@ -987,12 +990,19 @@ class Fleet:
         await self.driver.get_device(clean)
 
         captured_otp: str | None = None
+        otp_secrets: set[str] = set()
         completed_steps = 0
         step_results: list[dict[str, Any]] = []
 
         async def _fail_workflow(idx: int, action: str, error: str) -> dict[str, Any]:
+            safe_error = redact_otp_text(error, otp_secrets)
             step_results.append(
-                {"step_index": idx, "action": action, "status": "failed", "error": error}
+                {
+                    "step_index": idx,
+                    "action": action,
+                    "status": "failed",
+                    "error": safe_error,
+                }
             )
             hitl_triggered = False
             if hitl_on_failure:
@@ -1004,7 +1014,7 @@ class Fleet:
                         "mode": "live_touch",
                         "serial": clean,
                         "source": "native_workflow",
-                        "reason": error,
+                        "reason": safe_error,
                         "workflow_name": workflow_name,
                         "failed_step_index": idx,
                         "failed_action": action,
@@ -1018,10 +1028,11 @@ class Fleet:
                 "completed_steps": completed_steps,
                 "failed_step_index": idx,
                 "failed_action": action,
-                "error": error,
+                "error": safe_error,
                 "hitl_triggered": hitl_triggered,
-                "captured_otp": captured_otp,
-                "step_results": step_results,
+                "captured_otp": OTP_REDACTED_VALUE if captured_otp is not None else None,
+                "otp_captured": captured_otp is not None,
+                "step_results": redact_otp_payload(step_results, otp_secrets),
             }
 
         for idx, step in enumerate(normalized_steps):
@@ -1103,6 +1114,9 @@ class Fleet:
                         )
                         return await _fail_workflow(idx, action, err)
                     otp_codes = res.get("otp_codes") or []
+                    for code in otp_codes:
+                        if code:
+                            otp_secrets.add(str(code))
                     if step["save_otp"] and otp_codes:
                         captured_otp = str(otp_codes[0])
                 elif action == "keyevent":
@@ -1119,8 +1133,9 @@ class Fleet:
                 return await _fail_workflow(idx, action, str(exc))
 
             completed_steps += 1
+            sanitized_res = redact_otp_payload(res, otp_secrets)
             step_results.append(
-                {"step_index": idx, "action": action, "status": "ok", "result": res}
+                {"step_index": idx, "action": action, "status": "ok", "result": sanitized_res}
             )
 
         return {
@@ -1132,8 +1147,9 @@ class Fleet:
             "failed_action": None,
             "error": None,
             "hitl_triggered": False,
-            "captured_otp": captured_otp,
-            "step_results": step_results,
+            "captured_otp": OTP_REDACTED_VALUE if captured_otp is not None else None,
+            "otp_captured": captured_otp is not None,
+            "step_results": redact_otp_payload(step_results, otp_secrets),
         }
 
     async def batch_actions(

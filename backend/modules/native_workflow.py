@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from backend.core.security import validate_keycode
 from backend.modules.notifications import compile_notification_regex
 
 MAX_WORKFLOW_STEPS = 20
+OTP_REDACTED_VALUE = "[REDACTED]"
 SUPPORTED_WORKFLOW_ACTIONS: frozenset[str] = frozenset(
     {
         "open_app",
@@ -209,3 +211,64 @@ def render_otp_template(text: str, captured_otp: str | None) -> str:
     if not captured_otp:
         raise ValueError("input_text step uses {{otp}}, but no OTP has been captured yet")
     return text.replace("{{otp}}", captured_otp)
+
+
+def _expand_otp_secrets(secrets: Iterable[str]) -> list[str]:
+    """Return deduplicated OTP secret variants (plain and hyphenated), longest first."""
+    variants: set[str] = set()
+    for raw in secrets:
+        if not isinstance(raw, str) or not raw:
+            continue
+        variants.add(raw)
+        if len(raw) == 6 and raw.isdigit():
+            variants.add(f"{raw[:3]}-{raw[3:]}")
+        if "-" in raw:
+            dehyphenated = raw.replace("-", "")
+            if dehyphenated:
+                variants.add(dehyphenated)
+    return sorted(variants, key=len, reverse=True)
+
+
+def redact_otp_text(text: str, secrets: Iterable[str]) -> str:
+    """Replace any captured OTP variants in `text` with `OTP_REDACTED_VALUE`."""
+    if not text:
+        return text
+    patterns = _expand_otp_secrets(secrets)
+    if not patterns:
+        return text
+    redacted = text
+    for secret in patterns:
+        if secret in redacted:
+            redacted = redacted.replace(secret, OTP_REDACTED_VALUE)
+    return redacted
+
+
+def redact_otp_payload(obj: Any, secrets: Iterable[str]) -> Any:
+    """Recursively redact captured OTP variants across strings, dicts, lists, and tuples."""
+    patterns = _expand_otp_secrets(secrets)
+    if not patterns:
+        return obj
+
+    def _redact_str(value: str) -> str:
+        redacted = value
+        for secret in patterns:
+            if secret in redacted:
+                redacted = redacted.replace(secret, OTP_REDACTED_VALUE)
+        return redacted
+
+    def _walk(value: Any) -> Any:
+        if isinstance(value, str):
+            return _redact_str(value)
+        if isinstance(value, dict):
+            return {
+                (_redact_str(k) if isinstance(k, str) else k): _walk(v)
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [_walk(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(_walk(item) for item in value)
+        return value
+
+    return _walk(obj)
+

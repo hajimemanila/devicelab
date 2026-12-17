@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,11 @@ from backend import mcp_server as mcp_server_module
 from backend.api_server import create_app
 from backend.core import fleet as fleet_module
 from backend.core.models import DeviceStatus, UiNode
+from backend.modules.native_workflow import (
+    OTP_REDACTED_VALUE,
+    redact_otp_payload,
+    redact_otp_text,
+)
 from tests.helpers import FakeMonotonicClock, make_mcp_stack
 
 
@@ -120,7 +126,11 @@ async def test_native_workflow_otp_template_chaining_success_and_missing_otp(
     assert result["failed_action"] is None
     assert result["error"] is None
     assert result["hitl_triggered"] is False
-    assert result["captured_otp"] == "739104"
+    assert result["captured_otp"] == OTP_REDACTED_VALUE
+    assert result["otp_captured"] is True
+    serialized_result = json.dumps(result)
+    assert "739104" not in serialized_result
+    assert "739-104" not in serialized_result
     assert recorded_inputs == [
         ("mock-android-01", "OTP:739104", "com.devicelab.app:id/coupon_input", True)
     ]
@@ -139,6 +149,8 @@ async def test_native_workflow_otp_template_chaining_success_and_missing_otp(
         assert missing_otp_res["failed_step_index"] == 0
         assert missing_otp_res["failed_action"] == "input_text"
         assert missing_otp_res["hitl_triggered"] is True
+        assert missing_otp_res["captured_otp"] is None
+        assert missing_otp_res["otp_captured"] is False
         events = []
         while not sub_q.empty():
             events.append(sub_q.get_nowait())
@@ -311,6 +323,8 @@ def test_http_native_workflow_endpoint_and_ws_hitl_broadcast(
     assert ok_resp.status_code == 200
     assert ok_resp.json()["status"] == "completed"
     assert ok_resp.json()["completed_steps"] == 2
+    assert ok_resp.json()["captured_otp"] is None
+    assert ok_resp.json()["otp_captured"] is False
 
     # 200 hitl_required broadcasts cockpit_focus on /ws/events
     async def _tap_missing(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
@@ -379,3 +393,190 @@ async def test_mcp_native_tag_isolation_and_execution(
     )
     assert res["status"] == "completed"
     assert res["completed_steps"] == 2
+
+
+def test_otp_redaction_helpers() -> None:
+    assert redact_otp_text("Code is 739-104 (739104)", ["739104"]) == (
+        "Code is [REDACTED] ([REDACTED])"
+    )
+    assert redact_otp_text("No secrets here", []) == "No secrets here"
+    assert redact_otp_text("", ["739104"]) == ""
+
+    payload = {
+        "notification": {
+            "title": "Code 482-913",
+            "text": "Enter 482913 now",
+            "otp_codes": ["482913"],
+        },
+        "nested": ("482-913", 123, None),
+    }
+    redacted = redact_otp_payload(payload, ["482913"])
+    assert redacted == {
+        "notification": {
+            "title": "Code [REDACTED]",
+            "text": "Enter [REDACTED] now",
+            "otp_codes": ["[REDACTED]"],
+        },
+        "nested": ("[REDACTED]", 123, None),
+    }
+    assert redact_otp_payload(payload, []) is payload
+
+
+async def test_native_workflow_redacts_multiple_otps_across_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, fleet, _ = make_mcp_stack(tmp_path)
+    recorded_inputs: list[str] = []
+    orig_input_text_safe = driver.input_text_safe
+
+    async def _spy_input(
+        serial: str, text: str, *, resource_id: str | None = None, clear_first: bool = True
+    ) -> dict[str, Any]:
+        recorded_inputs.append(text)
+        return await orig_input_text_safe(
+            serial, text, resource_id=resource_id, clear_first=clear_first
+        )
+
+    notif_batches = iter(
+        [
+            [
+                {
+                    "pkg": "com.bank.auth",
+                    "title": "Step 1 OTP",
+                    "text": "First code: 111-222",
+                }
+            ],
+            [
+                {
+                    "pkg": "com.bank.auth",
+                    "title": "Step 2 OTP",
+                    "text": "Second code: 333444",
+                }
+            ],
+        ]
+    )
+
+    async def _two_otp_notifs(serial: str, *, limit: int = 20) -> dict[str, Any]:
+        del limit
+        items = next(notif_batches)
+        return {
+            "serial": serial,
+            "supported": True,
+            "notifications": items,
+            "count": len(items),
+        }
+
+    monkeypatch.setattr(driver, "input_text_safe", _spy_input)
+    monkeypatch.setattr(driver, "get_notifications", _two_otp_notifs)
+
+    result = await fleet.run_native_workflow(
+        "mock-android-01",
+        [
+            {"action": "wait_for_notification", "package": "com.bank.auth", "otp_only": True},
+            {"action": "input_text", "text": "A:{{otp}}"},
+            {"action": "wait_for_notification", "package": "com.bank.auth", "otp_only": True},
+            {"action": "input_text", "text": "B:{{otp}}"},
+        ],
+        workflow_name="multi-otp",
+    )
+    assert result["status"] == "completed"
+    assert result["captured_otp"] == OTP_REDACTED_VALUE
+    assert result["otp_captured"] is True
+    assert recorded_inputs == ["A:111222", "B:333444"]
+
+    serialized = json.dumps(result)
+    for secret in ("111222", "111-222", "333444", "333-444"):
+        assert secret not in serialized
+
+
+def test_http_and_ws_redact_otp_on_success_and_input_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = "test-otp-redaction-token"
+    app = create_app(driver_mode="mock", output_dir=tmp_path, api_token=token)
+    client = TestClient(app)
+    auth = {"Authorization": f"Bearer {token}"}
+    driver = app.state.runtime.fleet.driver
+
+    async def _otp_notifs(serial: str, *, limit: int = 20) -> dict[str, Any]:
+        del limit
+        return {
+            "serial": serial,
+            "supported": True,
+            "notifications": [
+                {
+                    "pkg": "com.bank.auth",
+                    "title": "Security Code",
+                    "text": "Your verification code is 482-913",
+                }
+            ],
+            "count": 1,
+        }
+
+    monkeypatch.setattr(driver, "get_notifications", _otp_notifs)
+
+    steps = [
+        {
+            "action": "wait_for_notification",
+            "package": "com.bank.auth",
+            "otp_only": True,
+            "timeout_s": 1.0,
+            "poll_interval_s": 0.1,
+        },
+        {
+            "action": "input_text",
+            "text": "PIN:{{otp}}",
+            "resource_id": "com.devicelab.app:id/coupon_input",
+        },
+    ]
+
+    ok_resp = client.post(
+        "/api/devices/mock-android-01/native-workflow",
+        json={"steps": steps, "hitl_on_failure": True, "workflow_name": "verify-otp-leak"},
+        headers=auth,
+    )
+    assert ok_resp.status_code == 200
+    ok_body = ok_resp.json()
+    assert ok_body["status"] == "completed"
+    assert ok_body["captured_otp"] == OTP_REDACTED_VALUE
+    assert ok_body["otp_captured"] is True
+    ok_serialized = json.dumps(ok_body)
+    assert "482913" not in ok_serialized
+    assert "482-913" not in ok_serialized
+
+    async def _exploding_input(
+        _serial: str, text: str, *, resource_id: str | None = None, clear_first: bool = True
+    ) -> dict[str, Any]:
+        del resource_id, clear_first
+        raise RuntimeError(f"driver failed while entering {text}")
+
+    monkeypatch.setattr(driver, "input_text_safe", _exploding_input)
+
+    with client.websocket_connect(f"/ws/events?token={token}") as ws:
+        fail_resp = client.post(
+            "/api/devices/mock-android-01/native-workflow",
+            json={"steps": steps, "hitl_on_failure": True, "workflow_name": "verify-otp-hitl"},
+            headers=auth,
+        )
+        assert fail_resp.status_code == 200
+        fail_body = fail_resp.json()
+        assert fail_body["status"] == "hitl_required"
+        assert fail_body["captured_otp"] == OTP_REDACTED_VALUE
+        assert fail_body["otp_captured"] is True
+        assert OTP_REDACTED_VALUE in fail_body["error"]
+        fail_serialized = json.dumps(fail_body)
+        assert "482913" not in fail_serialized
+        assert "482-913" not in fail_serialized
+
+        focus_event = None
+        for _ in range(10):
+            ev = ws.receive_json()
+            if ev.get("type") == "cockpit_focus":
+                focus_event = ev
+                break
+        assert focus_event is not None
+        assert OTP_REDACTED_VALUE in focus_event["payload"]["reason"]
+        focus_serialized = json.dumps(focus_event)
+        assert "482913" not in focus_serialized
+        assert "482-913" not in focus_serialized
+
