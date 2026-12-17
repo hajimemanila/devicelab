@@ -47,6 +47,7 @@ TOOL_TAGS: dict[str, str] = {
     "hardware_vbus_cycle": "hardware",
     "triage_notifications": "notify",
     "wait_for_notification": "notify",
+    "run_native_workflow": "native",
 }
 
 
@@ -407,6 +408,29 @@ def create_mcp_server(
                 poll_interval_s=poll_interval_s,
             )
 
+    if _enabled("run_native_workflow"):
+
+        @mcp.tool(
+            name="run_native_workflow",
+            description=(
+                "Execute up to 20 declarative native steps with {{otp}} template expansion "
+                "and automatic cockpit_focus HITL handoff on failure or timeout."
+            ),
+            meta={"tags": ["native"]},
+        )
+        async def run_native_workflow(
+            serial: str,
+            steps: list[dict[str, Any]],
+            hitl_on_failure: bool = True,
+            workflow_name: str | None = None,
+        ) -> dict[str, Any]:
+            return await fleet.run_native_workflow(
+                serial,
+                steps,
+                hitl_on_failure=hitl_on_failure,
+                workflow_name=workflow_name,
+            )
+
     return mcp
 
 
@@ -464,7 +488,9 @@ def create_mcp_http_app(
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="DeviceLab FastMCP Server")
     parser.add_argument(
-        "--include-tags", default="", help="Comma-separated tags (qa,fleet,hardware,notify)"
+        "--include-tags",
+        default="",
+        help="Comma-separated tags (qa,fleet,hardware,notify,native)",
     )
     parser.add_argument(
         "--transport",

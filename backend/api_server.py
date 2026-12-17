@@ -387,6 +387,19 @@ class NotificationWaitRequest(BaseModel):
         return value
 
 
+class NativeWorkflowRequest(BaseModel):
+    steps: list[dict[str, Any]]
+    hitl_on_failure: bool = True
+    workflow_name: str | None = None
+
+    @field_validator("hitl_on_failure", mode="before")
+    @classmethod
+    def _validate_hitl_on_failure(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("hitl_on_failure must be a boolean")
+        return value
+
+
 async def _execute_device_route(
     serial: str,
     operation: Callable[[str], Awaitable[dict[str, Any]]],
@@ -825,6 +838,24 @@ def create_app(
                 otp_only=body.otp_only,
                 timeout_s=body.timeout_s,
                 poll_interval_s=body.poll_interval_s,
+            ),
+            error_status_map={ValueError: 422, KeyError: 404, NotImplementedError: 501},
+        )
+
+    @app.post(
+        "/api/devices/{serial}/native-workflow",
+        dependencies=[Depends(require_auth)],
+    )
+    async def device_native_workflow(
+        serial: str, body: NativeWorkflowRequest
+    ) -> dict[str, Any]:
+        return await _execute_device_route(
+            serial,
+            lambda clean: runtime.fleet.run_native_workflow(
+                clean,
+                body.steps,
+                hitl_on_failure=body.hitl_on_failure,
+                workflow_name=body.workflow_name,
             ),
             error_status_map={ValueError: 422, KeyError: 404, NotImplementedError: 501},
         )
