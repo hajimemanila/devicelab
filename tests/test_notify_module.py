@@ -15,7 +15,12 @@ from backend.api_server import create_app
 from backend.core import fleet as fleet_module
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
-from backend.modules.notifications import extract_otp_codes, triage_notifications
+from backend.modules.notifications import (
+    MAX_NOTIFICATION_REGEX_TEXT_LENGTH,
+    compile_notification_regex,
+    extract_otp_codes,
+    triage_notifications,
+)
 from tests.helpers import AsyncGate, FakeMonotonicClock, make_mcp_stack
 
 
@@ -89,6 +94,101 @@ def test_triage_notifications_filtering_and_regex_safety() -> None:
         triage_notifications(records, otp_only="true")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="limit"):
         triage_notifications(records, limit=101)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected_match"),
+    [
+        ("(a+)+$", "nested quantifiers"),
+        ("(([a-zA-Z0-9 ]+))+!", "nested quantifiers"),
+        ("([a-zA-Z0-9 ]{1,})+!", "nested quantifiers"),
+        ("(a+){2}", "nested quantifiers"),
+        ("(a+?)+?", "nested quantifiers"),
+        ("(?>a+)+", "nested quantifiers"),
+        ("([a-zA-Z0-9 ]|[a-zA-Z0-9 ])+!", "quantified alternations"),
+        ("(a|aa)+", "quantified alternations"),
+        (".*.*.*.*.*!", "adjacent unbounded wildcards"),
+        ("(.*)(.*)(.*)!", "adjacent unbounded wildcards"),
+        (r"\w+\w+\w+!", "adjacent unbounded quantifiers"),
+        (".*a.*b.*c.*d.*!", "excessive unbounded quantifiers"),
+        ("a{1000}", "repetition bound"),
+        ("a{1,200}", "repetition bound"),
+        (r"(a)\1", "backreferences"),
+        (r"(a)(?(1)b|c)", "backreferences"),
+        ("(?=abc)a", "lookaround"),
+        ("(?!abc)a", "lookaround"),
+        ("(?<=a)b", "lookaround"),
+        ("(?<!a)b", "lookaround"),
+    ],
+)
+def test_compile_notification_regex_rejects_redos_ast_patterns(
+    pattern: str, expected_match: str
+) -> None:
+    with pytest.raises(ValueError, match=expected_match):
+        compile_notification_regex(pattern)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "sample"),
+    [
+        (r"777-\d{3}", "One-time code: 777-888"),
+        ("Build", "Build Complete\nApp ready"),
+        (r"verification code \d{6}", "Your verification code 314159"),
+        ("foo|bar", "Notification: bar ready"),
+        (r"code\s+\d+", "Login code   482913"),
+    ],
+)
+def test_compile_notification_regex_allows_benign_patterns(
+    pattern: str, sample: str
+) -> None:
+    compiled = compile_notification_regex(pattern)
+    assert compiled is not None
+    assert compiled.search(sample) is not None
+
+
+def test_triage_notifications_caps_regex_search_text_length() -> None:
+    prefix = "x" * MAX_NOTIFICATION_REGEX_TEXT_LENGTH
+    records = [
+        {
+            "pkg": "com.devicelab.app",
+            "title": "Large",
+            "text": f"{prefix}NEEDLE_BEYOND_CAP",
+        },
+        {
+            "pkg": "com.devicelab.app",
+            "title": "Small",
+            "text": "NEEDLE_WITHIN_CAP",
+        },
+    ]
+    beyond = triage_notifications(records, regex="NEEDLE_BEYOND_CAP")
+    assert beyond["matched"] == 0
+    within = triage_notifications(records, regex="NEEDLE_WITHIN_CAP")
+    assert within["matched"] == 1
+    assert within["items"][0]["title"] == "Small"
+
+
+async def test_fleet_notification_methods_offload_triage_to_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, fleet, _ = make_mcp_stack(tmp_path)
+    calls: list[Any] = []
+    orig_to_thread = asyncio.to_thread
+
+    async def _recording_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        calls.append(func)
+        return await orig_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(fleet_module.asyncio, "to_thread", _recording_to_thread)
+
+    triaged = await fleet.triage_notifications("mock-android-01", regex="Build")
+    assert triaged["matched"] == 1
+
+    waited = await fleet.wait_for_notification(
+        "mock-android-01", regex="Build", timeout_s=1.0, poll_interval_s=0.1
+    )
+    assert waited["found"] is True
+    assert len(calls) == 2
+    assert all(fn is fleet_module._triage_notifications for fn in calls)
 
 
 async def test_fleet_wait_for_notification_polls_with_fake_clock(
@@ -349,6 +449,19 @@ def test_http_notifications_routes_and_auth_contracts(tmp_path: Path) -> None:
         ).status_code
         == 422
     )
+    for bypass_pattern in (
+        r"Build Complete\n.{8}(([a-zA-Z0-9 ]+))+!",
+        r"Build Complete\n.{8}([a-zA-Z0-9 ]{1,})+!",
+        r"Build Complete\n.{8}([a-zA-Z0-9 ]|[a-zA-Z0-9 ])+!",
+        ".*.*.*.*.*!",
+    ):
+        resp = client.get(
+            "/api/devices/mock-android-01/notifications",
+            params={"regex": bypass_pattern},
+        )
+        assert resp.status_code == 422, (
+            f"Expected 422 for {bypass_pattern!r}, got {resp.status_code}"
+        )
     assert client.get("/api/devices/unknown-99/notifications").status_code == 404
     assert client.get("/api/devices/bad serial!/notifications").status_code == 400
 
