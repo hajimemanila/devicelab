@@ -847,7 +847,8 @@ class Fleet:
         clean_limit = _validate_bounded_int("limit", limit, minimum=1, maximum=100)
 
         raw = await self.get_notifications(clean, limit=100)
-        triaged = _triage_notifications(
+        triaged = await asyncio.to_thread(
+            _triage_notifications,
             raw.get("notifications", []),
             package=package,
             query=query,
@@ -937,7 +938,8 @@ class Fleet:
                     "otp_codes": [],
                 }
 
-            triaged = _triage_notifications(
+            triaged = await asyncio.to_thread(
+                _triage_notifications,
                 raw.get("notifications", []),
                 package=package,
                 query=query,

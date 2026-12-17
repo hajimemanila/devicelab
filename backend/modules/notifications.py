@@ -3,13 +3,37 @@
 from __future__ import annotations
 
 import re
+import re._parser as _re_parser
 from typing import Any
 
 MAX_REGEX_LENGTH = 200
 MAX_NOTIFICATIONS_LIMIT = 100
+MAX_NOTIFICATION_REGEX_TEXT_LENGTH = 4096
+MAX_FINITE_REPEAT = 100
+MAX_ADJACENT_UNBOUNDED_REPEATS = 2
+MAX_TOTAL_UNBOUNDED_REPEATS = 4
+
+_REPEAT_OPS = frozenset(
+    {
+        _re_parser.MAX_REPEAT,
+        _re_parser.MIN_REPEAT,
+        _re_parser.POSSESSIVE_REPEAT,
+    }
+)
+_DISALLOWED_BACKREF_OPS = frozenset(
+    {
+        _re_parser.GROUPREF,
+        _re_parser.GROUPREF_EXISTS,
+    }
+)
+_DISALLOWED_LOOKAROUND_OPS = frozenset(
+    {
+        _re_parser.ASSERT,
+        _re_parser.ASSERT_NOT,
+    }
+)
 
 _EXCLUDED_YEARS: frozenset[str] = frozenset({str(year) for year in range(2024, 2031)})
-_NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)\s*(?:[+*]|\{\d)")
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 _DATE_RE = re.compile(r"(?<!\d)\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?!\d)")
 _TIME_RE = re.compile(r"(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)")
@@ -29,6 +53,150 @@ _SUFFIX_NOISE_RE = re.compile(r"^\s*(?:円|usd|jpy|eur|px|ms|kb|mb|gb|%|歳|名|
 _BARE_CODE_RE = re.compile(r"\A(?:\d{3}-\d{3}|\d{4,8})\Z")
 
 
+def _is_any_only(subpattern: Any) -> bool:
+    """Return True if a parsed subpattern reduces to a single wildcard ANY token."""
+    items = list(subpattern)
+    if len(items) != 1:
+        return False
+    op, av = items[0]
+    if op == _re_parser.ANY:
+        return True
+    if op == _re_parser.SUBPATTERN:
+        return _is_any_only(av[3])
+    if op == _re_parser.ATOMIC_GROUP:
+        return _is_any_only(av)
+    return False
+
+
+def _validate_regex_subpattern(
+    subpattern: Any,
+    *,
+    in_repeat: bool,
+    adjacent_unbounded: int,
+    adjacent_any_unbounded: int,
+    total_unbounded: int,
+) -> tuple[int, int, int]:
+    """Recursively validate a parsed regex AST against ReDoS constructs."""
+    for op, av in subpattern:
+        if op in _DISALLOWED_BACKREF_OPS:
+            raise ValueError("Invalid regex: backreferences are not allowed")
+        if op in _DISALLOWED_LOOKAROUND_OPS:
+            raise ValueError("Invalid regex: lookaround assertions are not allowed")
+
+        if op in _REPEAT_OPS:
+            if in_repeat:
+                raise ValueError("Invalid regex: nested quantifiers are not allowed")
+            min_count, max_count, inner = av
+            is_unbounded = max_count == _re_parser.MAXREPEAT
+            if min_count > MAX_FINITE_REPEAT or (
+                not is_unbounded and max_count > MAX_FINITE_REPEAT
+            ):
+                raise ValueError(
+                    f"Invalid regex: repetition bound exceeds maximum of {MAX_FINITE_REPEAT}"
+                )
+            _validate_regex_subpattern(
+                inner,
+                in_repeat=True,
+                adjacent_unbounded=0,
+                adjacent_any_unbounded=0,
+                total_unbounded=0,
+            )
+            if is_unbounded:
+                adjacent_unbounded += 1
+                total_unbounded += 1
+                if _is_any_only(inner):
+                    adjacent_any_unbounded += 1
+                    if adjacent_any_unbounded > 1:
+                        raise ValueError(
+                            "Invalid regex: adjacent unbounded wildcards are not allowed"
+                        )
+                else:
+                    adjacent_any_unbounded = 0
+                if adjacent_unbounded > MAX_ADJACENT_UNBOUNDED_REPEATS:
+                    raise ValueError(
+                        "Invalid regex: excessive adjacent unbounded quantifiers are not allowed"
+                    )
+                if total_unbounded > MAX_TOTAL_UNBOUNDED_REPEATS:
+                    raise ValueError(
+                        "Invalid regex: excessive unbounded quantifiers are not allowed"
+                    )
+            else:
+                adjacent_unbounded = 0
+                adjacent_any_unbounded = 0
+            continue
+
+        if op == _re_parser.BRANCH:
+            if in_repeat:
+                raise ValueError("Invalid regex: quantified alternations are not allowed")
+            _, branches = av
+            max_adj = adjacent_unbounded
+            max_any = adjacent_any_unbounded
+            max_total = total_unbounded
+            for branch in branches:
+                b_adj, b_any, b_total = _validate_regex_subpattern(
+                    branch,
+                    in_repeat=False,
+                    adjacent_unbounded=adjacent_unbounded,
+                    adjacent_any_unbounded=adjacent_any_unbounded,
+                    total_unbounded=total_unbounded,
+                )
+                max_adj = max(max_adj, b_adj)
+                max_any = max(max_any, b_any)
+                max_total = max(max_total, b_total)
+            adjacent_unbounded = max_adj
+            adjacent_any_unbounded = max_any
+            total_unbounded = max_total
+            continue
+
+        if op == _re_parser.SUBPATTERN:
+            _, _, _, inner = av
+            adjacent_unbounded, adjacent_any_unbounded, total_unbounded = (
+                _validate_regex_subpattern(
+                    inner,
+                    in_repeat=in_repeat,
+                    adjacent_unbounded=adjacent_unbounded,
+                    adjacent_any_unbounded=adjacent_any_unbounded,
+                    total_unbounded=total_unbounded,
+                )
+            )
+            continue
+
+        if op == _re_parser.ATOMIC_GROUP:
+            adjacent_unbounded, adjacent_any_unbounded, total_unbounded = (
+                _validate_regex_subpattern(
+                    av,
+                    in_repeat=in_repeat,
+                    adjacent_unbounded=adjacent_unbounded,
+                    adjacent_any_unbounded=adjacent_any_unbounded,
+                    total_unbounded=total_unbounded,
+                )
+            )
+            continue
+
+        if op == _re_parser.AT:
+            # Zero-width anchors do not separate adjacent unbounded quantifiers.
+            continue
+
+        adjacent_unbounded = 0
+        adjacent_any_unbounded = 0
+
+    return adjacent_unbounded, adjacent_any_unbounded, total_unbounded
+
+
+def _validate_regex_ast(regex: str, flags: int) -> None:
+    try:
+        parsed = _re_parser.parse(regex, flags)
+    except re.error as exc:
+        raise ValueError(f"Invalid regex expression: {exc}") from exc
+    _validate_regex_subpattern(
+        parsed,
+        in_repeat=False,
+        adjacent_unbounded=0,
+        adjacent_any_unbounded=0,
+        total_unbounded=0,
+    )
+
+
 def compile_notification_regex(regex: str | None) -> re.Pattern[str] | None:
     """Validate and compile an optional notification regex filter, guarding against ReDoS."""
     if regex is None:
@@ -41,8 +209,7 @@ def compile_notification_regex(regex: str | None) -> re.Pattern[str] | None:
         raise ValueError(
             f"Invalid regex: length {len(regex)} exceeds maximum of {MAX_REGEX_LENGTH}"
         )
-    if _NESTED_QUANTIFIER_RE.search(regex):
-        raise ValueError("Invalid regex: nested quantifiers are not allowed")
+    _validate_regex_ast(regex, re.IGNORECASE)
     try:
         return re.compile(regex, re.IGNORECASE)
     except re.error as exc:
@@ -156,7 +323,9 @@ def triage_notifications(
         combined = f"{title}\n{text}"
         if query_needle is not None and query_needle not in combined.lower():
             continue
-        if compiled_regex is not None and not compiled_regex.search(combined):
+        if compiled_regex is not None and not compiled_regex.search(
+            combined[:MAX_NOTIFICATION_REGEX_TEXT_LENGTH]
+        ):
             continue
 
         otp_codes = extract_otp_codes(combined)
