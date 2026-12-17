@@ -87,7 +87,8 @@ def test_lazy_hydration_and_console_net_error_filtering(
         page.click('[data-tab="console-net"]')
         page.wait_for_selector(".console-net-grid", timeout=5_000)
 
-        # Verify two-column desktop split (Console Logs left, Network Requests right)
+        # Verify single-column stacked layout in the docked desktop drawer
+        # (Console Logs above Network Requests; drawer inline width <= 560px)
         col_rects = page.evaluate(
             """() => {
                 const cEl = document.querySelector('[data-col="console"]');
@@ -97,8 +98,8 @@ def test_lazy_hydration_and_console_net_error_filtering(
                 return { cLeft: c.left, nLeft: n.left, cTop: c.top, nTop: n.top };
             }"""
         )
-        assert col_rects["cLeft"] < col_rects["nLeft"]
-        assert abs(col_rects["cTop"] - col_rects["nTop"]) <= 4
+        assert abs(col_rects["cLeft"] - col_rects["nLeft"]) <= 4
+        assert col_rects["cTop"] < col_rects["nTop"]
 
         # All filter shows both log/error console entries and 200/422 network entries
         assert page.locator('[data-col="console"] .log-row').count() == 2

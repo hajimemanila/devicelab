@@ -1935,6 +1935,8 @@ body:not([data-cockpit-mode="qa"]) .preview-overlay-layer {
   overflow-x: hidden;
   padding: 0;
   background: var(--surface);
+  container-type: inline-size;
+  container-name: inspector;
 }
 
 /* Adobe Illustrator-style Collapsible Vertical Accordions */
@@ -2218,13 +2220,13 @@ body:not([data-cockpit-mode="qa"]) .preview-overlay-layer {
 
 .console-net-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: 1fr;
   gap: 8px;
 }
 
-@media (max-width: 900px) {
+@container inspector (min-width: 561px) {
   .console-net-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
