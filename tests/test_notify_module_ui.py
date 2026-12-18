@@ -573,3 +573,209 @@ def test_notify_modal_unsupported_ios_skips_follow_up_requests(
         assert len(ios_requests) == 1
 
 
+def test_notify_modal_package_matching_live_typing_and_native_search_clear(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Package queries, live typing without Enter, and native search clear filter locally."""
+    with run_mock_server(tmp_path) as handle:
+
+        async def _stub_notifications(serial: str, *, limit: int = 20) -> dict[str, Any]:
+            del limit
+            return {
+                "serial": serial,
+                "supported": True,
+                "notifications": [
+                    {
+                        "pkg": "com.devicelab.app",
+                        "title": "Build Complete",
+                        "text": "Preview build 42 is ready for QA",
+                    },
+                    {
+                        "pkg": "com.example.shop",
+                        "title": "Order Confirmed",
+                        "text": "Your test order #1024 has been placed",
+                    },
+                    {
+                        "pkg": "com.android.chrome",
+                        "title": "Download finished",
+                        "text": "checkout-report.pdf",
+                    },
+                    {
+                        "pkg": "com.slack",
+                        "title": "Release channel",
+                        "text": "QA sign-off requested",
+                    },
+                ],
+                "count": 4,
+            }
+
+        monkeypatch.setattr(
+            handle.app.state.runtime.fleet.driver,
+            "get_notifications",
+            _stub_notifications,
+        )
+
+        with browser_page(1440, 900) as page:
+            notification_requests: list[str] = []
+            page.on(
+                "request",
+                lambda req: notification_requests.append(req.url)
+                if "/api/devices/mock-android-01/notifications" in req.url
+                else None,
+            )
+            page.goto(handle.url, wait_until="networkidle")
+            _expect(page.locator("#btnOpenNotifications")).to_be_visible()
+
+            with page.expect_response(
+                lambda resp: "/api/devices/mock-android-01/notifications" in resp.url
+                and resp.status == 200
+            ):
+                page.click("#btnOpenNotifications")
+
+            _expect(page.locator("#notifyModal")).to_be_visible()
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(4)
+            _expect(page.locator("#notifyMetaSummary")).to_have_text("4/4 matched · 0 OTP")
+            assert len(notification_requests) == 1
+
+            query_input = page.locator("#notifyQueryInput")
+
+            # 1) Package-name matching without pressing Enter
+            for pkg_query, expected_pkg, expected_title in (
+                ("com.android.chrome", "com.android.chrome", "Download finished"),
+                ("devicelab", "com.devicelab.app", "Build Complete"),
+                ("com.slack", "com.slack", "Release channel"),
+            ):
+                query_input.fill(pkg_query)
+                _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(1)
+                _expect(page.locator("#notifyMetaSummary")).to_have_text("1/4 matched · 0 OTP")
+                _expect(page.locator("#notifyModalBody .port-pill")).to_have_text(expected_pkg)
+                _expect(page.locator("#notifyModalBody")).to_contain_text(expected_title)
+            assert len(notification_requests) == 1
+
+            # 2) Live typing without pressing Enter updates results immediately
+            query_input.fill("")
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(4)
+            query_input.press_sequentially("Order")
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(1)
+            _expect(page.locator("#notifyMetaSummary")).to_have_text("1/4 matched · 0 OTP")
+            _expect(page.locator("#notifyModalBody")).to_contain_text("Order Confirmed")
+            assert len(notification_requests) == 1
+
+            # 3) Native type="search" clear event restores full cached list with 0 extra requests
+            page.evaluate(
+                """() => {
+                    const input = document.getElementById('notifyQueryInput');
+                    if (input) {
+                        input.value = '';
+                        input.dispatchEvent(new Event('search', { bubbles: true }));
+                    }
+                }"""
+            )
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(4)
+            _expect(page.locator("#notifyMetaSummary")).to_have_text("4/4 matched · 0 OTP")
+            assert len(notification_requests) == 1
+
+            # 4) Explicit Refresh button still fetches fresh notifications from backend
+            with page.expect_response(
+                lambda resp: "/api/devices/mock-android-01/notifications" in resp.url
+                and resp.status == 200
+            ):
+                page.click("#btnNotifyRefresh")
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(4)
+            assert len(notification_requests) == 2
+
+
+def test_notify_modal_resets_query_and_otp_filter_when_switching_devices(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switching from mock-android-01 to mock-android-02 clears active query and OTP-only filter."""
+    with run_mock_server(tmp_path) as handle:
+
+        async def _stub_notifications(serial: str, *, limit: int = 20) -> dict[str, Any]:
+            del limit
+            if serial == "mock-android-01":
+                items = [
+                    {
+                        "pkg": "com.bank.auth",
+                        "title": "Auth OTP",
+                        "text": "Verification code 482913",
+                    },
+                    {
+                        "pkg": "com.example.shop",
+                        "title": "Order Shipped",
+                        "text": "Package dispatched",
+                    },
+                ]
+            else:
+                items = [
+                    {
+                        "pkg": "com.slack",
+                        "title": "Standup Reminder",
+                        "text": "Daily sync starts in 5 minutes",
+                    },
+                    {
+                        "pkg": "com.android.chrome",
+                        "title": "Download finished",
+                        "text": "release-notes.pdf",
+                    },
+                ]
+            return {
+                "serial": serial,
+                "supported": True,
+                "notifications": items,
+                "count": len(items),
+            }
+
+        monkeypatch.setattr(
+            handle.app.state.runtime.fleet.driver,
+            "get_notifications",
+            _stub_notifications,
+        )
+
+        with browser_page(1440, 900) as page:
+            page.goto(handle.url, wait_until="networkidle")
+            _expect(page.locator('.device-card[data-serial="mock-android-01"]')).to_be_visible()
+            _expect(page.locator('.device-card[data-serial="mock-android-02"]')).to_be_visible()
+
+            # Open #notifyModal for mock-android-01 and activate both query and OTP-only filters
+            with page.expect_response(
+                lambda resp: "/api/devices/mock-android-01/notifications" in resp.url
+                and resp.status == 200
+            ):
+                page.click("#btnOpenNotifications")
+
+            _expect(page.locator("#notifyModal")).to_be_visible()
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(2)
+
+            page.fill("#notifyQueryInput", "com.bank.auth")
+            page.click("#btnNotifyOtpOnly")
+            _expect(page.locator("#notifyQueryInput")).to_have_value("com.bank.auth")
+            _expect(page.locator("#btnNotifyOtpOnly")).to_have_attribute("aria-pressed", "true")
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(1)
+            _expect(page.locator("#notifyMetaSummary")).to_have_text("1/2 matched · 1 OTP")
+
+            # Close modal, select mock-android-02, and reopen #notifyModal
+            page.click("#btnCloseNotifyModal")
+            _expect(page.locator("#notifyModal")).to_be_hidden()
+
+            page.locator('.device-card[data-serial="mock-android-02"]').click()
+            with page.expect_response(
+                lambda resp: "/api/devices/mock-android-02/notifications" in resp.url
+                and resp.status == 200
+            ):
+                page.click("#btnOpenNotifications")
+
+            _expect(page.locator("#notifyModal")).to_be_visible()
+            _expect(page.locator("#notifyDeviceBadge")).to_contain_text("mock-android-02")
+            _expect(page.locator("#notifyQueryInput")).to_have_value("")
+            _expect(page.locator("#btnNotifyOtpOnly")).to_have_attribute("aria-pressed", "false")
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(2)
+            _expect(page.locator("#notifyMetaSummary")).to_have_text("2/2 matched · 0 OTP")
+            _expect(page.locator("#notifyModalBody")).to_contain_text("Standup Reminder")
+            _expect(page.locator("#notifyModalBody")).to_contain_text("Download finished")
+
+

@@ -5557,9 +5557,10 @@ function renderNotifyModalBody() {
   const queryNeedle = state.notifyQuery.trim().toLowerCase();
   const matchedItems = rawItems.filter((item) => {
     if (!item || typeof item !== 'object') return false;
+    const pkg = String(item.pkg || '');
     const title = String(item.title || '');
     const text = String(item.text || '');
-    const combined = `${title}\n${text}`;
+    const combined = `${pkg}\n${title}\n${text}`;
     if (queryNeedle && !combined.toLowerCase().includes(queryNeedle)) {
       return false;
     }
@@ -5670,6 +5671,10 @@ async function openNotifyModal(serialOverride = null, { returnFocusEl = null } =
   }
 
   const dev = state.devices.find((d) => d.serial === target);
+  if (target !== state.notifySerial) {
+    state.notifyQuery = '';
+    state.notifyOtpOnly = false;
+  }
   state.notifySerial = target;
   state.notifyData = null;
   state.notifyError = null;
@@ -5680,6 +5685,10 @@ async function openNotifyModal(serialOverride = null, { returnFocusEl = null } =
   }
   if (els.notifyQueryInput) {
     els.notifyQueryInput.value = state.notifyQuery;
+  }
+  if (els.btnNotifyOtpOnly) {
+    els.btnNotifyOtpOnly.classList.toggle('is-active', state.notifyOtpOnly);
+    els.btnNotifyOtpOnly.setAttribute('aria-pressed', String(state.notifyOtpOnly));
   }
   if (!els.notifyModal.open) {
     stopLiveMonitor();
@@ -6966,6 +6975,15 @@ function bindEvents() {
     }
     loadNotificationsForModal();
   });
+
+  const handleNotifyQueryLiveUpdate = () => {
+    state.notifyQuery = els.notifyQueryInput?.value || '';
+    if (state.notifyData) {
+      renderNotifyModalBody();
+    }
+  };
+  els.notifyQueryInput?.addEventListener('input', handleNotifyQueryLiveUpdate);
+  els.notifyQueryInput?.addEventListener('search', handleNotifyQueryLiveUpdate);
 
   els.notifyQueryInput?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.isComposing) {
