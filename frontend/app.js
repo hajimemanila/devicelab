@@ -358,6 +358,7 @@ const els = {
   auditMoreExportsMenu: document.getElementById('auditMoreExportsMenu'),
   btnDownloadPng: document.getElementById('btnDownloadPng'),
   btnAuditReloadLatest: document.getElementById('btnAuditReloadLatest'),
+  auditToastStack: document.getElementById('auditToastStack'),
   notifyModal: document.getElementById('notifyModal'),
   notifyDeviceBadge: document.getElementById('notifyDeviceBadge'),
   notifyFilterForm: document.getElementById('notifyFilterForm'),
@@ -367,19 +368,65 @@ const els = {
   notifyMetaSummary: document.getElementById('notifyMetaSummary'),
   notifyModalBody: document.getElementById('notifyModalBody'),
   btnCloseNotifyModal: document.getElementById('btnCloseNotifyModal'),
+  notifyToastStack: document.getElementById('notifyToastStack'),
   toastStack: document.getElementById('toastStack'),
   syncScrollSlider: document.getElementById('syncScrollSlider'),
   syncScrollValue: document.getElementById('syncScrollValue'),
 };
 
+const openModalStack = [];
+
+function registerOpenModal(dialogEl) {
+  if (!dialogEl) return;
+  const idx = openModalStack.indexOf(dialogEl);
+  if (idx !== -1) {
+    openModalStack.splice(idx, 1);
+  }
+  openModalStack.push(dialogEl);
+}
+
+function unregisterOpenModal(dialogEl) {
+  if (!dialogEl) return;
+  const idx = openModalStack.indexOf(dialogEl);
+  if (idx !== -1) {
+    openModalStack.splice(idx, 1);
+  }
+}
+
+function clearModalToastStack(stackEl) {
+  if (!stackEl) return;
+  stackEl.replaceChildren();
+}
+
+function getToastStackForModal(dialogEl) {
+  if (dialogEl === els.auditModal) return els.auditToastStack;
+  if (dialogEl === els.notifyModal) return els.notifyToastStack;
+  if (dialogEl === els.liveTouchModal) return els.liveTouchToastStack;
+  return null;
+}
+
+function resolveActiveToastHost() {
+  for (let i = openModalStack.length - 1; i >= 0; i -= 1) {
+    const dialogEl = openModalStack[i];
+    if (!dialogEl?.open) {
+      openModalStack.splice(i, 1);
+      continue;
+    }
+    const stack = getToastStackForModal(dialogEl);
+    if (stack) return stack;
+  }
+  if (els.notifyModal?.open && els.notifyToastStack) return els.notifyToastStack;
+  if (els.auditModal?.open && els.auditToastStack) return els.auditToastStack;
+  if (els.liveTouchModal?.open && els.liveTouchToastStack) return els.liveTouchToastStack;
+  return els.toastStack;
+}
+
 function showToast(message, tone = 'info') {
   const node = document.createElement('div');
   node.className = `toast is-${tone}`;
   node.textContent = message;
-  const host =
-    els.liveTouchModal?.open && els.liveTouchToastStack
-      ? els.liveTouchToastStack
-      : els.toastStack;
+  const host = resolveActiveToastHost();
+  if (!host) return;
   host.appendChild(node);
   setTimeout(() => node.remove(), 3400);
 }
@@ -3187,6 +3234,7 @@ function openLiveTouchModal(dev) {
   }
   if (els.liveTouchModal && !els.liveTouchModal.open) {
     els.liveTouchModal.showModal();
+    registerOpenModal(els.liveTouchModal);
   }
   applyLiveTouchEmbed(dev);
   if (els.liveTouchModal) {
@@ -5413,6 +5461,7 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
       }
       state.auditModalReturnFocus = pendingReturnFocus || captureFocusTarget();
       els.auditModal.showModal();
+      registerOpenModal(els.auditModal);
       if (!els.auditModal.contains(document.activeElement)) {
         document.getElementById('btnCloseAuditModal')?.focus();
       }
@@ -5694,6 +5743,7 @@ async function openNotifyModal(serialOverride = null, { returnFocusEl = null } =
     stopLiveMonitor();
     state.notifyModalReturnFocus = captureFocusTarget(returnFocusEl ?? document.activeElement);
     els.notifyModal.showModal();
+    registerOpenModal(els.notifyModal);
     if (!els.notifyModal.contains(document.activeElement)) {
       els.btnCloseNotifyModal?.focus();
     }
@@ -6916,6 +6966,8 @@ function bindEvents() {
   });
 
   els.auditModal?.addEventListener('close', () => {
+    unregisterOpenModal(els.auditModal);
+    clearModalToastStack(els.auditToastStack);
     setAuditMoreExportsOpen(false);
     const returnFocus = state.auditModalReturnFocus;
     state.auditModalReturnFocus = null;
@@ -6946,6 +6998,8 @@ function bindEvents() {
   });
 
   els.notifyModal?.addEventListener('close', () => {
+    unregisterOpenModal(els.notifyModal);
+    clearModalToastStack(els.notifyToastStack);
     abortNotificationsFetch();
     state.notifyRequestSeq += 1;
     state.notifyLoading = false;
@@ -7334,6 +7388,8 @@ function bindEvents() {
   });
 
   els.liveTouchModal?.addEventListener('close', () => {
+    unregisterOpenModal(els.liveTouchModal);
+    clearModalToastStack(els.liveTouchToastStack);
     crossViewCoordinator.exitLiveTouch();
   });
 
