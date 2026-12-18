@@ -202,6 +202,9 @@ const state = {
   highlightedIssueId: null,
   consoleFilter: 'all', // 'all' | 'errors'
   jobs: [],
+  fleetDispatchInFlight: false,
+  fleetUrlEditing: false,
+  fleetUrlEditSnapshot: '',
   streamTransport: 'webcodecs', // 'webcodecs' | 'webrtc'
   auditScope: 'issues',
   auditSheetMode: 'single',
@@ -315,7 +318,12 @@ const els = {
   fleetBar: document.getElementById('fleetBar'),
   fleetForm: document.getElementById('fleetForm'),
   fleetPreset: document.getElementById('fleetPreset'),
+  fleetTargetUrlControl: document.getElementById('fleetTargetUrlControl'),
+  btnFleetTargetUrl: document.getElementById('btnFleetTargetUrl'),
+  fleetTargetUrlValue: document.getElementById('fleetTargetUrlValue'),
+  fleetTargetUrlInput: document.getElementById('fleetTargetUrlInput'),
   fleetInstruction: document.getElementById('fleetInstruction'),
+  btnDispatchFleet: document.getElementById('btnDispatchFleet'),
   urlForm: document.getElementById('urlForm'),
   routePreset: document.getElementById('routePreset'),
   targetUrlInput: document.getElementById('targetUrlInput'),
@@ -976,6 +984,65 @@ function togglePinUrl(rawUrl) {
   }
 }
 
+function syncTargetUrlRoutePreset() {
+  if (!els.routePreset || !els.targetUrlInput) return;
+  const currentUrl = normalizeUrlEntry(els.targetUrlInput.value);
+  const matchesOption = Array.from(els.routePreset.options).some(
+    (opt) => opt.value && opt.value === currentUrl
+  );
+  els.routePreset.value = matchesOption ? currentUrl : '';
+}
+
+function syncFleetTargetUrlUi() {
+  const rawUrl = els.targetUrlInput?.value.trim() || '';
+  const displayUrl = rawUrl || DEFAULT_TARGET_URL;
+  if (els.fleetTargetUrlValue) {
+    els.fleetTargetUrlValue.textContent = displayUrl;
+  }
+  if (els.btnFleetTargetUrl) {
+    els.btnFleetTargetUrl.title = `対象URL: ${displayUrl}（クリックして編集）`;
+    els.btnFleetTargetUrl.setAttribute('aria-label', `対象URL ${displayUrl} を編集`);
+  }
+  if (els.fleetTargetUrlInput && !state.fleetUrlEditing) {
+    els.fleetTargetUrlInput.value = rawUrl || displayUrl;
+  }
+}
+
+function openFleetTargetUrlEditor() {
+  if (!els.btnFleetTargetUrl || !els.fleetTargetUrlInput || state.fleetUrlEditing) return;
+  const currentUrl = els.targetUrlInput?.value ?? DEFAULT_TARGET_URL;
+  state.fleetUrlEditSnapshot = currentUrl;
+  state.fleetUrlEditing = true;
+  els.fleetTargetUrlInput.value = currentUrl;
+  els.btnFleetTargetUrl.hidden = true;
+  els.fleetTargetUrlInput.hidden = false;
+  els.fleetTargetUrlControl?.classList.add('is-editing');
+  els.fleetTargetUrlInput.focus();
+  els.fleetTargetUrlInput.select();
+}
+
+function closeFleetTargetUrlEditor({ commit = true, restoreFocus = false } = {}) {
+  if (!state.fleetUrlEditing || !els.btnFleetTargetUrl || !els.fleetTargetUrlInput) return;
+  state.fleetUrlEditing = false;
+  if (commit) {
+    const nextUrl = els.fleetTargetUrlInput.value.trim();
+    if (els.targetUrlInput) {
+      els.targetUrlInput.value = nextUrl || state.fleetUrlEditSnapshot || DEFAULT_TARGET_URL;
+    }
+  } else if (els.targetUrlInput) {
+    els.targetUrlInput.value = state.fleetUrlEditSnapshot;
+  }
+  els.fleetTargetUrlInput.hidden = true;
+  els.btnFleetTargetUrl.hidden = false;
+  els.fleetTargetUrlControl?.classList.remove('is-editing');
+  syncPinButtonState();
+  syncTargetUrlRoutePreset();
+  syncFleetTargetUrlUi();
+  if (restoreFocus) {
+    els.btnFleetTargetUrl.focus();
+  }
+}
+
 function initUrlControls() {
   const initialUrl =
     state.urlHistory[0] || state.pinnedUrls[0] || DEFAULT_TARGET_URL;
@@ -983,6 +1050,7 @@ function initUrlControls() {
     els.targetUrlInput.value = initialUrl;
   }
   renderUrlPresetSelect();
+  syncFleetTargetUrlUi();
 }
 
 function applyInspectionToDevice(serial, res) {
@@ -3492,13 +3560,18 @@ function buildGridCardViewModel(dev) {
   const qaCls = hasQaError ? ' is-fail' : qaIssues.length > 0 ? ' is-warn' : '';
   const proto = shortProtocolLabel(dev.protocol);
 
+  const fleetJobTitle = job?.title || dev.active_job || 'Idle';
+  const fleetJobLayer = job?.layer || 'deterministic';
+  const fleetJobProgress = job ? `${job.progress}% (${job.status})` : '0% (ready)';
+  const fleetLockLabel = dev.lock_state?.locked ? 'LOCKED' : 'FREE';
+
   const metricsInnerHtml =
     state.mode === 'fleet'
       ? `
-              <div class="metric-pill"><span class="metric-pill__k">Job</span><span class="metric-pill__v">${escapeHtml(job?.title || dev.active_job || 'Idle')}</span></div>
-              <div class="metric-pill"><span class="metric-pill__k">Layer</span><span class="metric-pill__v">${escapeHtml(job?.layer || 'deterministic')}</span></div>
-              <div class="metric-pill"><span class="metric-pill__k">Prog</span><span class="metric-pill__v">${job ? `${job.progress}% (${job.status})` : '0% (ready)'}</span></div>
-              <div class="metric-pill"><span class="metric-pill__k">Lock</span><span class="metric-pill__v">${dev.lock_state?.locked ? 'LOCKED' : 'FREE'}</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">Job</span><span class="metric-pill__v" title="${escapeHtml(fleetJobTitle)}">${escapeHtml(fleetJobTitle)}</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">Layer</span><span class="metric-pill__v" title="${escapeHtml(fleetJobLayer)}">${escapeHtml(fleetJobLayer)}</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">Prog</span><span class="metric-pill__v" title="${escapeHtml(fleetJobProgress)}">${escapeHtml(fleetJobProgress)}</span></div>
+              <div class="metric-pill"><span class="metric-pill__k">Lock</span><span class="metric-pill__v" title="${escapeHtml(fleetLockLabel)}">${escapeHtml(fleetLockLabel)}</span></div>
             `
       : `
               <div class="metric-pill"><span class="metric-pill__k">${escapeHtml(proto)}</span><span class="metric-pill__v">${dev.latency_ms}ms</span></div>
@@ -5660,6 +5733,10 @@ function renderAll() {
   if (els.fleetBar) {
     els.fleetBar.hidden = !isFleet;
   }
+  if (!isFleet && state.fleetUrlEditing) {
+    closeFleetTargetUrlEditor({ commit: false, restoreFocus: false });
+  }
+  syncFleetTargetUrlUi();
   const compareViewBtn = document.querySelector('[data-view="compare"]');
   if (compareViewBtn) {
     compareViewBtn.hidden = !isQa;
@@ -6877,17 +6954,15 @@ function bindEvents() {
     if (!selectedUrl) return;
     els.targetUrlInput.value = selectedUrl;
     syncPinButtonState();
+    syncFleetTargetUrlUi();
     syncAllDevices(selectedUrl);
     collapseMobileChromeOnCompact();
   });
 
   els.targetUrlInput.addEventListener('input', () => {
     syncPinButtonState();
-    const currentUrl = normalizeUrlEntry(els.targetUrlInput.value);
-    const matchesOption = Array.from(els.routePreset.options).some(
-      (opt) => opt.value && opt.value === currentUrl
-    );
-    els.routePreset.value = matchesOption ? currentUrl : '';
+    syncTargetUrlRoutePreset();
+    syncFleetTargetUrlUi();
   });
 
   els.btnPinUrl?.addEventListener('click', () => {
@@ -6980,13 +7055,53 @@ function bindEvents() {
     }
   });
 
+  els.btnFleetTargetUrl?.addEventListener('click', () => {
+    openFleetTargetUrlEditor();
+  });
+
+  els.fleetTargetUrlInput?.addEventListener('input', () => {
+    if (!state.fleetUrlEditing || !els.targetUrlInput) return;
+    els.targetUrlInput.value = els.fleetTargetUrlInput.value;
+    syncPinButtonState();
+    syncTargetUrlRoutePreset();
+    syncFleetTargetUrlUi();
+  });
+
+  els.fleetTargetUrlInput?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      if (event.isComposing || event.keyCode === 229) {
+        event.preventDefault();
+        return;
+      }
+      event.preventDefault();
+      closeFleetTargetUrlEditor({ commit: true, restoreFocus: true });
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeFleetTargetUrlEditor({ commit: false, restoreFocus: true });
+    }
+  });
+
+  els.fleetTargetUrlInput?.addEventListener('blur', () => {
+    if (!state.fleetUrlEditing) return;
+    closeFleetTargetUrlEditor({ commit: true, restoreFocus: false });
+  });
+
   els.fleetForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (state.fleetUrlEditing) {
+      closeFleetTargetUrlEditor({ commit: true, restoreFocus: false });
+    }
+    if (state.fleetDispatchInFlight) return;
     const instruction = els.fleetInstruction.value.trim();
     if (!instruction) {
       showToast('並列タスク指示を入力してください', 'warn');
       return;
     }
+    state.fleetDispatchInFlight = true;
+    setButtonBusy(els.btnDispatchFleet, true);
     collapseMobileChromeOnCompact();
     try {
       const jobs = await apiPost('/api/fleet/dispatch', {
@@ -6998,6 +7113,9 @@ function bindEvents() {
       await scheduleRefresh();
     } catch (err) {
       showToast(`Fleet dispatch failed: ${err.message}`, 'fail');
+    } finally {
+      state.fleetDispatchInFlight = false;
+      setButtonBusy(els.btnDispatchFleet, false);
     }
   });
 

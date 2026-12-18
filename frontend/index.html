@@ -114,6 +114,27 @@
         <option value="全端末でコンソールエラー・HTTPエラー・表示崩れのヘルスチェックを実行">全端末ヘルスチェック</option>
         <option value="モバイルとタブレットで現在URLのレスポンシブ比較QAを実行">レスポンシブ比較 QA</option>
       </select>
+      <div class="fleet-target-url" id="fleetTargetUrlControl">
+        <button
+          type="button"
+          class="fleet-url-chip mono"
+          id="btnFleetTargetUrl"
+          aria-label="対象URLを編集"
+          title="対象URL: http://localhost:3000（クリックして編集）"
+        >
+          <span class="fleet-url-chip__label">対象URL</span>
+          <span class="fleet-url-chip__value" id="fleetTargetUrlValue">http://localhost:3000</span>
+        </button>
+        <label for="fleetTargetUrlInput" class="visually-hidden">Fleet target URL</label>
+        <input
+          id="fleetTargetUrlInput"
+          class="mono fleet-url-input"
+          type="url"
+          value="http://localhost:3000"
+          placeholder="http://localhost:3000"
+          hidden
+        />
+      </div>
       <label for="fleetInstruction" class="visually-hidden">Fleet dispatch instruction</label>
       <input
         id="fleetInstruction"
