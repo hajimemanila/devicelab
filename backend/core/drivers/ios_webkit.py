@@ -669,13 +669,21 @@ class IosWebKitDriver:
         navigation_error: str | None = None
         wda_error: str | None = None
 
-        cmds: list[tuple[str, dict[str, Any]]] = []
-        if clear_cache:
-            cmds.append(("Network.clearBrowserCache", {}))
-        cmds.append(("Page.navigate", {"url": clean_url}))
-        cmds.append(
-            ("Runtime.evaluate", {"expression": _IOS_INSPECT_JS, "returnByValue": True})
+        eval_cmd: tuple[str, dict[str, Any]] = (
+            "Runtime.evaluate",
+            {"expression": _IOS_INSPECT_JS, "returnByValue": True},
         )
+        post_wda_cmds: list[tuple[str, dict[str, Any]]] = []
+        if clear_cache:
+            post_wda_cmds.append(("Network.clearBrowserCache", {}))
+            post_wda_cmds.append(("Page.navigate", {"url": clean_url}))
+        post_wda_cmds.append(eval_cmd)
+
+        fallback_cmds: list[tuple[str, dict[str, Any]]] = []
+        if clear_cache:
+            fallback_cmds.append(("Network.clearBrowserCache", {}))
+        fallback_cmds.append(("Page.navigate", {"url": clean_url}))
+        fallback_cmds.append(eval_cmd)
 
         # 1. Prefer WDA open_url to navigate Safari's foreground active tab directly.
         try:
@@ -687,7 +695,7 @@ class IosWebKitDriver:
             ws_url = await self._resolve_debugger_ws_url(clean, target_url=clean_url)
             if ws_url:
                 try:
-                    replies = await self._send_inspector_commands(ws_url, cmds)
+                    replies = await self._send_inspector_commands(ws_url, post_wda_cmds)
                     eval_metrics = self._parse_inspector_eval_reply(
                         replies[-1] if replies else {}
                     )
@@ -704,7 +712,7 @@ class IosWebKitDriver:
             if ws_url:
                 await self._ensure_safari_foreground(clean)
                 try:
-                    replies = await self._send_inspector_commands(ws_url, cmds)
+                    replies = await self._send_inspector_commands(ws_url, fallback_cmds)
                     eval_metrics = self._parse_inspector_eval_reply(
                         replies[-1] if replies else {}
                     )
@@ -747,45 +755,45 @@ class IosWebKitDriver:
     async def run_visual_qa(self, serial: str, url: str) -> list[QaIssue]:
         clean = validate_serial(serial)
         clean_url = validate_url(url)
-        await self._ensure_safari_foreground(clean)
-        target_url = self._current_urls.get(clean) or clean_url
-        ws_url = await self._resolve_debugger_ws_url(clean, target_url=target_url)
-        if ws_url and self._current_urls.get(clean) == clean_url:
-            try:
-                replies = await self._send_inspector_commands(
-                    ws_url,
-                    [
-                        (
-                            "Runtime.evaluate",
-                            {"expression": _IOS_INSPECT_JS, "returnByValue": True},
-                        )
-                    ],
-                )
-                eval_metrics = self._parse_inspector_eval_reply(
-                    replies[-1] if replies else {}
-                )
-                png = await self.take_screenshot(clean)
-                black = is_black_screen(png)
-                issues = [] if black else self._extract_qa_issues(eval_metrics)
-                if black:
-                    issues.append(
-                        QaIssue(
-                            id="ios-black-screen",
-                            label=f"QA-{len(issues) + 1:02d}",
-                            severity="error",
-                            title="黒画面検知 (Protected / Blank Screen)",
-                            selector="body",
-                            bbox=BBox(left=0.0, top=0.0, width=100.0, height=100.0),
-                            confidence=0.95,
-                            suggestion=(
-                                "保護画面または画面消灯の可能性があります。"
-                                "端末ロック解除および HITL 確認を行ってください。"
-                            ),
-                        )
+        if self._current_urls.get(clean) == clean_url:
+            await self._ensure_safari_foreground(clean)
+            ws_url = await self._resolve_debugger_ws_url(clean, target_url=clean_url)
+            if ws_url:
+                try:
+                    replies = await self._send_inspector_commands(
+                        ws_url,
+                        [
+                            (
+                                "Runtime.evaluate",
+                                {"expression": _IOS_INSPECT_JS, "returnByValue": True},
+                            )
+                        ],
                     )
-                return issues
-            except Exception as exc:
-                logger.warning("Direct iOS run_visual_qa eval failed for %s: %s", clean, exc)
+                    eval_metrics = self._parse_inspector_eval_reply(
+                        replies[-1] if replies else {}
+                    )
+                    png = await self.take_screenshot(clean)
+                    black = is_black_screen(png)
+                    issues = [] if black else self._extract_qa_issues(eval_metrics)
+                    if black:
+                        issues.append(
+                            QaIssue(
+                                id="ios-black-screen",
+                                label=f"QA-{len(issues) + 1:02d}",
+                                severity="error",
+                                title="黒画面検知 (Protected / Blank Screen)",
+                                selector="body",
+                                bbox=BBox(left=0.0, top=0.0, width=100.0, height=100.0),
+                                confidence=0.95,
+                                suggestion=(
+                                    "保護画面または画面消灯の可能性があります。"
+                                    "端末ロック解除および HITL 確認を行ってください。"
+                                ),
+                            )
+                        )
+                    return issues
+                except Exception as exc:
+                    logger.warning("Direct iOS run_visual_qa eval failed for %s: %s", clean, exc)
 
         res = await self.web_open_and_inspect(clean, clean_url)
         issues = list(res.qa_issues)
