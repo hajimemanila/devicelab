@@ -719,9 +719,9 @@ def create_app(
                     _evict_preview_key(cache_key)
                 async with get_screenshot_semaphore():
                     raw_png = await runtime.fleet.take_screenshot(clean)
-                    encoded, media_type, etag = await asyncio.to_thread(
-                        _encode_preview_with_etag, raw_png, max_edge=max_edge, fmt=format
-                    )
+                encoded, media_type, etag = await asyncio.to_thread(
+                    _encode_preview_with_etag, raw_png, max_edge=max_edge, fmt=format
+                )
                 _put_preview_cache(cache_key, encoded, media_type, etag)
                 headers = {"Cache-Control": "no-store", "ETag": etag}
                 if not fresh and _etag_matches(if_none_match, etag):

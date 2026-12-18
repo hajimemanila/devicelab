@@ -1414,6 +1414,82 @@ async def test_device_screenshot_enforces_cross_device_semaphore_and_bypasses_on
         assert b2.status_code == 200
 
 
+async def test_device_screenshot_releases_semaphore_before_encoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DEVICELAB_SCREENSHOT_CONCURRENCY", "1")
+    monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 5.0)
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    fleet = app.state.runtime.fleet
+    real_take_screenshot = fleet.take_screenshot
+    real_encode = api_server._encode_preview_with_etag
+
+    loop = asyncio.get_running_loop()
+    first_encode_started = asyncio.Event()
+    second_device_entered = asyncio.Event()
+    release_first_encode = threading.Event()
+    encode_lock = threading.Lock()
+    gated_first = False
+    capture_counts: dict[str, int] = {}
+
+    async def tracked_take_screenshot(serial: str, *args: Any, **kwargs: Any) -> bytes:
+        capture_counts[serial] = capture_counts.get(serial, 0) + 1
+        if serial == "mock-android-02":
+            second_device_entered.set()
+        return await real_take_screenshot(serial, *args, **kwargs)
+
+    def gated_encode(*args: Any, **kwargs: Any) -> tuple[bytes, str, str]:
+        nonlocal gated_first
+        should_gate = False
+        with encode_lock:
+            if not gated_first:
+                gated_first = True
+                should_gate = True
+        if should_gate:
+            loop.call_soon_threadsafe(first_encode_started.set)
+            assert release_first_encode.wait(timeout=5.0), (
+                "Timed out waiting to release encode gate"
+            )
+        return real_encode(*args, **kwargs)
+
+    fleet.take_screenshot = tracked_take_screenshot
+    monkeypatch.setattr(api_server, "_encode_preview_with_etag", gated_encode)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        req1 = asyncio.create_task(
+            client.get("/api/devices/mock-android-01/screenshot?max_edge=480&format=webp")
+        )
+        req1_dup: asyncio.Task[httpx.Response] | None = None
+        req2: asyncio.Task[httpx.Response] | None = None
+        try:
+            await asyncio.wait_for(first_encode_started.wait(), timeout=2.0)
+
+            req1_dup = asyncio.create_task(
+                client.get("/api/devices/mock-android-01/screenshot?max_edge=480&format=webp")
+            )
+            req2 = asyncio.create_task(
+                client.get("/api/devices/mock-android-02/screenshot?max_edge=480&format=webp")
+            )
+
+            # With DEVICELAB_SCREENSHOT_CONCURRENCY=1, mock-android-02 can only enter
+            # take_screenshot while mock-android-01 is still encoding if the semaphore
+            # was released immediately after take_screenshot completed.
+            await asyncio.wait_for(second_device_entered.wait(), timeout=1.0)
+        finally:
+            release_first_encode.set()
+
+        pending = [req1]
+        if req1_dup is not None:
+            pending.append(req1_dup)
+        if req2 is not None:
+            pending.append(req2)
+        responses = await asyncio.gather(*pending)
+        assert all(r.status_code == 200 for r in responses)
+        assert responses[0].headers["etag"] == responses[1].headers["etag"]
+        assert capture_counts == {"mock-android-01": 1, "mock-android-02": 1}
+
+
 async def test_ios_screenshot_semaphore_guardrail_intact(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
