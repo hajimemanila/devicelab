@@ -98,6 +98,8 @@ class NoCacheStaticFiles(StaticFiles):
         return response
 PREVIEW_CACHE_MAX_ENTRIES = 64
 PREVIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024
+PLATFORM_CACHE_TTL_SEC = 30.0
+PLATFORM_CACHE_MAX_ENTRIES = 64
 
 
 _DEFAULT_CSP_BASE_DIRECTIVES = (
@@ -448,8 +450,9 @@ def create_app(
 ) -> FastAPI:
     """Create configured DeviceLab FastAPI application."""
     runtime = create_fleet_runtime(driver_mode=driver_mode, output_dir=output_dir)
-    wda_ios_routing = (
-        runtime.driver_mode != "mock" or wda_client is not None or wda_registry is not None
+    wda_ios_routing = runtime.driver_mode in {"ios", "hybrid"} or (
+        runtime.driver_mode == "mock"
+        and (wda_client is not None or wda_registry is not None)
     )
     reg = wda_registry or WdaProxyRegistry()
 
@@ -475,8 +478,49 @@ def create_app(
     preview_cache_bytes = 0
     preview_locks: dict[str, asyncio.Lock] = {}
     preview_lock_waiters: dict[str, int] = {}
+    platform_cache: OrderedDict[str, tuple[float, bool]] = OrderedDict()
     app.state.preview_cache = preview_cache
     app.state.preview_locks = preview_locks
+    app.state.platform_cache = platform_cache
+
+    def _prune_expired_platform_cache(now: float) -> None:
+        ttl = PLATFORM_CACHE_TTL_SEC
+        expired_serials = [s for s, (ts, _) in platform_cache.items() if now - ts >= ttl]
+        for s in expired_serials:
+            platform_cache.pop(s, None)
+
+    def _get_cached_is_ios(serial: str) -> bool | None:
+        entry = platform_cache.get(serial)
+        if entry is None:
+            return None
+        ts, is_ios = entry
+        if time.monotonic() - ts < PLATFORM_CACHE_TTL_SEC:
+            platform_cache.move_to_end(serial)
+            return is_ios
+        platform_cache.pop(serial, None)
+        return None
+
+    def _put_platform_cache(serial: str, is_ios: bool) -> None:
+        now = time.monotonic()
+        _prune_expired_platform_cache(now)
+        platform_cache.pop(serial, None)
+        if PLATFORM_CACHE_TTL_SEC <= 0 or PLATFORM_CACHE_MAX_ENTRIES <= 0:
+            return
+        while platform_cache and len(platform_cache) >= PLATFORM_CACHE_MAX_ENTRIES:
+            platform_cache.popitem(last=False)
+        platform_cache[serial] = (now, is_ios)
+
+    def _evict_platform_cache(serial: str) -> None:
+        platform_cache.pop(serial, None)
+
+    async def _is_ios_for_wda_routing(clean: str) -> bool:
+        cached = _get_cached_is_ios(clean)
+        if cached is not None:
+            return cached
+        dev = await runtime.fleet.get_device(clean)
+        is_ios = _is_ios_device(dev)
+        _put_platform_cache(clean, is_ios)
+        return is_ios
 
     def _evict_preview_key(key: tuple[str, int, str]) -> None:
         nonlocal preview_cache_bytes
@@ -632,14 +676,19 @@ def create_app(
         devices = await runtime.fleet.list_devices()
         active_serials = {dev.serial for dev in devices}
         stale_serials = (
-            set(preview_locks) | {cache_key[0] for cache_key in preview_cache}
+            set(preview_locks)
+            | {cache_key[0] for cache_key in preview_cache}
+            | set(platform_cache)
         ) - active_serials
         for serial in stale_serials:
             _evict_disconnected_preview_state(serial)
+            _evict_platform_cache(serial)
         out = []
         for dev in devices:
+            is_ios = _is_ios_device(dev)
+            _put_platform_cache(dev.serial, is_ios)
             item = dev.model_dump()
-            if wda_ios_routing and _is_ios_device(dev):
+            if wda_ios_routing and is_ios:
                 item["capabilities"] = list(
                     dict.fromkeys([*item.get("capabilities", []), *WDA_IOS_CAPABILITIES])
                 )
@@ -1093,14 +1142,20 @@ def create_app(
     @app.post("/api/devices/{serial}/action", dependencies=[Depends(require_auth)])
     async def action_device(serial: str, body: DeviceActionRequest) -> dict[str, Any]:
         async def _run_action(clean: str) -> dict[str, Any]:
-            if wda_ios_routing:
-                dev = await runtime.fleet.get_device(clean)
-                if _is_ios_device(dev):
+            if wda_ios_routing and await _is_ios_for_wda_routing(clean):
+                try:
                     res = await _resolve_wda(clean).execute_action(
                         body.action, params=body.params
                     )
-                    return {"serial": clean, **res}
-            return await runtime.fleet.perform_action(clean, body.action, params=body.params)
+                except WdaUnavailableError:
+                    _evict_platform_cache(clean)
+                    raise
+                return {"serial": clean, **res}
+            try:
+                return await runtime.fleet.perform_action(clean, body.action, params=body.params)
+            except KeyError:
+                _evict_platform_cache(clean)
+                raise
 
         return await _execute_device_route(
             serial,
@@ -1117,16 +1172,22 @@ def create_app(
     @app.post("/api/devices/{serial}/input-text", dependencies=[Depends(require_auth)])
     async def input_text_device(serial: str, body: InputTextRequest) -> dict[str, Any]:
         async def _run_input_text(clean: str) -> dict[str, Any]:
-            if wda_ios_routing:
-                dev = await runtime.fleet.get_device(clean)
-                if _is_ios_device(dev):
+            if wda_ios_routing and await _is_ios_for_wda_routing(clean):
+                try:
                     res = await _resolve_wda(clean).execute_input_text(
                         body.text, clear_first=body.clear_first
                     )
-                    return {"serial": clean, **res}
-            return await runtime.fleet.input_text_safe(
-                clean, body.text, clear_first=body.clear_first
-            )
+                except WdaUnavailableError:
+                    _evict_platform_cache(clean)
+                    raise
+                return {"serial": clean, **res}
+            try:
+                return await runtime.fleet.input_text_safe(
+                    clean, body.text, clear_first=body.clear_first
+                )
+            except KeyError:
+                _evict_platform_cache(clean)
+                raise
 
         return await _execute_device_route(
             serial,
