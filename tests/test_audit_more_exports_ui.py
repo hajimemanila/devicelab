@@ -220,12 +220,24 @@ def test_audit_modal_more_exports_layout_and_zero_overflow(
         assert page_errors == [], page_errors
 
 
+@pytest.mark.parametrize(
+    "width,height,has_touch",
+    [
+        (390, 844, True),
+        (768, 1024, True),
+    ],
+)
 def test_audit_modal_more_exports_keyboard_escape_and_actions(
     live_server_url: str,
     browser_page: BrowserPageFactory,
+    width: int,
+    height: int,
+    has_touch: bool,
 ) -> None:
-    """Verify keyboard open/Escape interception, action auto-close, outside click, and reset."""
-    with browser_page(390, 844, has_touch=True) as page:
+    """Verify disclosure ARIA, keyboard trapping, arrow nav, focus restoration, and reset."""
+    from playwright.sync_api import expect
+
+    with browser_page(width, height, has_touch=has_touch) as page:
         console_errors: list[str] = []
         page_errors: list[str] = []
         page.on(
@@ -236,54 +248,119 @@ def test_audit_modal_more_exports_keyboard_escape_and_actions(
 
         _open_audit_modal(page, live_server_url)
 
-        # Open with Enter and verify focus moves inside menu
-        page.focus("#btnAuditMoreExports")
+        toggle = page.locator("#btnAuditMoreExports")
+        menu = page.locator("#auditMoreExportsMenu")
+
+        # Disclosure ARIA semantics: no aria-haspopup="true" on toggle, group role on menu
+        assert toggle.get_attribute("aria-haspopup") is None
+        assert toggle.get_attribute("aria-controls") == "auditMoreExportsMenu"
+        assert toggle.get_attribute("aria-expanded") == "false"
+        assert menu.get_attribute("role") == "group"
+
+        # Open with Enter and verify focus moves to first enabled item inside menu
+        toggle.focus()
         page.keyboard.press("Enter")
-        assert page.get_attribute("#btnAuditMoreExports", "aria-expanded") == "true"
-        focus_inside = page.evaluate(
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        enabled_ids: list[str] = page.evaluate(
             """() => {
-                const menu = document.getElementById('auditMoreExportsMenu');
-                return Boolean(menu && menu.contains(document.activeElement));
+                const menuEl = document.getElementById('auditMoreExportsMenu');
+                return Array.from(menuEl.querySelectorAll('button, a'))
+                    .filter(
+                        (el) =>
+                            !el.matches(':disabled') &&
+                            el.getAttribute('aria-disabled') !== 'true'
+                    )
+                    .map((el) => el.id);
             }"""
         )
-        assert focus_inside is True
+        assert len(enabled_ids) >= 2, enabled_ids
+        expect(page.locator(f"#{enabled_ids[0]}")).to_be_focused()
+
+        # Tab and Shift+Tab wrap inside the open menu without escaping
+        page.keyboard.press("Shift+Tab")
+        expect(page.locator(f"#{enabled_ids[-1]}")).to_be_focused()
+        page.keyboard.press("Tab")
+        expect(page.locator(f"#{enabled_ids[0]}")).to_be_focused()
+        for expected_id in enabled_ids[1:]:
+            page.keyboard.press("Tab")
+            expect(page.locator(f"#{expected_id}")).to_be_focused()
+        page.keyboard.press("Tab")
+        expect(page.locator(f"#{enabled_ids[0]}")).to_be_focused()
+
+        # ArrowDown, ArrowUp, End, and Home navigate enabled items with wrap-around
+        page.keyboard.press("ArrowDown")
+        expect(page.locator(f"#{enabled_ids[1]}")).to_be_focused()
+        page.keyboard.press("End")
+        expect(page.locator(f"#{enabled_ids[-1]}")).to_be_focused()
+        page.keyboard.press("ArrowDown")
+        expect(page.locator(f"#{enabled_ids[0]}")).to_be_focused()
+        page.keyboard.press("ArrowUp")
+        expect(page.locator(f"#{enabled_ids[-1]}")).to_be_focused()
+        page.keyboard.press("Home")
+        expect(page.locator(f"#{enabled_ids[0]}")).to_be_focused()
+
+        # Disabled controls are skipped by Tab and arrow navigation
+        page.evaluate(
+            """() => {
+                const png = document.getElementById('btnDownloadPng');
+                if (png) png.setAttribute('aria-disabled', 'true');
+            }"""
+        )
+        try:
+            page.keyboard.press("ArrowDown")
+            assert page.evaluate("() => document.activeElement?.id") != "btnDownloadPng"
+        finally:
+            page.evaluate(
+                """() => {
+                    const png = document.getElementById('btnDownloadPng');
+                    if (png) png.removeAttribute('aria-disabled');
+                }"""
+            )
 
         # Escape closes only the menu, restores focus to toggle, and keeps #auditModal open
         page.keyboard.press("Escape")
-        assert page.get_attribute("#btnAuditMoreExports", "aria-expanded") == "false"
+        expect(toggle).to_have_attribute("aria-expanded", "false")
         assert page.evaluate("() => document.getElementById('auditModal').open") is True
-        assert page.evaluate("() => document.activeElement?.id") == "btnAuditMoreExports"
+        expect(toggle).to_be_focused()
 
         # Space re-opens the menu and moves focus inside
         page.keyboard.press("Space")
-        assert page.get_attribute("#btnAuditMoreExports", "aria-expanded") == "true"
+        expect(toggle).to_have_attribute("aria-expanded", "true")
         assert page.evaluate(
             "() => document.getElementById('auditMoreExportsMenu').contains(document.activeElement)"
         )
 
         # Clicking outside closes the menu
         page.click("#auditModalTitle")
-        assert page.get_attribute("#btnAuditMoreExports", "aria-expanded") == "false"
+        expect(toggle).to_have_attribute("aria-expanded", "false")
 
-        # Clicking a secondary action triggers it and auto-closes the menu
-        page.click("#btnAuditMoreExports")
-        assert page.get_attribute("#btnAuditMoreExports", "aria-expanded") == "true"
+        # Activating #btnSendMcp triggers it, closes menu, and restores focus to toggle
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
         page.click("#btnSendMcp")
-        assert page.get_attribute("#btnAuditMoreExports", "aria-expanded") == "false"
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        expect(toggle).to_be_focused()
         page.wait_for_selector(".toast", timeout=5_000)
 
+        # Activating #btnDownloadJson triggers it, closes menu, and restores focus to toggle
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        page.click("#btnDownloadJson")
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        expect(toggle).to_be_focused()
+
         # Reload latest action triggers and auto-closes the menu
-        page.click("#btnAuditMoreExports")
-        assert page.get_attribute("#btnAuditMoreExports", "aria-expanded") == "true"
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
         page.click("#btnAuditReloadLatest")
-        assert page.get_attribute("#btnAuditMoreExports", "aria-expanded") == "false"
+        expect(toggle).to_have_attribute("aria-expanded", "false")
 
         # Closing #auditModal resets menu state to closed
-        page.click("#btnAuditMoreExports")
-        assert page.get_attribute("#btnAuditMoreExports", "aria-expanded") == "true"
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
         page.click("#btnCloseAuditModal")
         assert page.evaluate("() => document.getElementById('auditModal').open") is False
-        assert page.get_attribute("#btnAuditMoreExports", "aria-expanded") == "false"
+        expect(toggle).to_have_attribute("aria-expanded", "false")
 
         assert console_errors == [], console_errors
         assert page_errors == [], page_errors

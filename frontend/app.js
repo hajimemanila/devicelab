@@ -5006,19 +5006,78 @@ function isAuditMoreExportsOpen() {
   return Boolean(els.auditMoreExports?.classList.contains('is-open'));
 }
 
+function isElementVisibleForFocus(el) {
+  if (!(el instanceof HTMLElement)) return false;
+  if (el.hidden || el.closest('[hidden]')) return false;
+  if (el.getAttribute('aria-hidden') === 'true') return false;
+  if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return false;
+  if (el.getClientRects().length === 0) return false;
+  return getComputedStyle(el).visibility !== 'hidden';
+}
+
+function getAuditMoreExportsFocusableElements() {
+  const menu = els.auditMoreExportsMenu;
+  if (!(menu instanceof HTMLElement) || !isAuditMoreExportsOpen()) return [];
+  return Array.from(menu.querySelectorAll(LIVE_TOUCH_POPOVER_FOCUSABLE_SELECTOR)).filter((el) =>
+    isElementVisibleForFocus(el)
+  );
+}
+
+function trapAuditMoreExportsTab(event) {
+  const focusables = getAuditMoreExportsFocusableElements();
+  if (focusables.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  event.preventDefault();
+  if (focusables.length === 1) {
+    focusables[0].focus({ preventScroll: true });
+    return;
+  }
+  const activeIndex = focusables.indexOf(document.activeElement);
+  let nextIndex;
+  if (activeIndex === -1) {
+    nextIndex = event.shiftKey ? focusables.length - 1 : 0;
+  } else if (event.shiftKey) {
+    nextIndex = (activeIndex - 1 + focusables.length) % focusables.length;
+  } else {
+    nextIndex = (activeIndex + 1) % focusables.length;
+  }
+  focusables[nextIndex].focus({ preventScroll: true });
+}
+
+function handleAuditMoreExportsArrowNavigation(event) {
+  const focusables = getAuditMoreExportsFocusableElements();
+  if (focusables.length === 0) return;
+  event.preventDefault();
+  const activeIndex = focusables.indexOf(document.activeElement);
+  let nextIndex = 0;
+  if (event.key === 'ArrowDown') {
+    nextIndex = activeIndex === -1 ? 0 : (activeIndex + 1) % focusables.length;
+  } else if (event.key === 'ArrowUp') {
+    nextIndex =
+      activeIndex === -1
+        ? focusables.length - 1
+        : (activeIndex - 1 + focusables.length) % focusables.length;
+  } else if (event.key === 'Home') {
+    nextIndex = 0;
+  } else if (event.key === 'End') {
+    nextIndex = focusables.length - 1;
+  }
+  focusables[nextIndex].focus({ preventScroll: true });
+}
+
 function setAuditMoreExportsOpen(open, { focusFirst = false, restoreFocus = false } = {}) {
   if (!els.auditMoreExports || !els.btnAuditMoreExports) return;
   const shouldOpen = Boolean(open) && isCompactAuditViewport();
   els.auditMoreExports.classList.toggle('is-open', shouldOpen);
   els.btnAuditMoreExports.setAttribute('aria-expanded', String(shouldOpen));
-  if (shouldOpen && focusFirst && els.auditMoreExportsMenu) {
-    const firstItem = els.auditMoreExportsMenu.querySelector(
-      'button:not([disabled]), a[href]:not([aria-disabled="true"])'
-    );
+  if (shouldOpen && focusFirst) {
+    const firstItem = getAuditMoreExportsFocusableElements()[0];
     if (firstItem instanceof HTMLElement) {
       firstItem.focus({ preventScroll: true });
     }
-  } else if (!shouldOpen && restoreFocus && !els.btnAuditMoreExports.disabled) {
+  } else if (!shouldOpen && restoreFocus && isElementVisibleForFocus(els.btnAuditMoreExports)) {
     els.btnAuditMoreExports.focus({ preventScroll: true });
   }
 }
@@ -7024,7 +7083,7 @@ function bindEvents() {
     if (action.hasAttribute('disabled') || action.getAttribute('aria-disabled') === 'true') {
       return;
     }
-    setAuditMoreExportsOpen(false);
+    setAuditMoreExportsOpen(false, { restoreFocus: true });
   });
 
   document.addEventListener('click', (e) => {
@@ -7041,10 +7100,25 @@ function bindEvents() {
   });
 
   els.auditModal?.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && isAuditMoreExportsOpen()) {
+    if (!isAuditMoreExportsOpen()) return;
+    if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
       setAuditMoreExportsOpen(false, { restoreFocus: true });
+      return;
+    }
+    if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      trapAuditMoreExportsTab(e);
+      return;
+    }
+    if (
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End')
+    ) {
+      handleAuditMoreExportsArrowNavigation(e);
     }
   });
 
