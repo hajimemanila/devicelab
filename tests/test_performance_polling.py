@@ -2602,6 +2602,379 @@ def test_grid_observer_resync_fetches_scrolled_in_and_newly_connected_devices(
         )
 
 
+@pytest.mark.ui
+@pytest.mark.ui_qa
+def test_audit_modal_opens_immediately_pauses_live_monitor_and_parallelizes_followups(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+
+    gate_enabled = {"post": False, "followups": False}
+    post_gate = AsyncGate()
+    history_gate = AsyncGate()
+    diff_gate = AsyncGate()
+    post_started = threading.Event()
+    history_started = threading.Event()
+    diff_started = threading.Event()
+
+    @app.middleware("http")
+    async def _gate_audit_requests(request: Any, call_next: Any) -> Any:
+        path = request.url.path
+        if gate_enabled["post"] and request.method == "POST" and path == "/api/audit-bundle":
+            post_started.set()
+            await post_gate.wait()
+        elif gate_enabled["followups"] and request.method == "GET" and path == "/api/audit-bundles":
+            history_started.set()
+            await history_gate.wait()
+        elif (
+            gate_enabled["followups"]
+            and request.method == "GET"
+            and path == "/api/audit-bundles/diff"
+        ):
+            diff_started.set()
+            await diff_gate.wait()
+        return await call_next(request)
+
+    # Pre-seed an initial bundle so a baseline can be selected before the second generation
+    seed_client = TestClient(app)
+    seed_resp = seed_client.post(
+        "/api/audit-bundle",
+        json={"url": "http://localhost:3000/checkout", "scope": "all", "sheet_mode": "single"},
+        headers=AUTH_HEADERS,
+    )
+    assert seed_resp.status_code == 200
+    baseline_id = seed_resp.json()["bundle_id"]
+
+    try:
+        with (
+            run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
+            browser_page(1280, 800) as page,
+        ):
+            page.clock.install()
+            page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
+            page.wait_for_function(
+                """() => {
+                    const sel = '#gridView img[data-preview-serial]';
+                    const imgs = [...document.querySelectorAll(sel)];
+                    return imgs.length === 4 && imgs.every((img) => img.src.startsWith('blob:'));
+                }""",
+                timeout=10_000,
+            )
+
+            # Open audit modal once, select the pre-seeded bundle as baseline, then close it
+            page.click("#btnAuditBundle")
+            page.wait_for_selector("#auditModal[open]", timeout=10_000)
+            page.wait_for_function(
+                f"""() => {{
+                    const sel = document.getElementById('auditBaselineSelect');
+                    const opts = sel ? [...sel.options] : [];
+                    return opts.some((o) => o.value === {baseline_id!r});
+                }}""",
+                timeout=5_000,
+            )
+            page.select_option("#auditBaselineSelect", baseline_id)
+            page.wait_for_function(
+                """() => {
+                    const text = document.getElementById('auditModalBody')?.textContent || '';
+                    return !text.includes('差分を計算しています');
+                }""",
+                timeout=5_000,
+            )
+            page.click("#btnCloseAuditModal")
+            page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
+
+            # Gate POST /api/audit-bundle and both follow-up GET requests
+            gate_enabled["post"] = True
+            gate_enabled["followups"] = True
+            in_flight_screenshots: list[str] = []
+            post_resolved = {"value": False}
+
+            def on_request(req: Any) -> None:
+                path = urlparse(req.url).path
+                if (
+                    post_started.is_set()
+                    and not post_resolved["value"]
+                    and path.startswith("/api/devices/")
+                    and path.endswith("/screenshot")
+                ):
+                    in_flight_screenshots.append(path)
+
+            page.on("request", on_request)
+
+            # Start audit capture while Live Monitor is active
+            page.click("#btnAuditBundle")
+            assert post_started.wait(timeout=5.0), "POST /api/audit-bundle did not start"
+
+            # Advance virtual clock past multiple Live Monitor intervals while POST is in flight
+            page.clock.run_for(3_500)
+            assert in_flight_screenshots == [], (
+                f"Expected 0 screenshot polls during POST /api/audit-bundle, "
+                f"got {in_flight_screenshots}"
+            )
+            assert page.evaluate("() => document.getElementById('auditModal').open") is False
+
+            # Release POST /api/audit-bundle while keeping history and diff gated
+            post_resolved["value"] = True
+            post_gate.release()
+
+            # Modal must open immediately WITHOUT waiting for history or diff to resolve
+            page.wait_for_selector("#auditModal[open]", timeout=5_000)
+            assert history_started.wait(timeout=5.0), (
+                "GET /api/audit-bundles did not start after POST /api/audit-bundle"
+            )
+            assert diff_started.wait(timeout=5.0), (
+                "GET /api/audit-bundles/diff did not start concurrently with GET /api/audit-bundles"
+            )
+
+            # Release both follow-ups and confirm diff hydrates cleanly
+            history_gate.release()
+            diff_gate.release()
+            page.click('[data-preview="diff"]')
+            page.wait_for_function(
+                """() => {
+                    const body = document.getElementById('auditModalBody');
+                    return Boolean(body && body.querySelector('.audit-diff-row'));
+                }""",
+                timeout=5_000,
+            )
+
+            # Closing modal must restore focus to #btnAuditBundle and resume Live Monitor
+            resumed_shots: list[str] = []
+
+            def on_resumed_request(req: Any) -> None:
+                path = urlparse(req.url).path
+                if path.startswith("/api/devices/") and path.endswith("/screenshot"):
+                    resumed_shots.append(path)
+
+            page.on("request", on_resumed_request)
+            page.click("#btnCloseAuditModal")
+            page.wait_for_selector("#auditModal", state="hidden", timeout=5_000)
+            page.wait_for_function(
+                "() => document.activeElement?.id === 'btnAuditBundle'",
+                timeout=5_000,
+            )
+            page.clock.run_for(1_600)
+            wait_for_page_event_until(
+                page,
+                "request",
+                lambda: len(resumed_shots) >= 4,
+                timeout_ms=5_000,
+            )
+            assert len(resumed_shots) >= 4
+    finally:
+        post_gate.release()
+        history_gate.release()
+        diff_gate.release()
+
+
+@pytest.mark.ui
+@pytest.mark.ui_qa
+def test_audit_generation_failure_resumes_live_monitor_automatically(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    app = create_app(driver_mode="mock", output_dir=tmp_path)
+    fail_gate = AsyncGate()
+    post_started = threading.Event()
+
+    @app.middleware("http")
+    async def _fail_audit_bundle(request: Any, call_next: Any) -> Any:
+        if request.method == "POST" and request.url.path == "/api/audit-bundle":
+            post_started.set()
+            await fail_gate.wait()
+            from fastapi.responses import JSONResponse
+
+            return JSONResponse({"detail": "simulated capture failure"}, status_code=500)
+        return await call_next(request)
+
+    try:
+        with (
+            run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
+            browser_page(1280, 800) as page,
+        ):
+            page.clock.install()
+            page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
+            page.wait_for_function(
+                """() => {
+                    const sel = '#gridView img[data-preview-serial]';
+                    const imgs = [...document.querySelectorAll(sel)];
+                    return imgs.length === 4 && imgs.every((img) => img.src.startsWith('blob:'));
+                }""",
+                timeout=10_000,
+            )
+
+            during_capture_shots: list[str] = []
+            after_failure_shots: list[str] = []
+            capture_failed = {"value": False}
+
+            def on_request(req: Any) -> None:
+                path = urlparse(req.url).path
+                if path.startswith("/api/devices/") and path.endswith("/screenshot"):
+                    if capture_failed["value"]:
+                        after_failure_shots.append(path)
+                    elif post_started.is_set():
+                        during_capture_shots.append(path)
+
+            page.on("request", on_request)
+
+            page.click("#btnAuditBundle")
+            assert post_started.wait(timeout=5.0), "POST /api/audit-bundle did not start"
+
+            # Zero polls while failing capture is still in flight
+            page.clock.run_for(3_500)
+            assert during_capture_shots == [], (
+                f"Expected 0 screenshot polls while capture is in flight, "
+                f"got {during_capture_shots}"
+            )
+
+            # Release the 500 error
+            capture_failed["value"] = True
+            fail_gate.release()
+
+            # Error toast appears, modal stays closed, and Live Monitor resumes automatically
+            page.wait_for_function(
+                "() => Array.from(document.querySelectorAll('.toast'))"
+                ".some((el) => el.textContent.includes('監査バンドル生成失敗'))",
+                timeout=5_000,
+            )
+            assert page.evaluate("() => document.getElementById('auditModal').open") is False
+
+            page.clock.run_for(1_600)
+            wait_for_page_event_until(
+                page,
+                "request",
+                lambda: len(after_failure_shots) >= 4,
+                timeout_ms=5_000,
+            )
+            assert len(after_failure_shots) >= 4, (
+                f"Expected Live Monitor to resume automatically after failure, "
+                f"got {after_failure_shots}"
+            )
+    finally:
+        fail_gate.release()
+
+
+@pytest.mark.ui
+@pytest.mark.ui_qa
+def test_audit_history_selection_parallelizes_diff_and_guards_failed_load(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+
+    files_gate = AsyncGate()
+    gate_target = {"bundle_id": None, "fail_bundle_id": None}
+    json_started = threading.Event()
+    md_started = threading.Event()
+    diff_started = threading.Event()
+
+    @app.middleware("http")
+    async def _gate_history_fetches(request: Any, call_next: Any) -> Any:
+        path = request.url.path
+        target = gate_target["bundle_id"]
+        fail_id = gate_target["fail_bundle_id"]
+        if fail_id and path == f"/api/audit-bundle/{fail_id}/file/audit-bundle.json":
+            from fastapi.responses import JSONResponse
+
+            return JSONResponse({"detail": "missing history file"}, status_code=500)
+        if target and path == f"/api/audit-bundle/{target}/file/audit-bundle.json":
+            json_started.set()
+            await files_gate.wait()
+        elif target and path == f"/api/audit-bundle/{target}/file/fix-plan.md":
+            md_started.set()
+            await files_gate.wait()
+        elif (
+            target
+            and path == "/api/audit-bundles/diff"
+            and request.query_params.get("target") == target
+        ):
+            diff_started.set()
+        return await call_next(request)
+
+    # Create 3 distinct historical bundles
+    seed_client = TestClient(app)
+    bundle_ids: list[str] = []
+    for route in ("/checkout", "/pricing", "/settings"):
+        resp = seed_client.post(
+            "/api/audit-bundle",
+            json={"url": f"http://localhost:3000{route}", "scope": "all", "sheet_mode": "single"},
+            headers=AUTH_HEADERS,
+        )
+        assert resp.status_code == 200
+        bundle_ids.append(resp.json()["bundle_id"])
+
+    b1, b2, b3 = bundle_ids
+
+    try:
+        with (
+            run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
+            browser_page(1280, 800) as page,
+        ):
+            page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
+            page.wait_for_selector(".device-card", timeout=10_000)
+
+            # Open audit modal (creates a 4th bundle) and select b1 as baseline
+            page.click("#btnAuditBundle")
+            page.wait_for_selector("#auditModal[open]", timeout=10_000)
+            page.wait_for_function(
+                f"""() => {{
+                    const sel = document.getElementById('auditBaselineSelect');
+                    return Boolean(sel && [...sel.options].some((o) => o.value === {b1!r}));
+                }}""",
+                timeout=5_000,
+            )
+            page.select_option("#auditBaselineSelect", b1)
+            page.click('[data-preview="diff"]')
+            page.wait_for_function(
+                """() => {
+                    const body = document.getElementById('auditModalBody');
+                    return Boolean(body && body.querySelector('.audit-diff-row'));
+                }""",
+                timeout=5_000,
+            )
+
+            # Gate b2 file fetches and select b2 in history dropdown
+            gate_target["bundle_id"] = b2
+            page.select_option("#auditHistorySelect", b2)
+
+            assert json_started.wait(timeout=5.0), "audit-bundle.json fetch did not start"
+            assert md_started.wait(timeout=5.0), "fix-plan.md fetch did not start"
+            # Diff request MUST start while audit-bundle.json and fix-plan.md are still gated
+            assert diff_started.wait(timeout=5.0), (
+                "GET /api/audit-bundles/diff did not start concurrently with history file fetches"
+            )
+
+            files_gate.release()
+            page.wait_for_function(
+                f"() => document.getElementById('auditModalBody')?.textContent?.includes({b2!r})",
+                timeout=5_000,
+            )
+            diff_html_b2 = page.evaluate(
+                "() => document.getElementById('auditModalBody')?.innerHTML || ''"
+            )
+            assert b2 in diff_html_b2
+
+            # Now simulate a failed bundle load for b3 (audit-bundle.json returns 500)
+            # while diff returns 200: b2's diff state must NOT be overwritten
+            gate_target["bundle_id"] = None
+            gate_target["fail_bundle_id"] = b3
+            page.select_option("#auditHistorySelect", b3)
+            page.wait_for_function(
+                "() => Array.from(document.querySelectorAll('.toast'))"
+                ".some((el) => el.textContent.includes('履歴バンドル読み込み失敗'))",
+                timeout=5_000,
+            )
+            diff_html_after_fail = page.evaluate(
+                "() => document.getElementById('auditModalBody')?.innerHTML || ''"
+            )
+            assert b2 in diff_html_after_fail
+            assert b3 not in diff_html_after_fail
+    finally:
+        files_gate.release()
+
+
+
 
 
 
