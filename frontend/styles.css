@@ -328,6 +328,11 @@ body {
   cursor: not-allowed;
 }
 
+.btn.is-loading {
+  opacity: 0.72;
+  cursor: wait;
+}
+
 .btn-ghost:hover {
   color: var(--text);
   background: var(--surface);
@@ -2548,6 +2553,45 @@ dialog.audit-modal::backdrop {
   white-space: nowrap;
 }
 
+.audit-modal__status-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 16px;
+  background: rgba(56, 189, 248, 0.1);
+  border-bottom: 1px solid var(--control-border-info);
+  color: var(--info);
+  font-size: 12px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.audit-modal__status-banner[hidden] {
+  display: none;
+}
+
+.audit-modal__status-spinner {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid rgba(56, 189, 248, 0.28);
+  border-top-color: var(--info);
+  flex-shrink: 0;
+  animation: auditSpin 0.8s linear infinite;
+}
+
+@keyframes auditSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .audit-modal__status-spinner {
+    animation: none;
+  }
+}
+
 .audit-modal__overview {
   display: flex;
   flex-direction: column;
@@ -2800,6 +2844,11 @@ dialog.audit-modal::backdrop {
   overflow-y: auto;
   background: var(--bg);
   flex: 1 1 auto;
+  transition: opacity 150ms var(--ease);
+}
+
+.audit-modal__body.is-loading {
+  opacity: 0.6;
 }
 
 .audit-modal__body:focus-visible {

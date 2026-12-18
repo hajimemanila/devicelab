@@ -214,6 +214,9 @@ const state = {
   auditDiffError: null,
   auditDiffSeq: 0,
   auditGenerationInFlight: false,
+  auditGenerationSeq: 0,
+  auditGenerationAbortController: null,
+  auditGenerationTriggerEl: null,
   lastBundle: null,
   previewObjectUrls: {},
   previewEtags: {},
@@ -341,6 +344,8 @@ const els = {
   liveTouchHttpsUrl: document.getElementById('liveTouchHttpsUrl'),
   auditModal: document.getElementById('auditModal'),
   auditModalContent: document.querySelector('#auditModal .audit-modal__content'),
+  auditModalStatusBanner: document.getElementById('auditModalStatusBanner'),
+  auditModalStatusText: document.getElementById('auditModalStatusText'),
   auditModalOverview: document.getElementById('auditModalOverview'),
   auditSummaryBar: document.getElementById('auditSummaryBar'),
   btnToggleAuditOptions: document.getElementById('btnToggleAuditOptions'),
@@ -353,6 +358,7 @@ const els = {
   auditFilterChip: document.getElementById('auditFilterChip'),
   auditFilterChipLabel: document.getElementById('auditFilterChipLabel'),
   btnDownloadZip: document.getElementById('btnDownloadZip'),
+  btnCopyMd: document.getElementById('btnCopyMd'),
   auditMoreExports: document.getElementById('auditMoreExports'),
   btnAuditMoreExports: document.getElementById('btnAuditMoreExports'),
   auditMoreExportsMenu: document.getElementById('auditMoreExportsMenu'),
@@ -4507,9 +4513,11 @@ function renderInspector() {
     reverifyDevice(getSelectedDevice() || dev);
   });
 
-  document.getElementById('btnVisualQaAudit')?.addEventListener('click', () => {
+  document.getElementById('btnVisualQaAudit')?.addEventListener('click', (e) => {
     const currentDev = getSelectedDevice() || dev;
-    generateAndShowAuditModal([currentDev.serial]);
+    generateAndShowAuditModal([currentDev.serial], {
+      triggerEl: e.currentTarget instanceof HTMLElement ? e.currentTarget : null,
+    });
   });
 
   for (const row of els.inspectorBody.querySelectorAll('.issue-item[data-issue-id]')) {
@@ -4785,6 +4793,7 @@ async function refreshAuditHistory(selectedBundleId = null) {
 
 async function loadAuditBundleFromHistory(bundleId) {
   if (!bundleId) return;
+  abortAuditGeneration({ bumpSeq: true });
   const baselineId =
     state.auditBaselineId &&
     state.auditBaselineId !== bundleId &&
@@ -5340,25 +5349,8 @@ function renderAuditModalBody() {
   renderAuditFilterChip();
   renderAuditOverview(b);
 
-  const historyRecord =
-    state.auditHistory.find((item) => item.bundle_id === b.bundle_id) || null;
   const files = Array.isArray(b.contact_sheet_files) ? b.contact_sheet_files : [];
-  if (els.btnDownloadZip) {
-    if (historyRecord && historyRecord.hasArchive === false) {
-      els.btnDownloadZip.removeAttribute('href');
-      els.btnDownloadZip.removeAttribute('download');
-      els.btnDownloadZip.classList.add('is-disabled');
-      els.btnDownloadZip.setAttribute('aria-disabled', 'true');
-      els.btnDownloadZip.setAttribute('tabindex', '-1');
-    } else {
-      const archiveName = b.archive_filename || `audit-bundle-${b.bundle_id}.zip`;
-      els.btnDownloadZip.href = `/api/audit-bundle/${encodeURIComponent(b.bundle_id)}/archive`;
-      els.btnDownloadZip.download = archiveName;
-      els.btnDownloadZip.classList.remove('is-disabled');
-      els.btnDownloadZip.removeAttribute('aria-disabled');
-      els.btnDownloadZip.removeAttribute('tabindex');
-    }
-  }
+  syncAuditExportActionsState();
   if (els.btnDownloadPng) {
     if (files[0]) {
       els.btnDownloadPng.href = `/api/audit-bundle/${encodeURIComponent(b.bundle_id)}/file/${encodeURIComponent(files[0])}`;
@@ -5415,14 +5407,99 @@ function renderAuditModalBody() {
   }
 }
 
-let auditGenerationInFlightCount = 0;
+function syncAuditExportActionsState() {
+  const busy = Boolean(state.auditGenerationInFlight);
+  const b = state.lastBundle;
+  const historyRecord = b
+    ? state.auditHistory.find((item) => item.bundle_id === b.bundle_id) || null
+    : null;
+  const archiveUnavailable = !b || (historyRecord && historyRecord.hasArchive === false);
 
-async function generateAndShowAuditModal(serials = state.auditSerials) {
+  if (els.btnDownloadZip) {
+    if (busy || archiveUnavailable) {
+      if (archiveUnavailable) {
+        els.btnDownloadZip.removeAttribute('href');
+        els.btnDownloadZip.removeAttribute('download');
+      }
+      els.btnDownloadZip.classList.add('is-disabled');
+      els.btnDownloadZip.setAttribute('aria-disabled', 'true');
+      els.btnDownloadZip.setAttribute('tabindex', '-1');
+    } else {
+      const archiveName = b.archive_filename || `audit-bundle-${b.bundle_id}.zip`;
+      els.btnDownloadZip.href = `/api/audit-bundle/${encodeURIComponent(b.bundle_id)}/archive`;
+      els.btnDownloadZip.download = archiveName;
+      els.btnDownloadZip.classList.remove('is-disabled');
+      els.btnDownloadZip.removeAttribute('aria-disabled');
+      els.btnDownloadZip.removeAttribute('tabindex');
+    }
+  }
+  if (els.btnCopyMd) {
+    els.btnCopyMd.disabled = busy || !b;
+  }
+  if (els.btnAuditMoreExports) {
+    if (busy) {
+      setAuditMoreExportsOpen(false);
+    }
+    els.btnAuditMoreExports.disabled = busy || !b;
+  }
+}
+
+function setAuditModalBusy(busy) {
+  const modalBusy = Boolean(busy && els.auditModal?.open);
+  if (els.auditModal) {
+    els.auditModal.classList.toggle('is-loading', modalBusy);
+    if (modalBusy) {
+      els.auditModal.setAttribute('aria-busy', 'true');
+    } else {
+      els.auditModal.removeAttribute('aria-busy');
+    }
+  }
+  if (els.auditModalBody) {
+    els.auditModalBody.classList.toggle('is-loading', modalBusy);
+    if (modalBusy) {
+      els.auditModalBody.setAttribute('aria-busy', 'true');
+    } else {
+      els.auditModalBody.removeAttribute('aria-busy');
+    }
+  }
+  if (els.auditModalStatusBanner) {
+    els.auditModalStatusBanner.hidden = !modalBusy;
+  }
+  syncAuditExportActionsState();
+}
+
+function abortAuditGeneration({ bumpSeq = true } = {}) {
+  const controller = state.auditGenerationAbortController;
+  state.auditGenerationAbortController = null;
+  if (controller && !controller.signal.aborted) {
+    controller.abort();
+  }
+  if (bumpSeq) {
+    state.auditGenerationSeq += 1;
+  }
+  if (state.auditGenerationTriggerEl) {
+    setButtonBusy(state.auditGenerationTriggerEl, false);
+    state.auditGenerationTriggerEl = null;
+  }
+  state.auditGenerationInFlight = false;
+  setAuditModalBusy(false);
+}
+
+async function generateAndShowAuditModal(serials = state.auditSerials, { triggerEl = null } = {}) {
   const pendingReturnFocus = !els.auditModal?.open ? captureFocusTarget() : null;
-  const auditBtn = document.getElementById('btnAuditBundle');
-  setButtonBusy(auditBtn, true);
-  auditGenerationInFlightCount += 1;
+  abortAuditGeneration({ bumpSeq: false });
+  const seq = ++state.auditGenerationSeq;
+  const controller = new AbortController();
+  state.auditGenerationAbortController = controller;
+  const activeTriggerEl = triggerEl instanceof HTMLElement ? triggerEl : null;
+  state.auditGenerationTriggerEl = activeTriggerEl;
+  if (activeTriggerEl) {
+    setButtonBusy(activeTriggerEl, true);
+  }
   state.auditGenerationInFlight = true;
+  if (els.auditModal?.open) {
+    setAuditModalBusy(true);
+  }
   stopLiveMonitor();
   try {
     const normalizedSerials =
@@ -5441,8 +5518,9 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
         sheet_mode: state.auditSheetMode,
         serials: state.auditSerials,
       },
-      { timeoutMs: QA_API_POST_TIMEOUT_MS }
+      { signal: controller.signal, timeoutMs: QA_API_POST_TIMEOUT_MS }
     );
+    if (seq !== state.auditGenerationSeq) return;
     state.lastBundle = bundle;
     state.auditDiff = null;
     state.auditDiffError = null;
@@ -5475,19 +5553,29 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
     }
     void Promise.allSettled(followUps);
   } catch (err) {
+    if (crossViewCoordinator.isAbortError(err) || seq !== state.auditGenerationSeq) {
+      return;
+    }
     showToast(`監査バンドル生成失敗: ${err.message}`, 'fail');
   } finally {
-    auditGenerationInFlightCount = Math.max(0, auditGenerationInFlightCount - 1);
-    state.auditGenerationInFlight = auditGenerationInFlightCount > 0;
-    setButtonBusy(auditBtn, false);
-    if (
-      !state.auditGenerationInFlight &&
-      !isBlockingModalOpen() &&
-      state.liveMonitorEnabled &&
-      !document.hidden &&
-      !crossViewCoordinator.isGridSuspended()
-    ) {
-      scheduleLiveMonitor({ immediate: true });
+    if (state.auditGenerationAbortController === controller) {
+      state.auditGenerationAbortController = null;
+    }
+    if (seq === state.auditGenerationSeq) {
+      state.auditGenerationInFlight = false;
+      if (state.auditGenerationTriggerEl) {
+        setButtonBusy(state.auditGenerationTriggerEl, false);
+        state.auditGenerationTriggerEl = null;
+      }
+      setAuditModalBusy(false);
+      if (
+        !isBlockingModalOpen() &&
+        state.liveMonitorEnabled &&
+        !document.hidden &&
+        !crossViewCoordinator.isGridSuspended()
+      ) {
+        scheduleLiveMonitor({ immediate: true });
+      }
     }
   }
 }
@@ -6776,10 +6864,12 @@ function bindEvents() {
     clearVisualQaOverlays();
   });
 
-  document.getElementById('btnAuditBundle').addEventListener('click', () => {
+  document.getElementById('btnAuditBundle').addEventListener('click', (e) => {
     collapseMobileChromeOnCompact();
     state.auditSerials = null;
-    generateAndShowAuditModal(null);
+    generateAndShowAuditModal(null, {
+      triggerEl: e.currentTarget instanceof HTMLElement ? e.currentTarget : null,
+    });
   });
 
   els.btnCompareSwap?.addEventListener('click', () => {
@@ -6817,10 +6907,12 @@ function bindEvents() {
     });
   });
 
-  document.getElementById('btnCompareAudit').addEventListener('click', () => {
+  document.getElementById('btnCompareAudit').addEventListener('click', (e) => {
     const serials = [...new Set(state.compareSerials.filter(Boolean))];
     state.auditSerials = serials.length ? serials : null;
-    generateAndShowAuditModal(state.auditSerials);
+    generateAndShowAuditModal(state.auditSerials, {
+      triggerEl: e.currentTarget instanceof HTMLElement ? e.currentTarget : null,
+    });
   });
 
   els.fleetPreset.addEventListener('change', () => {
@@ -6971,6 +7063,7 @@ function bindEvents() {
   els.auditModal?.addEventListener('close', () => {
     unregisterOpenModal(els.auditModal);
     clearModalToastStack(els.auditToastStack);
+    abortAuditGeneration({ bumpSeq: true });
     setAuditMoreExportsOpen(false);
     const returnFocus = state.auditModalReturnFocus;
     state.auditModalReturnFocus = null;
