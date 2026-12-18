@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import httpx
+import pytest
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
 
+import backend.api_server as api_server_mod
 from backend.api_server import create_app
+from backend.core.drivers.android_adb import AndroidAdbDriver
+from backend.core.drivers.ios_webkit import IosWebKitDriver
+from backend.core.models import DeviceInfo
 from backend.core.security import verify_bearer_token
 from backend.wda_proxy import (
     WDA_IOS_CAPABILITIES,
@@ -547,3 +553,492 @@ def test_wda_low_latency_settings_and_caching() -> None:
     assert renewed_tap.status_code == 200
     assert fake.session_counter == 2
     assert len([r for r in fake.requests if r[1].endswith("/appium/settings")]) == 2
+
+
+def _make_device_info(serial: str, *, is_ios: bool) -> DeviceInfo:
+    if is_ios:
+        return DeviceInfo(
+            serial=serial,
+            name="Sim iPhone",
+            os="iOS 18.0",
+            browser="Safari",
+            viewport="390x844",
+            width=390,
+            height=844,
+            protocol="WebKit Inspector",
+        )
+    return DeviceInfo(
+        serial=serial,
+        name="Sim Android",
+        os="Android 15",
+        browser="Chrome",
+        viewport="412x915",
+        width=412,
+        height=915,
+        protocol="CDP",
+    )
+
+
+def test_android_mode_disables_wda_routing_and_calls_get_device_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    android_dev = _make_device_info("sim-android-01", is_ios=False)
+    get_device_calls: list[str] = []
+
+    async def fake_get_device(self: AndroidAdbDriver, serial: str) -> DeviceInfo:
+        get_device_calls.append(serial)
+        if serial == android_dev.serial:
+            return android_dev
+        raise KeyError(f"Unknown device: {serial}")
+
+    async def fake_perform_action(
+        self: AndroidAdbDriver,
+        serial: str,
+        action: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {"serial": serial, "action": action, "status": "ok"}
+
+    async def fake_input_text_safe(
+        self: AndroidAdbDriver,
+        serial: str,
+        text: str,
+        *,
+        resource_id: str | None = None,
+        clear_first: bool = True,
+    ) -> dict[str, Any]:
+        return {"serial": serial, "length": len(text), "status": "ok"}
+
+    monkeypatch.setattr(AndroidAdbDriver, "get_device", fake_get_device)
+    monkeypatch.setattr(AndroidAdbDriver, "perform_action", fake_perform_action)
+    monkeypatch.setattr(AndroidAdbDriver, "input_text_safe", fake_input_text_safe)
+
+    fake_wda = FakeWdaBackend()
+    wda_client = WdaProxyClient(
+        wda_url="http://127.0.0.1:8100",
+        mjpeg_url="http://127.0.0.1:9100",
+        transport=httpx.MockTransport(fake_wda.handler),
+    )
+    app = create_app(driver_mode="android", api_token="secret-tok", wda_client=wda_client)
+    tc = TestClient(app)
+    headers = {"Authorization": "Bearer secret-tok"}
+
+    resp_action = tc.post(
+        "/api/devices/sim-android-01/action",
+        headers=headers,
+        json={"action": "nav_home"},
+    )
+    assert resp_action.status_code == 200
+    assert len(get_device_calls) == 1
+
+    resp_text = tc.post(
+        "/api/devices/sim-android-01/input-text",
+        headers=headers,
+        json={"text": "hello"},
+    )
+    assert resp_text.status_code == 200
+    assert len(get_device_calls) == 2
+    assert fake_wda.requests == []
+
+    resp_missing = tc.post(
+        "/api/devices/sim-missing-01/action",
+        headers=headers,
+        json={"action": "nav_home"},
+    )
+    assert resp_missing.status_code == 404
+
+
+def test_ios_mode_caches_platform_and_skips_list_devices_on_warm_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ios_dev = _make_device_info("sim-ios-01", is_ios=True)
+    ios_list_calls = 0
+
+    async def fake_ios_list_devices(self: IosWebKitDriver) -> list[DeviceInfo]:
+        nonlocal ios_list_calls
+        ios_list_calls += 1
+        return [ios_dev]
+
+    monkeypatch.setattr(IosWebKitDriver, "list_devices", fake_ios_list_devices)
+
+    fake_wda = FakeWdaBackend()
+    wda_client = WdaProxyClient(
+        wda_url="http://127.0.0.1:8100",
+        mjpeg_url="http://127.0.0.1:9100",
+        transport=httpx.MockTransport(fake_wda.handler),
+    )
+    app = create_app(driver_mode="ios", api_token="secret-tok", wda_client=wda_client)
+    tc = TestClient(app)
+    headers = {"Authorization": "Bearer secret-tok"}
+
+    # Passively warm cache via GET /api/devices
+    assert tc.get("/api/devices").status_code == 200
+    assert ios_list_calls == 1
+
+    # Warm requests invoke IosWebKitDriver.list_devices 0 times
+    ios_list_calls = 0
+    for _ in range(3):
+        r1 = tc.post(
+            "/api/devices/sim-ios-01/action",
+            headers=headers,
+            json={"action": "nav_home"},
+        )
+        assert r1.status_code == 200
+        r2 = tc.post(
+            "/api/devices/sim-ios-01/input-text",
+            headers=headers,
+            json={"text": "abc", "clear_first": False},
+        )
+        assert r2.status_code == 200
+    assert ios_list_calls == 0
+
+    # Unsupported iOS action returns 400 and preserves warm cache
+    bad_action = tc.post(
+        "/api/devices/sim-ios-01/action",
+        headers=headers,
+        json={"action": "not_a_real_action"},
+    )
+    assert bad_action.status_code == 400
+    assert "sim-ios-01" in app.state.platform_cache
+    assert ios_list_calls == 0
+
+    # Cold miss calls list_devices once and caches for subsequent calls
+    app.state.platform_cache.clear()
+    r_cold = tc.post(
+        "/api/devices/sim-ios-01/action",
+        headers=headers,
+        json={"action": "nav_home"},
+    )
+    assert r_cold.status_code == 200
+    assert ios_list_calls == 1
+    r_warm_again = tc.post(
+        "/api/devices/sim-ios-01/input-text",
+        headers=headers,
+        json={"text": "xyz", "clear_first": False},
+    )
+    assert r_warm_again.status_code == 200
+    assert ios_list_calls == 1
+
+    # Unknown serial misses cache, calls list_devices, returns 404, and is not cached
+    r_unknown = tc.post(
+        "/api/devices/sim-ios-unknown/action",
+        headers=headers,
+        json={"action": "nav_home"},
+    )
+    assert r_unknown.status_code == 404
+    assert "sim-ios-unknown" not in app.state.platform_cache
+
+
+def test_hybrid_mode_warm_ios_zero_list_devices_and_android_single_get_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ios_dev = _make_device_info("sim-ios-01", is_ios=True)
+    android_dev = _make_device_info("sim-android-01", is_ios=False)
+    ios_list_calls = 0
+    android_get_calls = 0
+
+    async def fake_ios_list_devices(self: IosWebKitDriver) -> list[DeviceInfo]:
+        nonlocal ios_list_calls
+        ios_list_calls += 1
+        return [ios_dev]
+
+    async def fake_android_list_devices(self: AndroidAdbDriver) -> list[DeviceInfo]:
+        return [android_dev]
+
+    async def fake_android_get_device(self: AndroidAdbDriver, serial: str) -> DeviceInfo:
+        nonlocal android_get_calls
+        android_get_calls += 1
+        if serial == android_dev.serial:
+            return android_dev
+        raise KeyError(f"Unknown device: {serial}")
+
+    async def fake_android_perform_action(
+        self: AndroidAdbDriver,
+        serial: str,
+        action: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {"serial": serial, "action": action, "status": "ok"}
+
+    async def fake_android_input_text_safe(
+        self: AndroidAdbDriver,
+        serial: str,
+        text: str,
+        *,
+        resource_id: str | None = None,
+        clear_first: bool = True,
+    ) -> dict[str, Any]:
+        return {"serial": serial, "length": len(text), "status": "ok"}
+
+    monkeypatch.setattr(IosWebKitDriver, "list_devices", fake_ios_list_devices)
+    monkeypatch.setattr(AndroidAdbDriver, "list_devices", fake_android_list_devices)
+    monkeypatch.setattr(AndroidAdbDriver, "get_device", fake_android_get_device)
+    monkeypatch.setattr(AndroidAdbDriver, "perform_action", fake_android_perform_action)
+    monkeypatch.setattr(AndroidAdbDriver, "input_text_safe", fake_android_input_text_safe)
+
+    fake_wda = FakeWdaBackend()
+    wda_client = WdaProxyClient(
+        wda_url="http://127.0.0.1:8100",
+        mjpeg_url="http://127.0.0.1:9100",
+        transport=httpx.MockTransport(fake_wda.handler),
+    )
+    app = create_app(driver_mode="hybrid", api_token="secret-tok", wda_client=wda_client)
+    tc = TestClient(app)
+    headers = {"Authorization": "Bearer secret-tok"}
+
+    # Warm routing and platform cache via GET /api/devices
+    assert tc.get("/api/devices").status_code == 200
+    ios_list_calls = 0
+    android_get_calls = 0
+
+    # Warm iOS requests hit WDA directly with 0 list_devices calls
+    assert (
+        tc.post(
+            "/api/devices/sim-ios-01/action",
+            headers=headers,
+            json={"action": "nav_home"},
+        ).status_code
+        == 200
+    )
+    assert (
+        tc.post(
+            "/api/devices/sim-ios-01/input-text",
+            headers=headers,
+            json={"text": "hi", "clear_first": False},
+        ).status_code
+        == 200
+    )
+    assert ios_list_calls == 0
+    assert android_get_calls == 0
+
+    # Warm Android requests call AndroidAdbDriver.get_device exactly once per request
+    assert (
+        tc.post(
+            "/api/devices/sim-android-01/action",
+            headers=headers,
+            json={"action": "nav_home"},
+        ).status_code
+        == 200
+    )
+    assert android_get_calls == 1
+    assert (
+        tc.post(
+            "/api/devices/sim-android-01/input-text",
+            headers=headers,
+            json={"text": "hello"},
+        ).status_code
+        == 200
+    )
+    assert android_get_calls == 2
+    assert ios_list_calls == 0
+
+
+def test_mock_mode_wda_routing_gate_and_platform_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Mock mode without WDA client/registry disables WDA routing -> 1 get_device per call
+    app_plain = create_app(driver_mode="mock", api_token="secret-tok")
+    plain_driver = app_plain.state.runtime.fleet.driver
+    orig_plain_get = plain_driver.get_device
+    plain_calls = 0
+
+    async def counting_plain_get(serial: str) -> DeviceInfo:
+        nonlocal plain_calls
+        plain_calls += 1
+        return await orig_plain_get(serial)
+
+    monkeypatch.setattr(plain_driver, "get_device", counting_plain_get)
+    tc_plain = TestClient(app_plain)
+    headers = {"Authorization": "Bearer secret-tok"}
+
+    assert (
+        tc_plain.post(
+            "/api/devices/mock-android-01/action",
+            headers=headers,
+            json={"action": "nav_home"},
+        ).status_code
+        == 200
+    )
+    assert plain_calls == 1
+
+    # Mock mode with WDA client enables WDA routing and caches platform lookups
+    fake_wda = FakeWdaBackend()
+    wda_client = WdaProxyClient(
+        wda_url="http://127.0.0.1:8100",
+        mjpeg_url="http://127.0.0.1:9100",
+        transport=httpx.MockTransport(fake_wda.handler),
+    )
+    app_wda = create_app(driver_mode="mock", api_token="secret-tok", wda_client=wda_client)
+    wda_driver = app_wda.state.runtime.fleet.driver
+    orig_wda_get = wda_driver.get_device
+    wda_get_calls = 0
+
+    async def counting_wda_get(serial: str) -> DeviceInfo:
+        nonlocal wda_get_calls
+        wda_get_calls += 1
+        return await orig_wda_get(serial)
+
+    monkeypatch.setattr(wda_driver, "get_device", counting_wda_get)
+    tc_wda = TestClient(app_wda)
+
+    assert tc_wda.get("/api/devices").status_code == 200
+    wda_get_calls = 0
+
+    assert (
+        tc_wda.post(
+            "/api/devices/mock-ios-01/action",
+            headers=headers,
+            json={"action": "nav_home"},
+        ).status_code
+        == 200
+    )
+    assert (
+        tc_wda.post(
+            "/api/devices/mock-ios-01/input-text",
+            headers=headers,
+            json={"text": "ok", "clear_first": False},
+        ).status_code
+        == 200
+    )
+    assert wda_get_calls == 0
+
+    assert (
+        tc_wda.post(
+            "/api/devices/mock-android-01/action",
+            headers=headers,
+            json={"action": "nav_home"},
+        ).status_code
+        == 200
+    )
+    assert wda_get_calls == 1
+
+
+def test_platform_cache_eviction_on_errors_disconnect_ttl_and_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ios_dev = _make_device_info("sim-ios-01", is_ios=True)
+    android_dev = _make_device_info("sim-android-01", is_ios=False)
+    connected_ios: list[DeviceInfo] = [ios_dev]
+    connected_android: list[DeviceInfo] = [android_dev]
+    ios_list_calls = 0
+
+    async def fake_ios_list_devices(self: IosWebKitDriver) -> list[DeviceInfo]:
+        nonlocal ios_list_calls
+        ios_list_calls += 1
+        return list(connected_ios)
+
+    async def fake_android_list_devices(self: AndroidAdbDriver) -> list[DeviceInfo]:
+        return list(connected_android)
+
+    async def fake_android_get_device(self: AndroidAdbDriver, serial: str) -> DeviceInfo:
+        for dev in connected_android:
+            if dev.serial == serial:
+                return dev
+        raise KeyError(f"Android device disconnected: {serial}")
+
+    monkeypatch.setattr(IosWebKitDriver, "list_devices", fake_ios_list_devices)
+    monkeypatch.setattr(AndroidAdbDriver, "list_devices", fake_android_list_devices)
+    monkeypatch.setattr(AndroidAdbDriver, "get_device", fake_android_get_device)
+
+    fake_wda = FakeWdaBackend()
+    wda_client = WdaProxyClient(
+        wda_url="http://127.0.0.1:8100",
+        mjpeg_url="http://127.0.0.1:9100",
+        transport=httpx.MockTransport(fake_wda.handler),
+    )
+    app = create_app(driver_mode="hybrid", api_token="secret-tok", wda_client=wda_client)
+    tc = TestClient(app)
+    headers = {"Authorization": "Bearer secret-tok"}
+
+    # Warm cache via GET /api/devices
+    assert tc.get("/api/devices").status_code == 200
+    assert "sim-ios-01" in app.state.platform_cache
+    assert "sim-android-01" in app.state.platform_cache
+
+    # WdaUnavailableError evicts iOS cache entry and returns 503
+    fake_wda.fail_connect = True
+    assert (
+        tc.post(
+            "/api/devices/sim-ios-01/action",
+            headers=headers,
+            json={"action": "nav_home"},
+        ).status_code
+        == 503
+    )
+    assert "sim-ios-01" not in app.state.platform_cache
+
+    # Re-warm and verify input-text WdaUnavailableError also evicts
+    assert tc.get("/api/devices").status_code == 200
+    assert "sim-ios-01" in app.state.platform_cache
+    assert (
+        tc.post(
+            "/api/devices/sim-ios-01/input-text",
+            headers=headers,
+            json={"text": "hi"},
+        ).status_code
+        == 503
+    )
+    assert "sim-ios-01" not in app.state.platform_cache
+
+    # If the iOS device was unplugged after eviction, next call re-verifies and returns 404
+    connected_ios.clear()
+    assert (
+        tc.post(
+            "/api/devices/sim-ios-01/action",
+            headers=headers,
+            json={"action": "nav_home"},
+        ).status_code
+        == 404
+    )
+
+    # Cached Android device unplugged -> Fleet raises KeyError -> 404 + cache evicted
+    connected_android.clear()
+    assert "sim-android-01" in app.state.platform_cache
+    assert (
+        tc.post(
+            "/api/devices/sim-android-01/action",
+            headers=headers,
+            json={"action": "nav_home"},
+        ).status_code
+        == 404
+    )
+    assert "sim-android-01" not in app.state.platform_cache
+
+    # Re-populate via GET /api/devices, then disconnect and verify GET /api/devices evicts
+    connected_ios.append(ios_dev)
+    fake_wda.fail_connect = False
+    assert tc.get("/api/devices").status_code == 200
+    assert "sim-ios-01" in app.state.platform_cache
+    connected_ios.clear()
+    assert tc.get("/api/devices").status_code == 200
+    assert "sim-ios-01" not in app.state.platform_cache
+
+    # TTL expiration forces re-discovery
+    connected_ios.append(ios_dev)
+    assert tc.get("/api/devices").status_code == 200
+    ios_list_calls = 0
+    app.state.platform_cache["sim-ios-01"] = (
+        time.monotonic() - api_server_mod.PLATFORM_CACHE_TTL_SEC - 1.0,
+        True,
+    )
+    assert (
+        tc.post(
+            "/api/devices/sim-ios-01/action",
+            headers=headers,
+            json={"action": "nav_home"},
+        ).status_code
+        == 200
+    )
+    assert ios_list_calls == 1
+
+    # Bounded entry cap evicts oldest entries deterministically
+    monkeypatch.setattr(api_server_mod, "PLATFORM_CACHE_MAX_ENTRIES", 2)
+    connected_ios[:] = [
+        _make_device_info("sim-ios-a", is_ios=True),
+        _make_device_info("sim-ios-b", is_ios=True),
+        _make_device_info("sim-ios-c", is_ios=True),
+    ]
+    assert tc.get("/api/devices").status_code == 200
+    assert len(app.state.platform_cache) == 2
+    assert list(app.state.platform_cache.keys()) == ["sim-ios-b", "sim-ios-c"]
+
