@@ -4047,6 +4047,40 @@ dialog.live-touch-modal::backdrop {
   z-index: 25;
 }
 
+.toast-stack.modal-toast-stack {
+  position: absolute;
+  top: 68px;
+  right: 12px;
+  z-index: 25;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
+}
+
+.toast-stack.audit-toast-stack {
+  top: calc(68px + var(--sat));
+}
+
+.toast-stack.notify-toast-stack {
+  top: 72px;
+}
+
+.toast-stack.modal-toast-stack .toast {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1024px) {
+  .toast-stack.audit-toast-stack {
+    top: calc(96px + var(--sat));
+    right: calc(12px + var(--sar));
+    max-width: calc(100% - var(--sal) - var(--sar) - 24px);
+  }
+
+  .toast-stack.notify-toast-stack {
+    top: 88px;
+  }
+}
+
 .toast {
   background: var(--surface-elevated);
   color: var(--text);
