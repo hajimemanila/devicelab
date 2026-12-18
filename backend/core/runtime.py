@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from backend.core.audit_bundle import (
@@ -19,6 +19,7 @@ from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.drivers.uhubctl_power import UhubctlPowerDriver
 from backend.core.fleet import Fleet
 from backend.core.orchestrator import FleetOrchestrator
+from backend.wda_proxy import WdaProxyRegistry
 
 
 @dataclass
@@ -27,6 +28,7 @@ class FleetRuntime:
     fleet: Fleet
     orchestrator: FleetOrchestrator
     bundle_gen: AuditBundleGenerator
+    wda_registry: WdaProxyRegistry = field(default_factory=WdaProxyRegistry)
 
 
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent.parent.parent / "audit_output"
@@ -48,22 +50,26 @@ def _parse_positive_int_env(name: str, default: int) -> int:
 def create_fleet_runtime(
     driver_mode: str | None = None,
     output_dir: Path | str | None = None,
+    wda_registry: WdaProxyRegistry | None = None,
 ) -> FleetRuntime:
     """Instantiate driver, Fleet, FleetOrchestrator, and AuditBundleGenerator."""
     resolved_output = output_dir or os.environ.get("DEVICELAB_OUTPUT_DIR") or DEFAULT_OUTPUT_DIR
     max_bundles = _parse_positive_int_env("DEVICELAB_MAX_AUDIT_BUNDLES", DEFAULT_MAX_AUDIT_BUNDLES)
     max_bytes = _parse_positive_int_env("DEVICELAB_MAX_AUDIT_BYTES", DEFAULT_MAX_AUDIT_BYTES)
     mode = (driver_mode or os.environ.get("DEVICELAB_DRIVER", "mock")).strip().lower()
+    reg = wda_registry or WdaProxyRegistry()
     power_driver: PowerDriver | None = None
     driver: DeviceDriver
     if mode == "android":
         driver = AndroidAdbDriver()
         power_driver = UhubctlPowerDriver()
     elif mode == "ios":
-        driver = IosWebKitDriver()
+        driver = IosWebKitDriver(wda_registry=reg)
         power_driver = UhubctlPowerDriver()
     elif mode == "hybrid":
-        driver = CompositeDeviceDriver([AndroidAdbDriver(), IosWebKitDriver()])
+        driver = CompositeDeviceDriver(
+            [AndroidAdbDriver(), IosWebKitDriver(wda_registry=reg)]
+        )
         power_driver = UhubctlPowerDriver()
     else:
         mock = MockFleetDriver()
@@ -83,4 +89,5 @@ def create_fleet_runtime(
         fleet=fleet,
         orchestrator=orchestrator,
         bundle_gen=bundle_gen,
+        wda_registry=reg,
     )

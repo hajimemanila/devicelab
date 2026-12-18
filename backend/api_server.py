@@ -449,12 +449,16 @@ def create_app(
     wda_registry: WdaProxyRegistry | None = None,
 ) -> FastAPI:
     """Create configured DeviceLab FastAPI application."""
-    runtime = create_fleet_runtime(driver_mode=driver_mode, output_dir=output_dir)
+    runtime = create_fleet_runtime(
+        driver_mode=driver_mode,
+        output_dir=output_dir,
+        wda_registry=wda_registry,
+    )
     wda_ios_routing = runtime.driver_mode in {"ios", "hybrid"} or (
         runtime.driver_mode == "mock"
         and (wda_client is not None or wda_registry is not None)
     )
-    reg = wda_registry or WdaProxyRegistry()
+    reg = runtime.wda_registry
 
     def _resolve_wda(serial: str) -> WdaProxyClient:
         if wda_client is not None:
@@ -468,7 +472,14 @@ def create_app(
     token = api_token or generate_api_token()
     logger.info("DeviceLab API ready (driver=%s, token=%s)", runtime.driver_mode, token_status)
 
-    app = FastAPI(title="DeviceLab API", version="0.1.0")
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await reg.aclose()
+
+    app = FastAPI(title="DeviceLab API", version="0.1.0", lifespan=_lifespan)
     app.add_middleware(SecurityHeadersMiddleware)
     app.state.runtime = runtime
     app.state.api_token = token
