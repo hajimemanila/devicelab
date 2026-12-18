@@ -487,3 +487,150 @@ def test_ios_api_unknown_serial_returns_404_without_state_leak(
     assert len(app.state.runtime.fleet.driver._current_urls) == 0
     assert all("screenshot" not in cmd for cmd in spawned_cmds)
 
+
+@pytest.mark.asyncio
+async def test_web_open_and_inspect_post_wda_skips_duplicate_page_navigate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    wda_client = SimpleNamespace(
+        open_url=AsyncMock(return_value={"status": "ok"}),
+        activate_app=AsyncMock(return_value={"status": "ok"}),
+    )
+    driver = IosWebKitDriver(proxy_port=9221, wda_client=wda_client)
+    captured_commands: list[list[str]] = []
+
+    async def _fake_resolve(serial: str, target_url: str | None = None) -> str:
+        return "ws://127.0.0.1:9222/devtools/page/1"
+
+    async def _fake_send(
+        ws_url: str, commands: list[tuple[str, dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        captured_commands.append([method for method, _ in commands])
+        return [{"id": 1, "result": {"result": {"value": '{"lcpSec":0.42,"findings":[]}'}}}]
+
+    async def _fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(driver, "_resolve_debugger_ws_url", _fake_resolve)
+    monkeypatch.setattr(driver, "_send_inspector_commands", _fake_send)
+    monkeypatch.setattr(driver, "take_screenshot", AsyncMock(return_value=_png_bytes((20, 40, 80))))
+    monkeypatch.setattr(ios_mod.asyncio, "sleep", _fast_sleep)
+
+    res = await driver.web_open_and_inspect(
+        "mock-ios-udid-01", "https://example.com/qa", clear_cache=False
+    )
+    assert res.navigated is True
+    assert res.navigation_method == "wda"
+    assert res.lcp_sec == 0.42
+    wda_client.open_url.assert_awaited_once_with("https://example.com/qa")
+    assert captured_commands == [["Runtime.evaluate"]]
+
+
+@pytest.mark.asyncio
+async def test_web_open_and_inspect_post_wda_clear_cache_clears_and_reloads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    wda_client = SimpleNamespace(
+        open_url=AsyncMock(return_value={"status": "ok"}),
+        activate_app=AsyncMock(return_value={"status": "ok"}),
+    )
+    driver = IosWebKitDriver(proxy_port=9221, wda_client=wda_client)
+    captured_commands: list[list[str]] = []
+
+    async def _fake_resolve(serial: str, target_url: str | None = None) -> str:
+        return "ws://127.0.0.1:9222/devtools/page/1"
+
+    async def _fake_send(
+        ws_url: str, commands: list[tuple[str, dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        captured_commands.append([method for method, _ in commands])
+        return [
+            {"id": len(commands), "result": {"result": {"value": '{"lcpSec":0.5,"findings":[]}'}}}
+        ]
+
+    async def _fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(driver, "_resolve_debugger_ws_url", _fake_resolve)
+    monkeypatch.setattr(driver, "_send_inspector_commands", _fake_send)
+    monkeypatch.setattr(driver, "take_screenshot", AsyncMock(return_value=_png_bytes((20, 40, 80))))
+    monkeypatch.setattr(ios_mod.asyncio, "sleep", _fast_sleep)
+
+    res = await driver.web_open_and_inspect(
+        "mock-ios-udid-01", "https://example.com/qa", clear_cache=True
+    )
+    assert res.navigated is True
+    assert res.navigation_method == "wda"
+    assert captured_commands == [
+        ["Network.clearBrowserCache", "Page.navigate", "Runtime.evaluate"]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_web_open_and_inspect_wda_failure_falls_back_to_webkit_inspector(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    wda_client = SimpleNamespace(
+        open_url=AsyncMock(side_effect=RuntimeError("WDA unreachable")),
+        activate_app=AsyncMock(return_value={"status": "ok"}),
+    )
+    driver = IosWebKitDriver(proxy_port=9221, wda_client=wda_client)
+    captured_commands: list[list[str]] = []
+
+    async def _fake_resolve(serial: str, target_url: str | None = None) -> str:
+        return "ws://127.0.0.1:9222/devtools/page/1"
+
+    async def _fake_send(
+        ws_url: str, commands: list[tuple[str, dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        captured_commands.append([method for method, _ in commands])
+        return [
+            {"id": len(commands), "result": {"result": {"value": '{"lcpSec":0.6,"findings":[]}'}}}
+        ]
+
+    monkeypatch.setattr(driver, "_resolve_debugger_ws_url", _fake_resolve)
+    monkeypatch.setattr(driver, "_ensure_safari_foreground", AsyncMock(return_value=True))
+    monkeypatch.setattr(driver, "_send_inspector_commands", _fake_send)
+    monkeypatch.setattr(driver, "take_screenshot", AsyncMock(return_value=_png_bytes((20, 40, 80))))
+
+    res = await driver.web_open_and_inspect(
+        "mock-ios-udid-01", "https://example.com/qa", clear_cache=False
+    )
+    assert res.navigated is True
+    assert res.navigation_method == "webkit_inspector"
+    assert captured_commands == [["Page.navigate", "Runtime.evaluate"]]
+
+
+@pytest.mark.asyncio
+async def test_run_visual_qa_cache_miss_skips_prechecks_before_delegating(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    driver = IosWebKitDriver(proxy_port=9221)
+    ensure_fg = AsyncMock(return_value=True)
+    resolve_ws = AsyncMock(return_value="ws://127.0.0.1:9222/devtools/page/1")
+    fake_result = SimpleNamespace(qa_issues=[], black_screen_detected=False)
+    web_open = AsyncMock(return_value=fake_result)
+
+    monkeypatch.setattr(driver, "_ensure_safari_foreground", ensure_fg)
+    monkeypatch.setattr(driver, "_resolve_debugger_ws_url", resolve_ws)
+    monkeypatch.setattr(driver, "web_open_and_inspect", web_open)
+
+    issues = await driver.run_visual_qa("mock-ios-udid-01", "https://example.com/new-page")
+    assert issues == []
+    ensure_fg.assert_not_awaited()
+    resolve_ws.assert_not_awaited()
+    web_open.assert_awaited_once_with("mock-ios-udid-01", "https://example.com/new-page")
+
+
