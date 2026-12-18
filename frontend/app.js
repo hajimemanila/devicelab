@@ -675,6 +675,7 @@ const crossViewCoordinator = (() => {
     if (!liveTouchActive && !gridSuspended && !state.liveTouchSerial) {
       return;
     }
+    const closedSerial = state.liveTouchSerial;
     liveTouchActive = false;
     if (scopes.liveTouch && !scopes.liveTouch.signal.aborted) {
       scopes.liveTouch.abort();
@@ -684,6 +685,7 @@ const crossViewCoordinator = (() => {
     const returnFocus = state.liveTouchReturnFocus;
     state.liveTouchReturnFocus = null;
     resetLiveTouchModalState();
+    clearLiveTouchVisualQa(closedSerial);
     restoreFocusTarget(returnFocus);
 
     gridSuspended = false;
@@ -3183,25 +3185,26 @@ function resetLiveTouchModalState() {
   }
 }
 
+function clearLiveTouchVisualQa(serial) {
+  if (!serial) return;
+  for (const dev of state.devices) {
+    if (dev.serial === serial) {
+      dev.qa_issues = [];
+    }
+  }
+  if (state.inspections[serial]) {
+    state.inspections[serial].qa_issues = [];
+  }
+  state.highlightedIssueId = null;
+  renderAll();
+  apiPost('/api/qa/visual/clear', { serial }).catch(() => {});
+}
+
 function closeLiveTouchModal() {
-  const closedSerial = state.liveTouchSerial;
   if (els.liveTouchModal?.open) {
     els.liveTouchModal.close();
   }
   crossViewCoordinator.exitLiveTouch();
-  if (closedSerial) {
-    for (const dev of state.devices) {
-      if (dev.serial === closedSerial) {
-        dev.qa_issues = [];
-      }
-    }
-    if (state.inspections[closedSerial]) {
-      state.inspections[closedSerial].qa_issues = [];
-    }
-    state.highlightedIssueId = null;
-    renderAll();
-    apiPost('/api/qa/visual/clear', { serial: closedSerial }).catch(() => {});
-  }
 }
 
 function openLiveTouchModal(dev) {
