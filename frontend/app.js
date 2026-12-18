@@ -194,6 +194,8 @@ const state = {
   compareSyncScroll: true,
   scrollPercents: {},
   devices: [],
+  fleetStatus: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
+  fleetError: null,
   inspections: {},
   inspectInFlight: {},
   inspectHydratedUrl: {},
@@ -3359,21 +3361,95 @@ function shortProtocolLabel(protocol) {
   return raw.slice(0, 4).toUpperCase() || 'CDP';
 }
 
+function formatFleetErrorMessage(err) {
+  if (err instanceof Error && typeof err.message === 'string' && err.message.trim()) {
+    return err.message.trim();
+  }
+  const text = String(err || '').trim();
+  return text || '端末一覧の取得に失敗しました';
+}
+
+function buildFleetEmptyStateHtml({ surface = 'grid', compact = false } = {}) {
+  const status = state.fleetStatus;
+  const isError = status === 'error';
+  const isLoading = status === 'loading';
+  const errorDetail = isError ? formatFleetErrorMessage(state.fleetError) : '';
+  const stateClass = isError ? ' is-error' : isLoading ? ' is-loading' : '';
+  const compactClass = compact ? ' cockpit-empty-state--compact' : '';
+  const heading = isError
+    ? '端末一覧の取得に失敗しました'
+    : isLoading
+      ? '接続端末を読み込み中...'
+      : surface === 'compare'
+        ? '比較できる端末がありません'
+        : '接続中の端末がありません';
+  const body = isError
+    ? 'バックエンドAPIから端末情報を取得できませんでした。サーバーの状態を確認して再試行してください。'
+    : isLoading
+      ? 'バックエンドから接続端末の状態を取得しています。'
+      : surface === 'compare'
+        ? '端末が接続されると、最大3台の画面とテレメトリを横並びで比較できます。'
+        : 'USB接続またはモックドライバで端末が検出されると、ここにリアルタイム画面が表示されます。';
+  const checklistHtml =
+    !isError && !isLoading && !compact
+      ? `
+        <ul class="cockpit-empty-state__list">
+          <li>USBケーブルの接続と端末の画面ロック解除を確認してください。</li>
+          <li>Android は USB デバッグ許可、iOS は Web インスペクタ有効化を確認してください。</li>
+        </ul>`
+      : '';
+  const errorDetailHtml = isError
+    ? `<p class="cockpit-empty-state__error-detail mono" role="alert">${escapeHtml(errorDetail)}</p>`
+    : '';
+  const retryLabel = isLoading ? '再読み込み中...' : '再試行';
+
+  return `
+    <section
+      class="cockpit-empty-state${stateClass}${compactClass}"
+      data-empty-surface="${escapeHtml(surface)}"
+      data-fleet-status="${escapeHtml(status)}"
+      aria-live="${isError ? 'assertive' : 'polite'}"
+    >
+      <div class="cockpit-empty-state__head">
+        <span class="cockpit-empty-state__badge mono">${isError ? 'エラー' : isLoading ? '読み込み中' : '0台'}</span>
+        <h2 class="cockpit-empty-state__title">${escapeHtml(heading)}</h2>
+      </div>
+      <p class="cockpit-empty-state__desc">${escapeHtml(body)}</p>
+      ${errorDetailHtml}
+      ${checklistHtml}
+      <div class="cockpit-empty-state__actions">
+        <button
+          type="button"
+          class="btn btn-primary cockpit-empty-state__retry"
+          data-action="retry-devices"
+          ${isLoading ? 'disabled aria-busy="true"' : ''}
+        >${escapeHtml(retryLabel)}</button>
+      </div>
+    </section>
+  `;
+}
+
 function applyGridLayout() {
   const mode = VALID_GRID_LAYOUTS.has(state.gridLayout) ? state.gridLayout : 'fit-all';
   state.gridLayout = mode;
   const count = state.devices.length;
+  const isEmpty = count === 0;
   const layoutKey = `${mode}:${count}`;
   if (
     state.renderCache.gridLayoutKey === layoutKey &&
-    els.gridView?.getAttribute('data-layout') === mode
+    els.gridView?.getAttribute('data-layout') === mode &&
+    els.gridView?.classList.contains('is-empty') === isEmpty
   ) {
     return;
   }
   state.renderCache.gridLayoutKey = layoutKey;
   if (els.gridView) {
     els.gridView.setAttribute('data-layout', mode);
-    if (mode === 'fit-all') {
+    els.gridView.classList.toggle('is-empty', isEmpty);
+    if (isEmpty) {
+      els.gridView.style.removeProperty('--grid-cols');
+      els.gridView.style.removeProperty('--grid-rows');
+    } else if (mode === 'fit-all') {
       const { cols, rows } = computeFitAllGrid(count);
       els.gridView.style.setProperty('--grid-cols', String(cols));
       els.gridView.style.setProperty('--grid-rows', String(rows));
@@ -3391,7 +3467,9 @@ function applyGridLayout() {
     btn.setAttribute('aria-pressed', String(active));
   }
   if (els.gridLayoutMeta) {
-    if (mode === 'fit-all') {
+    if (isEmpty) {
+      els.gridLayoutMeta.textContent = '0台';
+    } else if (mode === 'fit-all') {
       const { cols, rows } = computeFitAllGrid(count);
       els.gridLayoutMeta.textContent = `${count}台 · 俯瞰 ${cols}×${rows}`;
     } else if (mode === 'grid-2x2') {
@@ -3615,6 +3693,27 @@ function buildGridCardViewModel(dev) {
 function renderGrid() {
   applyGridLayout();
 
+  if (state.devices.length === 0) {
+    const emptySig = `${state.fleetStatus}\0${state.fleetError || ''}`;
+    if (
+      els.gridView &&
+      (els.gridView.dataset.renderedMode !== '__empty__' ||
+        els.gridView.dataset.emptySig !== emptySig)
+    ) {
+      els.gridView.innerHTML = buildFleetEmptyStateHtml({ surface: 'grid' });
+      els.gridView.dataset.renderedMode = '__empty__';
+      els.gridView.dataset.emptySig = emptySig;
+      state.renderCache.gridCardSigs = {};
+      state.renderCache.gridCardBboxSigs = {};
+      syncGridCardVisibilityObserver({ reset: true });
+    }
+    return;
+  }
+
+  if (els.gridView?.dataset.emptySig) {
+    delete els.gridView.dataset.emptySig;
+  }
+
   const existingCards = els.gridView ? Array.from(els.gridView.children) : [];
   const canPatchInPlace =
     els.gridView?.dataset.renderedMode === state.mode &&
@@ -3814,7 +3913,17 @@ function renderCompareDiffStrip(slotDevices) {
     .filter(({ dev }) => Boolean(dev && baseDev && dev.serial !== baseDev.serial));
 
   let nextHtml;
-  if (!baseDev || peers.length === 0) {
+  if (state.devices.length === 0) {
+    if (state.fleetStatus === 'error') {
+      nextHtml =
+        '<span class="device-sub mono is-fail">端末一覧の取得に失敗しました。再試行してください。</span>';
+    } else if (state.fleetStatus === 'loading') {
+      nextHtml = '<span class="device-sub mono">端末一覧を読み込み中です...</span>';
+    } else {
+      nextHtml =
+        '<span class="device-sub mono">接続中の端末がありません（0台）。端末を接続して再試行してください。</span>';
+    }
+  } else if (!baseDev || peers.length === 0) {
     nextHtml =
       '<span class="device-sub mono">比較対象の端末を2台以上選択してください。</span>';
   } else {
@@ -3945,6 +4054,34 @@ function buildCompareSlotViewModel(slotIdx, serial) {
 }
 
 function renderCompare() {
+  if (state.devices.length === 0) {
+    state.compareSerials = [];
+    renderCompareSyncScrollButton();
+    renderCompareDiffStrip([]);
+    const emptySig = `${state.fleetStatus}\0${state.fleetError || ''}`;
+    if (els.compareSlots) {
+      els.compareSlots.classList.add('is-empty');
+      if (
+        els.compareSlots.dataset.optionsSig !== '__empty__' ||
+        els.compareSlots.dataset.emptySig !== emptySig
+      ) {
+        els.compareSlots.innerHTML = buildFleetEmptyStateHtml({ surface: 'compare' });
+        els.compareSlots.dataset.optionsSig = '__empty__';
+        els.compareSlots.dataset.emptySig = emptySig;
+        state.renderCache.compareSlotSigs = {};
+        state.renderCache.compareSlotBboxSigs = {};
+      }
+    }
+    return;
+  }
+
+  if (els.compareSlots) {
+    els.compareSlots.classList.remove('is-empty');
+    if (els.compareSlots.dataset.emptySig) {
+      delete els.compareSlots.dataset.emptySig;
+    }
+  }
+
   const activeSerials = new Set(state.devices.map((d) => d.serial));
   state.compareSerials = state.compareSerials.filter(
     (serial) => Boolean(serial) && activeSerials.has(serial)
@@ -4243,11 +4380,23 @@ function computeInspectorSignature(dev, inspect, job) {
 function renderInspector() {
   const dev = getSelectedDevice();
   if (!dev) {
-    if (state.renderCache.inspectorSig !== '__empty__') {
-      state.renderCache.inspectorSig = '__empty__';
-      els.inspectorDeviceTitle.textContent = 'No devices';
-      els.inspectorDeviceMeta.textContent = '';
-      els.inspectorBody.innerHTML = '';
+    const emptyInspectorSig = `__empty__:${state.fleetStatus}:${state.fleetError || ''}`;
+    if (state.renderCache.inspectorSig !== emptyInspectorSig) {
+      state.renderCache.inspectorSig = emptyInspectorSig;
+      els.inspectorDeviceTitle.textContent =
+        state.fleetStatus === 'error'
+          ? '接続エラー'
+          : state.fleetStatus === 'loading'
+            ? '読み込み中...'
+            : 'No devices';
+      els.inspectorDeviceMeta.textContent =
+        state.fleetStatus === 'error'
+          ? formatFleetErrorMessage(state.fleetError)
+          : '0台接続';
+      els.inspectorBody.innerHTML = buildFleetEmptyStateHtml({
+        surface: 'inspector',
+        compact: true,
+      });
     }
     return;
   }
@@ -6134,6 +6283,12 @@ async function runRefreshAllOnce({
     previewRequestPool.enqueue(serial, { scheduled: true })
   );
 
+  const prevFleetStatus = state.fleetStatus;
+  state.fleetStatus = 'loading';
+  if (state.devices.length === 0 && prevFleetStatus !== 'loading') {
+    renderAll();
+  }
+
   try {
     const [devices, jobs] = await Promise.all([
       apiGet('/api/devices', { signal }),
@@ -6142,6 +6297,8 @@ async function runRefreshAllOnce({
     if (signal?.aborted || crossViewCoordinator.isGridSuspended()) {
       return;
     }
+    state.fleetStatus = 'ready';
+    state.fleetError = null;
     state.devices = devices;
     state.jobs = jobs;
     pruneDisconnectedDeviceState(devices);
@@ -6169,8 +6326,14 @@ async function runRefreshAllOnce({
     }
   } catch (err) {
     if (crossViewCoordinator.isAbortError(err) || signal?.aborted) {
+      if (state.fleetStatus === 'loading') {
+        state.fleetStatus = prevFleetStatus === 'error' ? 'error' : 'idle';
+      }
       return;
     }
+    state.fleetStatus = 'error';
+    state.fleetError = formatFleetErrorMessage(err);
+    renderAll();
     throw err;
   }
 }
@@ -6772,10 +6935,29 @@ function installDialogFallback() {
   }
 }
 
+function handleRetryDevicesClick(button) {
+  if (state.fleetStatus === 'loading' || refreshAllInFlightPromise) {
+    return;
+  }
+  setButtonBusy(button, true);
+  refreshAll({ refreshShots: true }).catch((err) => {
+    state.fleetStatus = 'error';
+    state.fleetError = formatFleetErrorMessage(err);
+    renderAll();
+  });
+}
+
 function bindEvents() {
   els.gridView?.addEventListener('click', (e) => {
     const target = e.target;
     if (!(target instanceof Element)) return;
+
+    const retryBtn = target.closest('[data-action="retry-devices"]');
+    if (retryBtn && els.gridView.contains(retryBtn)) {
+      e.stopPropagation();
+      handleRetryDevicesClick(retryBtn);
+      return;
+    }
 
     const btn = target.closest('.btn-open-fullscreen');
     if (btn && els.gridView.contains(btn)) {
@@ -6836,10 +7018,27 @@ function bindEvents() {
 
   els.compareSlots?.addEventListener('click', (e) => {
     const target = e.target;
-    if (!(target instanceof Element) || target.closest('select')) return;
+    if (!(target instanceof Element)) return;
+    const retryBtn = target.closest('[data-action="retry-devices"]');
+    if (retryBtn && els.compareSlots.contains(retryBtn)) {
+      e.stopPropagation();
+      handleRetryDevicesClick(retryBtn);
+      return;
+    }
+    if (target.closest('select')) return;
     const slot = target.closest('.compare-slot');
     if (slot && els.compareSlots.contains(slot)) {
       chooseCompareSlot(slot);
+    }
+  });
+
+  els.inspectorBody?.addEventListener('click', (e) => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+    const retryBtn = target.closest('[data-action="retry-devices"]');
+    if (retryBtn && els.inspectorBody.contains(retryBtn)) {
+      e.stopPropagation();
+      handleRetryDevicesClick(retryBtn);
     }
   });
 
@@ -7782,10 +7981,18 @@ renderLiveControls();
 applyGridLayout();
 renderAll();
 setupWebSocket();
-Promise.all([loadHealth(), refreshAll({ refreshShots: true })]).then(() => {
-  applyInitialUrlFocusOnce();
-  scheduleLiveMonitor();
-});
+Promise.all([loadHealth(), refreshAll({ refreshShots: true })])
+  .then(() => {
+    applyInitialUrlFocusOnce();
+  })
+  .catch((err) => {
+    state.fleetStatus = 'error';
+    state.fleetError = formatFleetErrorMessage(err);
+    renderAll();
+  })
+  .finally(() => {
+    scheduleLiveMonitor();
+  });
 
 if ('serviceWorker' in navigator) {
   const registerSw = () => {
