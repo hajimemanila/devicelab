@@ -213,6 +213,7 @@ const state = {
   auditDiffLoading: false,
   auditDiffError: null,
   auditDiffSeq: 0,
+  auditGenerationInFlight: false,
   lastBundle: null,
   previewObjectUrls: {},
   previewEtags: {},
@@ -4651,12 +4652,14 @@ function populateAuditBaselineOptions(targetBundleId) {
   const currentStillValid =
     Boolean(state.auditBaselineId) &&
     candidates.some((item) => item.bundle_id === state.auditBaselineId);
+  let invalidated = false;
   if (!currentStillValid && state.auditBaselineId) {
     state.auditDiffSeq += 1;
     state.auditBaselineId = '';
     state.auditDiff = null;
     state.auditDiffLoading = false;
     state.auditDiffError = null;
+    invalidated = true;
   }
   const optionsHtml = [
     `<option value=""${!state.auditBaselineId ? ' selected' : ''}>比較なし</option>`,
@@ -4667,6 +4670,9 @@ function populateAuditBaselineOptions(targetBundleId) {
     }),
   ].join('');
   els.auditBaselineSelect.innerHTML = optionsHtml;
+  if (invalidated && state.lastBundle) {
+    renderAuditModalBody();
+  }
 }
 
 async function loadAuditDiff(baselineId, targetId) {
@@ -4728,6 +4734,35 @@ async function refreshAuditHistory(selectedBundleId = null) {
 
 async function loadAuditBundleFromHistory(bundleId) {
   if (!bundleId) return;
+  const baselineId =
+    state.auditBaselineId &&
+    state.auditBaselineId !== bundleId &&
+    (!state.auditHistory.length ||
+      state.auditHistory.some((item) => item.bundle_id === state.auditBaselineId))
+      ? state.auditBaselineId
+      : '';
+  const diffSeq = baselineId ? ++state.auditDiffSeq : state.auditDiffSeq;
+  let diffSettled = false;
+  let settledDiffOutcome = null;
+  const diffPromise = baselineId
+    ? apiGet(
+        `/api/audit-bundles/diff?${new URLSearchParams({
+          baseline: baselineId,
+          target: bundleId,
+        }).toString()}`
+      ).then(
+        (diff) => {
+          diffSettled = true;
+          settledDiffOutcome = { ok: true, diff };
+          return settledDiffOutcome;
+        },
+        (err) => {
+          diffSettled = true;
+          settledDiffOutcome = { ok: false, err };
+          return settledDiffOutcome;
+        }
+      )
+    : null;
   try {
     const base = `/api/audit-bundle/${encodeURIComponent(bundleId)}/file`;
     const [jsonRes, mdRes] = await Promise.all([
@@ -4778,15 +4813,47 @@ async function loadAuditBundleFromHistory(bundleId) {
     syncAuditSheetButtons(resolvedSheetMode);
     state.auditSerials = resolvedSerials;
     populateAuditBaselineOptions(bundleId);
-    if (state.auditBaselineId && state.auditBaselineId !== bundleId) {
+    if (diffPromise && diffSeq === state.auditDiffSeq && state.auditBaselineId === baselineId) {
+      if (!diffSettled) {
+        state.auditDiff = null;
+        state.auditDiffLoading = true;
+        state.auditDiffError = null;
+        renderAuditModalBody();
+      }
+      const diffOutcome = diffSettled ? settledDiffOutcome : await diffPromise;
+      if (diffSeq === state.auditDiffSeq && state.auditBaselineId === baselineId) {
+        state.auditDiffLoading = false;
+        if (diffOutcome.ok) {
+          state.auditDiff = diffOutcome.diff;
+          state.auditDiffError = null;
+          renderAuditModalBody();
+        } else {
+          state.auditDiff = null;
+          state.auditDiffError = diffOutcome.err?.message || '差分の取得に失敗しました';
+          renderAuditModalBody();
+          showToast(`差分比較に失敗しました: ${state.auditDiffError}`, 'fail');
+        }
+      }
+    } else if (!baselineId) {
+      state.auditDiffSeq += 1;
+      state.auditDiff = null;
+      state.auditDiffLoading = false;
+      state.auditDiffError = null;
+      renderAuditModalBody();
+    } else if (
+      state.auditBaselineId &&
+      state.auditBaselineId !== bundleId &&
+      diffSeq === state.auditDiffSeq
+    ) {
       await loadAuditDiff(state.auditBaselineId, bundleId);
     } else {
-      state.auditDiff = null;
-      state.auditDiffError = null;
       renderAuditModalBody();
     }
     showToast(`過去の監査バンドル (${bundleId}) を読み込みました`, 'info');
   } catch (err) {
+    if (diffPromise && diffSeq === state.auditDiffSeq) {
+      state.auditDiffSeq += 1;
+    }
     showToast(`履歴バンドル読み込み失敗: ${err.message}`, 'fail');
   }
 }
@@ -5297,10 +5364,15 @@ function renderAuditModalBody() {
   }
 }
 
+let auditGenerationInFlightCount = 0;
+
 async function generateAndShowAuditModal(serials = state.auditSerials) {
   const pendingReturnFocus = !els.auditModal?.open ? captureFocusTarget() : null;
   const auditBtn = document.getElementById('btnAuditBundle');
   setButtonBusy(auditBtn, true);
+  auditGenerationInFlightCount += 1;
+  state.auditGenerationInFlight = true;
+  stopLiveMonitor();
   try {
     const normalizedSerials =
       Array.isArray(serials) && serials.filter(Boolean).length
@@ -5323,13 +5395,16 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
     state.lastBundle = bundle;
     state.auditDiff = null;
     state.auditDiffError = null;
-    renderAuditModalBody();
-    await refreshAuditHistory(bundle.bundle_id);
-    if (state.auditBaselineId && state.auditBaselineId !== bundle.bundle_id) {
-      await loadAuditDiff(state.auditBaselineId, bundle.bundle_id);
+    const baselineId =
+      state.auditBaselineId && state.auditBaselineId !== bundle.bundle_id
+        ? state.auditBaselineId
+        : '';
+    if (!baselineId) {
+      state.auditDiffSeq += 1;
+      state.auditDiffLoading = false;
     }
+    renderAuditModalBody();
     if (!els.auditModal.open) {
-      stopLiveMonitor();
       setAuditOptionsExpanded(!isCompactAuditViewport());
       setAuditDevicesExpanded(!isCompactAuditViewport());
       setAuditMoreExportsOpen(false);
@@ -5342,10 +5417,26 @@ async function generateAndShowAuditModal(serials = state.auditSerials) {
         document.getElementById('btnCloseAuditModal')?.focus();
       }
     }
+    const followUps = [refreshAuditHistory(bundle.bundle_id)];
+    if (baselineId) {
+      followUps.push(loadAuditDiff(baselineId, bundle.bundle_id));
+    }
+    void Promise.allSettled(followUps);
   } catch (err) {
     showToast(`監査バンドル生成失敗: ${err.message}`, 'fail');
   } finally {
+    auditGenerationInFlightCount = Math.max(0, auditGenerationInFlightCount - 1);
+    state.auditGenerationInFlight = auditGenerationInFlightCount > 0;
     setButtonBusy(auditBtn, false);
+    if (
+      !state.auditGenerationInFlight &&
+      !isBlockingModalOpen() &&
+      state.liveMonitorEnabled &&
+      !document.hidden &&
+      !crossViewCoordinator.isGridSuspended()
+    ) {
+      scheduleLiveMonitor({ immediate: true });
+    }
   }
 }
 
@@ -5607,6 +5698,7 @@ function scheduleLiveMonitor({ immediate = false } = {}) {
     !state.liveMonitorEnabled ||
     document.hidden ||
     state.liveMonitorSweepInFlight ||
+    state.auditGenerationInFlight ||
     isBlockingModalOpen() ||
     crossViewCoordinator.isGridSuspended()
   ) {
@@ -5622,6 +5714,7 @@ async function runLiveMonitorTick() {
     !state.liveMonitorEnabled ||
     document.hidden ||
     state.liveMonitorSweepInFlight ||
+    state.auditGenerationInFlight ||
     isBlockingModalOpen() ||
     crossViewCoordinator.isGridSuspended()
   ) {
@@ -5643,6 +5736,7 @@ async function runLiveMonitorTick() {
     if (
       state.liveMonitorEnabled &&
       !document.hidden &&
+      !state.auditGenerationInFlight &&
       !isBlockingModalOpen() &&
       !crossViewCoordinator.isGridSuspended()
     ) {
