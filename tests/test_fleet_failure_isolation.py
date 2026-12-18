@@ -300,6 +300,147 @@ async def test_collect_inspections_for_audit_reraises_first_failure_across_stale
         await fleet.collect_inspections_for_audit(TARGET_URL, [stale_serial, missing_serial])
 
 
+async def test_collect_inspections_for_audit_overlaps_stale_refresh_and_missing_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    stale_serial = "mock-android-01"
+    missing_serial = "mock-ios-01"
+
+    await fleet.web_sync_and_inspect([stale_serial], TARGET_URL)
+    await fleet.set_scroll(stale_serial, 40)
+    assert fleet.is_inspect_screenshot_stale(stale_serial)
+
+    stale_entered = asyncio.Event()
+    missing_entered = asyncio.Event()
+    original_refresh = fleet.refresh_stale_inspect_screenshot
+    original_inspect = driver.web_open_and_inspect
+
+    async def barrier_refresh(serial: str):
+        stale_entered.set()
+        await asyncio.wait_for(missing_entered.wait(), timeout=0.5)
+        return await original_refresh(serial)
+
+    async def barrier_inspect(serial: str, url: str, clear_cache: bool = False):
+        missing_entered.set()
+        await asyncio.wait_for(stale_entered.wait(), timeout=0.5)
+        return await original_inspect(serial, url, clear_cache=clear_cache)
+
+    monkeypatch.setattr(fleet, "refresh_stale_inspect_screenshot", barrier_refresh)
+    monkeypatch.setattr(driver, "web_open_and_inspect", barrier_inspect)
+
+    events = fleet.subscribe()
+    try:
+        devices, inspections = await fleet.collect_inspections_for_audit(
+            TARGET_URL, [stale_serial, missing_serial]
+        )
+    finally:
+        fleet.unsubscribe(events)
+
+    assert stale_entered.is_set()
+    assert missing_entered.is_set()
+    assert [d.serial for d in devices] == [stale_serial, missing_serial]
+    assert set(inspections) == {stale_serial, missing_serial}
+    assert not fleet.is_inspect_screenshot_stale(stale_serial)
+    sync_events = [e for e in _drain_events(events) if e["type"] == "qa_sync_completed"]
+    assert len(sync_events) == 1
+    assert sync_events[0]["payload"] == {
+        "url": TARGET_URL,
+        "serials": [missing_serial],
+        "count": 1,
+    }
+    _assert_fleet_locks_empty(fleet)
+
+
+async def test_collect_inspections_for_audit_prioritizes_stale_error_when_missing_fails_earlier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    stale_serial = "mock-android-01"
+    missing_serial = "mock-ios-01"
+
+    await fleet.web_sync_and_inspect([stale_serial], TARGET_URL)
+    await fleet.set_scroll(stale_serial, 30)
+
+    missing_failed = asyncio.Event()
+
+    async def fast_fail_inspect(serial: str, url: str, clear_cache: bool = False):
+        missing_failed.set()
+        raise RuntimeError(f"missing sync failed earlier: {serial}")
+
+    async def slower_fail_refresh(serial: str):
+        await asyncio.wait_for(missing_failed.wait(), timeout=0.5)
+        raise RuntimeError(f"stale refresh failed later: {serial}")
+
+    monkeypatch.setattr(driver, "web_open_and_inspect", fast_fail_inspect)
+    monkeypatch.setattr(fleet, "refresh_stale_inspect_screenshot", slower_fail_refresh)
+
+    with pytest.raises(RuntimeError, match="stale refresh failed later: mock-android-01"):
+        await fleet.collect_inspections_for_audit(TARGET_URL, [stale_serial, missing_serial])
+
+    assert missing_failed.is_set()
+    _assert_fleet_locks_empty(fleet)
+
+
+async def test_collect_inspections_for_audit_demotes_stale_fallbacks_alongside_initial_missing_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    fresh_serial = "mock-android-01"
+    none_refresh_serial = "mock-android-02"
+    url_mismatch_serial = "mock-ios-01"
+    missing_serial = "mock-ipad-01"
+    selected = [fresh_serial, none_refresh_serial, url_mismatch_serial, missing_serial]
+
+    await fleet.web_sync_and_inspect(
+        [fresh_serial, none_refresh_serial, url_mismatch_serial], TARGET_URL
+    )
+    await fleet.set_scroll(none_refresh_serial, 40)
+    await fleet.set_scroll(url_mismatch_serial, 60)
+
+    async def fake_refresh(serial: str):
+        if serial == none_refresh_serial:
+            return None
+        if serial == url_mismatch_serial:
+            cached = fleet.get_cached_inspect(serial)
+            assert cached is not None
+            return cached.model_copy(update={"url": "http://localhost:3000/other"})
+        raise AssertionError(f"Unexpected refresh for {serial}")
+
+    sync_calls: list[tuple[list[str] | None, str]] = []
+    original_sync = fleet.web_sync_and_inspect
+
+    async def spy_sync(serials: list[str] | None, url: str, clear_cache: bool = False):
+        sync_calls.append((list(serials) if serials is not None else None, url))
+        return await original_sync(serials, url, clear_cache=clear_cache)
+
+    monkeypatch.setattr(fleet, "refresh_stale_inspect_screenshot", fake_refresh)
+    monkeypatch.setattr(fleet, "web_sync_and_inspect", spy_sync)
+
+    events = fleet.subscribe()
+    try:
+        devices, inspections = await fleet.collect_inspections_for_audit(TARGET_URL, selected)
+    finally:
+        fleet.unsubscribe(events)
+
+    assert [d.serial for d in devices] == selected
+    assert set(inspections) == set(selected)
+    assert all(res.url == TARGET_URL for res in inspections.values())
+    assert sync_calls == [
+        ([missing_serial], TARGET_URL),
+        ([none_refresh_serial, url_mismatch_serial], TARGET_URL),
+    ]
+    sync_events = [e for e in _drain_events(events) if e["type"] == "qa_sync_completed"]
+    assert [e["payload"]["serials"] for e in sync_events] == [
+        [missing_serial],
+        [none_refresh_serial, url_mismatch_serial],
+    ]
+    _assert_fleet_locks_empty(fleet)
+
+
 async def test_empty_targets_preserve_existing_behavior(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

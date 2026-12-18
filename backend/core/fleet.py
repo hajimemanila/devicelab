@@ -1344,32 +1344,68 @@ class Fleet:
             else:
                 missing.append(dev.serial)
 
-        first_error: Exception | None = None
-        if stale:
+        async def _sync_initial_missing() -> tuple[list[WebInspectResult], Exception | None]:
+            try:
+                return await self.web_sync_and_inspect(missing, clean_url), None
+            except Exception as exc:
+                return [], exc
+
+        refreshed_ok: list[tuple[str, WebInspectResult | None]] = []
+        refreshed_failed: list[tuple[str, Exception]] = []
+        initial_synced_results: list[WebInspectResult] = []
+        initial_missing_error: Exception | None = None
+
+        if stale and missing:
+            (refreshed_ok, refreshed_failed), (
+                initial_synced_results,
+                initial_missing_error,
+            ) = await asyncio.gather(
+                self._gather_per_serial(
+                    stale,
+                    "collect_inspections_for_audit",
+                    self.refresh_stale_inspect_screenshot,
+                ),
+                _sync_initial_missing(),
+            )
+        elif stale:
             refreshed_ok, refreshed_failed = await self._gather_per_serial(
                 stale,
                 "collect_inspections_for_audit",
                 self.refresh_stale_inspect_screenshot,
             )
-            if refreshed_failed and first_error is None:
-                first_error = refreshed_failed[0][1]
-            for serial, _ in refreshed_failed:
+        elif missing:
+            initial_synced_results, initial_missing_error = await _sync_initial_missing()
+
+        first_error: Exception | None = None
+        fallback_missing: list[str] = []
+        if refreshed_failed and first_error is None:
+            first_error = refreshed_failed[0][1]
+        for serial, _ in refreshed_failed:
+            inspections.pop(serial, None)
+        for serial, refreshed in refreshed_ok:
+            if refreshed and refreshed.url == clean_url:
+                inspections[serial] = refreshed
+            else:
                 inspections.pop(serial, None)
-            for serial, refreshed in refreshed_ok:
-                if refreshed and refreshed.url == clean_url:
-                    inspections[serial] = refreshed
-                else:
-                    inspections.pop(serial, None)
-                    missing.append(serial)
-        if missing:
+                fallback_missing.append(serial)
+
+        if initial_missing_error is not None:
+            if first_error is None:
+                first_error = initial_missing_error
+        else:
+            for res in initial_synced_results:
+                inspections[res.serial] = res
+
+        if fallback_missing:
             try:
-                synced_results = await self.web_sync_and_inspect(missing, clean_url)
+                fallback_results = await self.web_sync_and_inspect(fallback_missing, clean_url)
             except Exception as exc:
                 if first_error is None:
                     first_error = exc
             else:
-                for res in synced_results:
+                for res in fallback_results:
                     inspections[res.serial] = res
+
         if devices and not inspections and first_error is not None:
             raise first_error
         return devices, inspections
