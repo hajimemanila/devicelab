@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -72,35 +73,61 @@ def test_notify_modal_explicit_open_otp_filter_and_copy_feedback(
         )
 
         with browser_page(1440, 900) as page:
+            notification_requests: list[str] = []
+            page.on(
+                "request",
+                lambda req: notification_requests.append(req.url)
+                if "/api/devices/mock-android-01/notifications" in req.url
+                else None,
+            )
             page.context.grant_permissions(["clipboard-read", "clipboard-write"])
             page.goto(handle.url, wait_until="networkidle")
             _expect(page.locator("#btnOpenNotifications")).to_be_visible()
 
             with page.expect_response(
                 lambda resp: "/api/devices/mock-android-01/notifications" in resp.url
+                and "otp_only=false" in resp.url
+                and "limit=100" in resp.url
                 and resp.status == 200
             ):
                 page.click("#btnOpenNotifications")
 
             _expect(page.locator("#notifyModal")).to_be_visible()
             _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(2)
+            _expect(page.locator("#notifyMetaSummary")).to_have_text("2/2 matched · 1 OTP")
             _expect(page.locator("#notifyModalBody")).to_contain_text("Order Shipped")
             otp_badge = page.locator("#notifyModalBody .notify-otp-badge").first
             _expect(otp_badge).to_contain_text("482913")
+            assert len(notification_requests) == 1
 
-            with page.expect_response(
-                lambda resp: "/api/devices/mock-android-01/notifications" in resp.url
-                and "otp_only=true" in resp.url
-                and resp.status == 200
-            ):
-                page.click("#btnNotifyOtpOnly")
+            # Toggling OTP only filters the cached snapshot locally with 0 additional requests
+            page.click("#btnNotifyOtpOnly")
 
             _expect(page.locator("#btnNotifyOtpOnly")).to_have_attribute("aria-pressed", "true")
             _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(1)
+            _expect(page.locator("#notifyMetaSummary")).to_have_text("1/2 matched · 1 OTP")
             _expect(page.locator("#notifyModalBody")).not_to_contain_text("Order Shipped")
             _expect(page.locator("#notifyModalBody .notify-otp-badge").first).to_contain_text(
                 "482913"
             )
+            assert len(notification_requests) == 1
+
+            # Toggling OTP off, searching via Enter, and clearing search all filter locally
+            page.click("#btnNotifyOtpOnly")
+            _expect(page.locator("#btnNotifyOtpOnly")).to_have_attribute("aria-pressed", "false")
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(2)
+
+            page.fill("#notifyQueryInput", "shipped")
+            page.locator("#notifyQueryInput").press("Enter")
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(1)
+            _expect(page.locator("#notifyMetaSummary")).to_have_text("1/2 matched · 0 OTP")
+            _expect(page.locator("#notifyModalBody")).to_contain_text("Order Shipped")
+
+            page.fill("#notifyQueryInput", "")
+            page.locator("#notifyQueryInput").press("Enter")
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(2)
+            _expect(page.locator("#notifyMetaSummary")).to_have_text("2/2 matched · 1 OTP")
+            assert len(notification_requests) == 1
 
             page.click("#notifyModalBody .notify-otp-badge")
             _expect(page.locator("#notifyModalBody .notify-otp-badge").first).to_contain_text(
@@ -309,4 +336,240 @@ def test_notify_modal_from_live_touch_focus_hotkeys_and_long_pill_truncation(
             page.keyboard.press("Escape")
             _expect(page.locator("#notifyModal")).to_be_hidden()
             _expect(page.locator("#btnCloseLiveTouch")).to_be_focused()
+
+
+def test_notify_modal_explicit_refresh_refetches_and_preserves_local_filters(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clicking #btnNotifyRefresh fetches a fresh snapshot and reapplies active local filters."""
+    call_count = 0
+
+    with run_mock_server(tmp_path) as handle:
+
+        async def _stub_notifications(serial: str, *, limit: int = 20) -> dict[str, Any]:
+            nonlocal call_count
+            del limit
+            call_count += 1
+            items = [
+                {
+                    "pkg": "com.bank.auth",
+                    "title": "Login OTP",
+                    "text": "Your code is 111222.",
+                },
+                {
+                    "pkg": "com.example.news",
+                    "title": "Daily Digest",
+                    "text": "Top headlines for today.",
+                },
+            ]
+            if call_count >= 2:
+                items.insert(
+                    0,
+                    {
+                        "pkg": "com.bank.auth",
+                        "title": "New Login OTP",
+                        "text": "Your new code is 654321.",
+                    },
+                )
+            return {
+                "serial": serial,
+                "supported": True,
+                "notifications": items,
+                "count": len(items),
+            }
+
+        monkeypatch.setattr(
+            handle.app.state.runtime.fleet.driver,
+            "get_notifications",
+            _stub_notifications,
+        )
+
+        with browser_page(1440, 900) as page:
+            notification_requests: list[str] = []
+            page.on(
+                "request",
+                lambda req: notification_requests.append(req.url)
+                if "/api/devices/mock-android-01/notifications" in req.url
+                else None,
+            )
+            page.goto(handle.url, wait_until="networkidle")
+
+            with page.expect_response(
+                lambda resp: "/api/devices/mock-android-01/notifications" in resp.url
+                and resp.status == 200
+            ):
+                page.click("#btnOpenNotifications")
+
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(2)
+            assert len(notification_requests) == 1
+
+            # Enable OTP-only filter locally before refreshing
+            page.click("#btnNotifyOtpOnly")
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(1)
+            _expect(page.locator("#notifyMetaSummary")).to_have_text("1/2 matched · 1 OTP")
+            assert len(notification_requests) == 1
+
+            # Explicit Refresh triggers a new unfiltered snapshot fetch and reapplies OTP filter
+            with page.expect_response(
+                lambda resp: "/api/devices/mock-android-01/notifications" in resp.url
+                and "otp_only=false" in resp.url
+                and "limit=100" in resp.url
+                and resp.status == 200
+            ):
+                page.click("#btnNotifyRefresh")
+
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(2)
+            _expect(page.locator("#notifyMetaSummary")).to_have_text("2/3 matched · 2 OTP")
+            _expect(page.locator("#notifyModalBody")).to_contain_text("654321")
+            _expect(page.locator("#notifyModalBody")).not_to_contain_text("Daily Digest")
+            assert len(notification_requests) == 2
+
+
+def test_notify_modal_aborts_in_flight_requests_on_close_and_rapid_refresh(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing #notifyModal or superseding an in-flight fetch aborts the request cleanly."""
+    with run_mock_server(tmp_path) as handle:
+
+        async def _slow_notifications(serial: str, *, limit: int = 20) -> dict[str, Any]:
+            del limit
+            await asyncio.sleep(0.35)
+            return {
+                "serial": serial,
+                "supported": True,
+                "notifications": [
+                    {
+                        "pkg": "com.bank.auth",
+                        "title": "Slow OTP",
+                        "text": "Verification code 777888.",
+                    }
+                ],
+                "count": 1,
+            }
+
+        monkeypatch.setattr(
+            handle.app.state.runtime.fleet.driver,
+            "get_notifications",
+            _slow_notifications,
+        )
+
+        with browser_page(1440, 900) as page:
+            started: list[str] = []
+            failed: list[str] = []
+            completed_after_close: list[str] = []
+            modal_closed = False
+
+            def _on_request(req: Any) -> None:
+                if "/api/devices/mock-android-01/notifications" in req.url:
+                    started.append(req.url)
+
+            def _on_request_failed(req: Any) -> None:
+                if "/api/devices/mock-android-01/notifications" in req.url:
+                    failed.append(req.url)
+
+            def _on_response(resp: Any) -> None:
+                if "/api/devices/mock-android-01/notifications" in resp.url and modal_closed:
+                    completed_after_close.append(resp.url)
+
+            page.on("request", _on_request)
+            page.on("requestfailed", _on_request_failed)
+            page.on("response", _on_response)
+
+            page.goto(handle.url, wait_until="networkidle")
+            _expect(page.locator("#btnOpenNotifications")).to_be_visible()
+
+            # 1) Open modal and close immediately while fetch is in flight -> must abort
+            with page.expect_request(
+                lambda req: "/api/devices/mock-android-01/notifications" in req.url
+            ):
+                page.click("#btnOpenNotifications")
+            _expect(page.locator("#notifyModal")).to_be_visible()
+
+            modal_closed = True
+            page.click("#btnCloseNotifyModal")
+            _expect(page.locator("#notifyModal")).to_be_hidden()
+
+            # Wait past the 350ms server delay to ensure no late response completes
+            page.wait_for_timeout(450)
+            assert len(started) == 1
+            assert len(failed) == 1
+            assert completed_after_close == []
+            assert page.locator("#btnNotifyRefresh").is_disabled() is False
+
+            # 2) Rapid superseded refreshes abort prior in-flight requests and settle cleanly
+            modal_closed = False
+            failed_before_rapid = len(failed)
+
+            with page.expect_request(
+                lambda req: "/api/devices/mock-android-01/notifications" in req.url
+            ):
+                page.click("#btnOpenNotifications")
+            _expect(page.locator("#notifyModal")).to_be_visible()
+
+            # Trigger a superseded refresh via form submitter while first request is in flight
+            with page.expect_response(
+                lambda resp: "/api/devices/mock-android-01/notifications" in resp.url
+                and resp.status == 200
+            ):
+                page.evaluate(
+                    """() => {
+                        const btn = document.getElementById('btnNotifyRefresh');
+                        const form = document.getElementById('notifyFilterForm');
+                        if (btn && form) {
+                            btn.disabled = false;
+                            form.requestSubmit(btn);
+                        }
+                    }"""
+                )
+
+            _expect(page.locator("#notifyModalBody .notify-item")).to_have_count(1)
+            _expect(page.locator("#notifyModalBody .is-error")).to_have_count(0)
+            _expect(page.locator("#notifyModalBody")).to_contain_text("777888")
+            assert len(failed) == failed_before_rapid + 1
+
+
+def test_notify_modal_unsupported_ios_skips_follow_up_requests(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Unsupported iOS devices fire 1 initial request on open and 0 follow-up requests."""
+    with browser_page(1440, 900) as page:
+        ios_requests: list[str] = []
+        page.on(
+            "request",
+            lambda req: ios_requests.append(req.url)
+            if "/api/devices/mock-ios-01/notifications" in req.url
+            else None,
+        )
+        page.goto(live_server_url, wait_until="networkidle")
+
+        ios_card = page.locator('.device-card[data-serial="mock-ios-01"]')
+        _expect(ios_card).to_be_visible()
+        ios_card.click()
+        _expect(page.locator("#btnOpenNotifications")).to_be_visible()
+
+        with page.expect_response(
+            lambda resp: "/api/devices/mock-ios-01/notifications" in resp.url
+            and resp.status == 200
+        ):
+            page.click("#btnOpenNotifications")
+
+        _expect(page.locator("#notifyModal")).to_be_visible()
+        _expect(page.locator("#notifyMetaSummary")).to_have_text("Unsupported OS")
+        assert len(ios_requests) == 1
+
+        # OTP toggle, search submit, and refresh click must not fire follow-up requests
+        page.click("#btnNotifyOtpOnly")
+        page.fill("#notifyQueryInput", "otp")
+        page.locator("#notifyQueryInput").press("Enter")
+        page.click("#btnNotifyRefresh")
+        page.wait_for_timeout(150)
+
+        _expect(page.locator("#notifyMetaSummary")).to_have_text("Unsupported OS")
+        assert len(ios_requests) == 1
+
 

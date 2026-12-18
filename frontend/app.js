@@ -254,6 +254,7 @@ const state = {
   notifyError: null,
   notifyLoading: false,
   notifyRequestSeq: 0,
+  notifyAbortController: null,
 };
 
 function captureFocusTarget(el = document.activeElement) {
@@ -5414,6 +5415,14 @@ function isBlockingModalOpen() {
   );
 }
 
+function abortNotificationsFetch() {
+  const controller = state.notifyAbortController;
+  state.notifyAbortController = null;
+  if (controller && !controller.signal.aborted) {
+    controller.abort();
+  }
+}
+
 function renderNotifyModalBody() {
   if (!els.notifyModalBody || !els.notifyMetaSummary) return;
 
@@ -5452,10 +5461,37 @@ function renderNotifyModalBody() {
     return;
   }
 
-  const items = Array.isArray(data.items) ? data.items : [];
-  const total = Number.isFinite(Number(data.total)) ? Number(data.total) : items.length;
-  const matched = Number.isFinite(Number(data.matched)) ? Number(data.matched) : items.length;
-  const otpCount = Array.isArray(data.otp_candidates) ? data.otp_candidates.length : 0;
+  const rawItems = Array.isArray(data.items) ? data.items : [];
+  const total = Number.isFinite(Number(data.total)) ? Number(data.total) : rawItems.length;
+  const queryNeedle = state.notifyQuery.trim().toLowerCase();
+  const matchedItems = rawItems.filter((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const title = String(item.title || '');
+    const text = String(item.text || '');
+    const combined = `${title}\n${text}`;
+    if (queryNeedle && !combined.toLowerCase().includes(queryNeedle)) {
+      return false;
+    }
+    const otps = Array.isArray(item.otp_codes) ? item.otp_codes : [];
+    if (state.notifyOtpOnly && !otps.length) {
+      return false;
+    }
+    return true;
+  });
+  const items = matchedItems.slice(0, 50);
+  const seenOtps = new Set();
+  const otpCandidates = [];
+  for (const item of items) {
+    const otps = Array.isArray(item.otp_codes) ? item.otp_codes : [];
+    for (const code of otps) {
+      if (!seenOtps.has(code)) {
+        seenOtps.add(code);
+        otpCandidates.push(code);
+      }
+    }
+  }
+  const matched = matchedItems.length;
+  const otpCount = otpCandidates.length;
   els.notifyMetaSummary.textContent = `${matched}/${total} matched · ${otpCount} OTP`;
 
   if (!items.length) {
@@ -5497,6 +5533,9 @@ function renderNotifyModalBody() {
 async function loadNotificationsForModal() {
   const serial = state.notifySerial;
   if (!serial) return;
+  abortNotificationsFetch();
+  const controller = new AbortController();
+  state.notifyAbortController = controller;
   const reqId = ++state.notifyRequestSeq;
   state.notifyLoading = true;
   state.notifyError = null;
@@ -5504,25 +5543,25 @@ async function loadNotificationsForModal() {
   renderNotifyModalBody();
 
   const qs = new URLSearchParams({
-    otp_only: String(state.notifyOtpOnly),
-    limit: '50',
+    otp_only: 'false',
+    limit: '100',
   });
-  const q = state.notifyQuery.trim();
-  if (q) {
-    qs.set('query', q);
-  }
 
   try {
     const data = await apiGet(
-      `/api/devices/${encodeURIComponent(serial)}/notifications?${qs.toString()}`
+      `/api/devices/${encodeURIComponent(serial)}/notifications?${qs.toString()}`,
+      { signal: controller.signal }
     );
     if (reqId !== state.notifyRequestSeq) return;
     state.notifyData = data;
   } catch (err) {
-    if (reqId !== state.notifyRequestSeq) return;
+    if (crossViewCoordinator.isAbortError(err) || reqId !== state.notifyRequestSeq) return;
     state.notifyError = err.message || 'Failed to load notifications';
     state.notifyData = null;
   } finally {
+    if (state.notifyAbortController === controller) {
+      state.notifyAbortController = null;
+    }
     if (reqId === state.notifyRequestSeq) {
       state.notifyLoading = false;
       setButtonBusy(els.btnNotifyRefresh, false);
@@ -6804,8 +6843,10 @@ function bindEvents() {
   });
 
   els.notifyModal?.addEventListener('close', () => {
+    abortNotificationsFetch();
     state.notifyRequestSeq += 1;
     state.notifyLoading = false;
+    setButtonBusy(els.btnNotifyRefresh, false);
     const returnFocus = state.notifyModalReturnFocus;
     state.notifyModalReturnFocus = null;
     restoreFocusTarget(returnFocus);
@@ -6825,13 +6866,37 @@ function bindEvents() {
 
   els.btnNotifyOtpOnly?.addEventListener('click', () => {
     state.notifyOtpOnly = !state.notifyOtpOnly;
+    if (state.notifyData || state.notifyLoading) {
+      renderNotifyModalBody();
+      return;
+    }
     loadNotificationsForModal();
+  });
+
+  els.notifyQueryInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      els.notifyFilterForm?.requestSubmit();
+    }
   });
 
   els.notifyFilterForm?.addEventListener('submit', (e) => {
     e.preventDefault();
     state.notifyQuery = els.notifyQueryInput?.value || '';
-    loadNotificationsForModal();
+    if (state.notifyData?.supported === false) {
+      renderNotifyModalBody();
+      return;
+    }
+    const isExplicitRefresh = e.submitter === els.btnNotifyRefresh;
+    if (isExplicitRefresh || !state.notifyData) {
+      if (!isExplicitRefresh && state.notifyLoading) {
+        renderNotifyModalBody();
+        return;
+      }
+      loadNotificationsForModal();
+      return;
+    }
+    renderNotifyModalBody();
   });
 
   els.notifyModalBody?.addEventListener('click', async (e) => {
