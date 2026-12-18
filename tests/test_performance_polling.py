@@ -2311,6 +2311,298 @@ def test_corrupt_screenshot_blob_decode_failure_preserves_valid_preview_and_etag
         )
 
 
+@pytest.mark.ui
+@pytest.mark.ui_qa
+def test_grid_mode_switches_preserve_visible_serials_with_zero_extra_fetches(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    with (
+        run_mock_server(tmp_path, device_count=4) as (base_url, _, _),
+        browser_page(1280, 800) as page,
+    ):
+        page.clock.install()
+        page.goto(f"{base_url}/?mode=overview", wait_until="networkidle")
+        page.wait_for_function(
+            """() => {
+                const imgs = [...document.querySelectorAll('#gridView img[data-preview-serial]')];
+                return imgs.length === 4 && imgs.every((img) => img.src.startsWith('blob:'));
+            }""",
+            timeout=10_000,
+        )
+        assert page.get_attribute("#btnLiveMonitor", "aria-pressed") == "true"
+
+        polled_serials: list[str] = []
+
+        def on_request(req: Any) -> None:
+            path = urlparse(req.url).path
+            if path.startswith("/api/devices/") and path.endswith("/screenshot"):
+                polled_serials.append(path.split("/")[3])
+
+        page.on("request", on_request)
+
+        # Complete one scheduled Live Monitor sweep so the next 1500ms interval starts cleanly
+        page.clock.run_for(1_600)
+        wait_for_page_event_until(
+            page,
+            "response",
+            lambda: len(polled_serials) >= 4,
+            timeout_ms=5_000,
+        )
+        flush_animation_frames(page)
+
+        # Pause virtual clock at the start of the fresh 1500ms window
+        now_s = page.evaluate("() => Date.now()") / 1000.0
+        page.clock.pause_at(now_s + 0.3)
+        polled_serials.clear()
+
+        # Perform 3 cockpit mode switches (overview -> qa -> fleet -> overview) inside 1s
+        for mode in ("qa", "fleet", "overview"):
+            page.click(f'button[data-mode="{mode}"]')
+            page.wait_for_function(
+                f"() => document.getElementById('gridView')?.dataset.renderedMode === '{mode}'",
+                timeout=5_000,
+            )
+            page.clock.run_for(100)
+
+        assert polled_serials == [], (
+            f"Expected 0 extra screenshot requests across 3 mode switches with Live Monitor "
+            f"enabled, got {polled_serials}"
+        )
+
+        # Cached preview images must remain rendered across rebuilds
+        all_blobs = page.evaluate(
+            """() => {
+                const imgs = [...document.querySelectorAll('#gridView img[data-preview-serial]')];
+                return imgs.length === 4 && imgs.every((img) => img.src.startsWith('blob:'));
+            }"""
+        )
+        assert all_blobs is True
+
+        # Advancing past the 1500ms cadence must still poll all 4 visible devices normally
+        page.clock.run_for(1_600)
+        wait_for_page_event_until(
+            page,
+            "request",
+            lambda: len(set(polled_serials)) >= 4,
+            timeout_ms=5_000,
+        )
+        assert len(set(polled_serials)) == 4
+
+
+@pytest.mark.ui
+@pytest.mark.ui_qa
+def test_grid_observer_resync_fetches_scrolled_in_and_newly_connected_devices(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    # Part 1: Off-screen card scrolled into view after mode switches still fetches immediately
+    with (
+        run_mock_server(tmp_path, device_count=4) as (base_url, _, _),
+        browser_page(800, 600) as page,
+    ):
+        page.clock.install()
+        page.add_init_script("localStorage.setItem('devicelab.gridLayout', 'row-scroll');")
+        page.goto(f"{base_url}/?mode=overview", wait_until="networkidle")
+        page.wait_for_function(
+            """() => {
+                const imgs = [...document.querySelectorAll('#gridView img[data-preview-serial]')];
+                const loaded = imgs.filter((img) => img.src.startsWith('blob:'));
+                return imgs.length === 4 && loaded.length >= 2;
+            }""",
+            timeout=10_000,
+        )
+        assert page.get_attribute("#gridView", "data-layout") == "row-scroll"
+
+        initial_ipad_src = page.evaluate(
+            """() => {
+                const img = document.querySelector(
+                    '#gridView img[data-preview-serial="mock-ipad-01"]'
+                );
+                return img ? img.getAttribute('src') || '' : '';
+            }"""
+        )
+        assert not initial_ipad_src.startswith("blob:")
+
+        polled_serials: list[str] = []
+
+        def on_request(req: Any) -> None:
+            path = urlparse(req.url).path
+            if path.startswith("/api/devices/") and path.endswith("/screenshot"):
+                polled_serials.append(path.split("/")[3])
+
+        page.on("request", on_request)
+
+        # Complete one scheduled tick then pause clock for deterministic window
+        page.clock.run_for(1_600)
+        wait_for_page_event_until(
+            page,
+            "response",
+            lambda: len(polled_serials) >= 2,
+            timeout_ms=5_000,
+        )
+        flush_animation_frames(page)
+        now_s = page.evaluate("() => Date.now()") / 1000.0
+        page.clock.pause_at(now_s + 0.3)
+        polled_serials.clear()
+
+        # Mode switch must not re-fetch already-visible cards
+        page.click('button[data-mode="qa"]')
+        page.wait_for_function(
+            "() => document.getElementById('gridView')?.dataset.renderedMode === 'qa'",
+            timeout=5_000,
+        )
+        page.clock.run_for(100)
+        assert polled_serials == [], (
+            f"Expected 0 fetches for already-visible cards on mode switch, got {polled_serials}"
+        )
+
+        # Scrolling off-screen mock-ipad-01 into view must immediately fetch it
+        page.evaluate(
+            """() => {
+                const grid = document.getElementById('gridView');
+                grid.scrollLeft = grid.scrollWidth;
+            }"""
+        )
+        page.clock.run_for(100)
+        page.wait_for_function(
+            """() => {
+                const img = document.querySelector(
+                    '#gridView img[data-preview-serial="mock-ipad-01"]'
+                );
+                return Boolean(img && img.src.startsWith('blob:'));
+            }""",
+            timeout=5_000,
+        )
+        assert "mock-ipad-01" in polled_serials, (
+            f"Expected off-screen mock-ipad-01 to fetch immediately on scroll, got {polled_serials}"
+        )
+
+    # Part 2: Newly connected device fetches immediately without re-fetching existing visible cards,
+    # and full disconnect resets observer state so reconnecting devices fetch fresh previews.
+    app = create_app(driver_mode="mock", output_dir=tmp_path)
+    fleet = app.state.runtime.fleet
+
+    @app.post("/_test/emit-refresh")
+    async def _emit_refresh() -> dict[str, bool]:
+        await fleet.broadcast("devices_changed", {})
+        return {"ok": True}
+
+    def trigger_refresh(page: Any) -> None:
+        page.evaluate("() => fetch('/_test/emit-refresh', { method: 'POST' })")
+
+    with (
+        run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as base_url,
+        browser_page(1280, 800) as page,
+    ):
+        page.clock.install()
+        page.goto(f"{base_url}/?mode=overview", wait_until="networkidle")
+        page.wait_for_function(
+            """() => {
+                const imgs = [...document.querySelectorAll('#gridView img[data-preview-serial]')];
+                return imgs.length === 4 && imgs.every((img) => img.src.startsWith('blob:'));
+            }""",
+            timeout=10_000,
+        )
+
+        polled_serials2: list[str] = []
+
+        def on_request2(req: Any) -> None:
+            path = urlparse(req.url).path
+            if path.startswith("/api/devices/") and path.endswith("/screenshot"):
+                polled_serials2.append(path.split("/")[3])
+
+        page.on("request", on_request2)
+
+        page.clock.run_for(1_600)
+        wait_for_page_event_until(
+            page,
+            "response",
+            lambda: len(polled_serials2) >= 4,
+            timeout_ms=5_000,
+        )
+        flush_animation_frames(page)
+        now_s = page.evaluate("() => Date.now()") / 1000.0
+        page.clock.pause_at(now_s + 0.3)
+        polled_serials2.clear()
+
+        # Connect a 5th device and broadcast devices_changed
+        fleet.driver._devices["mock-android-05"] = DeviceInfo(
+            serial="mock-android-05",
+            name="Pixel Extra 05 (Mock)",
+            os="Android 15",
+            browser="Chrome 134",
+            viewport="412x915 · 2.6x",
+            width=412,
+            height=915,
+            dpr=2.6,
+            form_factor=DeviceFormFactor.PHONE,
+            protocol="Playwright CDP",
+            usb_port="1-1.5",
+            battery_pct=88,
+            charging_cutoff_80=True,
+            thermal_headroom=0.95,
+            shizuku_status="ShizukuPlus v2 active",
+            adb_reverse="tcp:3000 -> tcp:3000",
+            status=DeviceStatus.IDLE,
+            latency_ms=40,
+            lcp_sec=0.8,
+            current_url="http://localhost:3000/checkout",
+        )
+        trigger_refresh(page)
+        page.clock.run_for(250)
+        page.wait_for_function(
+            """() => {
+                const img = document.querySelector(
+                    '#gridView img[data-preview-serial="mock-android-05"]'
+                );
+                return (
+                    document.querySelectorAll('#gridView .device-card').length === 5 &&
+                    Boolean(img && img.src.startsWith('blob:'))
+                );
+            }""",
+            timeout=5_000,
+        )
+        page.clock.run_for(100)
+        assert polled_serials2 == ["mock-android-05"], (
+            f"Expected only newly connected mock-android-05 to fetch, got {polled_serials2}"
+        )
+
+        # Disconnect all devices -> empty grid resets observer state -> reconnect fetches fresh
+        saved_device = fleet.driver._devices["mock-android-01"]
+        fleet.driver._devices.clear()
+        polled_serials2.clear()
+        trigger_refresh(page)
+        page.clock.run_for(250)
+        page.wait_for_function(
+            "() => document.querySelectorAll('#gridView .device-card').length === 0",
+            timeout=5_000,
+        )
+        page.clock.run_for(100)
+        assert polled_serials2 == []
+
+        fleet.driver._devices["mock-android-01"] = saved_device
+        trigger_refresh(page)
+        page.clock.run_for(250)
+        page.wait_for_function(
+            """() => {
+                const img = document.querySelector(
+                    '#gridView img[data-preview-serial="mock-android-01"]'
+                );
+                return (
+                    document.querySelectorAll('#gridView .device-card').length === 1 &&
+                    Boolean(img && img.src.startsWith('blob:'))
+                );
+            }""",
+            timeout=5_000,
+        )
+        assert "mock-android-01" in polled_serials2, (
+            f"Expected reconnecting device after empty grid to fetch fresh preview, "
+            f"got {polled_serials2}"
+        )
+
+
+
 
 
 

@@ -1149,33 +1149,36 @@ function syncGridCardVisibilityObserver({ reset = false } = {}) {
     ? Array.from(els.gridView.querySelectorAll('.device-card[data-serial]'))
     : [];
 
-  if (!observer) {
+  if (!observer || cards.length === 0) {
+    if (observer) {
+      observer.disconnect();
+    }
     observedGridCards.clear();
     visibleGridSerials.clear();
     gridVisibilityObserverReady = false;
     return;
   }
 
-  if (reset || cards.length === 0) {
+  const activeSerialSet = new Set(
+    cards.map((card) => card.getAttribute('data-serial')).filter(Boolean)
+  );
+
+  if (reset) {
     observer.disconnect();
     observedGridCards.clear();
-    visibleGridSerials.clear();
-    gridVisibilityObserverReady = false;
   } else {
     const activeCardSet = new Set(cards);
-    const activeSerialSet = new Set(
-      cards.map((card) => card.getAttribute('data-serial')).filter(Boolean)
-    );
     for (const card of Array.from(observedGridCards)) {
       if (!card.isConnected || !activeCardSet.has(card)) {
         observer.unobserve(card);
         observedGridCards.delete(card);
       }
     }
-    for (const serial of Array.from(visibleGridSerials)) {
-      if (!activeSerialSet.has(serial)) {
-        visibleGridSerials.delete(serial);
-      }
+  }
+
+  for (const serial of Array.from(visibleGridSerials)) {
+    if (!activeSerialSet.has(serial)) {
+      visibleGridSerials.delete(serial);
     }
   }
 
