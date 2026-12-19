@@ -50,7 +50,14 @@ from backend.modules.notifications import (
 
 logger = logging.getLogger(__name__)
 MAX_BATCH_STEP_WAIT_SEC = 10.0
+DEFAULT_DISCOVERY_CACHE_TTL_SEC = 2.0
 _PACKAGE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
+
+
+def _consume_discovery_task_exception(task: asyncio.Task[list[DeviceInfo]]) -> None:
+    """Mark exceptions on shielded discovery tasks as retrieved if all callers cancel."""
+    if not task.cancelled():
+        task.exception()
 
 
 def _validate_package_or_bundle_id(value: str) -> str:
@@ -342,9 +349,29 @@ class DeviceSession:
 class Fleet:
     """Coordinates device access with per-serial asyncio.Lock serialization."""
 
-    def __init__(self, driver: DeviceDriver, power_driver: PowerDriver | None = None) -> None:
+    def __init__(
+        self,
+        driver: DeviceDriver,
+        power_driver: PowerDriver | None = None,
+        discovery_cache_ttl_sec: float = DEFAULT_DISCOVERY_CACHE_TTL_SEC,
+    ) -> None:
+        if (
+            isinstance(discovery_cache_ttl_sec, bool)
+            or not isinstance(discovery_cache_ttl_sec, int | float)
+            or not math.isfinite(discovery_cache_ttl_sec)
+            or discovery_cache_ttl_sec < 0.0
+        ):
+            raise ValueError(
+                f"Invalid discovery_cache_ttl_sec: {discovery_cache_ttl_sec!r} "
+                "(must be a finite non-negative number)"
+            )
         self.driver = driver
         self.power_driver = power_driver
+        self._discovery_cache_ttl_sec: float = float(discovery_cache_ttl_sec)
+        self._discovery_cache: list[DeviceInfo] | None = None
+        self._discovery_cache_updated_at: float | None = None
+        self._discovery_inflight: asyncio.Task[list[DeviceInfo]] | None = None
+        self._discovery_generation: int = 0
         self._locks: dict[str, asyncio.Lock] = {}
         self._lock_states: dict[str, LockState] = {}
         self._lock_waiters: dict[str, int] = {}
@@ -383,10 +410,19 @@ class Fleet:
     def set_active_job(self, serial: str, title: str | None) -> None:
         self._job_titles[validate_serial(serial)] = title
 
+    def _update_cached_device_url(self, serial: str, url: str) -> None:
+        if self._discovery_cache is None:
+            return
+        for dev in self._discovery_cache:
+            if dev.serial == serial:
+                dev.current_url = url
+                break
+
     def set_cached_inspect(self, serial: str, result: WebInspectResult) -> None:
         clean = validate_serial(serial)
         self._inspect_cache[clean] = result
         self._stale_inspect_screenshots.discard(clean)
+        self._update_cached_device_url(clean, result.url)
 
     def get_cached_inspect(self, serial: str) -> WebInspectResult | None:
         return self._inspect_cache.get(validate_serial(serial))
@@ -405,6 +441,10 @@ class Fleet:
         self._job_titles.pop(clean, None)
         self._scroll_positions.pop(clean, None)
         self._soft_keyboard_states.pop(clean, None)
+        if self._discovery_cache is not None:
+            self._discovery_cache = [
+                dev for dev in self._discovery_cache if dev.serial != clean
+            ]
 
     def is_inspect_screenshot_stale(self, serial: str) -> bool:
         return validate_serial(serial) in self._stale_inspect_screenshots
@@ -443,7 +483,9 @@ class Fleet:
             qa_issues=list(qa_issues),
             black_screen_detected=black_screen_detected,
         )
-        self._visual_qa_cache[validate_serial(serial)] = state
+        clean = validate_serial(serial)
+        self._visual_qa_cache[clean] = state
+        self._update_cached_device_url(clean, url)
         return state
 
     def get_visual_qa_state(self, serial: str) -> VisualQaState | None:
@@ -484,7 +526,15 @@ class Fleet:
     def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
         self._subscribers.discard(q)
 
+    def invalidate_discovery_cache(self) -> None:
+        self._discovery_generation += 1
+        self._discovery_cache = None
+        self._discovery_cache_updated_at = None
+        self._discovery_inflight = None
+
     async def broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
+        if event_type == "devices_changed":
+            self.invalidate_discovery_cache()
         msg = {
             "type": event_type,
             "timestamp": datetime.now(UTC).isoformat(),
@@ -541,14 +591,49 @@ class Fleet:
             if released_state is not None:
                 await self.broadcast("lock_changed", released_state)
 
-    async def list_devices(self) -> list[DeviceInfo]:
-        devices = await self.driver.list_devices()
+    def _materialize_devices(self, devices: list[DeviceInfo]) -> list[DeviceInfo]:
+        materialized: list[DeviceInfo] = []
         for dev in devices:
-            if dev.serial in self._status_overrides:
-                dev.status = self._status_overrides[dev.serial]
-            if dev.serial in self._job_titles:
-                dev.active_job = self._job_titles[dev.serial]
-        return devices
+            copy = dev.model_copy(deep=True)
+            if copy.serial in self._status_overrides:
+                copy.status = self._status_overrides[copy.serial]
+            if copy.serial in self._job_titles:
+                copy.active_job = self._job_titles[copy.serial]
+            materialized.append(copy)
+        return materialized
+
+    async def _run_discovery_scan(self, generation: int) -> list[DeviceInfo]:
+        current_task = asyncio.current_task()
+        try:
+            devices = await self.driver.list_devices()
+            snapshot = [dev.model_copy(deep=True) for dev in devices]
+            if self._discovery_generation == generation:
+                self._discovery_cache = snapshot
+                self._discovery_cache_updated_at = time.monotonic()
+            return snapshot
+        finally:
+            if self._discovery_inflight is current_task:
+                self._discovery_inflight = None
+
+    async def list_devices(self, *, force_refresh: bool = False) -> list[DeviceInfo]:
+        if (
+            not force_refresh
+            and self._discovery_cache is not None
+            and self._discovery_cache_updated_at is not None
+            and (time.monotonic() - self._discovery_cache_updated_at)
+            < self._discovery_cache_ttl_sec
+        ):
+            return self._materialize_devices(self._discovery_cache)
+
+        task = self._discovery_inflight
+        if task is None or task.done():
+            generation = self._discovery_generation
+            task = asyncio.create_task(self._run_discovery_scan(generation))
+            task.add_done_callback(_consume_discovery_task_exception)
+            self._discovery_inflight = task
+
+        snapshot = await asyncio.shield(task)
+        return self._materialize_devices(snapshot)
 
     async def get_device(self, serial: str) -> DeviceInfo:
         clean = validate_serial(serial)

@@ -947,6 +947,9 @@ def test_platform_cache_eviction_on_errors_disconnect_ttl_and_cap(
         transport=httpx.MockTransport(fake_wda.handler),
     )
     app = create_app(driver_mode="hybrid", api_token="secret-tok", wda_client=wda_client)
+    # This test mutates connected_ios between back-to-back GET /api/devices calls
+    # to verify platform_cache eviction independently of Fleet's discovery TTL cache.
+    app.state.runtime.fleet._discovery_cache_ttl_sec = 0.0
     tc = TestClient(app)
     headers = {"Authorization": "Bearer secret-tok"}
 
