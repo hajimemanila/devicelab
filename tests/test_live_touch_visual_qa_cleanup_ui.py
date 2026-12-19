@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import pause_live_monitor
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
 
@@ -30,16 +31,7 @@ def _open_qa_cockpit(page: Any, live_server_url: str) -> None:
     page.locator(f'.device-card[data-serial="{TARGET_SERIAL}"]').wait_for(
         state="visible", timeout=10_000
     )
-    btn = page.locator("#btnLiveMonitor")
-    if btn.is_visible() and btn.get_attribute("aria-pressed") == "true":
-        btn.click()
-        page.wait_for_function(
-            """() => {
-                const el = document.getElementById('btnLiveMonitor');
-                return Boolean(el && el.getAttribute('aria-pressed') === 'false');
-            }""",
-            timeout=5_000,
-        )
+    pause_live_monitor(page)
 
 
 def _read_card_qa_state(page: Any, serial: str = TARGET_SERIAL) -> dict[str, Any]:

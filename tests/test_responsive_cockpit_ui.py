@@ -14,6 +14,7 @@ from tests.helpers import (
 from tests.helpers import (
     assert_within_horizontal_viewport as _assert_within_horizontal_viewport,
 )
+from tests.helpers import pause_live_monitor
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -68,22 +69,6 @@ def _set_mobile_chrome_expanded(page: Any, *, expanded: bool) -> None:
                 return Boolean(el && el.getAttribute('aria-expanded') === expected);
             }""",
             arg=expected,
-            timeout=5_000,
-        )
-
-
-def _pause_live_monitor(page: Any) -> None:
-    """Pause live auto-polling so DOM layout measurements stay deterministic."""
-    live_btn = page.locator("#btnLiveMonitor")
-    if not live_btn.is_visible():
-        _set_mobile_chrome_expanded(page, expanded=True)
-    if live_btn.is_visible() and live_btn.get_attribute("aria-pressed") == "true":
-        live_btn.click()
-        page.wait_for_function(
-            """() => {
-                const el = document.getElementById('btnLiveMonitor');
-                return Boolean(el && el.getAttribute('aria-pressed') === 'false');
-            }""",
             timeout=5_000,
         )
 
@@ -281,7 +266,7 @@ def test_grid_modals_usability_and_dismissal_across_viewports(
     ) as page:
         page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        _pause_live_monitor(page)
+        pause_live_monitor(page, expand_mobile_chrome=True)
 
         # 1. Open #auditModal via #btnAuditBundle
         if not page.locator("#btnAuditBundle").is_visible():
@@ -1165,7 +1150,7 @@ def test_notify_modal_safe_area_bounds_and_desktop_regression(
         ) as page:
             page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
             page.wait_for_selector(".device-card", timeout=10_000)
-            _pause_live_monitor(page)
+            pause_live_monitor(page, expand_mobile_chrome=True)
             _open_notify_modal(page)
 
             metrics = page.evaluate(
@@ -1262,7 +1247,7 @@ def test_audit_modal_safe_area_strip_padding_and_desktop_regression(
         ) as page:
             page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
             page.wait_for_selector(".device-card", timeout=10_000)
-            _pause_live_monitor(page)
+            pause_live_monitor(page, expand_mobile_chrome=True)
 
             if not page.locator("#btnAuditBundle").is_visible():
                 _set_mobile_chrome_expanded(page, expanded=True)

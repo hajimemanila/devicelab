@@ -22,6 +22,7 @@ from tests.conftest import BrowserPageFactory, run_uvicorn_server
 from tests.helpers import (
     AsyncGate,
     flush_animation_frames,
+    pause_live_monitor,
     run_mock_server,
     wait_for_page_event_until,
 )
@@ -1887,15 +1888,7 @@ def test_paused_grid_observer_skips_cached_reentry_and_compare_switch_but_loads_
         )
 
         # Pause Live Monitor (expand mobile chrome bar at 800x600 if collapsed)
-        toggle = page.locator("#btnToggleMobileChrome")
-        if toggle.is_visible() and toggle.get_attribute("aria-expanded") != "true":
-            toggle.click()
-        page.click("#btnLiveMonitor")
-        page.wait_for_function(
-            """() => document.getElementById('btnLiveMonitor')
-                ?.getAttribute('aria-pressed') === 'false'""",
-            timeout=5_000,
-        )
+        pause_live_monitor(page, expand_mobile_chrome=True)
         flush_animation_frames(page)
 
         polled_serials: list[str] = []
@@ -2129,12 +2122,7 @@ def test_clear_preview_etags_invalidates_in_flight_pre_mutation_screenshot(
             assert phase["pre_count"] == 1, "Expected pre-mutation screenshot to be in flight"
 
             # Pause Live Monitor so no extra ticks interfere, then switch backend to post-mutation
-            page.click("#btnLiveMonitor")
-            page.wait_for_function(
-                """() => document.getElementById('btnLiveMonitor')
-                    ?.getAttribute('aria-pressed') === 'false'""",
-                timeout=5_000,
-            )
+            pause_live_monitor(page)
             page.evaluate("() => fetch('/_test/set-phase/post', { method: 'POST' })")
 
             # Trigger explicit URL sync mutation (calls clearPreviewEtags + scheduleRefresh)
