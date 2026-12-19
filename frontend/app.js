@@ -2300,7 +2300,7 @@ function syncLiveTouchToolbarCapabilities(dev) {
   }
 }
 
-const LIVE_TOUCH_POPOVER_FOCUSABLE_SELECTOR = [
+const FOCUSABLE_ELEMENT_SELECTOR = [
   'a[href]',
   'button:not(:disabled)',
   'input:not(:disabled):not([type="hidden"])',
@@ -2309,16 +2309,55 @@ const LIVE_TOUCH_POPOVER_FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
-function getLiveTouchPopoverFocusableElements(panel) {
-  if (!(panel instanceof HTMLElement) || panel.hidden) return [];
-  return Array.from(panel.querySelectorAll(LIVE_TOUCH_POPOVER_FOCUSABLE_SELECTOR)).filter((el) => {
-    if (!(el instanceof HTMLElement)) return false;
-    if (el.hidden || el.closest('[hidden]')) return false;
-    if (el.getAttribute('aria-hidden') === 'true') return false;
-    if (el.matches(':disabled')) return false;
-    if (el.getClientRects().length === 0) return false;
-    return getComputedStyle(el).visibility !== 'hidden';
-  });
+function isElementVisibleForFocus(el) {
+  if (!(el instanceof HTMLElement)) return false;
+  if (el.hidden || el.closest('[hidden]')) return false;
+  if (el.getAttribute('aria-hidden') === 'true') return false;
+  if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return false;
+  if (el.getClientRects().length === 0) return false;
+  return getComputedStyle(el).visibility !== 'hidden';
+}
+
+function getVisibleFocusableElements(container) {
+  if (!(container instanceof HTMLElement) || container.hidden) return [];
+  return Array.from(container.querySelectorAll(FOCUSABLE_ELEMENT_SELECTOR)).filter(
+    isElementVisibleForFocus
+  );
+}
+
+function trapScopedTab(event, focusables, { boundaryOnly = false, preventScroll = false } = {}) {
+  if (focusables.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const focusEl = (el) => (preventScroll ? el.focus({ preventScroll: true }) : el.focus());
+  if (focusables.length === 1) {
+    event.preventDefault();
+    focusEl(focusables[0]);
+    return;
+  }
+  const lastIndex = focusables.length - 1;
+  const activeIndex = focusables.indexOf(document.activeElement);
+  if (activeIndex === -1) {
+    event.preventDefault();
+    focusEl(event.shiftKey ? focusables[lastIndex] : focusables[0]);
+    return;
+  }
+  if (boundaryOnly) {
+    if (event.shiftKey && activeIndex === 0) {
+      event.preventDefault();
+      focusEl(focusables[lastIndex]);
+    } else if (!event.shiftKey && activeIndex === lastIndex) {
+      event.preventDefault();
+      focusEl(focusables[0]);
+    }
+    return;
+  }
+  event.preventDefault();
+  const nextIndex = event.shiftKey
+    ? (activeIndex - 1 + focusables.length) % focusables.length
+    : (activeIndex + 1) % focusables.length;
+  focusEl(focusables[nextIndex]);
 }
 
 function trapLiveTouchPopoverTab(event, popoverName) {
@@ -2327,32 +2366,10 @@ function trapLiveTouchPopoverTab(event, popoverName) {
     `[data-lt-popover-panel="${CSS.escape(popoverName)}"]`
   );
   if (!(panel instanceof HTMLElement) || panel.hidden) return;
-  const focusables = getLiveTouchPopoverFocusableElements(panel);
-  if (focusables.length === 0) {
-    event.preventDefault();
-    return;
-  }
-  if (focusables.length === 1) {
-    event.preventDefault();
-    focusables[0].focus();
-    return;
-  }
-  const first = focusables[0];
-  const last = focusables[focusables.length - 1];
-  const active = document.activeElement;
-  const activeIndex = focusables.indexOf(active);
-  if (activeIndex === -1) {
-    event.preventDefault();
-    (event.shiftKey ? last : first).focus();
-    return;
-  }
-  if (event.shiftKey && active === first) {
-    event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && active === last) {
-    event.preventDefault();
-    first.focus();
-  }
+  trapScopedTab(event, getVisibleFocusableElements(panel), {
+    boundaryOnly: true,
+    preventScroll: false,
+  });
 }
 
 function closeLiveTouchPopovers({ restoreFocus = false } = {}) {
@@ -5414,44 +5431,17 @@ function isAuditMoreExportsOpen() {
   return Boolean(els.auditMoreExports?.classList.contains('is-open'));
 }
 
-function isElementVisibleForFocus(el) {
-  if (!(el instanceof HTMLElement)) return false;
-  if (el.hidden || el.closest('[hidden]')) return false;
-  if (el.getAttribute('aria-hidden') === 'true') return false;
-  if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return false;
-  if (el.getClientRects().length === 0) return false;
-  return getComputedStyle(el).visibility !== 'hidden';
-}
-
 function getAuditMoreExportsFocusableElements() {
   const menu = els.auditMoreExportsMenu;
   if (!(menu instanceof HTMLElement) || !isAuditMoreExportsOpen()) return [];
-  return Array.from(menu.querySelectorAll(LIVE_TOUCH_POPOVER_FOCUSABLE_SELECTOR)).filter((el) =>
-    isElementVisibleForFocus(el)
-  );
+  return getVisibleFocusableElements(menu);
 }
 
 function trapAuditMoreExportsTab(event) {
-  const focusables = getAuditMoreExportsFocusableElements();
-  if (focusables.length === 0) {
-    event.preventDefault();
-    return;
-  }
-  event.preventDefault();
-  if (focusables.length === 1) {
-    focusables[0].focus({ preventScroll: true });
-    return;
-  }
-  const activeIndex = focusables.indexOf(document.activeElement);
-  let nextIndex;
-  if (activeIndex === -1) {
-    nextIndex = event.shiftKey ? focusables.length - 1 : 0;
-  } else if (event.shiftKey) {
-    nextIndex = (activeIndex - 1 + focusables.length) % focusables.length;
-  } else {
-    nextIndex = (activeIndex + 1) % focusables.length;
-  }
-  focusables[nextIndex].focus({ preventScroll: true });
+  trapScopedTab(event, getAuditMoreExportsFocusableElements(), {
+    boundaryOnly: false,
+    preventScroll: true,
+  });
 }
 
 function handleAuditMoreExportsArrowNavigation(event) {
