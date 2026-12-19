@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 import pytest
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from backend.api_server import create_app
 from backend.core.audit_bundle import (
@@ -1443,6 +1443,42 @@ async def test_audit_bundle_diff_md_wraps_untrusted_summaries_in_inline_code(
     assert base_json["devices"][0]["qaIssues"][0]["title"] == qa_title_resolved
     assert target_json["devices"][0]["consoleErrors"][0]["message"] == console_msg
     assert target_json["devices"][0]["failedRequests"][0]["url"] == failed_url
+
+
+def test_load_font_falls_back_to_default_with_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    _load_font.cache_clear()
+    monkeypatch.setattr(
+        "backend.core.audit_bundle._FONT_CANDIDATES_REGULAR",
+        ("/nonexistent/regular.ttf",),
+    )
+    monkeypatch.setattr(
+        "backend.core.audit_bundle._FONT_CANDIDATES_BOLD",
+        ("/nonexistent/bold.ttf",),
+    )
+
+    real_load_default = ImageFont.load_default
+    seen_sizes: list[int | None] = []
+
+    def spy_load_default(size: int | None = None) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+        seen_sizes.append(size)
+        return real_load_default(size=size)
+
+    monkeypatch.setattr(ImageFont, "load_default", spy_load_default)
+
+    try:
+        regular_font = _load_font(12, bold=False)
+        bold_font = _load_font(14, bold=True)
+
+        assert seen_sizes == [12, 14]
+        assert isinstance(regular_font, (ImageFont.FreeTypeFont, ImageFont.ImageFont))
+        assert isinstance(bold_font, (ImageFont.FreeTypeFont, ImageFont.ImageFont))
+
+        draw = ImageDraw.Draw(Image.new("RGB", (200, 40)))
+        assert draw.textlength("DeviceLab", font=regular_font) > 0
+        assert draw.textlength("DeviceLab", font=bold_font) > 0
+    finally:
+        _load_font.cache_clear()
+
 
 
 
