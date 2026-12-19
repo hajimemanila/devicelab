@@ -132,6 +132,125 @@ def _matches_ui_node(
     return desc is None or desc in node.desc
 
 
+def _require_driver_method(
+    driver: DeviceDriver, method_name: str, error_message: str
+) -> Callable[..., Any]:
+    method = getattr(driver, method_name, None)
+    if not callable(method):
+        raise NotImplementedError(error_message)
+    return method
+
+
+async def _poll_until_deadline[T](
+    *,
+    timeout_sec: float,
+    poll_interval_sec: float,
+    attempt_fn: Callable[[], Coroutine[Any, Any, T]],
+    evaluate_fn: Callable[
+        [T, int, Callable[[], float]], Coroutine[Any, Any, dict[str, Any] | None]
+    ],
+    on_timeout: Callable[[int, float], dict[str, Any]],
+) -> dict[str, Any]:
+    start = time.monotonic()
+    deadline = start + timeout_sec
+    attempts = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if attempts > 0 and remaining <= 0:
+            return on_timeout(attempts, time.monotonic() - start)
+        attempts += 1
+        try:
+            raw = await asyncio.wait_for(attempt_fn(), timeout=max(0.01, remaining))
+        except TimeoutError:
+            return on_timeout(attempts, time.monotonic() - start)
+        result = await evaluate_fn(raw, attempts, lambda: time.monotonic() - start)
+        if result is not None:
+            return result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return on_timeout(attempts, time.monotonic() - start)
+        await asyncio.sleep(min(poll_interval_sec, remaining))
+
+
+def _attach_partial_failure_payload(
+    payload: dict[str, Any], failed: list[tuple[str, Exception]]
+) -> dict[str, Any]:
+    if failed:
+        payload["failed_serials"] = [serial for serial, _ in failed]
+        payload["errors"] = {
+            serial: str(exc) or type(exc).__name__ for serial, exc in failed
+        }
+    return payload
+
+
+def _parse_and_validate_batch_steps(
+    steps: list[ActionStep | dict[str, Any]],
+) -> tuple[list[ActionStep], dict[int, str]]:
+    if len(steps) > MAX_BATCH_STEPS:
+        raise ValueError(
+            f"Too many batch steps: {len(steps)} exceeds maximum of {MAX_BATCH_STEPS}"
+        )
+    parsed_steps: list[ActionStep] = []
+    validated_urls: dict[int, str] = {}
+    total_wait_sec = 0.0
+    for idx, raw_step in enumerate(steps):
+        if isinstance(raw_step, ActionStep):
+            raw_action: Any = raw_step.action
+            raw_percent: Any = raw_step.percent
+            raw_seconds: Any = raw_step.seconds
+            step: ActionStep | None = raw_step
+        elif isinstance(raw_step, dict):
+            raw_action = raw_step.get("action")
+            raw_percent = raw_step.get("percent", 0)
+            raw_seconds = raw_step.get("seconds", 0.2)
+            step = None
+        else:
+            raw_action = None
+            raw_percent = 0
+            raw_seconds = 0.2
+            step = None
+
+        if raw_action == "scroll" and isinstance(raw_percent, bool):
+            raise ValueError(
+                f"Invalid percent: {raw_percent!r} "
+                "(must be an integer between 0 and 100)"
+            )
+        if raw_action == "wait" and isinstance(raw_seconds, bool):
+            raise ValueError(
+                f"Invalid wait duration: {raw_seconds!r} "
+                f"(must be between 0.0 and {MAX_BATCH_STEP_WAIT_SEC:.1f}s)"
+            )
+
+        if step is None:
+            step = ActionStep.model_validate(raw_step)
+        parsed_steps.append(step)
+
+        if step.action == "wait":
+            if (
+                not math.isfinite(step.seconds)
+                or step.seconds < 0.0
+                or step.seconds > MAX_BATCH_STEP_WAIT_SEC
+            ):
+                raise ValueError(
+                    f"Invalid wait duration: {step.seconds!r} "
+                    f"(must be between 0.0 and {MAX_BATCH_STEP_WAIT_SEC:.1f}s)"
+                )
+            total_wait_sec += step.seconds
+        elif step.action == "open_url":
+            if not step.url:
+                raise ValueError("open_url step requires url")
+            validated_urls[idx] = validate_url(step.url)
+        elif step.action == "scroll":
+            _validate_bounded_int("percent", step.percent, minimum=0, maximum=100)
+
+    if total_wait_sec > MAX_BATCH_WAIT_SEC:
+        raise ValueError(
+            f"Total wait duration {total_wait_sec:.2f}s exceeds maximum of "
+            f"{MAX_BATCH_WAIT_SEC:.2f}s"
+        )
+    return parsed_steps, validated_urls
+
+
 @dataclass
 class LockState:
     locked: bool = False
@@ -198,17 +317,19 @@ class DeviceSession:
         y2_pct: float,
         duration_ms: int = 250,
     ) -> dict[str, Any]:
-        swipe_fn = getattr(self.fleet.driver, "swipe", None)
-        if not callable(swipe_fn):
-            raise NotImplementedError("Driver does not support swipe gestures")
+        swipe_fn = _require_driver_method(
+            self.fleet.driver, "swipe", "Driver does not support swipe gestures"
+        )
         return await swipe_fn(
             self.serial, x1_pct, y1_pct, x2_pct, y2_pct, duration_ms=duration_ms
         )
 
     async def set_soft_keyboard(self, visible: bool | None = None) -> dict[str, Any]:
-        kbd_fn = getattr(self.fleet.driver, "set_soft_keyboard", None)
-        if not callable(kbd_fn):
-            raise NotImplementedError("Driver does not support soft-keyboard toggling")
+        kbd_fn = _require_driver_method(
+            self.fleet.driver,
+            "set_soft_keyboard",
+            "Driver does not support soft-keyboard toggling",
+        )
         return await kbd_fn(self.serial, visible=visible)
 
     async def keyevent(self, keycode: str | int) -> dict[str, Any]:
@@ -217,9 +338,11 @@ class DeviceSession:
     async def perform_action(
         self, action: str, params: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        action_fn = getattr(self.fleet.driver, "perform_action", None)
-        if not callable(action_fn):
-            raise NotImplementedError("Driver does not support unified device actions")
+        action_fn = _require_driver_method(
+            self.fleet.driver,
+            "perform_action",
+            "Driver does not support unified device actions",
+        )
         return await action_fn(self.serial, action, params=params)
 
     async def set_scroll(self, percent: int) -> dict[str, Any]:
@@ -700,35 +823,18 @@ class Fleet:
             "poll_interval_sec", poll_interval_sec, minimum=0.05, maximum=5.0
         )
 
-        start = time.monotonic()
-        deadline = start + clean_timeout
-        attempts = 0
-        while True:
-            remaining = deadline - time.monotonic()
-            if attempts > 0 and remaining <= 0:
-                elapsed = time.monotonic() - start
-                return {
-                    "found": False,
-                    "serial": clean,
-                    "attempts": attempts,
-                    "elapsed_sec": round(elapsed, 3),
-                    "element": None,
-                }
-            attempts += 1
-            try:
-                nodes = await asyncio.wait_for(
-                    self.get_ui_tree(clean, xpath=clean_xpath),
-                    timeout=max(0.01, remaining),
-                )
-            except TimeoutError:
-                elapsed = time.monotonic() - start
-                return {
-                    "found": False,
-                    "serial": clean,
-                    "attempts": attempts,
-                    "elapsed_sec": round(elapsed, 3),
-                    "element": None,
-                }
+        def _timeout_payload(attempts: int, elapsed: float) -> dict[str, Any]:
+            return {
+                "found": False,
+                "serial": clean,
+                "attempts": attempts,
+                "elapsed_sec": round(elapsed, 3),
+                "element": None,
+            }
+
+        async def _evaluate_nodes(
+            nodes: list[UiNode], attempts: int, elapsed_fn: Callable[[], float]
+        ) -> dict[str, Any] | None:
             for node in nodes:
                 if _matches_ui_node(
                     node,
@@ -736,25 +842,22 @@ class Fleet:
                     resource_id=clean_resource_id,
                     desc=clean_desc,
                 ):
-                    elapsed = time.monotonic() - start
                     return {
                         "found": True,
                         "serial": clean,
                         "attempts": attempts,
-                        "elapsed_sec": round(elapsed, 3),
+                        "elapsed_sec": round(elapsed_fn(), 3),
                         "element": node.model_dump(by_alias=True),
                     }
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                elapsed = time.monotonic() - start
-                return {
-                    "found": False,
-                    "serial": clean,
-                    "attempts": attempts,
-                    "elapsed_sec": round(elapsed, 3),
-                    "element": None,
-                }
-            await asyncio.sleep(min(clean_poll, remaining))
+            return None
+
+        return await _poll_until_deadline(
+            timeout_sec=clean_timeout,
+            poll_interval_sec=clean_poll,
+            attempt_fn=lambda: self.get_ui_tree(clean, xpath=clean_xpath),
+            evaluate_fn=_evaluate_nodes,
+            on_timeout=_timeout_payload,
+        )
 
     async def tap_element(
         self,
@@ -804,8 +907,7 @@ class Fleet:
         clean_x2 = validate_bounded_float("x2_pct", x2_pct, minimum=0.0, maximum=100.0)
         clean_y2 = validate_bounded_float("y2_pct", y2_pct, minimum=0.0, maximum=100.0)
         clean_duration = _validate_bounded_int("duration_ms", duration_ms, minimum=50, maximum=3000)
-        if not callable(getattr(self.driver, "swipe", None)):
-            raise NotImplementedError("Driver does not support swipe gestures")
+        _require_driver_method(self.driver, "swipe", "Driver does not support swipe gestures")
         async with self.session(clean, "swipe") as sess:
             res = await sess.swipe(
                 clean_x1, clean_y1, clean_x2, clean_y2, duration_ms=clean_duration
@@ -817,8 +919,11 @@ class Fleet:
         self, serial: str, visible: bool | None = None
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
-        if not callable(getattr(self.driver, "set_soft_keyboard", None)):
-            raise NotImplementedError("Driver does not support soft-keyboard toggling")
+        _require_driver_method(
+            self.driver,
+            "set_soft_keyboard",
+            "Driver does not support soft-keyboard toggling",
+        )
         async with self.session(clean, "set_soft_keyboard") as sess:
             res = await sess.set_soft_keyboard(visible=visible)
             visible_state = bool(res.get("soft_keyboard_visible", False))
@@ -847,9 +952,11 @@ class Fleet:
         if not isinstance(action, str) or not action.strip():
             raise ValueError(f"Invalid action: {action!r}")
         clean_action = action.strip()
-        action_fn = getattr(self.driver, "perform_action", None)
-        if not callable(action_fn):
-            raise NotImplementedError("Driver does not support unified device actions")
+        _require_driver_method(
+            self.driver,
+            "perform_action",
+            "Driver does not support unified device actions",
+        )
         async with self.session(clean, f"action:{clean_action}") as sess:
             res = await sess.perform_action(clean_action, params=params)
         self.clear_visual_qa_state(clean)
@@ -964,36 +1071,19 @@ class Fleet:
         )
         await self.driver.get_device(clean)
 
-        start = time.monotonic()
-        deadline = start + clean_timeout
-        attempts = 0
-        while True:
-            remaining = deadline - time.monotonic()
-            if attempts > 0 and remaining <= 0:
-                return {
-                    "found": False,
-                    "timed_out": True,
-                    "serial": clean,
-                    "elapsed_s": round(time.monotonic() - start, 3),
-                    "notification": None,
-                    "otp_codes": [],
-                }
-            attempts += 1
-            try:
-                raw = await asyncio.wait_for(
-                    self.get_notifications(clean, limit=100),
-                    timeout=max(0.01, remaining),
-                )
-            except TimeoutError:
-                return {
-                    "found": False,
-                    "timed_out": True,
-                    "serial": clean,
-                    "elapsed_s": round(time.monotonic() - start, 3),
-                    "notification": None,
-                    "otp_codes": [],
-                }
+        def _timeout_payload(_attempts: int, elapsed: float) -> dict[str, Any]:
+            return {
+                "found": False,
+                "timed_out": True,
+                "serial": clean,
+                "elapsed_s": round(elapsed, 3),
+                "notification": None,
+                "otp_codes": [],
+            }
 
+        async def _evaluate_notifications(
+            raw: dict[str, Any], _attempts: int, elapsed_fn: Callable[[], float]
+        ) -> dict[str, Any] | None:
             if raw.get("supported") is False:
                 return {
                     "found": False,
@@ -1001,7 +1091,7 @@ class Fleet:
                     "supported": False,
                     "reason": raw.get("reason", "get_notifications is not supported"),
                     "serial": clean,
-                    "elapsed_s": round(time.monotonic() - start, 3),
+                    "elapsed_s": round(elapsed_fn(), 3),
                     "notification": None,
                     "otp_codes": [],
                 }
@@ -1021,22 +1111,19 @@ class Fleet:
                     "found": True,
                     "timed_out": False,
                     "serial": clean,
-                    "elapsed_s": round(time.monotonic() - start, 3),
+                    "elapsed_s": round(elapsed_fn(), 3),
                     "notification": matched,
                     "otp_codes": list(matched.get("otp_codes", [])),
                 }
+            return None
 
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return {
-                    "found": False,
-                    "timed_out": True,
-                    "serial": clean,
-                    "elapsed_s": round(time.monotonic() - start, 3),
-                    "notification": None,
-                    "otp_codes": [],
-                }
-            await asyncio.sleep(min(clean_poll, remaining))
+        return await _poll_until_deadline(
+            timeout_sec=clean_timeout,
+            poll_interval_sec=clean_poll,
+            attempt_fn=lambda: self.get_notifications(clean, limit=100),
+            evaluate_fn=_evaluate_notifications,
+            on_timeout=_timeout_payload,
+        )
 
     async def run_native_workflow(
         self,
@@ -1230,59 +1317,7 @@ class Fleet:
     ) -> dict[str, Any]:
         """Execute multiple deterministic steps under a single Fleet.session(serial) lock."""
         clean = validate_serial(serial)
-        if len(steps) > MAX_BATCH_STEPS:
-            raise ValueError(
-                f"Too many batch steps: {len(steps)} exceeds maximum of {MAX_BATCH_STEPS}"
-            )
-        parsed_steps: list[ActionStep] = []
-        for raw_step in steps:
-            if isinstance(raw_step, dict):
-                raw_action = raw_step.get("action")
-                if raw_action == "scroll":
-                    raw_percent = raw_step.get("percent", 0)
-                    if isinstance(raw_percent, bool):
-                        raise ValueError(
-                            f"Invalid percent: {raw_percent!r} "
-                            "(must be an integer between 0 and 100)"
-                        )
-                elif raw_action == "wait":
-                    raw_seconds = raw_step.get("seconds", 0.2)
-                    if isinstance(raw_seconds, bool):
-                        raise ValueError(
-                            f"Invalid wait duration: {raw_seconds!r} "
-                            f"(must be between 0.0 and {MAX_BATCH_STEP_WAIT_SEC:.1f}s)"
-                        )
-            parsed_steps.append(
-                raw_step
-                if isinstance(raw_step, ActionStep)
-                else ActionStep.model_validate(raw_step)
-            )
-        total_wait_sec = 0.0
-        validated_urls: dict[int, str] = {}
-        for idx, step in enumerate(parsed_steps):
-            if step.action == "wait":
-                if (
-                    isinstance(step.seconds, bool)
-                    or not math.isfinite(step.seconds)
-                    or step.seconds < 0.0
-                    or step.seconds > MAX_BATCH_STEP_WAIT_SEC
-                ):
-                    raise ValueError(
-                        f"Invalid wait duration: {step.seconds!r} "
-                        f"(must be between 0.0 and {MAX_BATCH_STEP_WAIT_SEC:.1f}s)"
-                    )
-                total_wait_sec += step.seconds
-            elif step.action == "open_url":
-                if not step.url:
-                    raise ValueError("open_url step requires url")
-                validated_urls[idx] = validate_url(step.url)
-            elif step.action == "scroll":
-                _validate_bounded_int("percent", step.percent, minimum=0, maximum=100)
-        if total_wait_sec > MAX_BATCH_WAIT_SEC:
-            raise ValueError(
-                f"Total wait duration {total_wait_sec:.2f}s exceeds maximum of "
-                f"{MAX_BATCH_WAIT_SEC:.2f}s"
-            )
+        parsed_steps, validated_urls = _parse_and_validate_batch_steps(steps)
         results: list[dict[str, Any]] = []
         async with self.session(clean, "batch_actions") as sess:
             for idx, step in enumerate(parsed_steps):
@@ -1380,11 +1415,7 @@ class Fleet:
             "serials": succeeded_serials,
             "count": len(results),
         }
-        if failed:
-            payload["failed_serials"] = [serial for serial, _ in failed]
-            payload["errors"] = {
-                serial: str(exc) or type(exc).__name__ for serial, exc in failed
-            }
+        _attach_partial_failure_payload(payload, failed)
         await self.broadcast("qa_sync_completed", payload)
         return results
 
@@ -1498,11 +1529,7 @@ class Fleet:
             "url": clean_url,
             "issues_by_serial": {k: len(v) for k, v in mapping.items()},
         }
-        if failed:
-            payload["failed_serials"] = [serial for serial, _ in failed]
-            payload["errors"] = {
-                serial: str(exc) or type(exc).__name__ for serial, exc in failed
-            }
+        _attach_partial_failure_payload(payload, failed)
         await self.broadcast("visual_qa_completed", payload)
         return mapping
 
