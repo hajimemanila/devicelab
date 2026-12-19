@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -51,6 +52,296 @@ TOOL_TAGS: dict[str, str] = {
 }
 
 
+_ToolRegistrar = Callable[[str], Callable[[Callable[..., Any]], Callable[..., Any]]]
+
+
+async def _export_audit_bundle(
+    fleet: Fleet,
+    bundle_gen: AuditBundleGenerator,
+    *,
+    scope: Literal["issues", "all"] = "issues",
+    sheet_mode: Literal["single", "per_device"] = "single",
+    url: str = "http://localhost:3000/checkout",
+    serials: list[str] | None = None,
+    baseline_bundle_id: str | None = None,
+) -> dict[str, Any]:
+    clean_url = validate_url(url)
+    clean_serials: list[str] | None = None
+    if serials:
+        clean_serials = validate_serials(serials)
+
+    resolved_baseline_id: str | None = None
+    wants_diff = False
+    if baseline_bundle_id is not None:
+        stripped_baseline = baseline_bundle_id.strip()
+        if stripped_baseline:
+            wants_diff = True
+            if stripped_baseline == "latest":
+                target_route = urlparse(clean_url).path or "/"
+                resolved_baseline_id = await asyncio.to_thread(
+                    bundle_gen.find_latest_bundle_id,
+                    route=target_route,
+                )
+            else:
+                safe_baseline = validate_safe_filename(stripped_baseline)
+                await asyncio.to_thread(bundle_gen.load_bundle, safe_baseline)
+                resolved_baseline_id = safe_baseline
+
+    devices, inspections = await fleet.collect_inspections_for_audit(clean_url, clean_serials)
+    bundle = await asyncio.to_thread(
+        bundle_gen.generate,
+        devices,
+        inspections,
+        target_url=clean_url,
+        scope=scope,
+        sheet_mode=sheet_mode,
+        serials=clean_serials,
+    )
+    if wants_diff:
+        if resolved_baseline_id is not None:
+            diff = await asyncio.to_thread(
+                bundle_gen.diff_bundles,
+                resolved_baseline_id,
+                bundle["bundle_id"],
+            )
+            bundle["regression_diff"] = diff
+            bundle["diff_md"] = diff["diff_md"]
+        else:
+            bundle["regression_diff"] = None
+            bundle["diff_md"] = ""
+    return bundle
+
+
+def _register_device_tools(register_tool: _ToolRegistrar, fleet: Fleet) -> None:
+    @register_tool(
+        "List connected devices with OS, browser, viewport, battery, "
+        "thermal headroom, and active job."
+    )
+    async def list_devices() -> list[dict[str, Any]]:
+        return [d.model_dump() for d in await fleet.list_devices()]
+
+    @register_tool(
+        "Execute multiple deterministic steps under a single Fleet.session(serial) lock."
+    )
+    async def batch_actions(
+        serial: str,
+        steps: list[dict[str, Any]],
+        return_ui_tree: bool = True,
+    ) -> dict[str, Any]:
+        return await fleet.batch_actions(serial, steps, return_ui_tree=return_ui_tree)
+
+    @register_tool(
+        "Capture a PNG screenshot from a device with dimensions, FLAG_SECURE "
+        "black-screen detection, and optional base64 payload."
+    )
+    async def get_screenshot(
+        serial: str,
+        include_base64: bool = True,
+    ) -> dict[str, Any]:
+        return await fleet.get_screenshot_info(serial, include_base64=include_base64)
+
+    @register_tool(
+        "Return compressed UI hierarchy preserving empty EditText, Switch, and RadioButton nodes."
+    )
+    async def get_ui_tree(serial: str, xpath: str | None = None) -> list[dict[str, Any]]:
+        clean_xpath = validate_xpath(xpath)
+        nodes = await fleet.get_ui_tree(serial, xpath=clean_xpath)
+        return [n.model_dump(by_alias=True) for n in nodes]
+
+    @register_tool(
+        "Poll UI hierarchy without holding Fleet.session during sleeps until a "
+        "matching element appears or timeout_sec elapses."
+    )
+    async def wait_for_element(
+        serial: str,
+        text: str | None = None,
+        resource_id: str | None = None,
+        desc: str | None = None,
+        xpath: str | None = None,
+        timeout_sec: float = 10.0,
+        poll_interval_sec: float = 0.5,
+    ) -> dict[str, Any]:
+        return await fleet.wait_for_element(
+            serial,
+            text=text,
+            resource_id=resource_id,
+            desc=desc,
+            xpath=xpath,
+            timeout_sec=timeout_sec,
+            poll_interval_sec=poll_interval_sec,
+        )
+
+    @register_tool(
+        "Deterministically tap a UI element by text, resource_id, or content-desc."
+    )
+    async def tap_element(
+        serial: str,
+        text: str | None = None,
+        resource_id: str | None = None,
+        desc: str | None = None,
+    ) -> dict[str, Any]:
+        return await fleet.tap_element(serial, text=text, resource_id=resource_id, desc=desc)
+
+    @register_tool(
+        "Safely clear via KEYCODE_DEL chunks and enter text with el.set_text()."
+    )
+    async def input_text_safe(
+        serial: str,
+        text: str,
+        resource_id: str | None = None,
+        clear_first: bool = True,
+    ) -> dict[str, Any]:
+        return await fleet.input_text_safe(
+            serial, text, resource_id=resource_id, clear_first=clear_first
+        )
+
+
+def _register_app_and_notification_tools(register_tool: _ToolRegistrar, fleet: Fleet) -> None:
+    @register_tool("List installed application packages on an Android device.")
+    async def list_apps(serial: str, include_system: bool = False) -> dict[str, Any]:
+        return await fleet.list_apps(serial, include_system=include_system)
+
+    @register_tool("Launch an application by Android package name or iOS bundle ID.")
+    async def open_app(serial: str, package_or_bundle_id: str) -> dict[str, Any]:
+        return await fleet.open_app(serial, package_or_bundle_id)
+
+    @register_tool("Read recent notifications on an Android device via dumpsys.")
+    async def get_notifications(serial: str, limit: int = 20) -> dict[str, Any]:
+        return await fleet.get_notifications(serial, limit=limit)
+
+
+def _register_qa_tools(
+    register_tool: _ToolRegistrar,
+    fleet: Fleet,
+    bundle_gen: AuditBundleGenerator,
+) -> None:
+    @register_tool(
+        "Open a URL in parallel across devices and collect console, "
+        "network, and LCP metrics; base64 screenshots are omitted by "
+        "default unless include_screenshot=True."
+    )
+    async def web_sync_and_inspect(
+        serials: list[str] | None,
+        url: str,
+        clear_cache: bool = False,
+        include_screenshot: bool = False,
+    ) -> list[dict[str, Any]]:
+        results = await fleet.web_sync_and_inspect(serials, url, clear_cache=clear_cache)
+        exclude = None if include_screenshot else {"screenshot_b64"}
+        return [r.model_dump(exclude=exclude) for r in results]
+
+    @register_tool("Detect layout overflow and safe-area issues from real-device screenshots.")
+    async def run_visual_qa(
+        serials: list[str] | None,
+        url: str,
+    ) -> dict[str, list[dict[str, Any]]]:
+        mapping = await fleet.run_visual_qa(serials, url)
+        return {k: [issue.model_dump() for issue in v] for k, v in mapping.items()}
+
+    @register_tool(
+        "Generate contact-sheet PNG, audit-bundle.json (v1), and fix-plan.md. "
+        "Optionally pass baseline_bundle_id (a stored bundle ID or 'latest' for the "
+        "same route) to include a structured regression_diff and diff_md."
+    )
+    async def export_audit_bundle(
+        scope: Literal["issues", "all"] = "issues",
+        sheet_mode: Literal["single", "per_device"] = "single",
+        url: str = "http://localhost:3000/checkout",
+        serials: list[str] | None = None,
+        baseline_bundle_id: str | None = None,
+    ) -> dict[str, Any]:
+        return await _export_audit_bundle(
+            fleet,
+            bundle_gen,
+            scope=scope,
+            sheet_mode=sheet_mode,
+            url=url,
+            serials=serials,
+            baseline_bundle_id=baseline_bundle_id,
+        )
+
+
+def _register_fleet_and_workflow_tools(
+    register_tool: _ToolRegistrar,
+    fleet: Fleet,
+    orchestrator: FleetOrchestrator,
+) -> None:
+    @register_tool("Dispatch heterogeneous parallel jobs across the device fleet.")
+    async def dispatch_fleet_jobs(
+        instruction: str,
+        assignments: dict[str, str] | None = None,
+        target_url: str = "http://localhost:3000/checkout",
+    ) -> list[dict[str, Any]]:
+        jobs = await orchestrator.dispatch(
+            instruction, assignments=assignments, target_url=target_url, wait=False
+        )
+        return [j.model_dump() for j in jobs]
+
+    @register_tool(
+        "Power-cycle a USB hub port via uhubctl (requires DEVICELAB_ALLOW_WRITE=1)."
+    )
+    async def hardware_vbus_cycle(serial: str, delay_sec: int = 3) -> dict[str, Any]:
+        return await fleet.hardware_vbus_cycle(serial, delay_sec=delay_sec)
+
+    @register_tool("Filter device notifications by package/query/regex and extract OTP codes.")
+    async def triage_notifications(
+        serial: str,
+        package: str | None = None,
+        query: str | None = None,
+        regex: str | None = None,
+        otp_only: bool = False,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        return await fleet.triage_notifications(
+            serial,
+            package=package,
+            query=query,
+            regex=regex,
+            otp_only=otp_only,
+            limit=limit,
+        )
+
+    @register_tool(
+        "Poll device notifications without holding Fleet.session during sleeps "
+        "until a matching notification arrives or timeout_s elapses."
+    )
+    async def wait_for_notification(
+        serial: str,
+        package: str | None = None,
+        query: str | None = None,
+        regex: str | None = None,
+        otp_only: bool = False,
+        timeout_s: float = 10.0,
+        poll_interval_s: float = 0.5,
+    ) -> dict[str, Any]:
+        return await fleet.wait_for_notification(
+            serial,
+            package=package,
+            query=query,
+            regex=regex,
+            otp_only=otp_only,
+            timeout_s=timeout_s,
+            poll_interval_s=poll_interval_s,
+        )
+
+    @register_tool(
+        "Execute up to 20 declarative native steps with {{otp}} template expansion "
+        "and automatic cockpit_focus HITL handoff on failure or timeout."
+    )
+    async def run_native_workflow(
+        serial: str,
+        steps: list[dict[str, Any]],
+        hitl_on_failure: bool = True,
+        workflow_name: str | None = None,
+    ) -> dict[str, Any]:
+        return await fleet.run_native_workflow(
+            serial,
+            steps,
+            hitl_on_failure=hitl_on_failure,
+            workflow_name=workflow_name,
+        )
+
+
 def create_mcp_server(
     fleet: Fleet,
     orchestrator: FleetOrchestrator,
@@ -72,365 +363,25 @@ def create_mcp_server(
         tag = TOOL_TAGS[tool_name]
         return tag == "core" or tag in include_tags
 
-    if _enabled("list_devices"):
+    def _register_tool(
+        description: str,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            tool_name = fn.__name__
+            if _enabled(tool_name):
+                mcp.tool(
+                    name=tool_name,
+                    description=description,
+                    meta={"tags": [TOOL_TAGS[tool_name]]},
+                )(fn)
+            return fn
 
-        @mcp.tool(
-            name="list_devices",
-            description=(
-                "List connected devices with OS, browser, viewport, battery, "
-                "thermal headroom, and active job."
-            ),
-            meta={"tags": ["core"]},
-        )
-        async def list_devices() -> list[dict[str, Any]]:
-            return [d.model_dump() for d in await fleet.list_devices()]
+        return decorator
 
-    if _enabled("batch_actions"):
-
-        @mcp.tool(
-            name="batch_actions",
-            description=(
-                "Execute multiple deterministic steps under a single Fleet.session(serial) lock."
-            ),
-            meta={"tags": ["fleet"]},
-        )
-        async def batch_actions(
-            serial: str,
-            steps: list[dict[str, Any]],
-            return_ui_tree: bool = True,
-        ) -> dict[str, Any]:
-            return await fleet.batch_actions(serial, steps, return_ui_tree=return_ui_tree)
-
-    if _enabled("get_screenshot"):
-
-        @mcp.tool(
-            name="get_screenshot",
-            description=(
-                "Capture a PNG screenshot from a device with dimensions, FLAG_SECURE "
-                "black-screen detection, and optional base64 payload."
-            ),
-            meta={"tags": ["fleet"]},
-        )
-        async def get_screenshot(
-            serial: str,
-            include_base64: bool = True,
-        ) -> dict[str, Any]:
-            return await fleet.get_screenshot_info(serial, include_base64=include_base64)
-
-    if _enabled("get_ui_tree"):
-
-        @mcp.tool(
-            name="get_ui_tree",
-            description=(
-                "Return compressed UI hierarchy preserving empty EditText, "
-                "Switch, and RadioButton nodes."
-            ),
-            meta={"tags": ["fleet"]},
-        )
-        async def get_ui_tree(serial: str, xpath: str | None = None) -> list[dict[str, Any]]:
-            clean_xpath = validate_xpath(xpath)
-            nodes = await fleet.get_ui_tree(serial, xpath=clean_xpath)
-            return [n.model_dump(by_alias=True) for n in nodes]
-
-    if _enabled("wait_for_element"):
-
-        @mcp.tool(
-            name="wait_for_element",
-            description=(
-                "Poll UI hierarchy without holding Fleet.session during sleeps until a "
-                "matching element appears or timeout_sec elapses."
-            ),
-            meta={"tags": ["fleet"]},
-        )
-        async def wait_for_element(
-            serial: str,
-            text: str | None = None,
-            resource_id: str | None = None,
-            desc: str | None = None,
-            xpath: str | None = None,
-            timeout_sec: float = 10.0,
-            poll_interval_sec: float = 0.5,
-        ) -> dict[str, Any]:
-            return await fleet.wait_for_element(
-                serial,
-                text=text,
-                resource_id=resource_id,
-                desc=desc,
-                xpath=xpath,
-                timeout_sec=timeout_sec,
-                poll_interval_sec=poll_interval_sec,
-            )
-
-    if _enabled("tap_element"):
-
-        @mcp.tool(
-            name="tap_element",
-            description="Deterministically tap a UI element by text, resource_id, or content-desc.",
-            meta={"tags": ["fleet"]},
-        )
-        async def tap_element(
-            serial: str,
-            text: str | None = None,
-            resource_id: str | None = None,
-            desc: str | None = None,
-        ) -> dict[str, Any]:
-            return await fleet.tap_element(serial, text=text, resource_id=resource_id, desc=desc)
-
-    if _enabled("input_text_safe"):
-
-        @mcp.tool(
-            name="input_text_safe",
-            description="Safely clear via KEYCODE_DEL chunks and enter text with el.set_text().",
-            meta={"tags": ["fleet"]},
-        )
-        async def input_text_safe(
-            serial: str,
-            text: str,
-            resource_id: str | None = None,
-            clear_first: bool = True,
-        ) -> dict[str, Any]:
-            return await fleet.input_text_safe(
-                serial, text, resource_id=resource_id, clear_first=clear_first
-            )
-
-    if _enabled("list_apps"):
-
-        @mcp.tool(
-            name="list_apps",
-            description="List installed application packages on an Android device.",
-            meta={"tags": ["fleet"]},
-        )
-        async def list_apps(serial: str, include_system: bool = False) -> dict[str, Any]:
-            return await fleet.list_apps(serial, include_system=include_system)
-
-    if _enabled("open_app"):
-
-        @mcp.tool(
-            name="open_app",
-            description="Launch an application by Android package name or iOS bundle ID.",
-            meta={"tags": ["fleet"]},
-        )
-        async def open_app(serial: str, package_or_bundle_id: str) -> dict[str, Any]:
-            return await fleet.open_app(serial, package_or_bundle_id)
-
-    if _enabled("get_notifications"):
-
-        @mcp.tool(
-            name="get_notifications",
-            description="Read recent notifications on an Android device via dumpsys.",
-            meta={"tags": ["fleet"]},
-        )
-        async def get_notifications(serial: str, limit: int = 20) -> dict[str, Any]:
-            return await fleet.get_notifications(serial, limit=limit)
-
-    if _enabled("web_sync_and_inspect"):
-
-        @mcp.tool(
-            name="web_sync_and_inspect",
-            description=(
-                "Open a URL in parallel across devices and collect console, "
-                "network, and LCP metrics; base64 screenshots are omitted by "
-                "default unless include_screenshot=True."
-            ),
-            meta={"tags": ["qa"]},
-        )
-        async def web_sync_and_inspect(
-            serials: list[str] | None,
-            url: str,
-            clear_cache: bool = False,
-            include_screenshot: bool = False,
-        ) -> list[dict[str, Any]]:
-            results = await fleet.web_sync_and_inspect(serials, url, clear_cache=clear_cache)
-            exclude = None if include_screenshot else {"screenshot_b64"}
-            return [r.model_dump(exclude=exclude) for r in results]
-
-    if _enabled("run_visual_qa"):
-
-        @mcp.tool(
-            name="run_visual_qa",
-            description="Detect layout overflow and safe-area issues from real-device screenshots.",
-            meta={"tags": ["qa"]},
-        )
-        async def run_visual_qa(
-            serials: list[str] | None,
-            url: str,
-        ) -> dict[str, list[dict[str, Any]]]:
-            mapping = await fleet.run_visual_qa(serials, url)
-            return {k: [issue.model_dump() for issue in v] for k, v in mapping.items()}
-
-    if _enabled("export_audit_bundle"):
-
-        @mcp.tool(
-            name="export_audit_bundle",
-            description=(
-                "Generate contact-sheet PNG, audit-bundle.json (v1), and fix-plan.md. "
-                "Optionally pass baseline_bundle_id (a stored bundle ID or 'latest' for the "
-                "same route) to include a structured regression_diff and diff_md."
-            ),
-            meta={"tags": ["qa"]},
-        )
-        async def export_audit_bundle(
-            scope: Literal["issues", "all"] = "issues",
-            sheet_mode: Literal["single", "per_device"] = "single",
-            url: str = "http://localhost:3000/checkout",
-            serials: list[str] | None = None,
-            baseline_bundle_id: str | None = None,
-        ) -> dict[str, Any]:
-            clean_url = validate_url(url)
-            clean_serials: list[str] | None = None
-            if serials:
-                clean_serials = validate_serials(serials)
-
-            resolved_baseline_id: str | None = None
-            wants_diff = False
-            if baseline_bundle_id is not None:
-                stripped_baseline = baseline_bundle_id.strip()
-                if stripped_baseline:
-                    wants_diff = True
-                    if stripped_baseline == "latest":
-                        target_route = urlparse(clean_url).path or "/"
-                        resolved_baseline_id = await asyncio.to_thread(
-                            bundle_gen.find_latest_bundle_id,
-                            route=target_route,
-                        )
-                    else:
-                        safe_baseline = validate_safe_filename(stripped_baseline)
-                        await asyncio.to_thread(bundle_gen.load_bundle, safe_baseline)
-                        resolved_baseline_id = safe_baseline
-
-            devices, inspections = await fleet.collect_inspections_for_audit(
-                clean_url, clean_serials
-            )
-            bundle = await asyncio.to_thread(
-                bundle_gen.generate,
-                devices,
-                inspections,
-                target_url=clean_url,
-                scope=scope,
-                sheet_mode=sheet_mode,
-                serials=clean_serials,
-            )
-            if wants_diff:
-                if resolved_baseline_id is not None:
-                    diff = await asyncio.to_thread(
-                        bundle_gen.diff_bundles,
-                        resolved_baseline_id,
-                        bundle["bundle_id"],
-                    )
-                    bundle["regression_diff"] = diff
-                    bundle["diff_md"] = diff["diff_md"]
-                else:
-                    bundle["regression_diff"] = None
-                    bundle["diff_md"] = ""
-            return bundle
-
-    if _enabled("dispatch_fleet_jobs"):
-
-        @mcp.tool(
-            name="dispatch_fleet_jobs",
-            description="Dispatch heterogeneous parallel jobs across the device fleet.",
-            meta={"tags": ["fleet"]},
-        )
-        async def dispatch_fleet_jobs(
-            instruction: str,
-            assignments: dict[str, str] | None = None,
-            target_url: str = "http://localhost:3000/checkout",
-        ) -> list[dict[str, Any]]:
-            jobs = await orchestrator.dispatch(
-                instruction, assignments=assignments, target_url=target_url, wait=False
-            )
-            return [j.model_dump() for j in jobs]
-
-    if _enabled("hardware_vbus_cycle"):
-
-        @mcp.tool(
-            name="hardware_vbus_cycle",
-            description=(
-                "Power-cycle a USB hub port via uhubctl (requires DEVICELAB_ALLOW_WRITE=1)."
-            ),
-            meta={"tags": ["hardware"]},
-        )
-        async def hardware_vbus_cycle(serial: str, delay_sec: int = 3) -> dict[str, Any]:
-            return await fleet.hardware_vbus_cycle(serial, delay_sec=delay_sec)
-
-    if _enabled("triage_notifications"):
-
-        @mcp.tool(
-            name="triage_notifications",
-            description=(
-                "Filter device notifications by package/query/regex and extract OTP codes."
-            ),
-            meta={"tags": ["notify"]},
-        )
-        async def triage_notifications(
-            serial: str,
-            package: str | None = None,
-            query: str | None = None,
-            regex: str | None = None,
-            otp_only: bool = False,
-            limit: int = 50,
-        ) -> dict[str, Any]:
-            return await fleet.triage_notifications(
-                serial,
-                package=package,
-                query=query,
-                regex=regex,
-                otp_only=otp_only,
-                limit=limit,
-            )
-
-    if _enabled("wait_for_notification"):
-
-        @mcp.tool(
-            name="wait_for_notification",
-            description=(
-                "Poll device notifications without holding Fleet.session during sleeps "
-                "until a matching notification arrives or timeout_s elapses."
-            ),
-            meta={"tags": ["notify"]},
-        )
-        async def wait_for_notification(
-            serial: str,
-            package: str | None = None,
-            query: str | None = None,
-            regex: str | None = None,
-            otp_only: bool = False,
-            timeout_s: float = 10.0,
-            poll_interval_s: float = 0.5,
-        ) -> dict[str, Any]:
-            return await fleet.wait_for_notification(
-                serial,
-                package=package,
-                query=query,
-                regex=regex,
-                otp_only=otp_only,
-                timeout_s=timeout_s,
-                poll_interval_s=poll_interval_s,
-            )
-
-    if _enabled("run_native_workflow"):
-
-        @mcp.tool(
-            name="run_native_workflow",
-            description=(
-                "Execute up to 20 declarative native steps with {{otp}} template expansion "
-                "and automatic cockpit_focus HITL handoff on failure or timeout."
-            ),
-            meta={"tags": ["native"]},
-        )
-        async def run_native_workflow(
-            serial: str,
-            steps: list[dict[str, Any]],
-            hitl_on_failure: bool = True,
-            workflow_name: str | None = None,
-        ) -> dict[str, Any]:
-            return await fleet.run_native_workflow(
-                serial,
-                steps,
-                hitl_on_failure=hitl_on_failure,
-                workflow_name=workflow_name,
-            )
-
+    _register_device_tools(_register_tool, fleet)
+    _register_app_and_notification_tools(_register_tool, fleet)
+    _register_qa_tools(_register_tool, fleet, bundle_gen)
+    _register_fleet_and_workflow_tools(_register_tool, fleet, orchestrator)
     return mcp
 
 

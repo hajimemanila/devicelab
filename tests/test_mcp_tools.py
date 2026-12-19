@@ -899,3 +899,18 @@ async def test_mcp_export_audit_bundle_with_baseline_diff(tmp_path: Path) -> Non
     assert sorted(p.name for p in tmp_path.iterdir()) == existing_dirs
 
 
+async def test_mcp_tool_tags_is_single_source_of_truth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(mcp_server_module.TOOL_TAGS, "hardware_vbus_cycle", "qa")
+
+    _, _, qa_mcp = make_mcp_stack(tmp_path, include_tags={"qa"})
+    qa_tools = {t.name: t for t in await qa_mcp.list_tools()}
+    assert "hardware_vbus_cycle" in qa_tools
+    assert (qa_tools["hardware_vbus_cycle"].meta or {}).get("tags") == ["qa"]
+
+    _, _, hw_mcp = make_mcp_stack(tmp_path, include_tags={"hardware"})
+    hw_tools = {t.name: t for t in await hw_mcp.list_tools()}
+    assert "hardware_vbus_cycle" not in hw_tools
+
+
