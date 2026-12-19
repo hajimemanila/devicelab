@@ -73,7 +73,7 @@ def test_wda_mjpeg_503_shows_error_pill_banner_and_recovers_on_backoff(
         assert "(1/5)" in (banner.inner_text() or "")
 
         # All 17 sidebar buttons are enabled because WDA status is ready.
-        assert page.locator("#liveTouchModal [data-lt-cap]").count() == 17
+        assert page.locator("#liveTouchModal [data-lt-cap]").count() == 20
         assert page.locator("#liveTouchModal [data-lt-cap]:disabled").count() == 0
 
         # Wait for 1s automatic backoff retry to succeed and clear error state.
@@ -199,9 +199,9 @@ def test_wda_offline_503_parses_json_detail_sets_error_pill_and_keeps_visual_qa_
         assert "is-error" in (pill.get_attribute("class") or "").split()
         assert pill.inner_text().strip() == "iOS WDA · 未接続"
 
-        assert page.locator("#liveTouchModal [data-lt-cap]").count() == 17
+        assert page.locator("#liveTouchModal [data-lt-cap]").count() == 20
         assert not page.locator('#liveTouchModal [data-lt-action="visual_qa"]').is_disabled()
-        assert page.locator("#liveTouchModal [data-lt-cap]:disabled").count() == 16
+        assert page.locator("#liveTouchModal [data-lt-cap]:disabled").count() == 19
 
         # Closing modal clears .is-error on status pill.
         page.click("#btnCloseLiveTouch")
@@ -235,7 +235,7 @@ def test_wda_offline_503_parses_json_detail_sets_error_pill_and_keeps_visual_qa_
         _open_ios_live_touch(page, live_server_url)
         page.wait_for_selector("#liveTouchWdaUnavailable", state="visible", timeout=5_000)
         assert page.locator('#liveTouchModal [data-lt-action="visual_qa"]').is_disabled()
-        assert page.locator("#liveTouchModal [data-lt-cap]:disabled").count() == 17
+        assert page.locator("#liveTouchModal [data-lt-cap]:disabled").count() == 20
 
 
 def test_wda_modal_close_during_backoff_cancels_timers_and_stops_requests(
