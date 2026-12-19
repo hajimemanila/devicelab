@@ -2,74 +2,17 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import pytest
 
 from tests.conftest import BrowserPageFactory
-from tests.helpers import make_solid_png
+from tests.helpers import make_solid_png, route_ios_wda
 from tests.helpers import open_ios_live_touch as _open_ios_live_touch
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
 _WIDE_PNG_BYTES = make_solid_png((30, 41, 59), width=200, height=100)
-
-
-def _route_wda_common(
-    page: Any,
-    *,
-    mjpeg_status: int = 200,
-    mjpeg_body: bytes = _WIDE_PNG_BYTES,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    taps: list[dict[str, Any]] = []
-    swipes: list[dict[str, Any]] = []
-
-    page.route(
-        "**/api/devices/mock-ios-01/wda/status",
-        lambda route: route.fulfill(
-            status=200,
-            content_type="application/json",
-            body=json.dumps(
-                {
-                    "serial": "mock-ios-01",
-                    "ready": True,
-                    "windowSize": {"width": 393, "height": 852},
-                }
-            ),
-        ),
-    )
-
-    if mjpeg_status == 200:
-        page.route(
-            "**/api/devices/mock-ios-01/wda/mjpeg*",
-            lambda route: route.fulfill(
-                status=200,
-                content_type="image/png",
-                body=mjpeg_body,
-            ),
-        )
-    else:
-        page.route(
-            "**/api/devices/mock-ios-01/wda/mjpeg*",
-            lambda route: route.fulfill(
-                status=mjpeg_status,
-                content_type="application/json",
-                body=json.dumps({"detail": "WDA MJPEG unavailable"}),
-            ),
-        )
-
-    def _record_tap(route: Any) -> None:
-        taps.append(json.loads(route.request.post_data or "{}"))
-        route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True}))
-
-    def _record_swipe(route: Any) -> None:
-        swipes.append(json.loads(route.request.post_data or "{}"))
-        route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True}))
-
-    page.route("**/api/devices/mock-ios-01/wda/tap", _record_tap)
-    page.route("**/api/devices/mock-ios-01/wda/swipe", _record_swipe)
-    return taps, swipes
 
 
 def _get_wda_draw_metrics(page: Any) -> dict[str, float]:
@@ -128,7 +71,13 @@ def test_wda_preload_clicks_and_wheel_ignored(
 ) -> None:
     """Clicks and wheel events before the first MJPEG frame loads dispatch zero WDA requests."""
     with browser_page(1440, 900) as page:
-        taps, swipes = _route_wda_common(page, mjpeg_status=503)
+        stubs = route_ios_wda(
+            page,
+            mjpeg_status=503,
+            mjpeg_body=_WIDE_PNG_BYTES,
+            record_input=True,
+        )
+        taps, swipes = stubs.taps, stubs.swipes
         _open_ios_live_touch(page, live_server_url)
         page.wait_for_selector("#liveTouchWdaImg", state="visible", timeout=5_000)
         page.wait_for_selector("#liveTouchWdaReconnectBanner", state="visible", timeout=5_000)
@@ -177,7 +126,8 @@ def test_wda_letterbox_clicks_and_wheel_ignored_but_drag_to_letterbox_clamps(
 ) -> None:
     """Letterbox clicks/wheels are ignored, while frame taps and drag-to-letterbox swipes work."""
     with browser_page(1440, 900) as page:
-        taps, swipes = _route_wda_common(page)
+        stubs = route_ios_wda(page, mjpeg_body=_WIDE_PNG_BYTES, record_input=True)
+        taps, swipes = stubs.taps, stubs.swipes
         _open_ios_live_touch(page, live_server_url)
         m = _wait_for_wda_img_loaded(page)
 
@@ -238,7 +188,8 @@ def test_wda_popover_dismiss_click_and_wheel_do_not_dispatch_wda_input(
 ) -> None:
     """Clicking #liveTouchWdaImg closes an open popover without firing /wda/tap or wheel swipes."""
     with browser_page(1440, 900) as page:
-        taps, swipes = _route_wda_common(page)
+        stubs = route_ios_wda(page, mjpeg_body=_WIDE_PNG_BYTES, record_input=True)
+        taps, swipes = stubs.taps, stubs.swipes
         _open_ios_live_touch(page, live_server_url)
         m = _wait_for_wda_img_loaded(page)
 
@@ -287,7 +238,8 @@ def test_wda_multitouch_and_lostpointercapture_safety(
 ) -> None:
     """Secondary pointers do not overwrite activePointer, and lostpointercapture resets cleanly."""
     with browser_page(1440, 900) as page:
-        taps, swipes = _route_wda_common(page)
+        stubs = route_ios_wda(page, mjpeg_body=_WIDE_PNG_BYTES, record_input=True)
+        taps, swipes = stubs.taps, stubs.swipes
         _open_ios_live_touch(page, live_server_url)
         m = _wait_for_wda_img_loaded(page)
 
@@ -340,7 +292,7 @@ def test_wda_edge_wheel_swipes_preserve_full_distance_within_safe_bounds(
 ) -> None:
     """Wheel swipes near all four frame edges shift origin inward and preserve full travel dist."""
     with browser_page(1440, 900) as page:
-        _taps, swipes = _route_wda_common(page)
+        swipes = route_ios_wda(page, mjpeg_body=_WIDE_PNG_BYTES, record_input=True).swipes
         _open_ios_live_touch(page, live_server_url)
         m = _wait_for_wda_img_loaded(page)
 

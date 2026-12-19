@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -38,6 +39,9 @@ def make_solid_png(
 def black_png_bytes(width: int = 64, height: int = 64) -> bytes:
     """Create a solid black RGB PNG image as bytes (simulating FLAG_SECURE)."""
     return make_solid_png((0, 0, 0), width=width, height=height)
+
+
+TINY_PNG_BYTES: bytes = make_solid_png((0, 0, 0), width=1, height=1)
 
 
 def dispatch_shortcut(page: Any, code: str, *, is_composing: bool = False) -> None:
@@ -167,6 +171,99 @@ def route_mock_embed(page: Any, html: str | None = None) -> None:
             body=body,
         ),
     )
+
+
+class WdaRouteStubs(NamedTuple):
+    """Handle returned by route_ios_wda exposing recorded MJPEG URLs and input payloads."""
+
+    mjpeg_urls: list[str]
+    taps: list[dict[str, Any]]
+    swipes: list[dict[str, Any]]
+
+
+def route_ios_wda(
+    page: Any,
+    *,
+    serial: str = "mock-ios-01",
+    status_code: int = 200,
+    status_detail: str = "WDA unreachable",
+    window_size: tuple[int, int] | None = (393, 852),
+    mjpeg_status: int | None = 200,
+    mjpeg_body: bytes = TINY_PNG_BYTES,
+    mjpeg_fail_count: int = 0,
+    record_input: bool = False,
+) -> WdaRouteStubs:
+    """Stub iOS WDA status, MJPEG, and optional tap/swipe routes on a Playwright page."""
+    mjpeg_urls: list[str] = []
+    taps: list[dict[str, Any]] = []
+    swipes: list[dict[str, Any]] = []
+
+    if status_code == 200:
+        status_payload: dict[str, Any] = {"serial": serial, "ready": True}
+        if window_size is not None:
+            status_payload["windowSize"] = {
+                "width": window_size[0],
+                "height": window_size[1],
+            }
+    else:
+        status_payload = {"detail": status_detail}
+
+    page.route(
+        f"**/api/devices/{serial}/wda/status",
+        lambda route: route.fulfill(
+            status=status_code,
+            content_type="application/json",
+            body=json.dumps(status_payload),
+        ),
+    )
+
+    if mjpeg_status is not None:
+
+        def _handle_mjpeg(route: Any) -> None:
+            mjpeg_urls.append(route.request.url)
+            if mjpeg_status != 200:
+                route.fulfill(
+                    status=mjpeg_status,
+                    content_type="application/json",
+                    body=json.dumps({"detail": "WDA MJPEG unavailable"}),
+                )
+            elif len(mjpeg_urls) <= mjpeg_fail_count:
+                route.fulfill(
+                    status=503,
+                    content_type="application/json",
+                    body=json.dumps({"detail": "WDA MJPEG unavailable"}),
+                )
+            else:
+                route.fulfill(
+                    status=200,
+                    content_type="image/png",
+                    body=mjpeg_body,
+                )
+
+        page.route(f"**/api/devices/{serial}/wda/mjpeg*", _handle_mjpeg)
+
+    if record_input:
+
+        def _record_tap(route: Any) -> None:
+            taps.append(json.loads(route.request.post_data or "{}"))
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"ok": True}),
+            )
+
+        def _record_swipe(route: Any) -> None:
+            swipes.append(json.loads(route.request.post_data or "{}"))
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"ok": True}),
+            )
+
+        page.route(f"**/api/devices/{serial}/wda/tap", _record_tap)
+        page.route(f"**/api/devices/{serial}/wda/swipe", _record_swipe)
+
+    return WdaRouteStubs(mjpeg_urls=mjpeg_urls, taps=taps, swipes=swipes)
 
 
 def open_ios_live_touch(page: Any, url: str) -> None:
