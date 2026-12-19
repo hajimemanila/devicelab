@@ -579,6 +579,13 @@ body {
   font-size: 11px;
 }
 
+.grid-toolbar__reload {
+  padding: 3px 9px;
+  font-size: 11px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .device-grid {
   --grid-gap: 8px;
   flex: 1 1 auto;
@@ -4376,6 +4383,7 @@ dialog.live-touch-modal::backdrop {
   }
 
   #gridLayoutSwitcher .seg-btn,
+  #gridToolbar .grid-toolbar__reload,
   .compare-scroll-presets .seg-btn {
     position: relative;
     display: inline-flex;
@@ -4429,6 +4437,7 @@ dialog.live-touch-modal::backdrop {
   }
 
   #gridLayoutSwitcher .seg-btn::after,
+  #gridToolbar .grid-toolbar__reload::after,
   .compare-scroll-presets .seg-btn::after,
   .device-card__footer .btn-open-fullscreen::after,
   .inspector-tabs__group .seg-btn::after {

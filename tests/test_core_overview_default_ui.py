@@ -28,6 +28,8 @@ def test_default_overview_mode_hides_web_qa_and_focuses_live_touch(
             assert not page.locator("#urlForm").is_visible()
             assert not page.locator("#qaBar").is_visible()
             assert not page.locator("#fleetBar").is_visible()
+            assert not page.locator("#viewModeSwitcher").is_visible()
+            assert not page.locator('[data-view="grid"]').is_visible()
             assert not page.locator('[data-view="compare"]').is_visible()
             assert not page.locator("#compareView").is_visible()
 
@@ -93,6 +95,8 @@ def test_explicit_web_qa_module_launch_and_clean_return_to_overview(
         assert page.get_attribute('[data-mode="qa"]', "aria-pressed") == "true"
         assert page.locator("#urlForm").is_visible()
         assert page.locator("#qaBar").is_visible()
+        assert page.locator("#viewModeSwitcher").is_visible()
+        assert page.locator('[data-view="grid"]').is_visible()
         assert page.locator('[data-view="compare"]').is_visible()
         assert page.get_attribute('[data-tab="visual-qa"]', "aria-pressed") == "true"
 
@@ -110,6 +114,8 @@ def test_explicit_web_qa_module_launch_and_clean_return_to_overview(
         assert page.get_attribute('[data-mode="overview"]', "aria-pressed") == "true"
         assert not page.locator("#urlForm").is_visible()
         assert not page.locator("#qaBar").is_visible()
+        assert not page.locator("#viewModeSwitcher").is_visible()
+        assert not page.locator('[data-view="grid"]').is_visible()
         assert not page.locator('[data-view="compare"]').is_visible()
         assert not page.locator("#compareView").is_visible()
         assert page.locator("#gridView").is_visible()
@@ -122,6 +128,8 @@ def test_explicit_web_qa_module_launch_and_clean_return_to_overview(
         assert page.get_attribute('[data-mode="qa"]', "aria-pressed") == "true"
         assert page.locator("#urlForm").is_visible()
         assert page.locator("#qaBar").is_visible()
+        assert page.locator("#viewModeSwitcher").is_visible()
+        assert page.locator('[data-view="grid"]').is_visible()
         assert page.locator('[data-view="compare"]').is_visible()
 
         page.goto(f"{live_server_url}/?mode=fleet", wait_until="networkidle")
@@ -130,6 +138,8 @@ def test_explicit_web_qa_module_launch_and_clean_return_to_overview(
         assert page.locator("#fleetBar").is_visible()
         assert not page.locator("#urlForm").is_visible()
         assert not page.locator("#qaBar").is_visible()
+        assert not page.locator("#viewModeSwitcher").is_visible()
+        assert not page.locator('[data-view="grid"]').is_visible()
         assert not page.locator('[data-view="compare"]').is_visible()
 
         # Invalid mode falls back to overview

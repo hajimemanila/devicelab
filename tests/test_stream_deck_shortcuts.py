@@ -355,6 +355,8 @@ def test_ws_reconnect_delivers_focus_and_overview_clears_qa_pollution(
         )
         assert page.locator("#urlForm").is_visible()
         assert page.locator("#qaBar").is_visible()
+        assert page.locator("#viewModeSwitcher").is_visible()
+        assert page.locator('[data-view="grid"]').is_visible()
         assert page.locator('[data-view="compare"]').is_visible()
 
         page.fill("#targetUrlInput", "http://localhost:3000/checkout")
@@ -377,6 +379,8 @@ def test_ws_reconnect_delivers_focus_and_overview_clears_qa_pollution(
         assert page.locator("#gridView").is_visible()
         assert not page.locator("#urlForm").is_visible()
         assert not page.locator("#qaBar").is_visible()
+        assert not page.locator("#viewModeSwitcher").is_visible()
+        assert not page.locator('[data-view="grid"]').is_visible()
         assert not page.locator('[data-view="compare"]').is_visible()
         assert not page.locator("#compareView").is_visible()
         assert page.locator("#gridView .qa-bbox").count() == 0

@@ -2377,7 +2377,10 @@ def test_wcag_1280px_zero_horizontal_overflow_across_modes_and_views(
         ):
             page.click(f'[data-mode="{mode}"]')
             for view in views:
-                page.click(f'[data-view="{view}"]')
+                if mode == "qa":
+                    page.click(f'[data-view="{view}"]')
+                else:
+                    assert not page.locator("#viewModeSwitcher").is_visible()
                 if view == "compare":
                     page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
                 else:

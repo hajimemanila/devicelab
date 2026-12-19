@@ -335,6 +335,7 @@ const els = {
   mobileChromeBadge: document.getElementById('mobileChromeBadge'),
   workspaceShell: document.getElementById('workspaceShell'),
   gridToolbar: document.getElementById('gridToolbar'),
+  viewModeSwitcher: document.getElementById('viewModeSwitcher'),
   gridLayoutMeta: document.getElementById('gridLayoutMeta'),
   gridView: document.getElementById('gridView'),
   compareView: document.getElementById('compareView'),
@@ -6137,6 +6138,9 @@ function renderAll() {
     closeFleetTargetUrlEditor({ commit: false, restoreFocus: false });
   }
   syncFleetTargetUrlUi();
+  if (els.viewModeSwitcher) {
+    els.viewModeSwitcher.hidden = !isQa;
+  }
   const compareViewBtn = document.querySelector('[data-view="compare"]');
   if (compareViewBtn) {
     compareViewBtn.hidden = !isQa;
