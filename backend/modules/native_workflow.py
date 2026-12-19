@@ -27,13 +27,6 @@ SUPPORTED_WORKFLOW_ACTIONS: frozenset[str] = frozenset(
 )
 
 
-def _validate_required_str(name: str, value: Any) -> str:
-    cleaned = validate_optional_str(name, value)
-    if not cleaned:
-        raise ValueError(f"Missing or empty required string field {name!r}")
-    return cleaned
-
-
 def _validate_bool_field(name: str, value: Any) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"Invalid {name}: {value!r} (must be a boolean)")
