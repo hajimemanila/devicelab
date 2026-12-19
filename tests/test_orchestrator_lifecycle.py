@@ -412,3 +412,105 @@ async def test_cancel_unknown_serial_and_terminal_jobs_are_idempotent(
         assert _drain_job_events(events) == []
     finally:
         fleet.unsubscribe(events)
+
+
+async def test_timeout_failure_preserves_payload_progress_and_ownership_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = MockFleetDriver(simulated_delay_sec=0.0)
+    fleet = Fleet(driver=driver, power_driver=driver)
+    orchestrator = FleetOrchestrator(fleet)
+    events = fleet.subscribe()
+
+    async def _timeout_inspect(
+        serial: str, url: str, clear_cache: bool = False
+    ) -> WebInspectResult:
+        raise TimeoutError("inspect timed out")
+
+    monkeypatch.setattr(driver, "web_open_and_inspect", _timeout_inspect)
+
+    try:
+        failed_jobs = await orchestrator.dispatch(
+            "checkout",
+            assignments={"mock-android-01": "Timeout inspect"},
+            target_url="http://localhost:3000/checkout",
+            wait=True,
+        )
+        failed = failed_jobs[0]
+        assert failed.status == "failed"
+        assert failed.progress == 45
+        assert failed.finished_at is not None
+        assert any("Job failed: inspect timed out" in line for line in failed.logs)
+
+        dev = await fleet.get_device("mock-android-01")
+        assert dev.status == DeviceStatus.ERROR
+        assert dev.active_job is None
+
+        failed_events = [
+            e
+            for e in _drain_job_events(events, job_id=failed.job_id)
+            if e.get("status") == "failed"
+        ]
+        assert len(failed_events) == 1
+        assert failed_events[0]["progress"] == 45
+        assert failed_events[0]["finished_at"] == failed.finished_at
+        assert "Job failed: inspect timed out" in failed_events[0]["logs"]
+
+        # Stale failing task must not overwrite a replacement job's status or active_job
+        stale_started = asyncio.Event()
+        allow_stale_fail = asyncio.Event()
+
+        async def _gated_timeout(
+            serial: str, url: str, clear_cache: bool = False
+        ) -> WebInspectResult:
+            stale_started.set()
+            await allow_stale_fail.wait()
+            raise TimeoutError("stale inspect timed out")
+
+        monkeypatch.setattr(driver, "web_open_and_inspect", _gated_timeout)
+
+        stale_job = (
+            await orchestrator.dispatch(
+                "checkout",
+                assignments={"mock-android-02": "Stale timeout job"},
+                target_url="http://localhost:3000/checkout",
+                wait=False,
+            )
+        )[0]
+        stale_task = orchestrator._tasks["mock-android-02"]
+        await stale_started.wait()
+
+        replacement_job = stale_job.model_copy(
+            update={"job_id": "job-replace2", "title": "Active replacement", "status": "running"}
+        )
+        replacement_gate = asyncio.Event()
+        replacement_task = asyncio.create_task(replacement_gate.wait())
+        orchestrator._jobs["mock-android-02"] = replacement_job
+        orchestrator._tasks["mock-android-02"] = replacement_task  # type: ignore[assignment]
+        fleet.mark_status("mock-android-02", DeviceStatus.RUNNING)
+        fleet.set_active_job("mock-android-02", replacement_job.title)
+
+        try:
+            allow_stale_fail.set()
+            await stale_task
+
+            assert stale_job.status == "failed"
+            assert stale_job.progress == 45
+            assert orchestrator._jobs["mock-android-02"] is replacement_job
+            assert orchestrator._tasks["mock-android-02"] is replacement_task
+            dev2 = await fleet.get_device("mock-android-02")
+            assert dev2.status == DeviceStatus.RUNNING
+            assert dev2.active_job == "Active replacement"
+
+            stale_events = [
+                e
+                for e in _drain_job_events(events, job_id=stale_job.job_id)
+                if e.get("status") == "failed"
+            ]
+            assert len(stale_events) == 1
+            assert stale_events[0]["progress"] == 45
+        finally:
+            replacement_gate.set()
+            await replacement_task
+    finally:
+        fleet.unsubscribe(events)
