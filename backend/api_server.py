@@ -1236,13 +1236,14 @@ def create_app(
                 raise NotImplementedError(
                     f"keyevent {body.keycode} is not supported on {clean} ({status})"
                 )
+            if status != "skipped_push_app":
+                _invalidate_preview_cache(clean)
             return res
 
         return await _execute_device_route(
             serial,
             _run,
             error_status_map={ValueError: 400, KeyError: 404, NotImplementedError: 501},
-            invalidate_cache=_invalidate_preview_cache,
         )
 
     def _resolve_android_driver() -> AndroidAdbDriver | None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -77,7 +78,7 @@ def test_overview_replaces_qa_metrics_with_quick_actions_and_preserves_other_mod
             }"""
         )
         assert qa_state["quickCount"] == 0
-        assert set(["ERR", "QA", "LCP"]).issubset(set(qa_state["keys"]))
+        assert {"ERR", "QA", "LCP"}.issubset(set(qa_state["keys"]))
 
         # Switching to Fleet mode shows Job/Layer/Prog/Lock and no quick actions.
         page.click('[data-mode="fleet"]')
@@ -96,11 +97,11 @@ def test_overview_replaces_qa_metrics_with_quick_actions_and_preserves_other_mod
         assert fleet_state["keys"] == ["Job", "Layer", "Prog", "Lock"]
 
 
-def test_overview_quick_actions_send_keyevents_refresh_single_device_and_cooldown(
+def test_overview_quick_actions_keyevents_client_shot_download_and_cooldown(
     live_server_url: str,
     browser_page: BrowserPageFactory,
 ) -> None:
-    """F5/PgUp/PgDn send keyevents, refresh only target card, and suppress rapid double-click."""
+    """F5/PgUp/PgDn send keyevents & refresh card; Shot downloads displayed Blob with 0 API."""
     android = "mock-android-01"
     ios = "mock-ios-01"
     keyevents: list[tuple[str, str]] = []
@@ -122,29 +123,27 @@ def test_overview_quick_actions_send_keyevents_refresh_single_device_and_cooldow
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(_card_selector(android), timeout=10_000)
 
-        # Ensure initial card previews finish loading before tracking fresh requests.
+        # Wait until both Android and iOS cards have displayed blob: preview URLs.
         page.wait_for_function(
-            """(serial) => {
+            """(serials) => serials.every((serial) => {
                 const img = document.querySelector(
                     `.device-card[data-serial="${serial}"] img[data-preview-serial]`
                 );
                 return img?.src?.startsWith('blob:');
-            }""",
-            arg=android,
+            })""",
+            arg=[android, ios],
             timeout=10_000,
         )
 
         # Select a different device so we verify quick actions stopPropagation.
         page.click(_card_selector("mock-android-02"))
-        selected_before = page.get_attribute(_card_selector("mock-android-02"), "aria-current")
-        assert selected_before == "true"
+        assert page.get_attribute(_card_selector("mock-android-02"), "aria-current") == "true"
 
-        expected_keys = [
+        for action, keycode in (
             ("f5", "KEYCODE_F5"),
             ("page_up", "KEYCODE_PAGE_UP"),
             ("page_down", "KEYCODE_PAGE_DOWN"),
-        ]
-        for action, keycode in expected_keys:
+        ):
             keyevents.clear()
             shots.clear()
             with (
@@ -173,63 +172,182 @@ def test_overview_quick_actions_send_keyevents_refresh_single_device_and_cooldow
         page.click(_quick_btn_selector(android, "f5"))
         assert keyevents == []
 
-        # Shot works on iOS too and isolates the refresh to mock-ios-01.
+        # Capture anchor downloads without hitting /screenshot API.
+        page.evaluate(
+            """() => {
+                window.__downloads = [];
+                const origClick = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function () {
+                    if (this.hasAttribute('download')) {
+                        window.__downloads.push({ href: this.href, download: this.download });
+                        return;
+                    }
+                    return origClick.call(this);
+                };
+            }"""
+        )
         shots.clear()
-        with page.expect_response(
-            lambda r: r.request.method == "GET"
-            and f"/api/devices/{ios}/screenshot" in r.url
-            and "fresh=1" in r.url
-        ) as ios_shot_resp:
-            page.click(_quick_btn_selector(ios, "shot"))
-        assert ios_shot_resp.value.status == 200
-        assert [s for s, _ in shots] == [ios]
+        page.click(_quick_btn_selector(android, "shot"))
+        page.click(_quick_btn_selector(ios, "shot"))
+        downloads = page.evaluate("() => window.__downloads")
+        assert shots == [], f"Shot must not re-fetch screenshot API: {shots}"
+        assert len(downloads) == 2, downloads
+        assert downloads[0]["href"].startswith("blob:")
+        assert re.fullmatch(
+            rf"{re.escape(android)}_\d{{8}}_\d{{6}}\.(webp|png|jpg)",
+            downloads[0]["download"],
+        ), downloads[0]
+        assert downloads[1]["href"].startswith("blob:")
+        assert re.fullmatch(
+            rf"{re.escape(ios)}_\d{{8}}_\d{{6}}\.(webp|png|jpg)",
+            downloads[1]["download"],
+        ), downloads[1]
+        assert "表示中画像を保存しました" in page.locator(".toast.is-pass").last.inner_text()
 
 
-def test_overview_quick_actions_surface_unsupported_ios_and_http_501(
+def test_overview_shot_warns_when_no_preview_image(
     live_server_url: str,
     browser_page: BrowserPageFactory,
 ) -> None:
-    """Unsupported iOS F5 and backend HTTP 501 both show explicit error/warn toasts."""
+    """Clicking Shot before any preview Blob is loaded shows warn toast and skips API calls."""
+    android = "mock-android-01"
+    shots: list[str] = []
     with browser_page(1440, 900) as page:
-        page.goto(live_server_url, wait_until="networkidle")
-        page.wait_for_selector(_card_selector("mock-ios-01"), timeout=10_000)
+        page.route(
+            f"**/api/devices/{android}/screenshot*",
+            lambda route: (
+                shots.append(route.request.url),
+                route.fulfill(status=503, body="unavailable"),
+            )[1],
+        )
+        page.goto(live_server_url, wait_until="domcontentloaded")
+        page.wait_for_selector(_quick_btn_selector(android, "shot"), timeout=10_000)
+        page.evaluate(
+            """(serial) => {
+                const img = document.querySelector(
+                    `.device-card[data-serial="${serial}"] img[data-preview-serial]`
+                );
+                if (img) img.removeAttribute('src');
+            }""",
+            android,
+        )
+        shots.clear()
+        page.click(_quick_btn_selector(android, "shot"))
+        warn_toast = page.locator(".toast.is-warn").last
+        warn_toast.wait_for(state="visible", timeout=5_000)
+        assert "表示中のプレビュー画像がありません" in warn_toast.inner_text()
+        assert shots == []
 
-        # Clicking F5 on iOS (missing keyevent capability) warns explicitly without sending POST.
-        ios_posts: list[str] = []
+
+def test_overview_ios_guard_blocks_post_even_with_keyevent_cap_and_handles_skipped_push(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Hybrid iOS (platform=null, os=iOS, keyevent cap) blocks POST; skipped_push_app is info."""
+    android = "mock-android-01"
+    ios = "mock-ios-01"
+    ios_posts: list[str] = []
+
+    with browser_page(1440, 900) as page:
+        # Simulate live hybrid /api/devices response where iOS reports platform=null + keyevent cap.
+        def _rewrite_devices(route: Any) -> None:
+            resp = route.fetch()
+            devices = resp.json()
+            for dev in devices:
+                if dev.get("serial") == ios:
+                    dev["platform"] = None
+                    dev["os"] = "iOS 27.2.1"
+                    dev["protocol"] = "WebKit Inspector"
+                    dev["capabilities"] = [
+                        "visual_qa",
+                        "live_touch",
+                        "swipe",
+                        "keyevent",
+                        "input_text",
+                        "statusbar",
+                        "rotation",
+                        "wake",
+                    ]
+            route.fulfill(response=resp, json=devices)
+
+        page.route("**/api/devices", _rewrite_devices)
         page.on(
             "request",
             lambda r: ios_posts.append(r.url)
-            if r.method == "POST" and "/mock-ios-01/keyevent" in r.url
+            if r.method == "POST" and f"/{ios}/keyevent" in r.url
             else None,
         )
-        # Playwright treats aria-disabled="true" as disabled; force=True verifies click feedback.
-        page.click(_quick_btn_selector("mock-ios-01", "f5"), force=True)
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector(_card_selector(ios), timeout=10_000)
+
+        for action in ("f5", "page_up", "page_down"):
+            assert page.get_attribute(_quick_btn_selector(ios, action), "aria-disabled") == "true"
+            page.click(_quick_btn_selector(ios, action), force=True)
+
         warn_toast = page.locator(".toast.is-warn").last
         warn_toast.wait_for(state="visible", timeout=5_000)
-        toast_text = warn_toast.inner_text()
-        assert "非対応" in toast_text, toast_text
+        assert "非対応" in warn_toast.inner_text()
         assert ios_posts == []
 
-        # Force backend HTTP 501 on Android F5 and verify explicit failure toast (no pass toast).
+        # Discord F5 returns skipped_push_app -> info toast (no fail toast, no screenshot refresh).
+        shots: list[str] = []
+        page.on(
+            "request",
+            lambda r: shots.append(r.url)
+            if r.method == "GET" and f"/{android}/screenshot" in r.url
+            else None,
+        )
         page.route(
-            "**/api/devices/mock-android-01/keyevent",
+            f"**/api/devices/{android}/keyevent",
             lambda route: route.fulfill(
-                status=501,
+                status=200,
                 content_type="application/json",
                 body=json.dumps(
-                    {"detail": "keyevent KEYCODE_F5 is not supported (unsupported_tier2_keyevent)"}
+                    {
+                        "status": "skipped_push_app",
+                        "serial": android,
+                        "keycode": "KEYCODE_F5",
+                        "package": "com.discord",
+                        "reason": "push_update_app",
+                    }
                 ),
             ),
         )
         with page.expect_response(
             lambda r: r.request.method == "POST"
-            and r.url.endswith("/api/devices/mock-android-01/keyevent")
-        ) as resp_info:
-            page.click(_quick_btn_selector("mock-android-01", "f5"))
-        assert resp_info.value.status == 501
+            and r.url.endswith(f"/api/devices/{android}/keyevent")
+        ) as skip_resp:
+            page.click(_quick_btn_selector(android, "f5"))
+        assert skip_resp.value.status == 200
+        info_toast = page.locator(".toast.is-info").last
+        info_toast.wait_for(state="visible", timeout=5_000)
+        assert "Discord" in info_toast.inner_text()
+        assert "不要" in info_toast.inner_text()
+        assert page.locator(".toast.is-fail").count() == 0
+        assert shots == []
 
+        # HTTP 501 still displays explicit fail toast (no pass toast).
+        page.route(
+            f"**/api/devices/{android}/keyevent",
+            lambda route: route.fulfill(
+                status=501,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "detail": (
+                            "keyevent KEYCODE_PAGE_DOWN is not supported "
+                            "(unsupported_tier2_keyevent)"
+                        )
+                    }
+                ),
+            ),
+        )
+        with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and r.url.endswith(f"/api/devices/{android}/keyevent")
+        ) as fail_resp:
+            page.click(_quick_btn_selector(android, "page_down"))
+        assert fail_resp.value.status == 501
         fail_toast = page.locator(".toast.is-fail").last
         fail_toast.wait_for(state="visible", timeout=5_000)
-        fail_text = fail_toast.inner_text()
-        assert "送信失敗" in fail_text, fail_text
-        assert page.locator(".toast.is-pass").count() == 0
+        assert "送信失敗" in fail_toast.inner_text()

@@ -53,6 +53,46 @@ from backend.core.wifi_store import (
 
 logger = logging.getLogger(__name__)
 
+_BROWSER_PACKAGES = frozenset({
+    "com.android.chrome",
+    "com.chrome.beta",
+    "com.chrome.dev",
+    "com.chrome.canary",
+    "org.mozilla.firefox",
+    "org.mozilla.firefox_beta",
+    "org.mozilla.fenix",
+    "com.microsoft.emmx",
+    "com.brave.browser",
+    "com.sec.android.app.sbrowser",
+    "com.opera.browser",
+    "com.android.browser",
+    "com.mi.globalbrowser",
+    "com.ucmobile.intl",
+    "com.duckduckgo.mobile.android",
+    "com.vivaldi.browser",
+})
+_PUSH_UPDATE_PACKAGES = frozenset({"com.discord"})
+_OVERVIEW_ROUTED_KEYCODES = frozenset({"KEYCODE_F5", "KEYCODE_PAGE_UP", "KEYCODE_PAGE_DOWN"})
+_OVERVIEW_SCROLL_SWIPE_PCT: dict[str, tuple[float, float, float, float]] = {
+    "KEYCODE_PAGE_DOWN": (50.0, 72.0, 50.0, 28.0),
+    "KEYCODE_PAGE_UP": (50.0, 28.0, 50.0, 72.0),
+}
+_OVERVIEW_SCROLL_SWIPE_DURATION_MS = 220
+
+
+def _parse_foreground_package(output: str) -> str | None:
+    """Extract foreground Android package name from dumpsys window/activity output."""
+    if not output:
+        return None
+    for key in ("mCurrentFocus", "mFocusedApp", "topResumedActivity", "mResumedActivity"):
+        match = re.search(
+            rf"{key}[^/\n]*\s([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/",
+            output,
+        )
+        if match:
+            return match.group(1)
+    return None
+
 
 def resolve_adb_bin(adb_bin: str = "adb") -> str:
     """Resolve adb binary path even when spawned with a minimal PATH."""
@@ -882,11 +922,68 @@ class AndroidAdbDriver:
             "duration_ms": clamped_ms,
         }
 
+    async def _read_foreground_package(self, serial: str) -> str | None:
+        clean = validate_serial(serial)
+        for cmd in (
+            ("shell", "dumpsys", "window"),
+            ("shell", "dumpsys", "activity", "activities"),
+        ):
+            try:
+                res = await self._adb(clean, *cmd, timeout=5.0)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if res.returncode != 0:
+                continue
+            pkg = _parse_foreground_package(res.stdout)
+            if pkg:
+                return pkg
+        return None
+
     async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
+        clean = validate_serial(serial)
         clean_code = validate_keycode(keycode)
-        await self._adb(serial, "shell", "input", "keyevent", clean_code)
-        self._invalidate_qa_cache(serial)
-        return {"status": "ok", "serial": serial, "keycode": clean_code}
+        if clean_code in _OVERVIEW_ROUTED_KEYCODES:
+            pkg = await self._read_foreground_package(clean)
+            pkg_lower = pkg.lower() if pkg else ""
+            is_browser = pkg_lower in _BROWSER_PACKAGES
+            if pkg_lower in _PUSH_UPDATE_PACKAGES and clean_code == "KEYCODE_F5":
+                return {
+                    "status": "skipped_push_app",
+                    "serial": clean,
+                    "keycode": clean_code,
+                    "package": pkg,
+                    "reason": "push_update_app",
+                }
+            if not is_browser and clean_code in _OVERVIEW_SCROLL_SWIPE_PCT:
+                x1, y1, x2, y2 = _OVERVIEW_SCROLL_SWIPE_PCT[clean_code]
+                swipe_res = await self.swipe(
+                    clean,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    duration_ms=_OVERVIEW_SCROLL_SWIPE_DURATION_MS,
+                )
+                return {
+                    **swipe_res,
+                    "status": "ok",
+                    "serial": clean,
+                    "keycode": clean_code,
+                    "package": pkg,
+                    "mode": "swipe",
+                }
+            await self._adb(clean, "shell", "input", "keyevent", clean_code)
+            self._invalidate_qa_cache(clean)
+            return {
+                "status": "ok",
+                "serial": clean,
+                "keycode": clean_code,
+                "package": pkg,
+                "mode": "keyevent",
+            }
+        await self._adb(clean, "shell", "input", "keyevent", clean_code)
+        self._invalidate_qa_cache(clean)
+        return {"status": "ok", "serial": clean, "keycode": clean_code}
 
     async def set_soft_keyboard(
         self, serial: str, visible: bool | None = None

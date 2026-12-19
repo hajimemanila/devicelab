@@ -253,6 +253,7 @@ const state = {
   auditGenerationTriggerEl: null,
   lastBundle: null,
   previewObjectUrls: {},
+  previewMimeTypes: {},
   previewEtags: {},
   previewInFlight: {},
   previewSeq: {},
@@ -1894,6 +1895,7 @@ async function executePreviewFrame(
 
       const prevUrl = state.previewObjectUrls[serial];
       state.previewObjectUrls[serial] = nextUrl;
+      state.previewMimeTypes[serial] = blob.type || '';
       applyPreviewUrlToDom(serial, nextUrl);
       if (prevUrl && prevUrl !== nextUrl) {
         setTimeout(() => URL.revokeObjectURL(prevUrl), 250);
@@ -3781,12 +3783,78 @@ const OVERVIEW_QUICK_ACTIONS = Object.freeze([
   { action: 'f5', label: 'F5', keycode: 'KEYCODE_F5', title: 'F5（再読み込み）を送信' },
   { action: 'page_up', label: 'PgUp', keycode: 'KEYCODE_PAGE_UP', title: 'Page Up を送信' },
   { action: 'page_down', label: 'PgDn', keycode: 'KEYCODE_PAGE_DOWN', title: 'Page Down を送信' },
-  { action: 'shot', label: 'Shot', keycode: null, title: 'この端末のプレビューを更新' },
+  { action: 'shot', label: 'Shot', keycode: null, title: '表示中のプレビュー画像を保存' },
 ]);
 const overviewQuickActionCooldowns = new Map();
 
+function canSendOverviewKeyevent(dev) {
+  if (!dev || isIosDevice(dev)) return false;
+  return hasDeviceCapability(dev, 'keyevent');
+}
+
+function mimeTypeToImageExt(mimeType) {
+  const mime = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  if (mime === 'image/png') return 'png';
+  if (mime === 'image/jpeg' || mime === 'image/jpg') return 'jpg';
+  if (mime === 'image/webp') return 'webp';
+  return 'webp';
+}
+
+function formatDownloadTimestamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}_${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+async function resolvePreviewDownloadSrcAndExt(serial) {
+  let src = state.previewObjectUrls[serial] || '';
+  if (!src) {
+    const img = document.querySelector(
+      `.device-card[data-serial="${CSS.escape(serial)}"] img[data-preview-serial]`
+    );
+    const candidate = img?.currentSrc || img?.getAttribute('src') || '';
+    if (candidate.startsWith('blob:') || candidate.startsWith('data:')) {
+      src = candidate;
+    }
+  }
+  if (!src) return null;
+
+  let mimeType = state.previewMimeTypes[serial] || '';
+  if (!mimeType && src.startsWith('data:')) {
+    const match = src.match(/^data:([^;,]+)/i);
+    mimeType = match ? match[1] : '';
+  }
+  if (!mimeType && src.startsWith('blob:')) {
+    try {
+      const res = await fetch(src);
+      const blob = await res.blob();
+      mimeType = blob.type || '';
+    } catch {
+      mimeType = '';
+    }
+  }
+  return { src, ext: mimeTypeToImageExt(mimeType) };
+}
+
+async function downloadDisplayedCardPreview(dev) {
+  const resolved = await resolvePreviewDownloadSrcAndExt(dev.serial);
+  if (!resolved) {
+    showToast(`${dev.name}: 表示中のプレビュー画像がありません`, 'warn');
+    return;
+  }
+  const safeSerial =
+    String(dev.serial).replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'device';
+  const filename = `${safeSerial}_${formatDownloadTimestamp()}.${resolved.ext}`;
+  const a = document.createElement('a');
+  a.href = resolved.src;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  showToast(`${dev.name} の表示中画像を保存しました`, 'pass');
+}
+
 function buildOverviewQuickActionsHtml(dev) {
-  const canKeyevent = hasDeviceCapability(dev, 'keyevent');
+  const canKeyevent = canSendOverviewKeyevent(dev);
   return OVERVIEW_QUICK_ACTIONS.map((spec) => {
     const isUnsupported = Boolean(spec.keycode) && !canKeyevent;
     const ariaDisabled = isUnsupported ? ' aria-disabled="true"' : '';
@@ -3806,8 +3874,9 @@ async function handleOverviewQuickAction(buttonEl) {
   const dev = state.devices.find((d) => d.serial === serial);
   if (!serial || !spec || !dev) return;
 
-  if (spec.keycode && !hasDeviceCapability(dev, 'keyevent')) {
-    showToast(`${dev.name}: ${spec.label} はこの端末では非対応です (${dev.platform})`, 'warn');
+  if (spec.keycode && !canSendOverviewKeyevent(dev)) {
+    const osLabel = dev.platform || dev.os || '非対応OS';
+    showToast(`${dev.name}: ${spec.label} はこの端末では非対応です (${osLabel})`, 'warn');
     return;
   }
 
@@ -3820,20 +3889,22 @@ async function handleOverviewQuickAction(buttonEl) {
   overviewQuickActionCooldowns.set(cooldownKey, now + OVERVIEW_QUICK_ACTION_COOLDOWN_MS);
 
   if (action === 'shot') {
-    await refreshDevicePreview(serial, {
-      buttonEl,
-      showFeedback: true,
-      deviceName: dev.name,
-    });
+    await downloadDisplayedCardPreview(dev);
     return;
   }
 
   buttonEl.disabled = true;
   buttonEl.setAttribute('aria-busy', 'true');
   try {
-    await apiPost(`/api/devices/${encodeURIComponent(serial)}/keyevent`, {
+    const res = await apiPost(`/api/devices/${encodeURIComponent(serial)}/keyevent`, {
       keycode: spec.keycode,
     });
+    if (res?.status === 'skipped_push_app') {
+      const pkg = String(res.package || '');
+      const appLabel = pkg.toLowerCase() === 'com.discord' ? 'Discord' : pkg || 'このアプリ';
+      showToast(`${appLabel} はプッシュ更新のため ${spec.label} 不要です`, 'info');
+      return;
+    }
     showToast(`${dev.name}: ${spec.label} を送信しました`, 'pass');
     await refreshDevicePreview(serial);
   } catch (err) {
@@ -6520,6 +6591,7 @@ function pruneDisconnectedDeviceState(devices) {
     if (!activeSerials.has(serial)) {
       const url = state.previewObjectUrls[serial];
       delete state.previewObjectUrls[serial];
+      delete state.previewMimeTypes[serial];
       if (url) {
         URL.revokeObjectURL(url);
       }
