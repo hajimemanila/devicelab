@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory
-from tests.helpers import pause_live_monitor, route_mock_embed
+from tests.helpers import flush_animation_frames, pause_live_monitor, route_mock_embed
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
 
@@ -98,12 +98,6 @@ def _open_live_touch_modal(page: Any, serial: str = TARGET_SERIAL) -> None:
     page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
 
 
-def _flush_animation_frames(page: Any) -> None:
-    page.evaluate(
-        "() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
-    )
-
-
 @pytest.mark.parametrize(
     "dismiss_method",
     ["escape", "backdrop", "close_button", "shortcut"],
@@ -163,7 +157,7 @@ def test_live_touch_dismissal_paths_clear_visual_qa_once(
             arg=TARGET_SERIAL,
             timeout=5_000,
         )
-        _flush_animation_frames(page)
+        flush_animation_frames(page)
 
         assert clear_payloads == [{"serial": TARGET_SERIAL}], (
             f"Expected exactly 1 clear request for {dismiss_method}, got {clear_payloads}"
@@ -206,7 +200,7 @@ def test_live_touch_popover_escape_preserves_visual_qa_state(
 
         page.keyboard.press("Escape")
         popover.wait_for(state="hidden", timeout=5_000)
-        _flush_animation_frames(page)
+        flush_animation_frames(page)
 
         # Modal remains open and no Visual QA cleanup request was dispatched.
         assert page.locator("#liveTouchModal[open]").count() == 1
@@ -224,7 +218,7 @@ def test_live_touch_popover_escape_preserves_visual_qa_state(
             "() => !document.getElementById('liveTouchModal')?.open",
             timeout=5_000,
         )
-        _flush_animation_frames(page)
+        flush_animation_frames(page)
 
         assert clear_payloads == [{"serial": TARGET_SERIAL}]
         assert _fetch_backend_qa_issues(page, live_server_url, TARGET_SERIAL) == []
@@ -296,7 +290,7 @@ def test_live_touch_dismissal_without_visual_qa_fires_zero_api_requests(
                 timeout=5_000,
             )
             page.wait_for_timeout(400)
-            _flush_animation_frames(page)
+            flush_animation_frames(page)
         finally:
             page.remove_listener("request", _on_request)
 
@@ -341,7 +335,7 @@ def test_live_touch_dismissal_with_visual_qa_fires_zero_dashboard_refreshes(
                 timeout=5_000,
             )
             page.wait_for_timeout(400)
-            _flush_animation_frames(page)
+            flush_animation_frames(page)
         finally:
             page.remove_listener("request", _on_request)
 
@@ -433,8 +427,8 @@ def test_clear_visual_qa_button_updates_second_client_in_place_without_refresh(
 
                 page1.wait_for_timeout(400)
                 page2.wait_for_timeout(400)
-                _flush_animation_frames(page1)
-                _flush_animation_frames(page2)
+                flush_animation_frames(page1)
+                flush_animation_frames(page2)
             finally:
                 page1.remove_listener("request", tracker_p1)
                 page2.remove_listener("request", tracker_p2)

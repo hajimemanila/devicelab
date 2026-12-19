@@ -89,13 +89,22 @@ def make_mcp_stack(
     tmp_path: Path,
     *,
     include_tags: set[str] | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8802,
 ) -> tuple[MockFleetDriver, Fleet, Any]:
     """Build a MockFleetDriver + Fleet + FleetOrchestrator + FastMCP stack."""
     driver = MockFleetDriver()
     fleet = Fleet(driver=driver, power_driver=driver)
     orchestrator = FleetOrchestrator(fleet)
     bundle_gen = AuditBundleGenerator(output_root=tmp_path)
-    mcp = create_mcp_server(fleet, orchestrator, bundle_gen, include_tags=include_tags)
+    mcp = create_mcp_server(
+        fleet,
+        orchestrator,
+        bundle_gen,
+        include_tags=include_tags,
+        host=host,
+        port=port,
+    )
     return driver, fleet, mcp
 
 
@@ -162,6 +171,37 @@ class MockServerHandle(NamedTuple):
     list_devices_calls: list[int]
 
 
+def seed_extra_mock_devices(app: Any, target_count: int) -> None:
+    """Seed extra mock Android devices onto an app's MockFleetDriver up to target_count."""
+    if target_count <= 4:
+        return
+    driver = app.state.runtime.fleet.driver
+    for idx in range(5, target_count + 1):
+        serial = f"mock-android-{idx:02d}"
+        driver._devices[serial] = DeviceInfo(
+            serial=serial,
+            name=f"Pixel Extra {idx:02d} (Mock)",
+            os="Android 15",
+            browser="Chrome 134",
+            viewport="412x915 · 2.6x",
+            width=412,
+            height=915,
+            dpr=2.6,
+            form_factor=DeviceFormFactor.PHONE,
+            protocol="Playwright CDP",
+            usb_port=f"1-1.{idx}",
+            battery_pct=82,
+            charging_cutoff_80=True,
+            thermal_headroom=0.95,
+            shizuku_status="ShizukuPlus v2 active",
+            adb_reverse="tcp:3000 -> tcp:3000",
+            status=DeviceStatus.IDLE,
+            latency_ms=42,
+            lcp_sec=0.9,
+            current_url="http://localhost:3000/checkout",
+        )
+
+
 @contextmanager
 def run_mock_server(
     tmp_path: Path,
@@ -175,32 +215,7 @@ def run_mock_server(
     app = create_app(driver_mode="mock", output_dir=tmp_path)
     runtime = app.state.runtime
 
-    if device_count > 4:
-        driver = runtime.fleet.driver
-        for idx in range(5, device_count + 1):
-            serial = f"mock-android-{idx:02d}"
-            driver._devices[serial] = DeviceInfo(
-                serial=serial,
-                name=f"Pixel Extra {idx:02d} (Mock)",
-                os="Android 15",
-                browser="Chrome 134",
-                viewport="412x915 · 2.6x",
-                width=412,
-                height=915,
-                dpr=2.6,
-                form_factor=DeviceFormFactor.PHONE,
-                protocol="Playwright CDP",
-                usb_port=f"1-1.{idx}",
-                battery_pct=82,
-                charging_cutoff_80=True,
-                thermal_headroom=0.95,
-                shizuku_status="ShizukuPlus v2 active",
-                adb_reverse="tcp:3000 -> tcp:3000",
-                status=DeviceStatus.IDLE,
-                latency_ms=42,
-                lcp_sec=0.9,
-                current_url="http://localhost:3000/checkout",
-            )
+    seed_extra_mock_devices(app, device_count)
 
     list_devices_calls: list[int] = [0]
     original_list_devices = runtime.fleet.list_devices

@@ -2,26 +2,18 @@
 
 from __future__ import annotations
 
-import io
 import json
 from typing import Any
 
 import pytest
-from PIL import Image
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import make_solid_png
 from tests.helpers import open_ios_live_touch as _open_ios_live_touch
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
-
-def _make_png_bytes(width: int, height: int) -> bytes:
-    buf = io.BytesIO()
-    Image.new("RGB", (width, height), color=(30, 41, 59)).save(buf, format="PNG")
-    return buf.getvalue()
-
-
-_WIDE_PNG_BYTES = _make_png_bytes(200, 100)
+_WIDE_PNG_BYTES = make_solid_png((30, 41, 59), width=200, height=100)
 
 
 def _route_wda_common(

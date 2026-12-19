@@ -17,25 +17,14 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 import backend.mcp_server as mcp_server_module
 from backend.core.audit_bundle import AuditBundleGenerator
-from backend.core.drivers.mock_driver import MockFleetDriver
-from backend.core.fleet import Fleet
-from backend.core.orchestrator import FleetOrchestrator
 from backend.core.security import MAX_SERIALS_PER_REQUEST
 from backend.mcp_server import (
     TOOL_TAGS,
     BearerAuthMiddleware,
     create_mcp_http_app,
-    create_mcp_server,
 )
 from tests.conftest import find_free_port, run_asgi_server
-
-
-def _build_mcp(tmp_path: Path, include_tags: set[str] | None = None):
-    driver = MockFleetDriver()
-    fleet = Fleet(driver=driver, power_driver=driver)
-    orchestrator = FleetOrchestrator(fleet)
-    bundle_gen = AuditBundleGenerator(output_root=tmp_path)
-    return create_mcp_server(fleet, orchestrator, bundle_gen, include_tags=include_tags)
+from tests.helpers import make_mcp_stack
 
 
 @pytest.mark.parametrize(
@@ -56,7 +45,7 @@ def _build_mcp(tmp_path: Path, include_tags: set[str] | None = None):
 async def test_mcp_tag_filtering(
     tmp_path: Path, include_tags: set[str] | None
 ) -> None:
-    mcp = _build_mcp(tmp_path, include_tags=include_tags)
+    _, _, mcp = make_mcp_stack(tmp_path, include_tags=include_tags)
     tools = {t.name: t for t in await mcp.list_tools()}
 
     if not include_tags:
@@ -106,7 +95,7 @@ async def test_mcp_excluded_tool_call_raises_tool_error(
     tool_name: str,
     arguments: dict[str, Any],
 ) -> None:
-    mcp = _build_mcp(tmp_path, include_tags=include_tags)
+    _, _, mcp = make_mcp_stack(tmp_path, include_tags=include_tags)
     with pytest.raises(ToolError, match="Unknown tool"):
         await mcp.call_tool(tool_name, arguments)
 
@@ -168,7 +157,7 @@ def test_mcp_main_include_tags_parsing(
 
 
 async def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    mcp = _build_mcp(tmp_path)
+    _, _, mcp = make_mcp_stack(tmp_path)
 
     _, devices = await mcp.call_tool("list_devices", {})
     assert len(devices["result"]) == 4
@@ -294,7 +283,7 @@ async def test_mcp_hardware_vbus_cycle_write_gate_boundaries(
     else:
         monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", env_value)
 
-    mcp = _build_mcp(tmp_path)
+    _, _, mcp = make_mcp_stack(tmp_path)
     if should_allow:
         _, vbus_res = await mcp.call_tool(
             "hardware_vbus_cycle", {"serial": "mock-android-01", "delay_sec": 3}
@@ -313,11 +302,7 @@ async def test_mcp_hardware_vbus_cycle_write_gate_boundaries(
 async def test_mcp_web_sync_and_inspect_omits_screenshot_by_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    driver = MockFleetDriver()
-    fleet = Fleet(driver=driver, power_driver=driver)
-    orchestrator = FleetOrchestrator(fleet)
-    bundle_gen = AuditBundleGenerator(output_root=tmp_path)
-    mcp = create_mcp_server(fleet, orchestrator, bundle_gen)
+    _, fleet, mcp = make_mcp_stack(tmp_path)
     url = "http://localhost:3000/checkout"
 
     tools = {t.name: t for t in await mcp.list_tools()}
@@ -400,7 +385,7 @@ async def test_mcp_web_sync_and_inspect_omits_screenshot_by_default(
 async def test_mcp_export_audit_bundle_does_not_block_event_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    mcp = _build_mcp(tmp_path)
+    _, _, mcp = make_mcp_stack(tmp_path)
 
     started = threading.Event()
     release = threading.Event()
@@ -462,15 +447,7 @@ def _parse_mcp_http_response(resp: httpx.Response) -> dict[str, Any]:
 async def test_mcp_streamable_http_bearer_auth(tmp_path: Path) -> None:
     token = "test-mcp-http-secret-token"
     port = find_free_port(min_port=8801)
-    driver = MockFleetDriver()
-    fleet = Fleet(driver=driver, power_driver=driver)
-    mcp = create_mcp_server(
-        fleet,
-        FleetOrchestrator(fleet),
-        AuditBundleGenerator(output_root=tmp_path),
-        host="127.0.0.1",
-        port=port,
-    )
+    _, _, mcp = make_mcp_stack(tmp_path, host="127.0.0.1", port=port)
     app = create_mcp_http_app(mcp, transport="streamable-http", api_token=token)
 
     init_payload = {
@@ -548,15 +525,7 @@ async def test_mcp_streamable_http_bearer_auth(tmp_path: Path) -> None:
 async def test_mcp_sse_bearer_auth(tmp_path: Path) -> None:
     token = "test-mcp-sse-secret-token"
     port = find_free_port(min_port=8801)
-    driver = MockFleetDriver()
-    fleet = Fleet(driver=driver, power_driver=driver)
-    mcp = create_mcp_server(
-        fleet,
-        FleetOrchestrator(fleet),
-        AuditBundleGenerator(output_root=tmp_path),
-        host="127.0.0.1",
-        port=port,
-    )
+    _, _, mcp = make_mcp_stack(tmp_path, host="127.0.0.1", port=port)
     app = create_mcp_http_app(mcp, transport="sse", api_token=token)
 
     async with run_asgi_server(app, port) as base_url, httpx.AsyncClient(
@@ -745,13 +714,7 @@ def test_mcp_main_transport_dispatch_and_safe_logging(
 
 
 async def test_mcp_serials_and_batch_actions_bounds(tmp_path: Path) -> None:
-    driver = MockFleetDriver()
-    fleet = Fleet(driver=driver, power_driver=driver)
-    mcp = create_mcp_server(
-        fleet,
-        FleetOrchestrator(fleet),
-        AuditBundleGenerator(output_root=tmp_path),
-    )
+    _, fleet, mcp = make_mcp_stack(tmp_path)
 
     oversized = ["mock-android-01"] * (MAX_SERIALS_PER_REQUEST + 1)
     for tool_name, args in (
@@ -796,15 +759,7 @@ async def test_mcp_serials_and_batch_actions_bounds(tmp_path: Path) -> None:
 async def test_mcp_streamable_http_rejects_oversized_batch_actions(tmp_path: Path) -> None:
     token = "test-mcp-bounds-secret-token"
     port = find_free_port(min_port=8801)
-    driver = MockFleetDriver()
-    fleet = Fleet(driver=driver, power_driver=driver)
-    mcp = create_mcp_server(
-        fleet,
-        FleetOrchestrator(fleet),
-        AuditBundleGenerator(output_root=tmp_path),
-        host="127.0.0.1",
-        port=port,
-    )
+    _, fleet, mcp = make_mcp_stack(tmp_path, host="127.0.0.1", port=port)
     app = create_mcp_http_app(mcp, transport="streamable-http", api_token=token)
     headers = {
         "Accept": "application/json, text/event-stream",
@@ -863,7 +818,7 @@ async def test_mcp_streamable_http_rejects_oversized_batch_actions(tmp_path: Pat
 
 
 async def test_mcp_export_audit_bundle_with_baseline_diff(tmp_path: Path) -> None:
-    mcp = _build_mcp(tmp_path)
+    _, _, mcp = make_mcp_stack(tmp_path)
     # TOOL_TAGS stays strictly at 18 tools
     assert len(mcp_server_module.TOOL_TAGS) == 18
     assert len(await mcp.list_tools()) == 18
