@@ -3588,11 +3588,7 @@ function applyGridLayout() {
       els.gridView.style.removeProperty('--grid-rows');
     }
   }
-  for (const btn of document.querySelectorAll('[data-grid-layout]')) {
-    const active = btn.getAttribute('data-grid-layout') === mode;
-    btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-pressed', String(active));
-  }
+  syncToggleGroupButtons('[data-grid-layout]', (btn) => btn.getAttribute('data-grid-layout') === mode);
   if (els.gridLayoutMeta) {
     if (isEmpty) {
       els.gridLayoutMeta.textContent = '0台';
@@ -4368,11 +4364,7 @@ function renderCompare() {
 function setActiveInspectorTab(tabKey) {
   if (!tabKey) return;
   state.activeTab = tabKey;
-  for (const b of document.querySelectorAll('[data-tab]')) {
-    const active = b.getAttribute('data-tab') === tabKey;
-    b.classList.toggle('is-active', active);
-    b.setAttribute('aria-pressed', String(active));
-  }
+  syncToggleGroupButtons('[data-tab]', (b) => b.getAttribute('data-tab') === tabKey);
 }
 
 function setDrawerCollapsed(collapsed, options = {}) {
@@ -5029,21 +5021,13 @@ function renderAuditFilterChip() {
 function syncAuditScopeButtons(scope) {
   const normalized = scope === 'all' ? 'all' : 'issues';
   state.auditScope = normalized;
-  for (const b of document.querySelectorAll('[data-scope]')) {
-    const active = b.getAttribute('data-scope') === normalized;
-    b.classList.toggle('is-active', active);
-    b.setAttribute('aria-pressed', String(active));
-  }
+  syncToggleGroupButtons('[data-scope]', (b) => b.getAttribute('data-scope') === normalized);
 }
 
 function syncAuditSheetButtons(sheetMode) {
   const normalized = sheetMode === 'per_device' ? 'per_device' : 'single';
   state.auditSheetMode = normalized;
-  for (const b of document.querySelectorAll('[data-sheet]')) {
-    const active = b.getAttribute('data-sheet') === normalized;
-    b.classList.toggle('is-active', active);
-    b.setAttribute('aria-pressed', String(active));
-  }
+  syncToggleGroupButtons('[data-sheet]', (b) => b.getAttribute('data-sheet') === normalized);
 }
 
 function abortAuditDiff({ bumpSeq = true } = {}) {
@@ -5604,9 +5588,10 @@ function renderAuditOverview(bundle) {
     .join('');
 }
 
-function syncToggleGroupButtons(selector, activeBtn) {
+function syncToggleGroupButtons(selector, activeTarget) {
+  const isPredicate = typeof activeTarget === 'function';
   for (const b of document.querySelectorAll(selector)) {
-    const active = b === activeBtn;
+    const active = Boolean(isPredicate ? activeTarget(b) : b === activeTarget);
     b.classList.toggle('is-active', active);
     b.setAttribute('aria-pressed', String(active));
   }
@@ -7556,11 +7541,10 @@ function bindEvents() {
 
   function syncScrollPresetButtons(percent) {
     const pct = Number(percent);
-    for (const btn of document.querySelectorAll('[data-scroll-preset]')) {
-      const active = Number(btn.getAttribute('data-scroll-preset')) === pct;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-pressed', String(active));
-    }
+    syncToggleGroupButtons(
+      '[data-scroll-preset]',
+      (btn) => Number(btn.getAttribute('data-scroll-preset')) === pct
+    );
   }
 
   async function syncCompareScroll(percent) {
