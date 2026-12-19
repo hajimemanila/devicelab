@@ -1777,6 +1777,16 @@ const previewRequestPool = (() => {
   };
 })();
 
+function enqueueMissingPreviews(serialsOrGetter) {
+  if (crossViewCoordinator.isGridSuspended()) return;
+  const serials = typeof serialsOrGetter === 'function' ? serialsOrGetter() : serialsOrGetter;
+  if (!Array.isArray(serials) || serials.length === 0) return;
+  const missingSerials = serials.filter((serial) => serial && !state.previewObjectUrls[serial]);
+  if (missingSerials.length > 0) {
+    previewRequestPool.enqueueMany(missingSerials, { scheduled: true });
+  }
+}
+
 async function executePreviewFrame(
   serial,
   { maxEdge = 480, fresh = false, timeoutMs = PREVIEW_REQUEST_TIMEOUT_MS, seq = 0 } = {}
@@ -1792,6 +1802,11 @@ async function executePreviewFrame(
   }
 
   const requestController = new AbortController();
+  const isStaleRequest = () =>
+    requestController.signal.aborted ||
+    gridSignal?.aborted ||
+    state.previewSeq[serial] !== effectiveSeq ||
+    !isActiveDeviceSerial(serial);
   let timedOut = false;
   let timeoutId = null;
 
@@ -1836,12 +1851,7 @@ async function executePreviewFrame(
         `/api/devices/${encodeURIComponent(serial)}/screenshot?${qs.toString()}`,
         { headers, signal: requestController.signal }
       );
-      if (
-        requestController.signal.aborted ||
-        gridSignal?.aborted ||
-        state.previewSeq[serial] !== effectiveSeq ||
-        !isActiveDeviceSerial(serial)
-      ) {
+      if (isStaleRequest()) {
         return null;
       }
       if (res.status === 304) {
@@ -1853,12 +1863,7 @@ async function executePreviewFrame(
       }
       const nextEtag = res.headers.get('ETag') || '';
       const blob = await res.blob();
-      if (
-        requestController.signal.aborted ||
-        gridSignal?.aborted ||
-        state.previewSeq[serial] !== effectiveSeq ||
-        !isActiveDeviceSerial(serial)
-      ) {
+      if (isStaleRequest()) {
         return null;
       }
       const nextUrl = URL.createObjectURL(blob);
@@ -1875,12 +1880,7 @@ async function executePreviewFrame(
         }
       }
 
-      if (
-        requestController.signal.aborted ||
-        gridSignal?.aborted ||
-        state.previewSeq[serial] !== effectiveSeq ||
-        !isActiveDeviceSerial(serial)
-      ) {
+      if (isStaleRequest()) {
         URL.revokeObjectURL(nextUrl);
         return null;
       }
@@ -3920,14 +3920,7 @@ function renderGrid() {
     }
 
     syncGridCardVisibilityObserver({ reset: false });
-    if (!crossViewCoordinator.isGridSuspended()) {
-      const missingSerials = getVisiblePreviewSerials().filter(
-        (serial) => !state.previewObjectUrls[serial]
-      );
-      if (missingSerials.length > 0) {
-        previewRequestPool.enqueueMany(missingSerials, { scheduled: true });
-      }
-    }
+    enqueueMissingPreviews(getVisiblePreviewSerials);
     return;
   }
 
@@ -3980,14 +3973,7 @@ function renderGrid() {
 
   syncGridCardVisibilityObserver({ reset: true });
 
-  if (!crossViewCoordinator.isGridSuspended()) {
-    const missingSerials = getVisiblePreviewSerials().filter(
-      (serial) => !state.previewObjectUrls[serial]
-    );
-    if (missingSerials.length > 0) {
-      previewRequestPool.enqueueMany(missingSerials, { scheduled: true });
-    }
-  }
+  enqueueMissingPreviews(getVisiblePreviewSerials);
 
   schedulePreviewOverlaySync(els.gridView);
 }
@@ -4306,14 +4292,7 @@ function renderCompare() {
       state.renderCache.compareSlotSigs[slotIdx] = vm.slotSig;
     }
 
-    if (!crossViewCoordinator.isGridSuspended()) {
-      const missingSerials = state.compareSerials.filter(
-        (serial) => serial && !state.previewObjectUrls[serial]
-      );
-      if (missingSerials.length > 0) {
-        previewRequestPool.enqueueMany(missingSerials, { scheduled: true });
-      }
-    }
+    enqueueMissingPreviews(state.compareSerials);
     return;
   }
 
@@ -4376,14 +4355,7 @@ function renderCompare() {
     }
   }
 
-  if (!crossViewCoordinator.isGridSuspended()) {
-    const missingSerials = state.compareSerials.filter(
-      (serial) => serial && !state.previewObjectUrls[serial]
-    );
-    if (missingSerials.length > 0) {
-      previewRequestPool.enqueueMany(missingSerials, { scheduled: true });
-    }
-  }
+  enqueueMissingPreviews(state.compareSerials);
 
   schedulePreviewOverlaySync(els.compareSlots);
 }
