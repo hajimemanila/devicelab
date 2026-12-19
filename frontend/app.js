@@ -7700,22 +7700,40 @@ function bindEvents() {
     }
   });
 
-  els.auditModal?.addEventListener('close', () => {
-    unregisterOpenModal(els.auditModal);
-    clearModalToastStack(els.auditToastStack);
-    abortAuditGeneration({ bumpSeq: true });
-    abortAuditHistoryLoad({ bumpSeq: true });
-    abortAuditDiff({ bumpSeq: true });
-    setAuditMoreExportsOpen(false);
-    const returnFocus = state.auditModalReturnFocus;
-    state.auditModalReturnFocus = null;
+  function teardownBlockingModalClose({
+    dialogEl,
+    toastStackEl,
+    returnFocusKey,
+    onBeforeFocusRestore,
+    onAfterFocusRestore,
+  }) {
+    unregisterOpenModal(dialogEl);
+    clearModalToastStack(toastStackEl);
+    onBeforeFocusRestore?.();
+    const returnFocus = state[returnFocusKey];
+    state[returnFocusKey] = null;
     restoreFocusTarget(returnFocus);
+    onAfterFocusRestore?.();
     if (!isBlockingModalOpen()) {
       crossViewCoordinator.flushDeferredRefresh();
     }
     if (state.liveMonitorEnabled && !document.hidden && !isBlockingModalOpen()) {
       scheduleLiveMonitor({ immediate: true });
     }
+  }
+
+  els.auditModal?.addEventListener('close', () => {
+    teardownBlockingModalClose({
+      dialogEl: els.auditModal,
+      toastStackEl: els.auditToastStack,
+      returnFocusKey: 'auditModalReturnFocus',
+      onBeforeFocusRestore: () => {
+        abortAuditGeneration({ bumpSeq: true });
+        abortAuditHistoryLoad({ bumpSeq: true });
+        abortAuditDiff({ bumpSeq: true });
+        setAuditMoreExportsOpen(false);
+      },
+    });
   });
 
   document.getElementById('btnLiveTouchOpenNotifications')?.addEventListener('click', () => {
@@ -7736,27 +7754,25 @@ function bindEvents() {
   });
 
   els.notifyModal?.addEventListener('close', () => {
-    unregisterOpenModal(els.notifyModal);
-    clearModalToastStack(els.notifyToastStack);
-    abortNotificationsFetch();
-    state.notifyRequestSeq += 1;
-    state.notifyLoading = false;
-    setButtonBusy(els.btnNotifyRefresh, false);
-    const returnFocus = state.notifyModalReturnFocus;
-    state.notifyModalReturnFocus = null;
-    restoreFocusTarget(returnFocus);
-    if (els.liveTouchModal?.open && !els.liveTouchModal.contains(document.activeElement)) {
-      const closeBtn = document.getElementById('btnCloseLiveTouch');
-      if (closeBtn instanceof HTMLElement && !closeBtn.hasAttribute('disabled')) {
-        closeBtn.focus({ preventScroll: true });
-      }
-    }
-    if (!isBlockingModalOpen()) {
-      crossViewCoordinator.flushDeferredRefresh();
-    }
-    if (state.liveMonitorEnabled && !document.hidden && !isBlockingModalOpen()) {
-      scheduleLiveMonitor({ immediate: true });
-    }
+    teardownBlockingModalClose({
+      dialogEl: els.notifyModal,
+      toastStackEl: els.notifyToastStack,
+      returnFocusKey: 'notifyModalReturnFocus',
+      onBeforeFocusRestore: () => {
+        abortNotificationsFetch();
+        state.notifyRequestSeq += 1;
+        state.notifyLoading = false;
+        setButtonBusy(els.btnNotifyRefresh, false);
+      },
+      onAfterFocusRestore: () => {
+        if (els.liveTouchModal?.open && !els.liveTouchModal.contains(document.activeElement)) {
+          const closeBtn = document.getElementById('btnCloseLiveTouch');
+          if (closeBtn instanceof HTMLElement && !closeBtn.hasAttribute('disabled')) {
+            closeBtn.focus({ preventScroll: true });
+          }
+        }
+      },
+    });
   });
 
   els.btnNotifyOtpOnly?.addEventListener('click', () => {
