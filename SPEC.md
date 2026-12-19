@@ -1,9 +1,10 @@
 # DeviceLab 技術仕様書（v2.1 / 俯瞰・即応 HITL コックピット ＆ 異 OS・多台数 MCP / Fleet 基盤）
 
 - **初版作成日**: 2026-12-10
-- **改訂日**: 2026-12-17（Phase 4 完了・`notify` / `native` モジュール・通知トリアージ UI・MCP 18ツール反映）
-- **ステータス**: Phase 1–4 完了（PR #92〜#98 ＋ Phase 4 `notify` / `native` / 通知 UI 実装済み）→ 運用・拡張準備完了
+- **改訂日**: 2026-12-20（Batch A / B-1 / B-2・`#viewModeSwitcher` Web QA 限定表示・PR #161・`docs/CURRENT_ARCHITECTURE_AND_MCP.md` 同期）
+- **ステータス**: Phase 1–4 ＋ Batch A / B 完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP 18 ツール稼働中）→ 運用・継続改善フェーズ
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
+- **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 18 ツール・接続設定・トラブルシュート早見表）
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
 
 ---
@@ -56,13 +57,16 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
 ```
 
 ### 2.1 Core 1：俯瞰 & 即応 HITL Web UI
-- **デフォルト `overview` モードと 2 層モジュール分離（PR #92）**:
-  - 初期ロード時のデフォルトモードは **`overview`**（Core 1：俯瞰グリッド `#gridView`・Live Touch モーダル導線）とし、`Web QA` ツールバー（`#urlForm` / `#qaBar` / Compare View）や `Fleet` バー（`#fleetBar`）は常駐表示せず非表示とする。
+- **デフォルト `overview` モードと 2 層モジュール分離（PR #92 ＋ `#viewModeSwitcher` 限定表示）**:
+  - 初期ロード時のデフォルトモードは **`overview`**（Core 1：俯瞰グリッド `#gridView`・Live Touch モーダル導線）とし、`Web QA` ツールバー（`#urlForm` / `#qaBar` / Compare View）・ヘッダーの **`#viewModeSwitcher`（`Grid` / `Compare` 切替枠ごと初期 `hidden`）**・`Fleet` バー（`#fleetBar`）は非表示とする（Overview / Fleet では `state.view = 'grid'` を維持し、単独 `Grid` ボタンの無反応ノイズを排除）。
   - モジュール切替は `?mode=overview|qa|fleet` の URL クエリ、トップバーのモードボタン、または決定論的グローバルホットキー **`Ctrl+Alt+Shift+O`**（`overview`）・**`Ctrl+Alt+Shift+Q`**（`qa`）・**`Ctrl+Alt+Shift+D`**（`fleet`）で明示的に行う。
-- **多台数・異 OS 俯瞰グリッド（1〜10 台ホームフリート基準）**:
-  - Android / iOS / iPadOS の端末カード（スマホ縦長・タブレット横長の比率差を崩さない配置）を 1 画面で一覧し、ライブ画面と最小限の健全性・ロック状態を即座に把握する。
-  - ローカル配信ブリッジ（例：`ws-scrcpy-web` ポート `8805` 等の低負荷ライブ映像・WebCodecs / WebRTC）と連携し、全タイルを低遅延で監視可能とする。
+- **PWA / プレビュー運用仕様（Batch A / B-1）**:
+  - **手動リロード導線**: `#topBarSecondary` 密度を維持するため、`#gridToolbar` 内にコンパクトな **`#btnPwaReload`（`再読込`）** を配置（モバイルタッチ環境では `min-height: var(--touch-target-compact)` ＋ `::after` 44×44px ヒット領域）。
+  - **ポーリング間隔永続化**: `#liveIntervalSelect` の選択値を `localStorage`（`devicelab.liveMonitorIntervalMs`、許可値：`1000` / `1500` / `2000` / `5000`、既定 `1500`）へ `try / catch` 保護付きで永続化。
+  - **Service Worker & Strict CSP**: `frontend/sw.js` は Cache Storage を持たないネットワークパススルー構成。HTML へのインラインイベントハンドラ追加を禁止し、全イベントを `frontend/app.js` の `addEventListener` で配線。
+  - **単一端末オンデマンド更新 & ソフトキーボード制御**: `refreshDevicePreview()` で `clearPreviewEtags([serial])` ＋ `fresh=1&t=<ts>` ＋ 旧 Blob URL 解放を単一端末限定で実行。Live Touch `#liveTouchTextForm` 内に **Enter (`KEYCODE_ENTER`) / Backspace (`KEYCODE_DEL`) / IME 切替** を配置（ポップオーバーは閉じず連続操作可能、`Escape` でフォーカス復帰）。
 - **Stream Deck / ホットキー / 外部フォーカス API 起点の即応 HITL 介入（PR #94・#97）**:
+  - グローバルホットキー（`Ctrl+Alt+Shift+` 修飾、`Meta` 非併用）: `Digit1`〜`Digit9`（端末別 Live Touch）、`Digit0`（閉じる）、`KeyL`（`fit-all` → `grid-2x2` → `row-scroll` 循環）、`KeyF` / `KeyG` / `KeyR`（個別レイアウト）、`KeyM`（`grid` ↔ `compare`、`compare` 突入時は自動で `qa` モードへ遷移）、`KeyO` / `KeyQ` / `KeyD`（モード切替）。
   - **外部フォーカス API（`POST /api/cockpit/focus`）**: Bearer トークン認証付きで `action`（`live_touch` | `close_live_touch` | `select` | `mode` | `layout`）、`serial`、`slot`（1〜9）、`mode`、`layout` を受け付け、`WS /ws/events` へ `cockpit_focus` を即時ブロードキャストしてブラウザ側の端末フォーカス・Live Touch・モード／レイアウトを制御する（`serial` + `slot` 競合や `bool` 型は 422 拒否）。
   - **初期 URL ディープリンク**: `/?focus=<serial>&live_touch=1` または `/?slot=<1-9>&live_touch=1` での初回ロード時に、該当端末の Live Touch モーダルを 1 回のみ自動起動する。
 - **安全なロック制御と状態復帰**:
@@ -80,8 +84,12 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
   - **PR #85**: `FleetOrchestrator` の明示的ライフサイクル状態遷移・所有権ガード（lifecycle transition & ownership guards）。
   - **PR #86**: 並列 Fleet 操作における per-serial 部分失敗隔離（1 端末の失敗が他端末の並列実行を巻き込まない設計）。
   - **PR #95〜#97**: `wait_for_element` におけるスリープ中のロック非保持＋`timeout_sec` デッドライン遵守、ADB パーサ／タイムアウト隔離、iOS 非対応レスポンス契約と WDA フォールバック。
-- **エージェントファーストな基礎 MCP ツール群（15 ツール実装済み）**:
-  - 既存の決定論操作ツール（`list_devices`, `batch_actions`, `get_ui_tree`, `tap_element`, `input_text_safe`, `dispatch_fleet_jobs`）に加え、Phase 3 で `get_screenshot`, `wait_for_element`, `list_apps`, `open_app`, `get_notifications`（すべて `fleet` タグ）を実装し、全 15 ツール構成を完了。
+- **発見キャッシュ & プレビュー安定化（PR #136・Batch B-1）**:
+  - `Fleet.list_devices()` は `2.0s` TTL キャッシュ（`DEFAULT_DISCOVERY_CACHE_TTL_SEC = 2.0`）を保持し、`devices_changed` ブロードキャストで世代無効化する。
+  - `GET /api/devices/{serial}/screenshot` は `PREVIEW_CACHE_TTL_SEC = 0.8s`（`ETag` / `If-None-Match` 304 対応）、`_preview_lock(clean)` による端末別直列化、WebP / JPEG / PNG エンコード前の `get_screenshot_semaphore()` 解放を維持しつつ、キャッシュミス時の存在確認を `Fleet.is_device_in_discovery_cache(serial)` 優先として不要なフル `_inspect_device()` 連打を抑止する。
+  - `AndroidAdbDriver.take_screenshot()` は `returncode != 0` / 空バイト / PNG マジックバイト（`b"\x89PNG\r\n\x1a\n"`）不一致で `RuntimeError`、タイムアウト（`15.0s`）で `TimeoutError` を送出し、`DeviceSession.take_screenshot()` は有効な PNG のときのみ `is_black_screen()` を評価して `HITL_REQUIRED` 誤汚染を防止する（REST 応答はタイムアウト `HTTP 504` / 取得失敗・不正 PNG `HTTP 502`）。
+- **エージェントファーストな基礎 MCP ツール群（全 18 ツール・6 タグ実装済み）**:
+  - `core`（1）、`fleet`（10）、`qa`（3）、`hardware`（1）、`notify`（2）、`native`（1）の計 18 ツールを提供（詳細は §5 および `docs/CURRENT_ARCHITECTURE_AND_MCP.md`）。
 - **ドライバ抽象化**:
   - `DeviceDriver` / `PowerDriver` プロトコル、`CompositeDriver`（Android + iOS 混在統合）、`MockFleetDriver` により、コア基盤が OS 固有詳細へ直接依存しない構造を維持する。
 
@@ -120,7 +128,7 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
 - **DeviceLab 標準ポート**:
   - **`127.0.0.1:8801`**: ダッシュボード UI ＋ WebSocket ＋ REST API
   - **`127.0.0.1:8802`**: MCP Streamable HTTP / SSE
-  - 補助ローカルブリッジ（参考・非干渉運用）: `ws-scrcpy-web` (`8805`), WDA (`8100`), `ios_webkit_debug_proxy` (`9221`)
+  - 補助ローカルブリッジ（参考・非干渉運用）: `ws-scrcpy-web` (`8805`), WDA (`8100+i` / MJPEG `9100+i`, `/tmp/devicelab_wda_map.json`), `ios_webkit_debug_proxy` (`9221`, プロキシ `9222-9232`)
 - **ローカル API 保護**: 変更系 REST API および破壊的・電源・シェル系ツールには起動時生成の **Bearer トークン認証** と環境変数ゲート（`DEVICELAB_ALLOW_WRITE=1`, `DEVICELAB_ALLOW_SHELL=0` デフォルト無効）を必須とする。
 - **コマンドインジェクション防止**: `adb` / `uhubctl` / `scrcpy` の呼び出しに `shell=True` や文字列結合を使用せず、必ず引数リスト（`shell=False`）と入力バリデーションを通す。
 - **公開リポジトリ衛生**: `~/.android/adbkey`、`adbkey.pub`、端末の実シリアル、実機スクショ、ローカル LAN IP、`.env` は `.gitignore` で完全除外し、テストでは常にダミーシリアル（`mock-android-01`, `mock-ios-01` 等）を用いる。
@@ -130,27 +138,31 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
 devicelab/
 ├── SPEC.md                          # 本仕様書（SSOT）
 ├── AGENTS.md                        # AI コーディングエージェント憲法・ガードレール
+├── docs/
+│   └── CURRENT_ARCHITECTURE_AND_MCP.md # 現行構成・MCP・接続設定・トラブルシュート早見表
 ├── pyproject.toml                   # Python 3.12 パッケージ・pytest・ruff 設定
 ├── backend/
 │   ├── core/
-│   │   ├── fleet.py                 # Fleet.session(serial) 排他ロック・eviction・失敗隔離
+│   │   ├── fleet.py                 # Fleet.session(serial) 排他ロック・2.0s 発見キャッシュ・eviction・失敗隔離
 │   │   ├── orchestrator.py          # 並列ジョブ実行・ライフサイクル遷移/所有権ガード
 │   │   ├── audit_bundle.py          # コンタクトシート PNG 生成(Pillow)・MD/JSON 出力
-│   │   ├── models.py                # 共通データモデル
-│   │   ├── runtime.py               # ランタイム設定・ドライバ初期化
+│   │   ├── models.py                # 共通データモデル（connection_type / wifi_target 含む）
+│   │   ├── runtime.py               # ランタイム設定・ドライバ初期化・Wi-Fi ADB 起動時再接続
 │   │   ├── security.py              # Bearer 認証・環境変数ゲート・入力検証
+│   │   ├── wifi_store.py            # ~/.devicelab/wifi_targets.json アトミック永続ストア・Tailscale IP 優先選択
 │   │   └── drivers/
-│   │       ├── base.py              # DeviceDriver / PowerDriver 抽象プロトコル
+│   │       ├── base.py              # DeviceDriver / PowerDriver 抽象プロトコル・PNG_MAGIC
 │   │       ├── composite.py         # Android / iOS 異 OS 統合ドライバ
 │   │       ├── mock_driver.py       # クラウド CI / Stitch Loop 用モックドライバ
-│   │       ├── android_adb.py       # adbutils + u2 v3.x + Playwright CDP + HyperOS 規約
+│   │       ├── android_adb.py       # adbutils + u2 v3.x + Playwright CDP + USB/Wi-Fi 統合 + IME/スクショ保護
 │   │       ├── ios_webkit.py        # pymobiledevice3 + WebKit Inspector / WDA 連携
 │   │       └── uhubctl_power.py     # PPPS ハブ VBUS リセット・80% 充電制御
 │   ├── modules/                     # Phase 4 明示的拡張モジュール（notify / native）
 │   │   ├── notifications.py         # OTP 抽出・通知トリアージ純粋関数群
 │   │   └── native_workflow.py       # 宣言的ネイティブ巡回ステップ検証・OTP 展開
+│   ├── wda_proxy.py                 # 共有 WdaProxyRegistry（複数 UDID 別ポート分離・Fail-Closed 503）
 │   ├── mcp_server.py                # FastMCP サーバー（タグ絞込・18ツール・batch_actions 対応）
-│   └── api_server.py                # FastAPI + WebSocket（ポート 8801 配信・UI ホスト）
+│   └── api_server.py                # FastAPI + WebSocket（ポート 8801 配信・UI ホスト・Wi-Fi API）
 ├── frontend/                        # コア俯瞰/HITL UI ＋ モジュールパネル（QA / Fleet / Hardware）
 ├── scripts/
 │   └── run_ui_smoke.sh              # 2 層 UI スモークランナー（core: 83件 / qa: 53件）
@@ -171,7 +183,13 @@ devicelab/
    - 接続前に必ず `am start -n com.android.chrome/com.google.android.apps.chrome.Main` で前面化する（バックグラウンドでは `:9222/json` が 0 バイトハング）。
    - タブ作成は `browser.new_page()` ではなく必ず **`context.new_page()`** を使う。
    - 操作前に `page.evaluate("!!document.querySelector(...)")`（1–4ms）で存在確認し、30 秒タイムアウトを防止する。
-5. **`FLAG_SECURE` 黒画面の即時 HITL 遷移**: スクショ取得後に平均輝度・分散で黒画面（決済/認証/CAPTCHA 等）を判定し、VLM 推論を空振りせず即座に `hitl_required` 状態へ遷移させて人間の Live Touch 介入へ引き継ぐ。
+5. **`FLAG_SECURE` 黒画面の即時 HITL 遷移と誤汚染防止**: 有効な PNG バイト列（`PNG_MAGIC` 一致）を取得できた場合のみ平均輝度・分散で黒画面（決済/認証/CAPTCHA 等）を判定し、`hitl_required` 状態へ遷移させる。`returncode != 0`・空バイト・破損データ・タイムアウトは `HITL_REQUIRED` をセットせず、REST API は `HTTP 502` / `504` を返却する。
+6. **USB / Wi-Fi ADB システマチック統合（Batch A-1 / B-2）**:
+   - 永続ストアは `backend/core/wifi_store.py`（既定 `~/.devicelab/wifi_targets.json`、`DEVICELAB_WIFI_STORE_PATH` 上書き可、一時ファイル＋`os.replace` アトミック更新）。`com.devicelab.server.plist` の暫定 `DEVICELAB_ADB_WIFI_TARGETS` は撤去済み（コード上は重複排除マージの後方互換を維持）。
+   - `ro.serialno` をシリアル別にキャッシュし、同一端末が USB と Wi-Fi で同時接続された場合は **USB 優先で 1 台に統合**（`connection_type: "usb"`, `wifi_target` 付与）、USB 抜去時のみ Wi-Fi（`connection_type: "wifi"`）へ自動フォールバックする。
+   - 起動時および `list_devices()` 時の自動再接続は 1 ターゲット `2.0s` タイムアウト・並列実行・失敗時 `20.0s` クールダウンで保護。
+   - 認証付き REST API：`POST /api/devices/{serial}/wifi/enable`（Tailscale `100.64.0.0/10` → `wlan*` プライベート → その他プライベート優先で IPv4 自動選択、`tcpip` ＋ `connect` ＋ ストア保存＋`devices_changed`）、`POST /api/devices/{serial}/wifi/disable`（ストア削除＋`adb disconnect`＋USB 接続中の `adb usb` 復帰＋`devices_changed`）。Inspector の Hardware アコーディオンに `Wi-Fi化` / `Wi-Fi解除`（`#btnEnableWifiAdb` / `#btnDisableWifiAdb`）を提供。
+7. **非 root ソフトキーボード制御（Batch A-2）**: `AndroidAdbDriver.set_soft_keyboard()` は `dumpsys input_method` の `mInputShown` を読み取り、表示中のみ `KEYCODE_BACK` で非表示化＋読み戻し検証を行う（非表示からの表示要求は `action="show_requested"` を誠実に返却）。
 
 ### 4.2 Android 17 (SDK 37) Shizuku・権限・UHID・物理電源規約
 - **Shizuku 移行**: 本家 `RikkaApps/Shizuku` は Android 17 (SDK 37) で破損するため、**`ShizukuPlus`** または **`Shizuku-Next`** 互換を前提とする。権限付与（`pm grant` / `cmd appops set`）はサイレント失敗を前提に `cmd appops get` による **Verify-after-Write（読み戻し検証）** を必須とする。
@@ -179,7 +197,7 @@ devicelab/
 - **物理 Watchdog ＆ 80% 充電制御（ハードウェアモジュール）**: `uhubctl`（`libusb >= 1.0.30`）＋ PPPS 対応 USB ハブ（例: Plugable `USB3-HUB7BC` 等）により、バッテリー残量 >= 80% で VBUS 遮断・<= 50% で再給電、ADB 心拍途絶時に `uhubctl -a cycle -d 3` による復旧、および `adb shell cmd thermalservice headroom 10` による熱監視を行う。
 
 ### 4.3 iOS / iPadOS（異 OS 統合制御）
-- `pymobiledevice3`（トンネル・スクショ）＋ `ios-webkit-debug-proxy`（WebKit Inspector・ポート `9221`）および WDA（ポート `8100`）を `IosWebKitDriver` で抽象化し、`CompositeDriver` 経由で Android と共通のインターフェース（俯瞰監視・Live Touch・URL 検証・スクショ）としてコア UI および MCP へ提供する。
+- `pymobiledevice3`（トンネル・スクショ）＋ `ios-webkit-debug-proxy`（WebKit Inspector・ポート `9221`、プロキシ `9222-9232`）および複数 UDID 別ポート分離 WDA（`8100+i` / MJPEG `9100+i`、`/tmp/devicelab_wda_map.json`、`WdaProxyRegistry` の Fail-Closed HTTP `503` ガード）を `IosWebKitDriver` で抽象化し、`CompositeDriver` 経由で Android と共通のインターフェース（俯瞰監視・Live Touch・URL 検証・スクショ）としてコア UI および MCP へ提供する。
 
 ---
 
@@ -291,8 +309,9 @@ AI エージェントへの MCP 直接返却と、チャットアプリへの手
 
 ### 8.2 ローカル検証コマンド（2 層 UI スモーク対応）
 ```bash
-# バックエンド静的解析・非 UI テスト（実機不要 / MockFleetDriver）
+# バックエンド静的解析・フロントエンド構文チェック・非 UI テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
+node --check frontend/app.js
 DEVICELAB_DRIVER=mock pytest -q -m "not ui"
 
 # 2 層 UI スモークテスト（3 シャード並列）
@@ -313,3 +332,7 @@ DEVICELAB_DRIVER=mock pytest -q -m "not ui"
   1. **Batch 4-1 通知トリアージ＆待機モジュール（`notify` タグ）**: `extract_otp_codes` / `triage_notifications` / `Fleet.wait_for_notification`、`GET /api/devices/{serial}/notifications`・`POST /api/devices/{serial}/notifications/wait`、および MCP 2 ツールを追加。
   2. **Batch 4-2 ネイティブ巡回ワークフロー＋HITL 自動引き渡し（`native` タグ）**: 6 種の宣言的ステップ、`{{otp}}` テンプレート展開、失敗・タイムアウト時のロック解放後 `cockpit_focus` 自動発火、`POST /api/devices/{serial}/native-workflow`、および MCP `run_native_workflow`（計 18 ツール体制）を追加。
   3. **Batch 4-3 コア非汚染 通知トリアージ UI & ドキュメント同期**: Live Touch インスペクタ／ショートカットからの明示起動型 `#notifyModal`（`OTP only`・検索・OTP クリックコピー）を追加し、`SPEC.md` / `README.md` を同期。
+- **運用安定化・Batch A / B（完了・PR #146〜#161・`717c3f8` / `767785a` / `3980394`）**:
+  1. **Batch A（PR #146）**: `DEVICELAB_ADB_WIFI_TARGETS` 自動再接続基盤、Android `set_soft_keyboard()` ＋ Live Touch `Enter` / `Backspace` / `IME 切替`、単一端末オンデマンド `refreshDevicePreview()`、および `previewRequestPool` の `state.auditGenerationInFlight` 停止ガードを追加。
+  2. **Batch B-1 / B-2（`740bb31` → `717c3f8`）**: `take_screenshot()` 異常系ガードと `HITL_REQUIRED` 誤汚染防止（`502` / `504`）、`Fleet.is_device_in_discovery_cache()` 利用、`localStorage` ポーリング間隔永続化、`#btnPwaReload`、`~/.devicelab/wifi_targets.json` アトミック永続ストア、`ro.serialno` USB/Wi-Fi 統合、`/wifi/enable`・`/disable` 認証付き API、Hardware アコーディオン切替 UI を実装。
+  3. **UI 整理・リファクタ・リファレンス同期（`767785a` / PR #161 / `3980394`）**: `#viewModeSwitcher`（`Grid` / `Compare`）を Web QA モード限定表示化、プレビュー enqueue / stale-request ガード整理、および [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md) を追加。
