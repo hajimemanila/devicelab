@@ -3247,6 +3247,57 @@ async function sendLiveTouchText() {
   }
 }
 
+async function sendLiveTouchKeyevent(keycode) {
+  const dev = getLiveTouchDevice();
+  if (!dev || !keycode) return;
+  if (!hasDeviceCapability(dev, 'keyevent')) {
+    showToast('この端末ではキー送信は非対応です', 'warn');
+    return;
+  }
+  const signal = crossViewCoordinator.getLiveTouchSignal();
+  if (!signal || signal.aborted) return;
+  try {
+    await apiPost(
+      `/api/devices/${encodeURIComponent(dev.serial)}/keyevent`,
+      { keycode },
+      { signal }
+    );
+    if (signal.aborted || !crossViewCoordinator.isLiveTouchActive()) return;
+    const label = keycode === 'KEYCODE_ENTER' ? 'Enter' : keycode === 'KEYCODE_DEL' ? 'Backspace' : keycode;
+    showToast(`${label} を送信しました`, 'pass');
+  } catch (err) {
+    if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
+    showToast(`キー送信失敗 (${keycode}): ${err.message}`, 'fail');
+  }
+}
+
+async function toggleLiveTouchSoftKeyboard() {
+  const dev = getLiveTouchDevice();
+  if (!dev) return;
+  if (!hasDeviceCapability(dev, 'keyevent')) {
+    showToast('この端末ではソフトキーボード操作は非対応です', 'warn');
+    return;
+  }
+  const signal = crossViewCoordinator.getLiveTouchSignal();
+  if (!signal || signal.aborted) return;
+  try {
+    const res = await apiPost(
+      `/api/devices/${encodeURIComponent(dev.serial)}/soft-keyboard`,
+      {},
+      { signal }
+    );
+    if (signal.aborted || !crossViewCoordinator.isLiveTouchActive()) return;
+    const visible = Boolean(res?.soft_keyboard_visible);
+    showToast(
+      `${dev.name}: ソフトキーボード ${visible ? '表示' : '非表示'}`,
+      'info'
+    );
+  } catch (err) {
+    if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
+    showToast(`ソフトキーボード切替に失敗: ${err.message}`, 'warn');
+  }
+}
+
 function resetLiveTouchModalState() {
   teardownLiveTouchEmbedState();
   teardownLiveTouchWdaView();
@@ -7918,6 +7969,21 @@ function bindEvents() {
     const popoverBtn = target.closest('[data-lt-popover]');
     if (popoverBtn && !popoverBtn.disabled) {
       toggleLiveTouchPopover(popoverBtn.getAttribute('data-lt-popover'));
+      return;
+    }
+
+    const keyBtn = target.closest('[data-lt-key]');
+    if (keyBtn && !keyBtn.disabled) {
+      const keycode = keyBtn.getAttribute('data-lt-key');
+      if (keycode) {
+        sendLiveTouchKeyevent(keycode);
+      }
+      return;
+    }
+
+    const softKbdBtn = target.closest('#btnLiveTouchSoftKbd');
+    if (softKbdBtn && !softKbdBtn.disabled) {
+      toggleLiveTouchSoftKeyboard();
       return;
     }
 

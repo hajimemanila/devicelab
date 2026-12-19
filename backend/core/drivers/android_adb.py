@@ -209,6 +209,13 @@ _PACKAGE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
 _NOTIF_RECORD_RE = re.compile(r"NotificationRecord\([^)]*\bpkg=([^\s,):]+)")
 _NOTIF_TITLE_RE = re.compile(r"\bandroid\.title=(.+)$")
 _NOTIF_TEXT_RE = re.compile(r"\bandroid\.text=(.+)$")
+_IME_SHOWN_RE = re.compile(r"\bmInputShown=(true|false)\b")
+
+
+def parse_ime_shown(output: str) -> bool:
+    """Parse `dumpsys input_method` output to determine whether IME is currently shown."""
+    match = _IME_SHOWN_RE.search(output or "")
+    return bool(match and match.group(1) == "true")
 _DUMPSYS_WRAPPED_VALUE_RE = re.compile(
     r"^(?:String|CharSequence|SpannableString|SpannedString|SpannableStringBuilder)"
     r"(?:\[\d+\])?\s*\((.*)\)$"
@@ -678,6 +685,42 @@ class AndroidAdbDriver:
         await self._adb(serial, "shell", "input", "keyevent", clean_code)
         self._invalidate_qa_cache(serial)
         return {"status": "ok", "serial": serial, "keycode": clean_code}
+
+    async def set_soft_keyboard(
+        self, serial: str, visible: bool | None = None
+    ) -> dict[str, Any]:
+        """Toggle or hide the Android soft keyboard without root privileges.
+
+        Uses `dumpsys input_method` (`mInputShown`) to read real state.
+        Hiding dispatches `KEYCODE_BACK` only when the IME is shown so pages do not navigate back.
+        Non-root Android cannot force-open an IME without an active input focus; when requested
+        while hidden, reports the honest read-back state with `action="show_requested"`.
+        """
+        clean = validate_serial(serial)
+        ime_res = await self._adb(clean, "shell", "dumpsys", "input_method")
+        current_visible = parse_ime_shown(ime_res.stdout) if ime_res.returncode == 0 else False
+        target_visible = (not current_visible) if visible is None else bool(visible)
+        action = "noop"
+        actual_visible = current_visible
+
+        if not target_visible and current_visible:
+            await self._adb(clean, "shell", "input", "keyevent", "KEYCODE_BACK")
+            action = "hide"
+            after_res = await self._adb(clean, "shell", "dumpsys", "input_method")
+            actual_visible = (
+                parse_ime_shown(after_res.stdout) if after_res.returncode == 0 else False
+            )
+        elif target_visible and not current_visible:
+            action = "show_requested"
+
+        self._invalidate_qa_cache(clean)
+        return {
+            "serial": clean,
+            "status": "ok",
+            "soft_keyboard_visible": actual_visible,
+            "requested_visible": target_visible,
+            "action": action,
+        }
 
     async def _is_screen_off(self, serial: str) -> bool:
         res = await self._adb(serial, "shell", "dumpsys", "power")

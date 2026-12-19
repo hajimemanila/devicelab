@@ -657,6 +657,31 @@
             <span>既存テキストを消去 (clear_first)</span>
           </label>
           <button type="submit" class="btn btn-info btn-sm lt-send-btn" id="btnLiveTouchSendText">送信</button>
+          <div class="lt-key-row" role="group" aria-label="ソフトキーボード操作">
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              id="btnLiveTouchEnter"
+              data-lt-key="KEYCODE_ENTER"
+              data-lt-cap="keyevent"
+              aria-label="Enter キーを送信"
+            >Enter</button>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              id="btnLiveTouchBackspace"
+              data-lt-key="KEYCODE_DEL"
+              data-lt-cap="keyevent"
+              aria-label="Backspace キーを送信"
+            >Backspace</button>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              id="btnLiveTouchSoftKbd"
+              data-lt-cap="keyevent"
+              aria-label="ソフトキーボード表示切替"
+            >IME 切替</button>
+          </div>
         </form>
       </div>
 
