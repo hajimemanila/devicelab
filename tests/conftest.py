@@ -182,6 +182,7 @@ def open_browser_page(
     height: int = 800,
     *,
     has_touch: bool = False,
+    is_mobile: bool = False,
     standalone: bool = False,
     safe_area_insets: Mapping[str, int] | None = None,
 ) -> Iterator[Any]:
@@ -195,6 +196,7 @@ def open_browser_page(
             page = browser.new_page(
                 viewport={"width": width, "height": height},
                 has_touch=has_touch,
+                is_mobile=is_mobile,
             )
             if standalone:
                 page.add_init_script(_STANDALONE_INIT_SCRIPT)
