@@ -540,11 +540,64 @@ def create_app(
         _put_platform_cache(clean, is_ios)
         return is_ios
 
+    async def _run_wda_or_fleet(
+        clean: str,
+        *,
+        wda_call: Callable[[WdaProxyClient], Awaitable[dict[str, Any]]],
+        fleet_call: Callable[[str], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        if wda_ios_routing and await _is_ios_for_wda_routing(clean):
+            try:
+                res = await wda_call(_resolve_wda(clean))
+            except WdaUnavailableError:
+                _evict_platform_cache(clean)
+                raise
+            return {"serial": clean, **res}
+        try:
+            return await fleet_call(clean)
+        except KeyError:
+            _evict_platform_cache(clean)
+            raise
+
     def _evict_preview_key(key: tuple[str, int, str]) -> None:
         nonlocal preview_cache_bytes
         entry = preview_cache.pop(key, None)
         if entry is not None:
             preview_cache_bytes = max(0, preview_cache_bytes - len(entry[1]))
+
+    def _build_preview_response(
+        content: bytes,
+        media_type: str,
+        etag: str,
+        *,
+        if_none_match: str | None,
+        allow_not_modified: bool,
+    ) -> Response:
+        headers = {"Cache-Control": "no-store", "ETag": etag}
+        if allow_not_modified and _etag_matches(if_none_match, etag):
+            return Response(status_code=304, headers=headers)
+        return Response(content=content, media_type=media_type, headers=headers)
+
+    def _get_cached_preview_response(
+        cache_key: tuple[str, int, str],
+        *,
+        fresh: bool,
+        if_none_match: str | None,
+    ) -> Response | None:
+        if fresh or cache_key not in preview_cache:
+            return None
+        ts, cached_bytes, cached_mime, cached_etag = preview_cache[cache_key]
+        if time.monotonic() - ts < PREVIEW_CACHE_TTL_SEC:
+            preview_cache.move_to_end(cache_key)
+            return _build_preview_response(
+                cached_bytes,
+                cached_mime,
+                cached_etag,
+                if_none_match=if_none_match,
+                allow_not_modified=True,
+            )
+        _evict_preview_key(cache_key)
+        return None
 
     def _prune_expired_preview_cache(now: float) -> None:
         ttl = PREVIEW_CACHE_TTL_SEC
@@ -643,6 +696,30 @@ def create_app(
             return validate_url(url)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async def _resolve_cockpit_focus_serial(
+        serial: str | None, slot: int | None
+    ) -> str | None:
+        if serial is None and slot is None:
+            return None
+        clean_serial = _safe_serial(serial) if serial is not None else None
+        devices = await runtime.fleet.list_devices()
+        if clean_serial is not None and not any(d.serial == clean_serial for d in devices):
+            raise HTTPException(status_code=404, detail=f"Unknown device: {clean_serial}")
+        if slot is not None:
+            if slot > len(devices):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Device slot {slot} not available (connected: {len(devices)})",
+                )
+            slot_serial = devices[slot - 1].serial
+            if clean_serial is not None and slot_serial != clean_serial:
+                raise HTTPException(
+                    status_code=422,
+                    detail="'serial' and 'slot' refer to different devices",
+                )
+            return slot_serial
+        return clean_serial
 
     @app.get("/manifest.webmanifest")
     async def pwa_manifest() -> FileResponse:
@@ -747,20 +824,11 @@ def create_app(
     ) -> Response:
         clean = _safe_serial(serial)
         cache_key = (clean, max_edge, format)
-        now = time.monotonic()
-        if not fresh and cache_key in preview_cache:
-            ts, cached_bytes, cached_mime, cached_etag = preview_cache[cache_key]
-            if now - ts < PREVIEW_CACHE_TTL_SEC:
-                preview_cache.move_to_end(cache_key)
-                headers = {"Cache-Control": "no-store", "ETag": cached_etag}
-                if _etag_matches(if_none_match, cached_etag):
-                    return Response(status_code=304, headers=headers)
-                return Response(
-                    content=cached_bytes,
-                    media_type=cached_mime,
-                    headers=headers,
-                )
-            _evict_preview_key(cache_key)
+        cached_response = _get_cached_preview_response(
+            cache_key, fresh=fresh, if_none_match=if_none_match
+        )
+        if cached_response is not None:
+            return cached_response
 
         try:
             await runtime.fleet.get_device(clean)
@@ -770,33 +838,23 @@ def create_app(
 
         try:
             async with _preview_lock(clean):
-                now = time.monotonic()
-                if not fresh and cache_key in preview_cache:
-                    ts, cached_bytes, cached_mime, cached_etag = preview_cache[cache_key]
-                    if now - ts < PREVIEW_CACHE_TTL_SEC:
-                        preview_cache.move_to_end(cache_key)
-                        headers = {"Cache-Control": "no-store", "ETag": cached_etag}
-                        if _etag_matches(if_none_match, cached_etag):
-                            return Response(status_code=304, headers=headers)
-                        return Response(
-                            content=cached_bytes,
-                            media_type=cached_mime,
-                            headers=headers,
-                        )
-                    _evict_preview_key(cache_key)
+                cached_response = _get_cached_preview_response(
+                    cache_key, fresh=fresh, if_none_match=if_none_match
+                )
+                if cached_response is not None:
+                    return cached_response
                 async with get_screenshot_semaphore():
                     raw_png = await runtime.fleet.take_screenshot(clean)
                 encoded, media_type, etag = await asyncio.to_thread(
                     _encode_preview_with_etag, raw_png, max_edge=max_edge, fmt=format
                 )
                 _put_preview_cache(cache_key, encoded, media_type, etag)
-                headers = {"Cache-Control": "no-store", "ETag": etag}
-                if not fresh and _etag_matches(if_none_match, etag):
-                    return Response(status_code=304, headers=headers)
-                return Response(
-                    content=encoded,
-                    media_type=media_type,
-                    headers=headers,
+                return _build_preview_response(
+                    encoded,
+                    media_type,
+                    etag,
+                    if_none_match=if_none_match,
+                    allow_not_modified=not fresh,
                 )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1160,25 +1218,15 @@ def create_app(
 
     @app.post("/api/devices/{serial}/action", dependencies=[Depends(require_auth)])
     async def action_device(serial: str, body: DeviceActionRequest) -> dict[str, Any]:
-        async def _run_action(clean: str) -> dict[str, Any]:
-            if wda_ios_routing and await _is_ios_for_wda_routing(clean):
-                try:
-                    res = await _resolve_wda(clean).execute_action(
-                        body.action, params=body.params
-                    )
-                except WdaUnavailableError:
-                    _evict_platform_cache(clean)
-                    raise
-                return {"serial": clean, **res}
-            try:
-                return await runtime.fleet.perform_action(clean, body.action, params=body.params)
-            except KeyError:
-                _evict_platform_cache(clean)
-                raise
-
         return await _execute_device_route(
             serial,
-            _run_action,
+            lambda clean: _run_wda_or_fleet(
+                clean,
+                wda_call=lambda wda: wda.execute_action(body.action, params=body.params),
+                fleet_call=lambda dev_serial: runtime.fleet.perform_action(
+                    dev_serial, body.action, params=body.params
+                ),
+            ),
             error_status_map={
                 ValueError: 400,
                 NotImplementedError: 501,
@@ -1190,27 +1238,17 @@ def create_app(
 
     @app.post("/api/devices/{serial}/input-text", dependencies=[Depends(require_auth)])
     async def input_text_device(serial: str, body: InputTextRequest) -> dict[str, Any]:
-        async def _run_input_text(clean: str) -> dict[str, Any]:
-            if wda_ios_routing and await _is_ios_for_wda_routing(clean):
-                try:
-                    res = await _resolve_wda(clean).execute_input_text(
-                        body.text, clear_first=body.clear_first
-                    )
-                except WdaUnavailableError:
-                    _evict_platform_cache(clean)
-                    raise
-                return {"serial": clean, **res}
-            try:
-                return await runtime.fleet.input_text_safe(
-                    clean, body.text, clear_first=body.clear_first
-                )
-            except KeyError:
-                _evict_platform_cache(clean)
-                raise
-
         return await _execute_device_route(
             serial,
-            _run_input_text,
+            lambda clean: _run_wda_or_fleet(
+                clean,
+                wda_call=lambda wda: wda.execute_input_text(
+                    body.text, clear_first=body.clear_first
+                ),
+                fleet_call=lambda dev_serial: runtime.fleet.input_text_safe(
+                    dev_serial, body.text, clear_first=body.clear_first
+                ),
+            ),
             error_status_map={KeyError: 404, WdaUnavailableError: 503},
             invalidate_cache=_invalidate_preview_cache,
         )
@@ -1252,37 +1290,7 @@ def create_app(
         if body.action == "layout" and body.layout is None:
             raise HTTPException(status_code=422, detail="'layout' is required for action='layout'")
 
-        resolved_serial: str | None = None
-        if body.serial is not None and body.slot is not None:
-            clean_serial = _safe_serial(body.serial)
-            devices = await runtime.fleet.list_devices()
-            if not any(d.serial == clean_serial for d in devices):
-                raise HTTPException(status_code=404, detail=f"Unknown device: {clean_serial}")
-            if body.slot > len(devices):
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Device slot {body.slot} not available (connected: {len(devices)})",
-                )
-            if devices[body.slot - 1].serial != clean_serial:
-                raise HTTPException(
-                    status_code=422,
-                    detail="'serial' and 'slot' refer to different devices",
-                )
-            resolved_serial = clean_serial
-        elif body.serial is not None:
-            clean_serial = _safe_serial(body.serial)
-            devices = await runtime.fleet.list_devices()
-            if not any(d.serial == clean_serial for d in devices):
-                raise HTTPException(status_code=404, detail=f"Unknown device: {clean_serial}")
-            resolved_serial = clean_serial
-        elif body.slot is not None:
-            devices = await runtime.fleet.list_devices()
-            if body.slot > len(devices):
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Device slot {body.slot} not available (connected: {len(devices)})",
-                )
-            resolved_serial = devices[body.slot - 1].serial
+        resolved_serial = await _resolve_cockpit_focus_serial(body.serial, body.slot)
 
         payload: dict[str, Any] = {
             "action": body.action,
