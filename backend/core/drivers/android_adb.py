@@ -15,11 +15,12 @@ import asyncio
 import base64
 import inspect
 import logging
+import os
 import re
 import shutil
 import subprocess
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -89,7 +90,49 @@ def parse_thermal_headroom(output: str) -> float:
 
 
 DEFAULT_MAX_CONCURRENT_ADB = 16
+DEFAULT_ADB_WIFI_CONNECT_TIMEOUT_SEC = 2.0
+DEFAULT_ADB_WIFI_COOLDOWN_SEC = 20.0
 _QA_CACHE_TTL_SEC = 10.0
+
+_WIFI_TARGET_RE = re.compile(r"\A([A-Za-z0-9][A-Za-z0-9._-]*):(\d{1,5})\Z")
+
+
+def parse_adb_wifi_targets(raw: str | None = None) -> list[str]:
+    """Parse DEVICELAB_ADB_WIFI_TARGETS into validated deduplicated host:port entries."""
+    source = os.environ.get("DEVICELAB_ADB_WIFI_TARGETS", "") if raw is None else raw
+    if not source or not source.strip():
+        return []
+    targets: list[str] = []
+    seen: set[str] = set()
+    for part in source.split(","):
+        candidate = part.strip()
+        if not candidate or candidate in seen:
+            continue
+        match = _WIFI_TARGET_RE.fullmatch(candidate)
+        if not match:
+            logger.warning("Ignoring invalid DEVICELAB_ADB_WIFI_TARGETS entry: %r", candidate)
+            continue
+        port = int(match.group(2))
+        if port < 1 or port > 65535:
+            logger.warning(
+                "Ignoring out-of-range port in DEVICELAB_ADB_WIFI_TARGETS: %r", candidate
+            )
+            continue
+        seen.add(candidate)
+        targets.append(candidate)
+    return targets
+
+
+def _is_adb_connect_success(res: subprocess.CompletedProcess[str]) -> bool:
+    if res.returncode != 0:
+        return False
+    out = (res.stdout or "").strip().lower()
+    if any(
+        err in out
+        for err in ("cannot connect", "failed to connect", "unable to connect", "error:")
+    ):
+        return False
+    return "connected to " in out or "already connected to " in out
 
 _VISUAL_QA_JS = VISUAL_QA_JS
 
@@ -243,6 +286,11 @@ class AndroidAdbDriver:
         adb_bin: str = "adb",
         cdp_port: int = 0,
         max_concurrent_adb: int = DEFAULT_MAX_CONCURRENT_ADB,
+        *,
+        wifi_targets: list[str] | None = None,
+        wifi_connect_timeout_sec: float = DEFAULT_ADB_WIFI_CONNECT_TIMEOUT_SEC,
+        wifi_cooldown_sec: float = DEFAULT_ADB_WIFI_COOLDOWN_SEC,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.adb_bin = resolve_adb_bin(adb_bin)
         self.cdp_port = int(cdp_port)
@@ -250,6 +298,105 @@ class AndroidAdbDriver:
         self._adb_semaphore = asyncio.Semaphore(self._max_concurrent_adb)
         self._recent_qa_cache: dict[str, tuple[str, float, list[QaIssue]]] = {}
         self._current_urls: dict[str, str] = {}
+        self._wifi_targets_override = (
+            parse_adb_wifi_targets(",".join(wifi_targets)) if wifi_targets is not None else None
+        )
+        self._wifi_connect_timeout_sec = max(0.1, float(wifi_connect_timeout_sec))
+        self._wifi_cooldown_sec = max(0.0, float(wifi_cooldown_sec))
+        self._clock = clock
+        self._wifi_cooldown_until: dict[str, float] = {}
+        self._wifi_connect_lock = asyncio.Lock()
+
+    def _get_wifi_targets(self) -> list[str]:
+        if self._wifi_targets_override is not None:
+            return list(self._wifi_targets_override)
+        return parse_adb_wifi_targets()
+
+    def _run_adb_global(self, *args: str, timeout: float = 2.0) -> subprocess.CompletedProcess[str]:
+        cmd = [self.adb_bin, *args]
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, shell=False)
+
+    def _list_adb_device_states(self) -> dict[str, str]:
+        """Return mapping of serial -> state ('device', 'offline', etc.) via `adb devices`."""
+        try:
+            res = self._run_adb_global("devices", timeout=self._wifi_connect_timeout_sec)
+        except (subprocess.TimeoutExpired, OSError):
+            return {}
+        if res.returncode != 0:
+            return {}
+        states: dict[str, str] = {}
+        for line in (res.stdout or "").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("List of devices"):
+                continue
+            parts = stripped.split()
+            if len(parts) >= 2:
+                states[parts[0]] = parts[1]
+        return states
+
+    async def _connect_wifi_target(self, target: str) -> bool:
+        try:
+            res = await asyncio.to_thread(
+                self._run_adb_global,
+                "connect",
+                target,
+                timeout=self._wifi_connect_timeout_sec,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.debug("adb connect %s failed/timed out: %s", target, exc)
+            self._wifi_cooldown_until[target] = self._clock() + self._wifi_cooldown_sec
+            return False
+        if _is_adb_connect_success(res):
+            self._wifi_cooldown_until.pop(target, None)
+            logger.info("Auto-connected wireless ADB target %s", target)
+            return True
+        logger.debug(
+            "adb connect %s rejected (rc=%s): %s",
+            target,
+            res.returncode,
+            (res.stdout or res.stderr or "").strip(),
+        )
+        self._wifi_cooldown_until[target] = self._clock() + self._wifi_cooldown_sec
+        return False
+
+    async def ensure_wifi_targets_connected(
+        self,
+        *,
+        existing_online: set[str] | None = None,
+    ) -> list[str]:
+        """Try connecting missing/offline DEVICELAB_ADB_WIFI_TARGETS with short timeout & cooldown.
+
+        Returns the list of targets that successfully connected during this call.
+        """
+        targets = self._get_wifi_targets()
+        if not targets:
+            return []
+        async with self._wifi_connect_lock:
+            now = self._clock()
+            if existing_online is None:
+                states = await asyncio.to_thread(self._list_adb_device_states)
+                online = {serial for serial, st in states.items() if st == "device"}
+            else:
+                online = set(existing_online)
+            due_targets: list[str] = []
+            for target in targets:
+                if target in online:
+                    self._wifi_cooldown_until.pop(target, None)
+                    continue
+                if now < self._wifi_cooldown_until.get(target, 0.0):
+                    continue
+                due_targets.append(target)
+            if not due_targets:
+                return []
+            results = await asyncio.gather(
+                *(self._connect_wifi_target(t) for t in due_targets),
+                return_exceptions=True,
+            )
+            return [
+                target
+                for target, ok in zip(due_targets, results, strict=True)
+                if ok is True
+            ]
 
     def _invalidate_qa_cache(self, serial: str) -> None:
         with suppress(ValueError):
@@ -355,6 +502,13 @@ class AndroidAdbDriver:
 
     async def list_devices(self) -> list[DeviceInfo]:
         raw_devices = await asyncio.to_thread(self._list_adb_devices)
+        if self._get_wifi_targets():
+            online_serials = {str(getattr(d, "serial", "")) for d in raw_devices}
+            reconnected = await self.ensure_wifi_targets_connected(
+                existing_online=online_serials
+            )
+            if reconnected:
+                raw_devices = await asyncio.to_thread(self._list_adb_devices)
         if not raw_devices:
             return []
         return list(await asyncio.gather(*(self._inspect_device(dev) for dev in raw_devices)))
