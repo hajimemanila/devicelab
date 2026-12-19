@@ -357,17 +357,10 @@ def test_tablet_and_desktop_breakpoints_behavior(
 
 def test_mobile_chrome_touch_tap_keyboard_and_versioned_assets(
     live_server_url: str,
+    browser_page: BrowserPageFactory,
 ) -> None:
     """Verify touch taps (including child spans), keyboard activation, and versioned assets."""
-    sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
-        context = browser.new_context(
-            viewport={"width": 390, "height": 844},
-            has_touch=True,
-            is_mobile=True,
-        )
-        page = context.new_page()
+    with browser_page(390, 844, has_touch=True, is_mobile=True) as page:
         page_errors: list[str] = []
         asset_responses: dict[str, int] = {}
         page.on("pageerror", lambda err: page_errors.append(str(err)))
@@ -377,59 +370,54 @@ def test_mobile_chrome_touch_tap_keyboard_and_versioned_assets(
             if "/static/styles.css" in resp.url or "/static/app.js" in resp.url
             else None,
         )
-        try:
-            page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
-            page.wait_for_selector(".device-card", timeout=10_000)
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
 
-            assert page_errors == [], page_errors
-            assert any(
-                "/static/styles.css?v=" in url and st == 200
-                for url, st in asset_responses.items()
-            ), asset_responses
-            assert any(
-                "/static/app.js?v=" in url and st == 200
-                for url, st in asset_responses.items()
-            ), asset_responses
+        assert page_errors == [], page_errors
+        assert any(
+            "/static/styles.css?v=" in url and st == 200
+            for url, st in asset_responses.items()
+        ), asset_responses
+        assert any(
+            "/static/app.js?v=" in url and st == 200
+            for url, st in asset_responses.items()
+        ), asset_responses
 
-            body_expanded_expr = (
-                "document.body.classList.contains('is-mobile-chrome-expanded')"
-            )
+        body_expanded_expr = (
+            "document.body.classList.contains('is-mobile-chrome-expanded')"
+        )
 
-            # Collapsed by default on mobile touch viewport
-            initial = _measure_layout(page)
-            assert initial["toggleVisible"] is True, initial
-            assert initial["toggleExpanded"] == "false", initial
-            assert initial["rightVisible"] is False, initial
-            assert initial["qaBarVisible"] is False, initial
-            assert initial["gridToolbarVisible"] is False, initial
-            assert page.evaluate(body_expanded_expr) is False
+        # Collapsed by default on mobile touch viewport
+        initial = _measure_layout(page)
+        assert initial["toggleVisible"] is True, initial
+        assert initial["toggleExpanded"] == "false", initial
+        assert initial["rightVisible"] is False, initial
+        assert initial["qaBarVisible"] is False, initial
+        assert initial["gridToolbarVisible"] is False, initial
+        assert page.evaluate(body_expanded_expr) is False
 
-            # Touch tap on the toggle button expands mobile chrome
-            page.tap("#btnToggleMobileChrome")
-            expanded = _measure_layout(page)
-            assert expanded["toggleExpanded"] == "true", expanded
-            assert expanded["rightVisible"] is True, expanded
-            assert expanded["qaBarVisible"] is True, expanded
-            assert expanded["gridToolbarVisible"] is True, expanded
-            assert page.evaluate(body_expanded_expr) is True
+        # Touch tap on the toggle button expands mobile chrome
+        page.tap("#btnToggleMobileChrome")
+        expanded = _measure_layout(page)
+        assert expanded["toggleExpanded"] == "true", expanded
+        assert expanded["rightVisible"] is True, expanded
+        assert expanded["qaBarVisible"] is True, expanded
+        assert expanded["gridToolbarVisible"] is True, expanded
+        assert page.evaluate(body_expanded_expr) is True
 
-            # Touch tap on an inner child span (#mobileChromeBadge) collapses mobile chrome
-            page.tap("#mobileChromeBadge")
-            collapsed = _measure_layout(page)
-            assert collapsed["toggleExpanded"] == "false", collapsed
-            assert collapsed["rightVisible"] is False, collapsed
-            assert collapsed["qaBarVisible"] is False, collapsed
-            assert collapsed["gridToolbarVisible"] is False, collapsed
-            assert page.evaluate(body_expanded_expr) is False
+        # Touch tap on an inner child span (#mobileChromeBadge) collapses mobile chrome
+        page.tap("#mobileChromeBadge")
+        collapsed = _measure_layout(page)
+        assert collapsed["toggleExpanded"] == "false", collapsed
+        assert collapsed["rightVisible"] is False, collapsed
+        assert collapsed["qaBarVisible"] is False, collapsed
+        assert collapsed["gridToolbarVisible"] is False, collapsed
+        assert page.evaluate(body_expanded_expr) is False
 
-            # Keyboard activation (Enter / Space) toggles mobile chrome cleanly
-            page.focus("#btnToggleMobileChrome")
-            page.keyboard.press("Enter")
-            assert _measure_layout(page)["toggleExpanded"] == "true"
-            page.keyboard.press("Space")
-            assert _measure_layout(page)["toggleExpanded"] == "false"
-        finally:
-            page.close()
-            context.close()
-            browser.close()
+        # Keyboard activation (Enter / Space) toggles mobile chrome cleanly
+        page.focus("#btnToggleMobileChrome")
+        page.keyboard.press("Enter")
+        assert _measure_layout(page)["toggleExpanded"] == "true"
+        page.keyboard.press("Space")
+        assert _measure_layout(page)["toggleExpanded"] == "false"
 

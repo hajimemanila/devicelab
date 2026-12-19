@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -18,25 +16,6 @@ HANDHELD_VIEWPORTS = [
     (768, 1024, True),
     (1024, 768, False),
 ]
-
-
-@contextmanager
-def _open_touch_page(width: int, height: int, *, is_mobile: bool) -> Iterator[Any]:
-    sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
-        context = browser.new_context(
-            viewport={"width": width, "height": height},
-            has_touch=True,
-            is_mobile=is_mobile,
-        )
-        page = context.new_page()
-        try:
-            yield page
-        finally:
-            page.close()
-            context.close()
-            browser.close()
 
 
 def _measure_touch_targets(page: Any) -> dict[str, Any]:
@@ -107,12 +86,13 @@ def _measure_touch_targets(page: Any) -> dict[str, Any]:
 @pytest.mark.parametrize("width,height,is_mobile", HANDHELD_VIEWPORTS)
 def test_handheld_touch_targets_and_zero_overflow(
     live_server_url: str,
+    browser_page: BrowserPageFactory,
     width: int,
     height: int,
     is_mobile: bool,
 ) -> None:
     """Verify primary (>=44px), compact (>=36px), checkbox (>=20px), and 0px overflow."""
-    with _open_touch_page(width, height, is_mobile=is_mobile) as page:
+    with browser_page(width, height, has_touch=True, is_mobile=is_mobile) as page:
         page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
 
