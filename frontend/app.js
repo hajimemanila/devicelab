@@ -1611,7 +1611,8 @@ const previewRequestPool = (() => {
 
       if (
         crossViewCoordinator.isGridSuspended() ||
-        (entry.scheduled && (isBlockingModalOpen() || document.hidden)) ||
+        (entry.scheduled &&
+          (isBlockingModalOpen() || state.auditGenerationInFlight || document.hidden)) ||
         !isActiveDeviceSerial(entry.serial) ||
         state.previewSeq[entry.serial] !== entry.seq ||
         (entry.scheduled && !entry.fresh && isPreviewBackedOff(entry.serial))
@@ -1651,7 +1652,10 @@ const previewRequestPool = (() => {
     if (crossViewCoordinator.isGridSuspended()) return Promise.resolve(null);
     const gridSignal = crossViewCoordinator.getGridSignal();
     if (gridSignal?.aborted) return Promise.resolve(null);
-    if (scheduled && (isBlockingModalOpen() || document.hidden)) {
+    if (
+      scheduled &&
+      (isBlockingModalOpen() || state.auditGenerationInFlight || document.hidden)
+    ) {
       return Promise.resolve(null);
     }
 
