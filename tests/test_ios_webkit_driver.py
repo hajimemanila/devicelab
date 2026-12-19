@@ -634,3 +634,276 @@ async def test_run_visual_qa_cache_miss_skips_prechecks_before_delegating(
     web_open.assert_awaited_once_with("mock-ios-udid-01", "https://example.com/new-page")
 
 
+def _overflow_eval_reply(selector: str = ".wide-table") -> dict[str, Any]:
+    return {
+        "id": 1,
+        "result": {
+            "result": {
+                "value": json.dumps(
+                    {
+                        "readyState": "complete",
+                        "lcpSec": 0.45,
+                        "scrollWidth": 520,
+                        "innerWidth": 393,
+                        "overflowSelector": selector,
+                        "overflowBbox": {
+                            "left": 0.0,
+                            "top": 10.0,
+                            "width": 100.0,
+                            "height": 12.0,
+                        },
+                    }
+                )
+            }
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_run_visual_qa_hits_recent_cache_after_web_open_and_inspect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    wda_client = SimpleNamespace(
+        open_url=AsyncMock(side_effect=RuntimeError("WDA unavailable")),
+        activate_app=AsyncMock(return_value={"status": "ok"}),
+    )
+    driver = IosWebKitDriver(proxy_port=9221, wda_client=wda_client)
+
+    ensure_fg = AsyncMock(return_value=True)
+    resolve_ws = AsyncMock(return_value="ws://127.0.0.1:9222/devtools/page/1")
+    send_cmds = AsyncMock(return_value=[_overflow_eval_reply(".hero-banner")])
+    take_shot = AsyncMock(return_value=_png_bytes((40, 80, 120)))
+
+    monkeypatch.setattr(driver, "_ensure_safari_foreground", ensure_fg)
+    monkeypatch.setattr(driver, "_resolve_debugger_ws_url", resolve_ws)
+    monkeypatch.setattr(driver, "_send_inspector_commands", send_cmds)
+    monkeypatch.setattr(driver, "take_screenshot", take_shot)
+
+    res = await driver.web_open_and_inspect("mock-ios-udid-01", "https://example.com/qa")
+    assert len(res.qa_issues) == 1
+    assert res.qa_issues[0].selector == ".hero-banner"
+
+    cached_issues = await driver.run_visual_qa("mock-ios-udid-01", "https://example.com/qa")
+    assert len(cached_issues) == 1
+    assert cached_issues[0].selector == ".hero-banner"
+    assert take_shot.await_count == 1
+    assert ensure_fg.await_count == 1
+    assert resolve_ws.await_count == 1
+    assert send_cmds.await_count == 1
+
+    # Mutating the returned list must not corrupt cached driver state.
+    cached_issues.clear()
+    second_hit = await driver.run_visual_qa("mock-ios-udid-01", "https://example.com/qa")
+    assert len(second_hit) == 1
+    assert second_hit[0].selector == ".hero-banner"
+    assert take_shot.await_count == 1
+    assert send_cmds.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_run_visual_qa_populates_cache_on_direct_eval_miss_for_repeat_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    driver = IosWebKitDriver(proxy_port=9221)
+    driver._current_urls["mock-ios-udid-01"] = "https://example.com/qa"
+
+    ensure_fg = AsyncMock(return_value=True)
+    resolve_ws = AsyncMock(return_value="ws://127.0.0.1:9222/devtools/page/1")
+    send_cmds = AsyncMock(return_value=[_overflow_eval_reply(".pricing-grid")])
+    take_shot = AsyncMock(return_value=_png_bytes((40, 80, 120)))
+
+    monkeypatch.setattr(driver, "_ensure_safari_foreground", ensure_fg)
+    monkeypatch.setattr(driver, "_resolve_debugger_ws_url", resolve_ws)
+    monkeypatch.setattr(driver, "_send_inspector_commands", send_cmds)
+    monkeypatch.setattr(driver, "take_screenshot", take_shot)
+
+    first = await driver.run_visual_qa("mock-ios-udid-01", "https://example.com/qa")
+    assert len(first) == 1
+    assert first[0].selector == ".pricing-grid"
+    assert take_shot.await_count == 1
+    assert send_cmds.await_count == 1
+
+    second = await driver.run_visual_qa("mock-ios-udid-01", "https://example.com/qa")
+    assert len(second) == 1
+    assert second[0].selector == ".pricing-grid"
+    assert take_shot.await_count == 1
+    assert send_cmds.await_count == 1
+    assert ensure_fg.await_count == 1
+    assert resolve_ws.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_run_visual_qa_cache_misses_on_different_url_or_ttl_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    now = [100.0]
+    monkeypatch.setattr(ios_mod.time, "monotonic", lambda: now[0])
+
+    wda_client = SimpleNamespace(
+        open_url=AsyncMock(return_value={"status": "ok"}),
+        activate_app=AsyncMock(return_value={"status": "ok"}),
+    )
+    driver = IosWebKitDriver(proxy_port=9221, wda_client=wda_client)
+    ensure_fg = AsyncMock(return_value=True)
+    resolve_ws = AsyncMock(return_value="ws://127.0.0.1:9222/devtools/page/1")
+    send_cmds = AsyncMock(return_value=[_overflow_eval_reply(".card")])
+    take_shot = AsyncMock(return_value=_png_bytes((40, 80, 120)))
+
+    async def _fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(driver, "_ensure_safari_foreground", ensure_fg)
+    monkeypatch.setattr(driver, "_resolve_debugger_ws_url", resolve_ws)
+    monkeypatch.setattr(driver, "_send_inspector_commands", send_cmds)
+    monkeypatch.setattr(driver, "take_screenshot", take_shot)
+    monkeypatch.setattr(ios_mod.asyncio, "sleep", _fast_sleep)
+
+    await driver.web_open_and_inspect("mock-ios-udid-01", "https://example.com/page-a")
+    assert take_shot.await_count == 1
+
+    # Different URL misses cache and delegates to web_open_and_inspect.
+    await driver.run_visual_qa("mock-ios-udid-01", "https://example.com/page-b")
+    assert take_shot.await_count == 2
+    assert send_cmds.await_count == 2
+
+    # Within TTL -> cache hit for page-b.
+    now[0] = 100.0 + ios_mod._QA_CACHE_TTL_SEC - 0.1
+    await driver.run_visual_qa("mock-ios-udid-01", "https://example.com/page-b")
+    assert take_shot.await_count == 2
+    assert send_cmds.await_count == 2
+
+    # Past TTL -> cache miss and fresh direct evaluation + screenshot.
+    now[0] = 100.0 + ios_mod._QA_CACHE_TTL_SEC + 0.1
+    await driver.run_visual_qa("mock-ios-udid-01", "https://example.com/page-b")
+    assert take_shot.await_count == 3
+    assert send_cmds.await_count == 3
+    assert ensure_fg.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_qa_cache_invalidated_by_set_scroll_open_app_and_clear_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    wda_client = SimpleNamespace(
+        open_url=AsyncMock(return_value={"status": "ok"}),
+        launch_app=AsyncMock(return_value={"status": "ok"}),
+        activate_app=AsyncMock(return_value={"status": "ok"}),
+    )
+    driver = IosWebKitDriver(proxy_port=9221, wda_client=wda_client)
+    ensure_fg = AsyncMock(return_value=True)
+    resolve_ws = AsyncMock(return_value="ws://127.0.0.1:9222/devtools/page/1")
+    send_cmds = AsyncMock(return_value=[_overflow_eval_reply(".table")])
+    take_shot = AsyncMock(return_value=_png_bytes((40, 80, 120)))
+
+    async def _fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(driver, "_ensure_safari_foreground", ensure_fg)
+    monkeypatch.setattr(driver, "_resolve_debugger_ws_url", resolve_ws)
+    monkeypatch.setattr(driver, "_send_inspector_commands", send_cmds)
+    monkeypatch.setattr(driver, "take_screenshot", take_shot)
+    monkeypatch.setattr(ios_mod.asyncio, "sleep", _fast_sleep)
+
+    # Populate cache for two devices to also verify per-serial isolation.
+    await driver.web_open_and_inspect("mock-ios-udid-01", "https://example.com/qa")
+    await driver.web_open_and_inspect("mock-ios-udid-02", "https://example.com/qa")
+    assert "mock-ios-udid-01" in driver._recent_qa_cache
+    assert "mock-ios-udid-02" in driver._recent_qa_cache
+    assert take_shot.await_count == 2
+
+    # 1. set_scroll invalidates only the scrolled serial.
+    await driver.set_scroll("mock-ios-udid-01", 50)
+    assert "mock-ios-udid-01" not in driver._recent_qa_cache
+    assert "mock-ios-udid-02" in driver._recent_qa_cache
+    await driver.run_visual_qa("mock-ios-udid-01", "https://example.com/qa")
+    assert take_shot.await_count == 3
+
+    # Serial 02 still hits its cache.
+    await driver.run_visual_qa("mock-ios-udid-02", "https://example.com/qa")
+    assert take_shot.await_count == 3
+
+    # 2. open_app invalidates the serial's cache.
+    open_res = await driver.open_app("mock-ios-udid-01", "com.apple.Preferences")
+    assert open_res["ok"] is True
+    assert "mock-ios-udid-01" not in driver._recent_qa_cache
+    await driver.run_visual_qa("mock-ios-udid-01", "https://example.com/qa")
+    assert take_shot.await_count == 4
+
+    # 3. web_open_and_inspect(..., clear_cache=True) invalidates prior cache even if new eval fails.
+    send_cmds.side_effect = RuntimeError("Inspector disconnected")
+    await driver.web_open_and_inspect(
+        "mock-ios-udid-01", "https://example.com/qa", clear_cache=True
+    )
+    assert "mock-ios-udid-01" not in driver._recent_qa_cache
+    assert take_shot.await_count == 5
+
+    send_cmds.side_effect = None
+    await driver.run_visual_qa("mock-ios-udid-01", "https://example.com/qa")
+    assert take_shot.await_count == 6
+
+
+@pytest.mark.asyncio
+async def test_web_open_and_inspect_skips_qa_cache_on_black_screen_or_eval_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    wda_client = SimpleNamespace(
+        open_url=AsyncMock(return_value={"status": "ok"}),
+        activate_app=AsyncMock(return_value={"status": "ok"}),
+    )
+    driver = IosWebKitDriver(proxy_port=9221, wda_client=wda_client)
+    ensure_fg = AsyncMock(return_value=True)
+    resolve_ws = AsyncMock(return_value="ws://127.0.0.1:9222/devtools/page/1")
+    send_cmds = AsyncMock(return_value=[_overflow_eval_reply(".modal")])
+    take_shot = AsyncMock(return_value=_png_bytes((0, 0, 0)))
+
+    async def _fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(driver, "_ensure_safari_foreground", ensure_fg)
+    monkeypatch.setattr(driver, "_resolve_debugger_ws_url", resolve_ws)
+    monkeypatch.setattr(driver, "_send_inspector_commands", send_cmds)
+    monkeypatch.setattr(driver, "take_screenshot", take_shot)
+    monkeypatch.setattr(ios_mod.asyncio, "sleep", _fast_sleep)
+
+    # Case A: black screen must not be cached so run_visual_qa still detects live black screen.
+    res_black = await driver.web_open_and_inspect("mock-ios-udid-01", "https://example.com/secure")
+    assert res_black.black_screen_detected is True
+    assert "mock-ios-udid-01" not in driver._recent_qa_cache
+
+    issues_black = await driver.run_visual_qa("mock-ios-udid-01", "https://example.com/secure")
+    assert len(issues_black) == 1
+    assert issues_black[0].id == "ios-black-screen"
+    assert take_shot.await_count == 2
+    assert "mock-ios-udid-01" not in driver._recent_qa_cache
+
+    # Case B: failed _IOS_INSPECT_JS evaluation (eval_metrics is None) must not be cached.
+    take_shot.return_value = _png_bytes((40, 80, 120))
+    send_cmds.return_value = [{"id": 1, "error": {"code": -32000, "message": "eval failed"}}]
+    res_fail = await driver.web_open_and_inspect("mock-ios-udid-01", "https://example.com/flaky")
+    assert res_fail.qa_issues == []
+    assert "mock-ios-udid-01" not in driver._recent_qa_cache
+
+    # Subsequent run_visual_qa re-checks live state and recovers.
+    send_cmds.return_value = [_overflow_eval_reply(".recovered")]
+    issues_recovered = await driver.run_visual_qa("mock-ios-udid-01", "https://example.com/flaky")
+    assert len(issues_recovered) == 1
+    assert issues_recovered[0].selector == ".recovered"
+    assert take_shot.await_count == 4
+    assert "mock-ios-udid-01" in driver._recent_qa_cache
+
+
+

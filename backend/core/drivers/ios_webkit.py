@@ -47,6 +47,7 @@ _DEFAULT_PHONE_VIEWPORT = (390, 844)
 _DEFAULT_TABLET_VIEWPORT = (820, 1180)
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 _PACKAGE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
+_QA_CACHE_TTL_SEC = 10.0
 
 DEFAULT_IOS_SCREENSHOT_CONCURRENCY = 2
 MIN_IOS_SCREENSHOT_CONCURRENCY = 1
@@ -229,8 +230,13 @@ class IosWebKitDriver:
     ) -> None:
         self.proxy_port = int(proxy_port)
         self._current_urls: dict[str, str] = {}
+        self._recent_qa_cache: dict[str, tuple[str, float, list[QaIssue]]] = {}
         self._wda_client = wda_client
         self._wda_registry = wda_registry or WdaProxyRegistry()
+
+    def _invalidate_qa_cache(self, serial: str) -> None:
+        with suppress(ValueError):
+            self._recent_qa_cache.pop(validate_serial(serial), None)
 
     def _get_wda_client(self, serial: str | None = None) -> Any:
         if self._wda_client is not None:
@@ -588,6 +594,7 @@ class IosWebKitDriver:
 
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
         clean = validate_serial(serial)
+        self._invalidate_qa_cache(clean)
         clamped = max(0, min(100, int(percent)))
         ws_url = await self._resolve_debugger_ws_url(clean)
         if ws_url:
@@ -661,6 +668,7 @@ class IosWebKitDriver:
     ) -> WebInspectResult:
         clean = validate_serial(serial)
         clean_url = validate_url(url)
+        self._invalidate_qa_cache(clean)
 
         t0 = time.monotonic()
         eval_metrics: dict[str, Any] | None = None
@@ -730,6 +738,8 @@ class IosWebKitDriver:
         black = is_black_screen(png)
         elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
         qa_issues = [] if black else self._extract_qa_issues(eval_metrics)
+        if navigated and eval_metrics is not None and not black:
+            self._recent_qa_cache[clean] = (clean_url, time.monotonic(), list(qa_issues))
 
         if eval_metrics is not None:
             raw_lcp = float(eval_metrics.get("lcpSec") or 0.0)
@@ -755,6 +765,12 @@ class IosWebKitDriver:
     async def run_visual_qa(self, serial: str, url: str) -> list[QaIssue]:
         clean = validate_serial(serial)
         clean_url = validate_url(url)
+        cached = self._recent_qa_cache.get(clean)
+        if cached is not None:
+            cached_url, cached_ts, cached_issues = cached
+            if cached_url == clean_url and (time.monotonic() - cached_ts) < _QA_CACHE_TTL_SEC:
+                return list(cached_issues)
+
         if self._current_urls.get(clean) == clean_url:
             await self._ensure_safari_foreground(clean)
             ws_url = await self._resolve_debugger_ws_url(clean, target_url=clean_url)
@@ -776,6 +792,7 @@ class IosWebKitDriver:
                     black = is_black_screen(png)
                     issues = [] if black else self._extract_qa_issues(eval_metrics)
                     if black:
+                        self._invalidate_qa_cache(clean)
                         issues.append(
                             QaIssue(
                                 id="ios-black-screen",
@@ -791,6 +808,10 @@ class IosWebKitDriver:
                                 ),
                             )
                         )
+                    elif eval_metrics is not None:
+                        self._recent_qa_cache[clean] = (clean_url, time.monotonic(), list(issues))
+                    else:
+                        self._invalidate_qa_cache(clean)
                     return issues
                 except Exception as exc:
                     logger.warning("Direct iOS run_visual_qa eval failed for %s: %s", clean, exc)
@@ -834,6 +855,7 @@ class IosWebKitDriver:
             package_or_bundle_id
         ):
             raise ValueError(f"Invalid package_or_bundle_id: {package_or_bundle_id!r}")
+        self._invalidate_qa_cache(clean)
         if self._wda_client is None:
             return {
                 "serial": clean,
