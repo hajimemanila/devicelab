@@ -7,11 +7,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
 from mcp.server.fastmcp.exceptions import ToolError
 
 from backend import mcp_server as mcp_server_module
-from backend.api_server import create_app
 from backend.core import fleet as fleet_module
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
@@ -21,6 +19,7 @@ from backend.modules.notifications import (
     extract_otp_codes,
     triage_notifications,
 )
+from tests.conftest import MockApiClient
 from tests.helpers import AsyncGate, FakeMonotonicClock, make_mcp_stack
 
 
@@ -417,11 +416,9 @@ async def test_wait_for_notification_honors_timeout_when_hitl_holds_lock(
     assert fleet._lock_waiters == {}
 
 
-def test_http_notifications_routes_and_auth_contracts(tmp_path: Path) -> None:
-    token = "test-notify-api-token"
-    app = create_app(driver_mode="mock", output_dir=tmp_path, api_token=token)
-    client = TestClient(app)
-    auth = {"Authorization": f"Bearer {token}"}
+def test_http_notifications_routes_and_auth_contracts(api_client: MockApiClient) -> None:
+    client = api_client.client
+    auth = api_client.auth_headers
 
     # Mutating wait route enforces Bearer auth
     assert (

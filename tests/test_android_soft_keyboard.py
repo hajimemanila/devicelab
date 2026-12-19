@@ -5,10 +5,8 @@ from __future__ import annotations
 import asyncio
 import subprocess
 
-from fastapi.testclient import TestClient
-
-from backend.api_server import create_app
 from backend.core.drivers.android_adb import AndroidAdbDriver, parse_ime_shown
+from tests.conftest import MockApiClient
 
 
 def test_parse_ime_shown() -> None:
@@ -70,10 +68,9 @@ def test_android_set_soft_keyboard_hides_only_when_shown(monkeypatch) -> None:
     assert res_show["soft_keyboard_visible"] is False
 
 
-def test_soft_keyboard_and_keyevent_api_contract() -> None:
-    app = create_app(driver_mode="mock", api_token="tok-a2")
-    headers = {"Authorization": "Bearer tok-a2"}
-    with TestClient(app) as client:
+def test_soft_keyboard_and_keyevent_api_contract(api_client: MockApiClient) -> None:
+    headers = api_client.auth_headers
+    with api_client.client as client:
         r_enter = client.post(
             "/api/devices/mock-android-01/keyevent",
             json={"keycode": "KEYCODE_ENTER"},

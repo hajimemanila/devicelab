@@ -3,21 +3,14 @@
 from __future__ import annotations
 
 import io
-from pathlib import Path
 
-from fastapi.testclient import TestClient
 from PIL import Image
 
-from backend.api_server import create_app
+from tests.conftest import MockApiClient
 
 
-def _make_client(tmp_path: Path) -> TestClient:
-    app = create_app(driver_mode="mock", api_token="pwa-test-token", output_dir=tmp_path)
-    return TestClient(app)
-
-
-def test_pwa_manifest_endpoint_and_schema(tmp_path: Path) -> None:
-    client = _make_client(tmp_path)
+def test_pwa_manifest_endpoint_and_schema(api_client: MockApiClient) -> None:
+    client = api_client.client
     resp = client.get("/manifest.webmanifest")
     assert resp.status_code == 200
 
@@ -50,8 +43,8 @@ def test_pwa_manifest_endpoint_and_schema(tmp_path: Path) -> None:
         assert "maskable" in purposes_by_size[required_size]
 
 
-def test_pwa_service_worker_endpoint_and_headers(tmp_path: Path) -> None:
-    client = _make_client(tmp_path)
+def test_pwa_service_worker_endpoint_and_headers(api_client: MockApiClient) -> None:
+    client = api_client.client
     resp = client.get("/sw.js")
     assert resp.status_code == 200
 
@@ -66,8 +59,8 @@ def test_pwa_service_worker_endpoint_and_headers(tmp_path: Path) -> None:
     assert "fetch(request)" in body
 
 
-def test_pwa_icons_served_as_valid_pngs(tmp_path: Path) -> None:
-    client = _make_client(tmp_path)
+def test_pwa_icons_served_as_valid_pngs(api_client: MockApiClient) -> None:
+    client = api_client.client
 
     for filename, expected_size in (
         ("icon-192.png", (192, 192)),
@@ -83,8 +76,8 @@ def test_pwa_icons_served_as_valid_pngs(tmp_path: Path) -> None:
             assert img.size == expected_size
 
 
-def test_index_html_contains_pwa_meta_and_link_tags(tmp_path: Path) -> None:
-    client = _make_client(tmp_path)
+def test_index_html_contains_pwa_meta_and_link_tags(api_client: MockApiClient) -> None:
+    client = api_client.client
     resp = client.get("/")
     assert resp.status_code == 200
     html = resp.text
@@ -103,8 +96,10 @@ def test_index_html_contains_pwa_meta_and_link_tags(tmp_path: Path) -> None:
     assert '<link rel="apple-touch-icon" href="/icons/icon-192.png"' in html
 
 
-def test_styles_css_safe_area_tokens_dvh_fallbacks_and_standalone_mode(tmp_path: Path) -> None:
-    client = _make_client(tmp_path)
+def test_styles_css_safe_area_tokens_dvh_fallbacks_and_standalone_mode(
+    api_client: MockApiClient,
+) -> None:
+    client = api_client.client
     resp = client.get("/static/styles.css")
     assert resp.status_code == 200
     css = resp.text
@@ -157,8 +152,8 @@ def test_styles_css_safe_area_tokens_dvh_fallbacks_and_standalone_mode(tmp_path:
     assert ".top-bar" in standalone_section
 
 
-def test_static_assets_return_cache_control_no_cache(tmp_path: Path) -> None:
-    client = _make_client(tmp_path)
+def test_static_assets_return_cache_control_no_cache(api_client: MockApiClient) -> None:
+    client = api_client.client
 
     for path in (
         "/static/styles.css",

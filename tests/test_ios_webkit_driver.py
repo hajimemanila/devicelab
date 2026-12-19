@@ -12,9 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
 
-from backend.api_server import create_app
 from backend.core.drivers import ios_webkit as ios_mod
 from backend.core.drivers.android_adb import AndroidAdbDriver
 from backend.core.drivers.ios_webkit import (
@@ -23,6 +21,7 @@ from backend.core.drivers.ios_webkit import (
     parse_usbmux_devices,
 )
 from backend.core.models import DeviceFormFactor
+from tests.conftest import ApiClientFactory
 from tests.helpers import make_solid_png
 
 
@@ -456,6 +455,7 @@ async def test_ios_driver_get_device_raises_keyerror_for_unknown_serial(
 
 def test_ios_api_unknown_serial_returns_404_without_state_leak(
     tmp_path: Path,
+    make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     spawned_cmds: list[list[str]] = []
@@ -466,8 +466,14 @@ def test_ios_api_unknown_serial_returns_404_without_state_leak(
 
     monkeypatch.setattr(ios_mod.subprocess, "run", _no_devices)
 
-    app = create_app(driver_mode="ios", output_dir=tmp_path / "audit_output")
-    with TestClient(app, raise_server_exceptions=False) as client:
+    api = make_api_client(
+        driver_mode="ios",
+        api_token=None,
+        output_dir=tmp_path / "audit_output",
+        raise_server_exceptions=False,
+    )
+    app = api.app
+    with api.client as client:
         assert client.get("/api/devices/nonexistent-ios-01/screenshot").status_code == 404
         assert client.get("/api/devices/nonexistent-ios-02/inspect").status_code == 404
         assert client.get("/api/devices/nonexistent-ios-03/ui-tree").status_code == 404

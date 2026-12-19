@@ -20,7 +20,6 @@ from typing import Any
 
 import pytest
 from fastapi.routing import APIRoute
-from fastapi.testclient import TestClient
 from PIL import Image
 
 import backend.api_server as api_server
@@ -47,6 +46,7 @@ from backend.core.security import (
     validate_url,
     validate_xpath,
 )
+from tests.conftest import ApiClientFactory, MockApiClient
 from tests.helpers import FakeMonotonicClock
 from tests.helpers import make_solid_png as _make_solid_png
 
@@ -198,13 +198,14 @@ def test_input_validation_rejects_injection_and_unsafe_urls() -> None:
             validate_url(bad_url)
 
 
-def test_api_auth_and_write_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
-    client = TestClient(app)
+def test_api_auth_and_write_gates(
+    api_client: MockApiClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, client, token, headers = api_client
 
     home = client.get("/")
     assert home.status_code == 200
-    assert 'meta name="devicelab-token" content="test-secret-token"' in home.text
+    assert f'meta name="devicelab-token" content="{token}"' in home.text
 
     assert client.get("/api/health").status_code == 200
     assert client.get("/api/devices").status_code == 200
@@ -213,7 +214,6 @@ def test_api_auth_and_write_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     unauth = client.post("/api/qa/sync", json={"url": "http://localhost:3000/checkout"})
     assert unauth.status_code == 401
 
-    headers = {"Authorization": "Bearer test-secret-token"}
     sync = client.post(
         "/api/qa/sync", json={"url": "http://localhost:3000/checkout"}, headers=headers
     )
@@ -287,10 +287,8 @@ def _collect_mutating_routes(app: Any) -> list[tuple[str, str]]:
     return discovered
 
 
-def test_all_mutating_routes_require_bearer_auth(tmp_path: Path) -> None:
-    secret_token = "test-secret-token"
-    app = create_app(driver_mode="mock", api_token=secret_token, output_dir=tmp_path)
-    client = TestClient(app)
+def test_all_mutating_routes_require_bearer_auth(api_client: MockApiClient) -> None:
+    app, client, secret_token, _ = api_client
 
     mutating_routes = _collect_mutating_routes(app)
     assert len(mutating_routes) >= 20, (
@@ -346,7 +344,7 @@ def test_all_mutating_routes_require_bearer_auth(tmp_path: Path) -> None:
     ],
 )
 def test_hardware_write_gate_env_boundaries(
-    tmp_path: Path,
+    make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
     env_value: str | None,
     expected_status: int,
@@ -356,9 +354,7 @@ def test_hardware_write_gate_env_boundaries(
     else:
         monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", env_value)
 
-    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
-    client = TestClient(app)
-    headers = {"Authorization": "Bearer test-secret-token"}
+    _, client, _, headers = make_api_client()
 
     vbus_resp = client.post(
         "/api/hardware/mock-android-01/vbus-cycle",
@@ -680,9 +676,8 @@ async def test_android_adb_tap_and_swipe_issue_two_targeted_calls_only(
     assert calls == [("mock-android-99", ("shell", "wm", "size"))]
 
 
-def test_screenshot_preview_resize_and_cache(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
-    client = TestClient(app)
+def test_screenshot_preview_resize_and_cache(api_client: MockApiClient) -> None:
+    client = api_client.client
 
     webp_resp = client.get("/api/devices/mock-android-01/screenshot")
     assert webp_resp.status_code == 200
@@ -707,11 +702,9 @@ def test_screenshot_preview_resize_and_cache(tmp_path: Path) -> None:
 
 
 def test_live_screenshot_decoupled_from_inspect_cache_after_qa_sync(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    api_client: MockApiClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
-    client = TestClient(app)
-    headers = {"Authorization": "Bearer test-secret-token"}
+    app, client, _, headers = api_client
     serial = "mock-android-01"
 
     driver = app.state.runtime.fleet.driver
@@ -820,11 +813,9 @@ def test_live_screenshot_decoupled_from_inspect_cache_after_qa_sync(
 
 
 def test_preview_cache_lru_and_byte_bounds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    api_client: MockApiClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
-    client = TestClient(app)
-    headers = {"Authorization": "Bearer test-secret-token"}
+    app, client, _, headers = api_client
     serial = "mock-android-01"
     other_serial = "mock-ios-01"
 
@@ -914,10 +905,9 @@ def test_preview_cache_lru_and_byte_bounds(
 
 
 def test_preview_cache_bounds_memory_and_prunes_expired_entries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    api_client: MockApiClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
-    client = TestClient(app)
+    app, client, _, _ = api_client
     driver = app.state.runtime.fleet.driver
 
     # Build a detailed 256x256 PNG so encoded PNG payloads are non-trivial (~30-60KB each)
@@ -971,12 +961,10 @@ def test_preview_cache_bounds_memory_and_prunes_expired_entries(
 
 
 def test_swipe_keyevent_and_health_embed_url(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    make_api_client: ApiClientFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("DEVICELAB_SCRCPY_EMBED_BASE_URL", "https://example.local:8450")
-    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
-    client = TestClient(app)
-    headers = {"Authorization": "Bearer test-secret-token"}
+    _, client, _, headers = make_api_client()
 
     health = client.get("/api/health").json()
     assert health["scrcpy_embed_base_url"] == "https://example.local:8450"
@@ -1027,10 +1015,10 @@ def test_swipe_keyevent_and_health_embed_url(
         validate_keycode("HOME;rm -rf /")
 
 
-def test_audit_bundle_archive_and_history_endpoints(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
-    client = TestClient(app)
-    headers = {"Authorization": "Bearer test-secret-token"}
+def test_audit_bundle_archive_and_history_endpoints(
+    api_client: MockApiClient, tmp_path: Path
+) -> None:
+    _, client, _, headers = api_client
 
     forbidden_path_keys = ("bundle_dir", "json_path", "markdown_path", "archive_path")
 
@@ -1116,10 +1104,8 @@ def test_audit_bundle_archive_and_history_endpoints(tmp_path: Path) -> None:
     assert history[2]["hasArchive"] is False
 
 
-def test_sync_and_inspect_omit_screenshot_b64_by_default(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
-    client = TestClient(app)
-    headers = {"Authorization": "Bearer test-secret-token"}
+def test_sync_and_inspect_omit_screenshot_b64_by_default(api_client: MockApiClient) -> None:
+    app, client, _, headers = api_client
     url = "http://localhost:3000/checkout"
     serial = "mock-android-01"
 
@@ -1365,7 +1351,7 @@ async def test_android_driver_perform_action_commands(monkeypatch: pytest.Monkey
     ) in adb_calls
 
 
-def test_api_serials_deduplication_and_bounds(tmp_path: Path) -> None:
+def test_api_serials_deduplication_and_bounds(api_client: MockApiClient) -> None:
     assert validate_serials(["mock-ios-01", "mock-android-01", "mock-ios-01"]) == [
         "mock-ios-01",
         "mock-android-01",
@@ -1373,9 +1359,7 @@ def test_api_serials_deduplication_and_bounds(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Too many serials"):
         validate_serials(["mock-android-01"] * (MAX_SERIALS_PER_REQUEST + 1))
 
-    app = create_app(driver_mode="mock", api_token="test-secret-token", output_dir=tmp_path)
-    client = TestClient(app)
-    headers = {"Authorization": "Bearer test-secret-token"}
+    app, client, _, headers = api_client
     url = "http://localhost:3000/checkout"
 
     # Oversized serials lists fail fast with HTTP 422 before acquiring any device lock
@@ -1427,10 +1411,10 @@ def test_api_serials_deduplication_and_bounds(tmp_path: Path) -> None:
 
 
 def test_http_security_headers_middleware(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    make_api_client: ApiClientFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("DEVICELAB_SCRCPY_EMBED_BASE_URL", raising=False)
-    app = create_app(driver_mode="mock", api_token="headers-test-token", output_dir=tmp_path)
+    app, client, token, auth_headers = make_api_client()
 
     @app.get("/api/_test-custom-csp")
     async def _custom_csp() -> api_server.Response:
@@ -1439,9 +1423,6 @@ def test_http_security_headers_middleware(
             media_type="text/plain",
             headers={"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'"},
         )
-
-    client = TestClient(app)
-    auth_headers = {"Authorization": "Bearer headers-test-token"}
 
     def _parse_csp(header_value: str) -> dict[str, list[str]]:
         return {
@@ -1577,7 +1558,7 @@ def test_http_security_headers_middleware(
     )
 
     # WebSocket upgrade on /ws/events remains unaffected
-    with client.websocket_connect("/ws/events?token=headers-test-token") as ws:
+    with client.websocket_connect(f"/ws/events?token={token}") as ws:
         assert ws is not None
 
 
