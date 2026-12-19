@@ -371,6 +371,7 @@ class Fleet:
         self._discovery_cache: list[DeviceInfo] | None = None
         self._discovery_cache_updated_at: float | None = None
         self._discovery_inflight: asyncio.Task[list[DeviceInfo]] | None = None
+        self._discovery_generation: int = 0
         self._locks: dict[str, asyncio.Lock] = {}
         self._lock_states: dict[str, LockState] = {}
         self._lock_waiters: dict[str, int] = {}
@@ -525,7 +526,15 @@ class Fleet:
     def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
         self._subscribers.discard(q)
 
+    def invalidate_discovery_cache(self) -> None:
+        self._discovery_generation += 1
+        self._discovery_cache = None
+        self._discovery_cache_updated_at = None
+        self._discovery_inflight = None
+
     async def broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
+        if event_type == "devices_changed":
+            self.invalidate_discovery_cache()
         msg = {
             "type": event_type,
             "timestamp": datetime.now(UTC).isoformat(),
@@ -593,13 +602,14 @@ class Fleet:
             materialized.append(copy)
         return materialized
 
-    async def _run_discovery_scan(self) -> list[DeviceInfo]:
+    async def _run_discovery_scan(self, generation: int) -> list[DeviceInfo]:
         current_task = asyncio.current_task()
         try:
             devices = await self.driver.list_devices()
             snapshot = [dev.model_copy(deep=True) for dev in devices]
-            self._discovery_cache = snapshot
-            self._discovery_cache_updated_at = time.monotonic()
+            if self._discovery_generation == generation:
+                self._discovery_cache = snapshot
+                self._discovery_cache_updated_at = time.monotonic()
             return snapshot
         finally:
             if self._discovery_inflight is current_task:
@@ -617,7 +627,8 @@ class Fleet:
 
         task = self._discovery_inflight
         if task is None or task.done():
-            task = asyncio.create_task(self._run_discovery_scan())
+            generation = self._discovery_generation
+            task = asyncio.create_task(self._run_discovery_scan(generation))
             task.add_done_callback(_consume_discovery_task_exception)
             self._discovery_inflight = task
 

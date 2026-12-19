@@ -383,3 +383,69 @@ async def test_ten_sequential_cockpit_focus_calls_reuse_cache_and_reduce_subproc
     assert simulated_subprocesses == subprocesses_per_scan
     p50_ms = statistics.median(latencies_ms)
     assert p50_ms < 10.0, f"Expected p50 focus latency < 10ms, got {p50_ms:.2f}ms"
+
+
+@pytest.mark.asyncio
+async def test_broadcast_devices_changed_invalidates_discovery_cache() -> None:
+    driver = _ControlledDiscoveryDriver()
+    driver.custom_devices = [_make_device("mock-android-01"), _make_device("mock-ios-01")]
+    fleet = Fleet(driver, discovery_cache_ttl_sec=60.0)
+
+    first = await fleet.list_devices()
+    assert [d.serial for d in first] == ["mock-android-01", "mock-ios-01"]
+    assert driver.list_calls == 1
+
+    # Unrelated broadcast events preserve the warm discovery cache
+    await fleet.broadcast("cockpit_focus", {"slot": 1})
+    second = await fleet.list_devices()
+    assert [d.serial for d in second] == ["mock-android-01", "mock-ios-01"]
+    assert driver.list_calls == 1
+
+    # Mutate backing devices and broadcast devices_changed -> cache invalidated immediately
+    driver.custom_devices = [_make_device("mock-ios-01")]
+    await fleet.broadcast("devices_changed", {})
+    third = await fleet.list_devices()
+    assert [d.serial for d in third] == ["mock-ios-01"]
+    assert driver.list_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_invalidate_discovery_cache_during_inflight_prevents_stale_repopulation() -> None:
+    started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    class GatedDriver(_ControlledDiscoveryDriver):
+        async def list_devices(self) -> list[DeviceInfo]:
+            self.list_calls += 1
+            if self.list_calls == 1:
+                started.set()
+                await release_first.wait()
+                # Return stale snapshot containing mock-android-01
+                return [_make_device("mock-android-01"), _make_device("mock-ios-01")]
+            return [dev.model_copy(deep=True) for dev in (self.custom_devices or [])]
+
+    driver = GatedDriver()
+    driver.custom_devices = [_make_device("mock-android-01"), _make_device("mock-ios-01")]
+    fleet = Fleet(driver, discovery_cache_ttl_sec=60.0)
+
+    stale_task = asyncio.create_task(fleet.list_devices())
+    await started.wait()
+
+    # Disconnect device and broadcast devices_changed while first scan is still in flight
+    driver.custom_devices = [_make_device("mock-ios-01")]
+    await fleet.broadcast("devices_changed", {})
+
+    # New caller starts a fresh scan immediately and sees the updated device list
+    fresh_result = await fleet.list_devices()
+    assert [d.serial for d in fresh_result] == ["mock-ios-01"]
+    assert driver.list_calls == 2
+
+    # Release the stale scan; it must NOT overwrite the fresher cache
+    release_first.set()
+    stale_result = await stale_task
+    assert len(stale_result) == 2
+
+    after = await fleet.list_devices()
+    assert [d.serial for d in after] == ["mock-ios-01"]
+    assert driver.list_calls == 2
+
