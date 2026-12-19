@@ -12,6 +12,7 @@ import shutil
 import threading
 import uuid
 import zipfile
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -366,6 +367,387 @@ def _resolve_validated_bundle_paths(
     return (safe_id, resolved_dir, resolved_json)
 
 
+def _iter_validated_bundles(output_root: Path) -> Iterator[tuple[str, Path, Path]]:
+    """Yield validated (bundle_id, resolved_dir, resolved_json) tuples under output_root."""
+    root = output_root.resolve()
+    if not root.is_dir():
+        return
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        validated = _resolve_validated_bundle_paths(root, entry)
+        if validated is not None:
+            yield validated
+
+
+def _normalize_serials(raw_serials: Any, *, validate: bool = False) -> list[str] | None:
+    """Deduplicate non-empty serial strings while preserving order."""
+    if not isinstance(raw_serials, list):
+        return None
+    cleaned: list[str] = []
+    for raw_serial in raw_serials:
+        if not isinstance(raw_serial, str):
+            continue
+        stripped = raw_serial.strip()
+        if not stripped:
+            continue
+        item = validate_serial(stripped) if validate else stripped
+        if item not in cleaned:
+            cleaned.append(item)
+    return cleaned or None
+
+
+def _format_viewport_state_parts(entry: dict[str, Any]) -> list[str]:
+    """Format non-default viewport scroll and soft-keyboard state tokens."""
+    parts: list[str] = []
+    scroll_pct = entry.get("scrollPercent")
+    if isinstance(scroll_pct, int) and not isinstance(scroll_pct, bool) and scroll_pct > 0:
+        parts.append(f"scroll={scroll_pct}%")
+    if entry.get("softKeyboardVisible"):
+        parts.append("keyboard=open")
+    return parts
+
+
+def _select_audit_devices(
+    devices: list[DeviceInfo],
+    inspections: dict[str, WebInspectResult],
+    scope: Literal["issues", "all"],
+) -> list[tuple[DeviceInfo, WebInspectResult]]:
+    """Pair inspected devices and filter to flagged devices when scope is 'issues'."""
+    paired = [(d, inspections[d.serial]) for d in devices if d.serial in inspections]
+    if scope != "issues":
+        return paired
+    flagged = [
+        (d, res)
+        for d, res in paired
+        if res.qa_issues
+        or any(c.level == "error" for c in res.console_logs)
+        or any(n.status >= 400 for n in res.network_logs)
+        or res.black_screen_detected
+    ]
+    return flagged if flagged else paired
+
+
+def _render_contact_sheets(
+    selected: list[tuple[DeviceInfo, WebInspectResult]],
+    bundle_dir: Path,
+    target_url: str,
+    sheet_mode: Literal["single", "per_device"],
+) -> list[str]:
+    """Render and persist contact-sheet PNG file(s) and return their filenames."""
+    if not selected:
+        return []
+    if sheet_mode == "per_device":
+        tile_w, tile_h, pad = 400, 460, 20
+        sheet_files: list[str] = []
+        for dev, res in selected:
+            fname = f"sheet-{validate_safe_filename(dev.serial)}.png"
+            img = Image.new("RGB", (tile_w + pad * 2, tile_h + pad * 2), color=_BG)
+            _draw_device_tile(img, pad, pad, tile_w, tile_h, dev, res)
+            img.save(bundle_dir / fname, format="PNG")
+            sheet_files.append(fname)
+        return sheet_files
+
+    cols = min(2, max(1, len(selected)))
+    rows = (len(selected) + cols - 1) // cols
+    tile_w, tile_h, pad, header_h = 380, 430, 18, 48
+    w = pad + cols * (tile_w + pad)
+    h = header_h + pad + rows * (tile_h + pad)
+    img = Image.new("RGB", (w, h), color=_BG)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([0, 0, w, header_h], fill=_ELEVATED)
+    draw.text(
+        (pad, 16),
+        f"DeviceLab Audit Contact Sheet · {target_url} · {len(selected)} device(s)",
+        fill=_TEXT,
+        font=_load_font(12, bold=False),
+    )
+    for idx, (dev, res) in enumerate(selected):
+        r, c = divmod(idx, cols)
+        tx = pad + c * (tile_w + pad)
+        ty = header_h + pad + r * (tile_h + pad)
+        _draw_device_tile(img, tx, ty, tile_w, tile_h, dev, res)
+    fname = "contact-sheet-all.png"
+    img.save(bundle_dir / fname, format="PNG")
+    return [fname]
+
+
+def _build_device_entries(
+    selected: list[tuple[DeviceInfo, WebInspectResult]],
+) -> list[dict[str, Any]]:
+    """Serialize selected device inspections into devicelab.audit_bundle.v1 entries."""
+    device_entries: list[dict[str, Any]] = []
+    for dev, res in selected:
+        qa_issues = [issue.model_dump() for issue in (res.qa_issues or [])]
+        console_errors = [c.model_dump() for c in (res.console_logs or []) if c.level == "error"]
+        failed_requests = [n.model_dump() for n in (res.network_logs or []) if n.status >= 400]
+        dev_status = _classify_device_status(
+            qa_issue_count=len(qa_issues),
+            console_error_count=len(console_errors),
+            net_error_count=len(failed_requests),
+            black_screen=bool(res.black_screen_detected),
+        )
+        device_entries.append(
+            {
+                "device": dev.name or dev.serial,
+                "serial": dev.serial,
+                "os": dev.os or "",
+                "browser": dev.browser or "",
+                "viewport": dev.viewport or f"{dev.width}x{dev.height}",
+                "formFactor": str(dev.form_factor),
+                "protocol": dev.protocol or "",
+                "capabilities": list(dev.capabilities or []),
+                "status": dev_status,
+                "blackScreenDetected": bool(res.black_screen_detected),
+                "scrollPercent": max(0, min(100, int(res.scroll_percent or 0))),
+                "softKeyboardVisible": bool(res.soft_keyboard_visible),
+                "latencyMs": res.latency_ms,
+                "lcpSec": res.lcp_sec,
+                "qaIssues": qa_issues,
+                "consoleErrors": console_errors,
+                "failedRequests": failed_requests,
+            }
+        )
+    return device_entries
+
+
+def _collect_device_issue_details(entry: dict[str, Any]) -> list[str]:
+    """Render Markdown issue detail bullets for a single serialized device entry."""
+    details: list[str] = []
+    device_label = _sanitize_md_text(entry.get("device"), fallback="(unknown)")
+    if entry.get("blackScreenDetected"):
+        hitl_vp_parts = _format_viewport_state_parts(entry)
+        hitl_ctx = f" ({_md_inline_code(', '.join(hitl_vp_parts))})" if hitl_vp_parts else ""
+        details.append(
+            f"- **[HITL / FLAG_SECURE] {device_label}**{hitl_ctx}: "
+            "Black screen detected (FLAG_SECURE); manual HITL verification required."
+        )
+    for issue in entry["qaIssues"]:
+        conf = issue.get("confidence")
+        conf_str = f"{float(conf):.2f}" if isinstance(conf, (int, float)) else "N/A"
+        issue_label = _sanitize_md_text(issue.get("label"), fallback="QA")
+        issue_selector = _md_inline_code(issue.get("selector"))
+        issue_title = _sanitize_md_text(issue.get("title"), fallback="(empty)")
+        issue_suggestion = _md_inline_code(issue.get("suggestion"))
+        details.append(
+            f"- **[{issue_label}] {device_label}** ({issue_selector}, "
+            f"conf={conf_str}): {issue_title} -> "
+            f"Fix: {issue_suggestion}"
+        )
+    for err in entry["consoleErrors"]:
+        err_message = _md_inline_code(err.get("message"))
+        details.append(f"- **[CONSOLE] {device_label}**: {err_message}")
+    for req in entry["failedRequests"]:
+        req_method = _sanitize_md_text(req.get("method"), fallback="UNKNOWN")
+        req_url = _sanitize_md_text(req.get("url"), fallback="(empty)")
+        req_code = _md_inline_code(f"{req_method} {req_url}")
+        details.append(f"- **[HTTP {req['status']}] {device_label}**: {req_code}")
+    return details
+
+
+def _render_fix_plan_markdown(payload: dict[str, Any]) -> str:
+    """Render fix-plan.md from a devicelab.audit_bundle.v1 payload."""
+    route = payload["route"]
+    target_url = payload["targetUrl"]
+    scope = payload["scope"]
+    sheet_mode = payload["sheetMode"]
+    sheet_files = payload["contactSheetFiles"]
+    summary_counts = payload["summary"]
+    device_entries = payload["devices"]
+
+    safe_route_code = _md_inline_code(route, fallback="/")
+    safe_target_url_code = _md_inline_code(target_url, fallback="(empty)")
+    safe_target_url_text = _sanitize_md_text(target_url, fallback="(empty)")
+    viewport_notes: list[str] = []
+    for entry in device_entries:
+        vp_parts = _format_viewport_state_parts(entry)
+        if vp_parts:
+            vp_device = _sanitize_md_text(entry.get("device"), fallback="(unknown)")
+            viewport_notes.append(f"{vp_device} ({_md_inline_code(', '.join(vp_parts))})")
+
+    md_lines: list[str] = [
+        f"# DeviceLab Audit Report ({safe_route_code})",
+        "",
+        f"- Target URL: {safe_target_url_code}",
+        f"- Scope: `{scope}` / Sheet Mode: `{sheet_mode}`",
+        (
+            f"- Summary: `{len(device_entries)}` device(s) · "
+            f"`PASS {summary_counts['pass']}` / `QA {summary_counts['qa']}` / "
+            f"`ERR {summary_counts['err']}`"
+        ),
+        f"- Contact Sheets: {', '.join(_md_inline_code(f) for f in sheet_files) or 'none'}",
+    ]
+    if viewport_notes:
+        md_lines.append(f"- Viewport State: {'; '.join(viewport_notes)}")
+    md_lines.extend(
+        [
+            "",
+            "| Device | OS / Browser | Viewport | LCP | QA Issues | Console Err | Net Err |",
+            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    issue_details: list[str] = []
+    for entry in device_entries:
+        lcp_display = _format_lcp(entry.get("lcpSec"))
+        os_part = _sanitize_md_text(entry.get("os"))
+        browser_part = _sanitize_md_text(entry.get("browser"))
+        os_browser = " / ".join(p for p in (os_part, browser_part) if p) or "—"
+        device_table_cell = _md_table_cell(entry.get("device"), fallback="—")
+        os_browser_cell = _md_table_cell(os_browser, fallback="—")
+        viewport_cell = _md_inline_code(entry.get("viewport"), fallback="—", escape_pipes=True)
+        md_lines.append(
+            f"| {device_table_cell} | {os_browser_cell} | "
+            f"{viewport_cell} | {lcp_display} | "
+            f"{len(entry['qaIssues'])} | {len(entry['consoleErrors'])} | "
+            f"{len(entry['failedRequests'])} |"
+        )
+        issue_details.extend(_collect_device_issue_details(entry))
+
+    md_lines.extend(["", "## Detected Issues & Minimal Fix Plan", ""])
+    md_lines.extend(issue_details or ["- No layout, console, or network errors detected."])
+    prompt_body_lines = [
+        (
+            f"Fix the mobile Web QA issues detected on {safe_target_url_text} "
+            "while keeping desktop intact:"
+        ),
+        *(issue_details or ["Verify all viewports remain PASS."]),
+    ]
+    prompt_fence = _md_code_fence(prompt_body_lines)
+    md_lines.extend(
+        [
+            "",
+            "## Prompt for Coding Agent",
+            "",
+            f"{prompt_fence}text",
+            *prompt_body_lines,
+            prompt_fence,
+        ]
+    )
+    return "\n".join(md_lines) + "\n"
+
+
+def _create_deterministic_zip(bundle_dir: Path, archive_path: Path, members: list[str]) -> None:
+    """Write a deterministic zip archive containing sorted members from bundle_dir."""
+    with zipfile.ZipFile(archive_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for member in sorted(members):
+            info = zipfile.ZipInfo(filename=member, date_time=_DETERMINISTIC_ZIP_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, (bundle_dir / member).read_bytes())
+
+
+def _collect_prunable_bundles(root: Path) -> list[tuple[float, float, str, Path, int]]:
+    """Collect and sort validated bundles under root oldest-first for eviction checks."""
+    bundles: list[tuple[float, float, str, Path, int]] = []
+    for safe_id, resolved_entry, resolved_json in _iter_validated_bundles(root):
+        timestamps = _parse_bundle_timestamp(resolved_json)
+        if timestamps is None:
+            continue
+        sort_ts, mtime = timestamps
+        size_bytes = _directory_size_bytes(resolved_entry)
+        bundles.append((sort_ts, mtime, safe_id, resolved_entry, size_bytes))
+    bundles.sort(key=lambda item: (item[0], item[1], item[2]))
+    return bundles
+
+
+def _select_bundles_to_evict(
+    bundles: list[tuple[float, float, str, Path, int]],
+    *,
+    keep_id: str | None,
+    max_bundles: int | None,
+    max_total_bytes: int | None,
+    max_age_sec: float | None,
+    now_ts: float,
+) -> list[tuple[str, Path]]:
+    """Select expired or excess bundle directories to evict while preserving keep_id."""
+    to_delete: list[tuple[str, Path]] = []
+    remaining: list[tuple[float, float, str, Path, int]] = []
+    for item in bundles:
+        sort_ts, _mtime, safe_id, resolved_entry, _size_bytes = item
+        if max_age_sec is not None and safe_id != keep_id and (now_ts - sort_ts) > max_age_sec:
+            to_delete.append((safe_id, resolved_entry))
+        else:
+            remaining.append(item)
+
+    kept_count = len(remaining)
+    kept_bytes = sum(item[4] for item in remaining)
+    for _sort_ts, _mtime, safe_id, resolved_entry, size_bytes in remaining:
+        over_count = max_bundles is not None and kept_count > max_bundles
+        over_bytes = max_total_bytes is not None and kept_bytes > max_total_bytes
+        if not over_count and not over_bytes:
+            break
+        if safe_id == keep_id:
+            continue
+        to_delete.append((safe_id, resolved_entry))
+        kept_count -= 1
+        kept_bytes -= size_bytes
+
+    return to_delete
+
+
+def _extract_bundle_summary_counts(data: dict[str, Any], devices: list[Any]) -> dict[str, int]:
+    """Read stored summary counts or fall back to summarizing device statuses."""
+    raw_summary = data.get("summary")
+    if isinstance(raw_summary, dict):
+        return {
+            "pass": int(raw_summary.get("pass", 0) or 0),
+            "qa": int(raw_summary.get("qa", 0) or 0),
+            "err": int(raw_summary.get("err", 0) or 0),
+        }
+    return _summarize_bundle_statuses(devices)
+
+
+def _build_stored_bundle_record(
+    safe_id: str,
+    resolved_dir: Path,
+    resolved_json: Path,
+) -> tuple[str, float, dict[str, Any]] | None:
+    """Load and summarize a validated stored audit bundle directory."""
+    try:
+        data = json.loads(resolved_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    generated_at = str(data.get("generatedAt") or "")
+    raw_scope = data.get("scope")
+    scope = raw_scope if raw_scope in {"issues", "all"} else "issues"
+    serials = _normalize_serials(data.get("serials"), validate=False)
+    sheet_files = [f for f in (data.get("contactSheetFiles") or []) if isinstance(f, str)]
+    devices = data.get("devices") or []
+    summary_counts = _extract_bundle_summary_counts(data, devices)
+    archive_name = f"audit-bundle-{safe_id}.zip"
+    archive_path = resolved_dir / archive_name
+    try:
+        file_count = sum(1 for p in resolved_dir.iterdir() if p.is_file())
+        has_archive = archive_path.is_file()
+        mtime = resolved_json.stat().st_mtime
+    except OSError:
+        return None
+
+    summary = {
+        "bundle_id": safe_id,
+        "bundle_dir": str(resolved_dir),
+        "generatedAt": generated_at,
+        "targetUrl": str(data.get("targetUrl") or ""),
+        "route": str(data.get("route") or "/"),
+        "scope": scope,
+        "sheetMode": str(data.get("sheetMode") or "single"),
+        "serials": serials,
+        "deviceCount": len(devices),
+        "summary": summary_counts,
+        "contactSheetCount": len(sheet_files),
+        "fileCount": file_count,
+        "hasArchive": has_archive,
+        "archiveFilename": archive_name if has_archive else None,
+        "contactSheetFiles": sheet_files,
+    }
+    return (generated_at, mtime, summary)
+
+
 class AuditBundleGenerator:
     """Generates PNG contact sheets, devicelab.audit_bundle.v1 JSON, and fix-plan.md."""
 
@@ -399,112 +781,13 @@ class AuditBundleGenerator:
         bundle_dir = self.output_root / clean_id
         bundle_dir.mkdir(parents=True, exist_ok=True)
 
-        normalized_serials: list[str] | None = None
-        if serials is not None:
-            cleaned_serials: list[str] = []
-            for raw_serial in serials:
-                if not isinstance(raw_serial, str):
-                    continue
-                stripped = raw_serial.strip()
-                if not stripped:
-                    continue
-                valid_serial = validate_serial(stripped)
-                if valid_serial not in cleaned_serials:
-                    cleaned_serials.append(valid_serial)
-            normalized_serials = cleaned_serials or None
-
-        paired = [(d, inspections[d.serial]) for d in devices if d.serial in inspections]
-        if scope == "issues":
-            flagged = [
-                (d, res)
-                for d, res in paired
-                if res.qa_issues
-                or any(c.level == "error" for c in res.console_logs)
-                or any(n.status >= 400 for n in res.network_logs)
-                or res.black_screen_detected
-            ]
-            selected = flagged if flagged else paired
-        else:
-            selected = paired
-
-        sheet_files: list[str] = []
-        if selected:
-            if sheet_mode == "per_device":
-                tile_w, tile_h, pad = 400, 460, 20
-                for dev, res in selected:
-                    fname = f"sheet-{validate_safe_filename(dev.serial)}.png"
-                    img = Image.new("RGB", (tile_w + pad * 2, tile_h + pad * 2), color=_BG)
-                    _draw_device_tile(img, pad, pad, tile_w, tile_h, dev, res)
-                    img.save(bundle_dir / fname, format="PNG")
-                    sheet_files.append(fname)
-            else:
-                cols = min(2, max(1, len(selected)))
-                rows = (len(selected) + cols - 1) // cols
-                tile_w, tile_h, pad, header_h = 380, 430, 18, 48
-                w = pad + cols * (tile_w + pad)
-                h = header_h + pad + rows * (tile_h + pad)
-                img = Image.new("RGB", (w, h), color=_BG)
-                draw = ImageDraw.Draw(img)
-                draw.rectangle([0, 0, w, header_h], fill=_ELEVATED)
-                draw.text(
-                    (pad, 16),
-                    f"DeviceLab Audit Contact Sheet · {target_url} · {len(selected)} device(s)",
-                    fill=_TEXT,
-                    font=_load_font(12, bold=False),
-                )
-                for idx, (dev, res) in enumerate(selected):
-                    r, c = divmod(idx, cols)
-                    tx = pad + c * (tile_w + pad)
-                    ty = header_h + pad + r * (tile_h + pad)
-                    _draw_device_tile(img, tx, ty, tile_w, tile_h, dev, res)
-                fname = "contact-sheet-all.png"
-                img.save(bundle_dir / fname, format="PNG")
-                sheet_files.append(fname)
+        normalized_serials = _normalize_serials(serials, validate=True)
+        selected = _select_audit_devices(devices, inspections, scope)
+        sheet_files = _render_contact_sheets(selected, bundle_dir, target_url, sheet_mode)
 
         route = urlparse(target_url).path or "/"
-        summary_counts = {"pass": 0, "qa": 0, "err": 0}
-        device_entries: list[dict[str, Any]] = []
-
-        for dev, res in selected:
-            qa_issues = [issue.model_dump() for issue in (res.qa_issues or [])]
-            console_errors = [
-                c.model_dump() for c in (res.console_logs or []) if c.level == "error"
-            ]
-            failed_requests = [n.model_dump() for n in (res.network_logs or []) if n.status >= 400]
-            dev_status = _classify_device_status(
-                qa_issue_count=len(qa_issues),
-                console_error_count=len(console_errors),
-                net_error_count=len(failed_requests),
-                black_screen=bool(res.black_screen_detected),
-            )
-            if dev_status == "ERR":
-                summary_counts["err"] += 1
-            elif dev_status == "QA":
-                summary_counts["qa"] += 1
-            else:
-                summary_counts["pass"] += 1
-
-            device_entries.append(
-                {
-                    "device": dev.name or dev.serial,
-                    "serial": dev.serial,
-                    "os": dev.os or "",
-                    "browser": dev.browser or "",
-                    "viewport": dev.viewport or f"{dev.width}x{dev.height}",
-                    "formFactor": str(dev.form_factor),
-                    "protocol": dev.protocol or "",
-                    "capabilities": list(dev.capabilities or []),
-                    "status": dev_status,
-                    "blackScreenDetected": bool(res.black_screen_detected),
-                    "scrollPercent": max(0, min(100, int(res.scroll_percent or 0))),
-                    "softKeyboardVisible": bool(res.soft_keyboard_visible),
-                    "latencyMs": res.latency_ms,
-                    "lcpSec": res.lcp_sec,
-                    "qaIssues": qa_issues,
-                    "consoleErrors": console_errors,
-                    "failedRequests": failed_requests,
-                }
-            )
+        device_entries = _build_device_entries(selected)
+        summary_counts = _summarize_bundle_statuses(device_entries)
 
         payload: dict[str, Any] = {
             "schema": "devicelab.audit_bundle.v1",
@@ -525,138 +808,17 @@ class AuditBundleGenerator:
         json_path = bundle_dir / "audit-bundle.json"
         json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        safe_route_code = _md_inline_code(route, fallback="/")
-        safe_target_url_code = _md_inline_code(target_url, fallback="(empty)")
-        safe_target_url_text = _sanitize_md_text(target_url, fallback="(empty)")
-        viewport_notes: list[str] = []
-        for entry in payload["devices"]:
-            vp_parts: list[str] = []
-            scroll_pct = entry.get("scrollPercent")
-            if isinstance(scroll_pct, int) and not isinstance(scroll_pct, bool) and scroll_pct > 0:
-                vp_parts.append(f"scroll={scroll_pct}%")
-            if entry.get("softKeyboardVisible"):
-                vp_parts.append("keyboard=open")
-            if vp_parts:
-                vp_device = _sanitize_md_text(entry.get("device"), fallback="(unknown)")
-                viewport_notes.append(f"{vp_device} ({_md_inline_code(', '.join(vp_parts))})")
-
-        md_lines: list[str] = [
-            f"# DeviceLab Audit Report ({safe_route_code})",
-            "",
-            f"- Target URL: {safe_target_url_code}",
-            f"- Scope: `{scope}` / Sheet Mode: `{sheet_mode}`",
-            (
-                f"- Summary: `{len(device_entries)}` device(s) · "
-                f"`PASS {summary_counts['pass']}` / `QA {summary_counts['qa']}` / "
-                f"`ERR {summary_counts['err']}`"
-            ),
-            f"- Contact Sheets: {', '.join(_md_inline_code(f) for f in sheet_files) or 'none'}",
-        ]
-        if viewport_notes:
-            md_lines.append(f"- Viewport State: {'; '.join(viewport_notes)}")
-        md_lines.extend(
-            [
-                "",
-                "| Device | OS / Browser | Viewport | LCP | QA Issues | Console Err | Net Err |",
-                "| :--- | :--- | :--- | ---: | ---: | ---: | ---: |",
-            ]
-        )
-        issue_details: list[str] = []
-        for entry in payload["devices"]:
-            lcp_display = _format_lcp(entry.get("lcpSec"))
-            os_part = _sanitize_md_text(entry.get("os"))
-            browser_part = _sanitize_md_text(entry.get("browser"))
-            os_browser = " / ".join(p for p in (os_part, browser_part) if p) or "—"
-            device_table_cell = _md_table_cell(entry.get("device"), fallback="—")
-            os_browser_cell = _md_table_cell(os_browser, fallback="—")
-            viewport_cell = _md_inline_code(entry.get("viewport"), fallback="—", escape_pipes=True)
-            md_lines.append(
-                f"| {device_table_cell} | {os_browser_cell} | "
-                f"{viewport_cell} | {lcp_display} | "
-                f"{len(entry['qaIssues'])} | {len(entry['consoleErrors'])} | "
-                f"{len(entry['failedRequests'])} |"
-            )
-            device_label = _sanitize_md_text(entry.get("device"), fallback="(unknown)")
-            if entry.get("blackScreenDetected"):
-                hitl_vp_parts: list[str] = []
-                scroll_pct = entry.get("scrollPercent")
-                if (
-                    isinstance(scroll_pct, int)
-                    and not isinstance(scroll_pct, bool)
-                    and scroll_pct > 0
-                ):
-                    hitl_vp_parts.append(f"scroll={scroll_pct}%")
-                if entry.get("softKeyboardVisible"):
-                    hitl_vp_parts.append("keyboard=open")
-                hitl_ctx = (
-                    f" ({_md_inline_code(', '.join(hitl_vp_parts))})"
-                    if hitl_vp_parts
-                    else ""
-                )
-                issue_details.append(
-                    f"- **[HITL / FLAG_SECURE] {device_label}**{hitl_ctx}: "
-                    "Black screen detected (FLAG_SECURE); manual HITL verification required."
-                )
-            for issue in entry["qaIssues"]:
-                conf = issue.get("confidence")
-                conf_str = f"{float(conf):.2f}" if isinstance(conf, (int, float)) else "N/A"
-                issue_label = _sanitize_md_text(issue.get("label"), fallback="QA")
-                issue_selector = _md_inline_code(issue.get("selector"))
-                issue_title = _sanitize_md_text(issue.get("title"), fallback="(empty)")
-                issue_suggestion = _md_inline_code(issue.get("suggestion"))
-                issue_details.append(
-                    f"- **[{issue_label}] {device_label}** ({issue_selector}, "
-                    f"conf={conf_str}): {issue_title} -> "
-                    f"Fix: {issue_suggestion}"
-                )
-            for err in entry["consoleErrors"]:
-                err_message = _md_inline_code(err.get("message"))
-                issue_details.append(
-                    f"- **[CONSOLE] {device_label}**: {err_message}"
-                )
-            for req in entry["failedRequests"]:
-                req_method = _sanitize_md_text(req.get("method"), fallback="UNKNOWN")
-                req_url = _sanitize_md_text(req.get("url"), fallback="(empty)")
-                req_code = _md_inline_code(f"{req_method} {req_url}")
-                issue_details.append(
-                    f"- **[HTTP {req['status']}] {device_label}**: "
-                    f"{req_code}"
-                )
-
-        md_lines.extend(["", "## Detected Issues & Minimal Fix Plan", ""])
-        md_lines.extend(issue_details or ["- No layout, console, or network errors detected."])
-        prompt_body_lines = [
-            (
-                f"Fix the mobile Web QA issues detected on {safe_target_url_text} "
-                "while keeping desktop intact:"
-            ),
-            *(issue_details or ["Verify all viewports remain PASS."]),
-        ]
-        prompt_fence = _md_code_fence(prompt_body_lines)
-        md_lines.extend(
-            [
-                "",
-                "## Prompt for Coding Agent",
-                "",
-                f"{prompt_fence}text",
-                *prompt_body_lines,
-                prompt_fence,
-            ]
-        )
-
-        fix_plan_md = "\n".join(md_lines) + "\n"
+        fix_plan_md = _render_fix_plan_markdown(payload)
         md_path = bundle_dir / "fix-plan.md"
         md_path.write_text(fix_plan_md, encoding="utf-8")
 
         archive_name = f"audit-bundle-{clean_id}.zip"
         archive_path = bundle_dir / archive_name
-        archive_members = sorted([*sheet_files, "audit-bundle.json", "fix-plan.md"])
-        with zipfile.ZipFile(archive_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for member in archive_members:
-                info = zipfile.ZipInfo(filename=member, date_time=_DETERMINISTIC_ZIP_TIME)
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.external_attr = 0o644 << 16
-                zf.writestr(info, (bundle_dir / member).read_bytes())
+        _create_deterministic_zip(
+            bundle_dir,
+            archive_path,
+            [*sheet_files, "audit-bundle.json", "fix-plan.md"],
+        )
 
         self._prune_old_bundles(keep_id=clean_id)
 
@@ -684,60 +846,18 @@ class AuditBundleGenerator:
         deleted: list[str] = []
         with self._prune_lock:
             root = self.output_root.resolve()
-            if not root.is_dir():
-                return []
-
-            # (sort_ts, mtime, bundle_id, resolved_dir, size_bytes)
-            bundles: list[tuple[float, float, str, Path, int]] = []
-            try:
-                entries = list(root.iterdir())
-            except OSError:
-                return []
-
-            for entry in entries:
-                validated = _resolve_validated_bundle_paths(root, entry)
-                if validated is None:
-                    continue
-                safe_id, resolved_entry, resolved_json = validated
-                timestamps = _parse_bundle_timestamp(resolved_json)
-                if timestamps is None:
-                    continue
-                sort_ts, mtime = timestamps
-                size_bytes = _directory_size_bytes(resolved_entry)
-                bundles.append((sort_ts, mtime, safe_id, resolved_entry, size_bytes))
-
+            bundles = _collect_prunable_bundles(root)
             if not bundles:
                 return []
 
-            bundles.sort(key=lambda item: (item[0], item[1], item[2]))
-            now_ts = datetime.now(UTC).timestamp()
-
-            to_delete: list[tuple[str, Path]] = []
-            remaining: list[tuple[float, float, str, Path, int]] = []
-            for item in bundles:
-                sort_ts, _mtime, safe_id, resolved_entry, _size_bytes = item
-                if (
-                    self.max_age_sec is not None
-                    and safe_id != keep_id
-                    and (now_ts - sort_ts) > self.max_age_sec
-                ):
-                    to_delete.append((safe_id, resolved_entry))
-                else:
-                    remaining.append(item)
-
-            kept_count = len(remaining)
-            kept_bytes = sum(item[4] for item in remaining)
-            for _sort_ts, _mtime, safe_id, resolved_entry, size_bytes in remaining:
-                over_count = self.max_bundles is not None and kept_count > self.max_bundles
-                over_bytes = self.max_total_bytes is not None and kept_bytes > self.max_total_bytes
-                if not over_count and not over_bytes:
-                    break
-                if safe_id == keep_id:
-                    continue
-                to_delete.append((safe_id, resolved_entry))
-                kept_count -= 1
-                kept_bytes -= size_bytes
-
+            to_delete = _select_bundles_to_evict(
+                bundles,
+                keep_id=keep_id,
+                max_bundles=self.max_bundles,
+                max_total_bytes=self.max_total_bytes,
+                max_age_sec=self.max_age_sec,
+                now_ts=datetime.now(UTC).timestamp(),
+            )
             for safe_id, resolved_entry in to_delete:
                 if resolved_entry.parent != root or resolved_entry.is_symlink():
                     continue
@@ -751,89 +871,11 @@ class AuditBundleGenerator:
 
     def list_bundles(self, *, limit: int = 20) -> list[dict[str, Any]]:
         """List recent audit bundle summaries under output_root sorted newest first."""
-        root = self.output_root.resolve()
-        if not root.is_dir():
-            return []
-
-        try:
-            entries = list(root.iterdir())
-        except OSError:
-            return []
-
         records: list[tuple[str, float, dict[str, Any]]] = []
-        for entry in entries:
-            validated = _resolve_validated_bundle_paths(root, entry)
-            if validated is None:
-                continue
-            safe_id, resolved_dir, resolved_json = validated
-            try:
-                data = json.loads(resolved_json.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if not isinstance(data, dict):
-                continue
-
-            generated_at = str(data.get("generatedAt") or "")
-            raw_scope = data.get("scope")
-            scope = raw_scope if raw_scope in {"issues", "all"} else "issues"
-            raw_serials = data.get("serials")
-            serials: list[str] | None = None
-            if isinstance(raw_serials, list):
-                cleaned_serials: list[str] = []
-                for s in raw_serials:
-                    if isinstance(s, str) and s.strip():
-                        s_clean = s.strip()
-                        if s_clean not in cleaned_serials:
-                            cleaned_serials.append(s_clean)
-                serials = cleaned_serials or None
-            sheet_files = [
-                f for f in (data.get("contactSheetFiles") or []) if isinstance(f, str)
-            ]
-            devices = data.get("devices") or []
-            raw_summary = data.get("summary")
-            if isinstance(raw_summary, dict):
-                summary_counts = {
-                    "pass": int(raw_summary.get("pass", 0) or 0),
-                    "qa": int(raw_summary.get("qa", 0) or 0),
-                    "err": int(raw_summary.get("err", 0) or 0),
-                }
-            else:
-                summary_counts = {"pass": 0, "qa": 0, "err": 0}
-                for dev_entry in devices:
-                    if not isinstance(dev_entry, dict):
-                        continue
-                    st = _classify_device_status(
-                        qa_issue_count=len(dev_entry.get("qaIssues") or []),
-                        console_error_count=len(dev_entry.get("consoleErrors") or []),
-                        net_error_count=len(dev_entry.get("failedRequests") or []),
-                    )
-                    summary_counts[st.lower()] += 1
-            archive_name = f"audit-bundle-{safe_id}.zip"
-            archive_path = resolved_dir / archive_name
-            try:
-                file_count = sum(1 for p in resolved_dir.iterdir() if p.is_file())
-                has_archive = archive_path.is_file()
-                mtime = resolved_json.stat().st_mtime
-            except OSError:
-                continue
-            summary = {
-                "bundle_id": safe_id,
-                "bundle_dir": str(resolved_dir),
-                "generatedAt": generated_at,
-                "targetUrl": str(data.get("targetUrl") or ""),
-                "route": str(data.get("route") or "/"),
-                "scope": scope,
-                "sheetMode": str(data.get("sheetMode") or "single"),
-                "serials": serials,
-                "deviceCount": len(devices),
-                "summary": summary_counts,
-                "contactSheetCount": len(sheet_files),
-                "fileCount": file_count,
-                "hasArchive": has_archive,
-                "archiveFilename": archive_name if has_archive else None,
-                "contactSheetFiles": sheet_files,
-            }
-            records.append((generated_at, mtime, summary))
+        for safe_id, resolved_dir, resolved_json in _iter_validated_bundles(self.output_root):
+            record = _build_stored_bundle_record(safe_id, resolved_dir, resolved_json)
+            if record is not None:
+                records.append(record)
 
         records.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return [item[2] for item in records[: max(0, limit)]]
@@ -997,12 +1039,40 @@ def _summarize_unmatched_device(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _summarize_bundle_statuses(devices: list[dict[str, Any]]) -> dict[str, int]:
+def _summarize_bundle_statuses(devices: list[Any]) -> dict[str, int]:
     counts = {"pass": 0, "qa": 0, "err": 0}
     for entry in devices:
+        if not isinstance(entry, dict):
+            continue
         st = _extract_device_status(entry)
         counts[st.lower()] += 1
     return counts
+
+
+_DIFF_ISSUE_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("regressed", "REGRESSED"),
+    ("resolved", "RESOLVED"),
+    ("persisting", "PERSISTING"),
+)
+_DIFF_UNMATCHED_DEVICE_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("addedDevices", "ADDED DEVICE"),
+    ("removedDevices", "REMOVED DEVICE"),
+)
+
+
+def _build_diff_bundle_meta(
+    bundle_id: str,
+    bundle_data: dict[str, Any],
+    device_count: int,
+) -> dict[str, Any]:
+    """Build the 5-key baseline/target metadata dict for devicelab.audit_diff.v1."""
+    return {
+        "bundle_id": bundle_id,
+        "generatedAt": str(bundle_data.get("generatedAt") or ""),
+        "targetUrl": str(bundle_data.get("targetUrl") or ""),
+        "route": str(bundle_data.get("route") or "/"),
+        "deviceCount": device_count,
+    }
 
 
 def _format_lcp_delta(delta: float | None) -> str:
@@ -1064,27 +1134,16 @@ def _render_diff_markdown(diff: dict[str, Any]) -> str:
             f"{counts['resolved']} | {counts['regressed']} | {counts['persisting']} |"
         )
         dev_label = _sanitize_md_text(dev.get("device"), fallback="(unknown)")
-        for item in dev["regressed"]:
-            detail_lines.append(
-                f"- **[REGRESSED] {dev_label}**: {_md_inline_code(item.get('summary'))}"
-            )
-        for item in dev["resolved"]:
-            detail_lines.append(
-                f"- **[RESOLVED] {dev_label}**: {_md_inline_code(item.get('summary'))}"
-            )
-        for item in dev["persisting"]:
-            detail_lines.append(
-                f"- **[PERSISTING] {dev_label}**: {_md_inline_code(item.get('summary'))}"
-            )
+        for key, tag in _DIFF_ISSUE_CATEGORIES:
+            for item in dev[key]:
+                detail_lines.append(
+                    f"- **[{tag}] {dev_label}**: {_md_inline_code(item.get('summary'))}"
+                )
 
-    if diff["addedDevices"]:
-        for dev in diff["addedDevices"]:
+    for key, tag in _DIFF_UNMATCHED_DEVICE_CATEGORIES:
+        for dev in diff[key]:
             dev_label = _sanitize_md_text(dev.get("device"), fallback="(unknown)")
-            detail_lines.append(f"- **[ADDED DEVICE] {dev_label}** ({dev['status']})")
-    if diff["removedDevices"]:
-        for dev in diff["removedDevices"]:
-            dev_label = _sanitize_md_text(dev.get("device"), fallback="(unknown)")
-            detail_lines.append(f"- **[REMOVED DEVICE] {dev_label}** ({dev['status']})")
+            detail_lines.append(f"- **[{tag}] {dev_label}** ({dev['status']})")
 
     lines.extend(["", "## Issue Changes", ""])
     lines.extend(detail_lines or ["- No issue changes detected between baseline and target."])
@@ -1199,20 +1258,8 @@ def compute_bundle_diff(
 
     diff: dict[str, Any] = {
         "schema": "devicelab.audit_diff.v1",
-        "baseline": {
-            "bundle_id": baseline_id,
-            "generatedAt": str(baseline_data.get("generatedAt") or ""),
-            "targetUrl": str(baseline_data.get("targetUrl") or ""),
-            "route": str(baseline_data.get("route") or "/"),
-            "deviceCount": len(raw_base_devices),
-        },
-        "target": {
-            "bundle_id": target_id,
-            "generatedAt": str(target_data.get("generatedAt") or ""),
-            "targetUrl": str(target_data.get("targetUrl") or ""),
-            "route": str(target_data.get("route") or "/"),
-            "deviceCount": len(raw_target_devices),
-        },
+        "baseline": _build_diff_bundle_meta(baseline_id, baseline_data, len(raw_base_devices)),
+        "target": _build_diff_bundle_meta(target_id, target_data, len(raw_target_devices)),
         "summary": {
             "sharedDeviceCount": len(device_diffs),
             "addedDeviceCount": len(added_devices),
