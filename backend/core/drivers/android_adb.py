@@ -15,7 +15,6 @@ import asyncio
 import base64
 import inspect
 import logging
-import os
 import re
 import shutil
 import subprocess
@@ -28,6 +27,7 @@ from typing import Any
 import httpx
 
 from backend.core.drivers.base import (
+    PNG_MAGIC,
     VISUAL_QA_JS,
     build_qa_issues,
     compress_ui_xml,
@@ -43,6 +43,13 @@ from backend.core.models import (
     WebInspectResult,
 )
 from backend.core.security import validate_keycode, validate_serial, validate_url, validate_xpath
+from backend.core.wifi_store import (
+    WifiTargetStore,
+    parse_adb_wifi_targets,
+    select_preferred_ipv4,
+    validate_wifi_host,
+    validate_wifi_target,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,33 +101,73 @@ DEFAULT_ADB_WIFI_CONNECT_TIMEOUT_SEC = 2.0
 DEFAULT_ADB_WIFI_COOLDOWN_SEC = 20.0
 _QA_CACHE_TTL_SEC = 10.0
 
-_WIFI_TARGET_RE = re.compile(r"\A([A-Za-z0-9][A-Za-z0-9._-]*):(\d{1,5})\Z")
+
+def is_wifi_serial(serial: str) -> bool:
+    """Return True when an ADB serial is a TCP/Wi-Fi `host:port` identifier."""
+    return ":" in serial
 
 
-def parse_adb_wifi_targets(raw: str | None = None) -> list[str]:
-    """Parse DEVICELAB_ADB_WIFI_TARGETS into validated deduplicated host:port entries."""
-    source = os.environ.get("DEVICELAB_ADB_WIFI_TARGETS", "") if raw is None else raw
-    if not source or not source.strip():
-        return []
-    targets: list[str] = []
-    seen: set[str] = set()
-    for part in source.split(","):
-        candidate = part.strip()
-        if not candidate or candidate in seen:
-            continue
-        match = _WIFI_TARGET_RE.fullmatch(candidate)
-        if not match:
-            logger.warning("Ignoring invalid DEVICELAB_ADB_WIFI_TARGETS entry: %r", candidate)
-            continue
-        port = int(match.group(2))
-        if port < 1 or port > 65535:
-            logger.warning(
-                "Ignoring out-of-range port in DEVICELAB_ADB_WIFI_TARGETS: %r", candidate
-            )
-            continue
-        seen.add(candidate)
-        targets.append(candidate)
-    return targets
+def deduplicate_usb_wifi_devices(
+    devices: list[DeviceInfo],
+    hw_serial_map: dict[str, str],
+    store_entries: list[dict[str, str]] | None = None,
+) -> list[DeviceInfo]:
+    """Deduplicate USB and Wi-Fi transports sharing the same `ro.serialno` (USB preferred).
+
+    - When both USB and Wi-Fi entries exist for the same non-empty hardware serial,
+      only the USB entry is kept with `connection_type="usb"` and `wifi_target=<wifi_serial>`.
+    - When only Wi-Fi is connected (USB unplugged), the Wi-Fi entry is kept with
+      `connection_type="wifi"` and `wifi_target=<wifi_serial>`.
+    - For USB entries with a registered Wi-Fi target in `store_entries`, `wifi_target`
+      is populated even when the Wi-Fi socket is not currently listed.
+    """
+    store_by_hw: dict[str, str] = {}
+    for entry in store_entries or []:
+        hw = str(entry.get("hardware_serial") or "").strip()
+        tgt = str(entry.get("target") or "").strip()
+        if hw and tgt and hw not in store_by_hw:
+            store_by_hw[hw] = tgt
+
+    usb_by_hw: dict[str, DeviceInfo] = {}
+    wifi_by_hw: dict[str, list[DeviceInfo]] = {}
+    result: list[DeviceInfo] = []
+
+    for dev in devices:
+        is_wifi = is_wifi_serial(dev.serial)
+        hw = (hw_serial_map.get(dev.serial) or "").strip()
+        if is_wifi:
+            dev.connection_type = "wifi"
+            dev.wifi_target = dev.serial
+            if hw:
+                wifi_by_hw.setdefault(hw, []).append(dev)
+        else:
+            dev.connection_type = "usb"
+            if hw:
+                usb_by_hw[hw] = dev
+
+    emitted_wifi_hw: set[str] = set()
+    for dev in devices:
+        is_wifi = is_wifi_serial(dev.serial)
+        hw = (hw_serial_map.get(dev.serial) or "").strip()
+        if is_wifi:
+            if hw and hw in usb_by_hw:
+                # Duplicate Wi-Fi transport suppressed in favor of USB.
+                continue
+            if hw:
+                if hw in emitted_wifi_hw:
+                    continue
+                emitted_wifi_hw.add(hw)
+            result.append(dev)
+        else:
+            if hw and hw in wifi_by_hw:
+                dev.wifi_target = wifi_by_hw[hw][0].serial
+            elif hw and hw in store_by_hw:
+                dev.wifi_target = store_by_hw[hw]
+            elif dev.serial in store_by_hw:
+                dev.wifi_target = store_by_hw[dev.serial]
+            result.append(dev)
+
+    return result
 
 
 def _is_adb_connect_success(res: subprocess.CompletedProcess[str]) -> bool:
@@ -295,6 +342,7 @@ class AndroidAdbDriver:
         max_concurrent_adb: int = DEFAULT_MAX_CONCURRENT_ADB,
         *,
         wifi_targets: list[str] | None = None,
+        wifi_store: WifiTargetStore | None = None,
         wifi_connect_timeout_sec: float = DEFAULT_ADB_WIFI_CONNECT_TIMEOUT_SEC,
         wifi_cooldown_sec: float = DEFAULT_ADB_WIFI_COOLDOWN_SEC,
         clock: Callable[[], float] = time.monotonic,
@@ -305,6 +353,8 @@ class AndroidAdbDriver:
         self._adb_semaphore = asyncio.Semaphore(self._max_concurrent_adb)
         self._recent_qa_cache: dict[str, tuple[str, float, list[QaIssue]]] = {}
         self._current_urls: dict[str, str] = {}
+        self._hw_serial_cache: dict[str, str] = {}
+        self._wifi_store = wifi_store or WifiTargetStore()
         self._wifi_targets_override = (
             parse_adb_wifi_targets(",".join(wifi_targets)) if wifi_targets is not None else None
         )
@@ -317,7 +367,135 @@ class AndroidAdbDriver:
     def _get_wifi_targets(self) -> list[str]:
         if self._wifi_targets_override is not None:
             return list(self._wifi_targets_override)
-        return parse_adb_wifi_targets()
+        return self._wifi_store.merge_with_env()
+
+    def _read_hw_serial(self, dev: Any, serial: str) -> str:
+        cached = self._hw_serial_cache.get(serial)
+        if cached is not None:
+            return cached
+        hw_serial = ""
+        try:
+            prop = getattr(dev, "prop", None)
+            if prop is not None:
+                hw_serial = str(prop.get("ro.serialno") or "").strip()
+        except Exception:
+            hw_serial = ""
+        if not hw_serial and not is_wifi_serial(serial):
+            hw_serial = serial
+        if hw_serial:
+            self._hw_serial_cache[serial] = hw_serial
+        return hw_serial
+
+    async def _resolve_hw_serial(self, serial: str) -> str:
+        clean = validate_serial(serial)
+        cached = self._hw_serial_cache.get(clean)
+        if cached:
+            return cached
+        res = await self._adb(clean, "shell", "getprop", "ro.serialno", timeout=5.0)
+        hw_serial = (res.stdout or "").strip() if res.returncode == 0 else ""
+        if not hw_serial and not is_wifi_serial(clean):
+            hw_serial = clean
+        if hw_serial:
+            self._hw_serial_cache[clean] = hw_serial
+        return hw_serial
+
+    async def enable_wifi_adb(
+        self,
+        serial: str,
+        *,
+        host: str | None = None,
+        port: int = 5555,
+    ) -> dict[str, Any]:
+        """Enable TCP/IP ADB, connect `<host>:<port>`, and persist to Wi-Fi target store."""
+        clean = validate_serial(serial)
+        if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+            raise ValueError(f"Invalid Wi-Fi ADB port: {port!r}")
+        hw_serial = await self._resolve_hw_serial(clean)
+        if host is not None and host.strip():
+            target_host = validate_wifi_host(host)
+        else:
+            ip_res = await self._adb(
+                clean, "shell", "ip", "-o", "-4", "addr", "show", timeout=5.0
+            )
+            if ip_res.returncode != 0:
+                raise RuntimeError(f"Failed to query IPv4 addresses for {clean}")
+            detected = select_preferred_ipv4(ip_res.stdout)
+            if not detected:
+                raise ValueError(f"Could not detect IPv4 address for {clean}")
+            target_host = validate_wifi_host(detected)
+
+        target = validate_wifi_target(f"{target_host}:{port}")
+        tcpip_res = await self._adb(clean, "tcpip", str(port), timeout=5.0)
+        if tcpip_res.returncode != 0:
+            err = (tcpip_res.stderr or tcpip_res.stdout or "").strip()
+            raise RuntimeError(f"adb tcpip {port} failed for {clean}: {err}")
+
+        try:
+            conn_res = await asyncio.to_thread(
+                self._run_adb_global,
+                "connect",
+                target,
+                timeout=self._wifi_connect_timeout_sec,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"adb connect {target} timed out") from exc
+        if not _is_adb_connect_success(conn_res):
+            err = (conn_res.stdout or conn_res.stderr or "").strip()
+            raise RuntimeError(f"adb connect {target} failed: {err}")
+
+        self._wifi_cooldown_until.pop(target, None)
+        if hw_serial:
+            self._hw_serial_cache[target] = hw_serial
+        self._wifi_store.upsert(target, hardware_serial=hw_serial)
+        return {
+            "status": "ok",
+            "serial": clean,
+            "target": target,
+            "hardware_serial": hw_serial,
+        }
+
+    async def disable_wifi_adb(self, serial: str) -> dict[str, Any]:
+        """Remove Wi-Fi target from store, disconnect it, and revert USB device to USB mode."""
+        clean = validate_serial(serial)
+        hw_serial = self._hw_serial_cache.get(clean) or (
+            "" if is_wifi_serial(clean) else clean
+        )
+        removed = self._wifi_store.remove(
+            target=clean if is_wifi_serial(clean) else None,
+            hardware_serial=hw_serial or None,
+        )
+        targets_to_disconnect: list[str] = []
+        for candidate in (*removed, clean if is_wifi_serial(clean) else ""):
+            if candidate and candidate not in targets_to_disconnect:
+                targets_to_disconnect.append(candidate)
+
+        for target in targets_to_disconnect:
+            self._wifi_cooldown_until.pop(target, None)
+            with suppress(subprocess.TimeoutExpired, OSError):
+                await asyncio.to_thread(
+                    self._run_adb_global,
+                    "disconnect",
+                    target,
+                    timeout=self._wifi_connect_timeout_sec,
+                )
+
+        usb_serial: str | None = None
+        if not is_wifi_serial(clean):
+            usb_serial = clean
+        elif hw_serial:
+            for cached_serial, cached_hw in self._hw_serial_cache.items():
+                if not is_wifi_serial(cached_serial) and cached_hw == hw_serial:
+                    usb_serial = cached_serial
+                    break
+        if usb_serial:
+            with suppress(subprocess.TimeoutExpired, OSError, RuntimeError):
+                await self._adb(usb_serial, "usb", timeout=5.0)
+
+        return {
+            "status": "ok",
+            "serial": clean,
+            "removed_targets": targets_to_disconnect,
+        }
 
     def _run_adb_global(self, *args: str, timeout: float = 2.0) -> subprocess.CompletedProcess[str]:
         cmd = [self.adb_bin, *args]
@@ -462,6 +640,7 @@ class AndroidAdbDriver:
         serial = validate_serial(dev.serial)
         (
             (model, sdk, characteristics),
+            hw_serial,
             size_res,
             display_res,
             battery_res,
@@ -469,12 +648,15 @@ class AndroidAdbDriver:
             shizuku_res,
         ) = await asyncio.gather(
             asyncio.to_thread(self._read_device_props, dev, serial),
+            asyncio.to_thread(self._read_hw_serial, dev, serial),
             self._adb(serial, "shell", "wm", "size"),
             self._adb(serial, "shell", "dumpsys", "window", "displays"),
             self._adb(serial, "shell", "dumpsys", "battery"),
             self._adb(serial, "shell", "cmd", "thermalservice", "headroom", "10"),
             self._adb(serial, "shell", "pm", "list", "packages", "moe.shizuku.privileged.api"),
         )
+        if hw_serial:
+            self._hw_serial_cache[serial] = hw_serial
         width, height, density, _ = parse_display_info(
             display_res.stdout, wm_size_output=size_res.stdout
         )
@@ -505,6 +687,8 @@ class AndroidAdbDriver:
                 "wake",
                 "visual_qa",
             ],
+            connection_type="wifi" if is_wifi_serial(serial) else "usb",
+            wifi_target=serial if is_wifi_serial(serial) else None,
         )
 
     async def list_devices(self) -> list[DeviceInfo]:
@@ -518,7 +702,11 @@ class AndroidAdbDriver:
                 raw_devices = await asyncio.to_thread(self._list_adb_devices)
         if not raw_devices:
             return []
-        return list(await asyncio.gather(*(self._inspect_device(dev) for dev in raw_devices)))
+        inspected = list(await asyncio.gather(*(self._inspect_device(dev) for dev in raw_devices)))
+        store_entries = self._wifi_store.load_entries()
+        return deduplicate_usb_wifi_devices(
+            inspected, self._hw_serial_cache, store_entries=store_entries
+        )
 
     async def get_device(self, serial: str) -> DeviceInfo:
         clean = validate_serial(serial)
@@ -567,13 +755,27 @@ class AndroidAdbDriver:
     async def take_screenshot(self, serial: str) -> bytes:
         def _grab() -> bytes:
             clean = validate_serial(serial)
-            proc = subprocess.run(
-                [self.adb_bin, "-s", clean, "exec-out", "screencap", "-p"],
-                capture_output=True,
-                timeout=15.0,
-                shell=False,
-            )
-            return proc.stdout
+            try:
+                proc = subprocess.run(
+                    [self.adb_bin, "-s", clean, "exec-out", "screencap", "-p"],
+                    capture_output=True,
+                    timeout=15.0,
+                    shell=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError(f"screencap timed out for {clean}") from exc
+            if proc.returncode != 0:
+                stderr = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+                detail = f": {stderr}" if stderr else ""
+                raise RuntimeError(
+                    f"screencap failed for {clean} (rc={proc.returncode}){detail}"
+                )
+            data = proc.stdout
+            if not data:
+                raise RuntimeError(f"screencap returned empty output for {clean}")
+            if not data.startswith(PNG_MAGIC):
+                raise RuntimeError(f"screencap returned invalid PNG data for {clean}")
+            return data
 
         return await asyncio.to_thread(_grab)
 

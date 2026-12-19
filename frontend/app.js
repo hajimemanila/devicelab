@@ -3,6 +3,9 @@ const apiToken =
 
 const GRID_LAYOUT_STORAGE_KEY = 'devicelab.gridLayout';
 const DRAWER_COLLAPSED_STACKED_STORAGE_KEY = 'devicelab.drawerCollapsedStacked';
+const LIVE_MONITOR_INTERVAL_STORAGE_KEY = 'devicelab.liveMonitorIntervalMs';
+const DEFAULT_LIVE_MONITOR_INTERVAL_MS = 1500;
+const VALID_LIVE_MONITOR_INTERVALS = new Set([1000, 1500, 2000, 5000]);
 const URL_HISTORY_STORAGE_KEY = 'devicelab.urlHistory';
 const PINNED_URLS_STORAGE_KEY = 'devicelab.pinnedUrls';
 const DEFAULT_TARGET_URL = 'http://localhost:3000';
@@ -168,6 +171,29 @@ function saveStackedDrawerCollapsed(collapsed) {
   }
 }
 
+function loadStoredLiveMonitorInterval() {
+  try {
+    const saved = window.localStorage.getItem(LIVE_MONITOR_INTERVAL_STORAGE_KEY);
+    if (saved !== null) {
+      const parsed = Number(saved);
+      if (VALID_LIVE_MONITOR_INTERVALS.has(parsed)) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return DEFAULT_LIVE_MONITOR_INTERVAL_MS;
+}
+
+function saveLiveMonitorInterval(ms) {
+  try {
+    window.localStorage.setItem(LIVE_MONITOR_INTERVAL_STORAGE_KEY, String(ms));
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 function computeFitAllGrid(deviceCount) {
   const n = Math.max(0, Number(deviceCount) || 0);
   if (n <= 2) return { cols: 2, rows: 1 };
@@ -244,7 +270,7 @@ const state = {
     inspectorSig: '',
   },
   liveMonitorEnabled: true,
-  liveMonitorIntervalMs: 1500,
+  liveMonitorIntervalMs: loadStoredLiveMonitorInterval(),
   liveMonitorTimer: null,
   liveMonitorSweepInFlight: false,
   scrcpyEmbedBaseUrl: '',
@@ -4482,6 +4508,8 @@ function computeInspectorSignature(dev, inspect, job) {
     dev.thermal_headroom,
     dev.battery_pct,
     dev.charging_cutoff_80,
+    dev.connection_type || null,
+    dev.wifi_target || null,
     dev.capabilities || [],
     state.highlightedIssueId,
     Boolean(state.reverifyInFlight[dev.serial]),
@@ -4776,15 +4804,35 @@ function renderInspector() {
 
   // 5. Hardware accordion
   const hardwareBadge = `<span class="accordion-badge mono">${dev.battery_pct}%</span>`;
+  const isAndroidHardware = !isIosDevice(dev);
+  const hasWifiTarget = Boolean(dev.wifi_target || dev.connection_type === 'wifi');
+  const connectionLabel =
+    dev.connection_type === 'wifi'
+      ? `Wi-Fi${dev.wifi_target ? ` (${dev.wifi_target})` : ''}`
+      : dev.wifi_target
+        ? `USB (${dev.wifi_target})`
+        : dev.connection_type === 'usb'
+          ? 'USB'
+          : 'USB';
+  const wifiMetricCellHtml = isAndroidHardware
+    ? `<div class="metric-cell metric-cell--full"><span class="metric-label">Connection</span><span class="metric-value mono">${escapeHtml(connectionLabel)}</span></div>`
+    : '';
+  const wifiActionBtnHtml = isAndroidHardware
+    ? hasWifiTarget
+      ? `<button type="button" class="btn btn-secondary btn-sm" id="btnDisableWifiAdb">Wi-Fi解除</button>`
+      : `<button type="button" class="btn btn-info btn-sm" id="btnEnableWifiAdb">Wi-Fi化</button>`
+    : '';
   const hardwareContent = `
     <div class="hardware-kv-grid">
       <div class="metric-cell"><span class="metric-label">USB Port</span><span class="metric-value mono">${escapeHtml(dev.usb_port)}</span></div>
       <div class="metric-cell"><span class="metric-label">adb reverse</span><span class="metric-value mono">${escapeHtml(dev.adb_reverse)}</span></div>
       <div class="metric-cell"><span class="metric-label">Shizuku</span><span class="metric-value mono">${escapeHtml(dev.shizuku_status)}</span></div>
       <div class="metric-cell"><span class="metric-label">Thermal headroom</span><span class="metric-value mono">${dev.thermal_headroom.toFixed(2)}</span></div>
+      ${wifiMetricCellHtml}
       <div class="metric-cell metric-cell--full"><span class="metric-label">Battery</span><span class="metric-value mono">${dev.battery_pct}% (80% Cutoff: ${dev.charging_cutoff_80 ? 'ON' : 'OFF'})</span></div>
     </div>
     <div class="kv-row">
+      ${wifiActionBtnHtml}
       <button type="button" class="btn btn-secondary btn-sm" id="btnToggleCharge80">80%充電カットオフ切替</button>
       <button type="button" class="btn btn-danger btn-sm" id="btnVbusCycle">VBUS 3秒リセット</button>
     </div>
@@ -4976,6 +5024,49 @@ function renderInspector() {
   });
 
   // Hardware bindings
+  document.getElementById('btnEnableWifiAdb')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget instanceof HTMLButtonElement ? e.currentTarget : null;
+    if (btn) {
+      btn.disabled = true;
+    }
+    try {
+      const res = await apiPost(
+        `/api/devices/${encodeURIComponent(dev.serial)}/wifi/enable`,
+        {}
+      );
+      showToast(`${dev.name}: Wi-Fi化完了 (${res.target || ''})`, 'pass');
+      await scheduleRefresh({ immediate: true });
+    } catch (err) {
+      showToast(`Wi-Fi化に失敗しました: ${err.message}`, 'fail');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+      }
+    }
+  });
+
+  document.getElementById('btnDisableWifiAdb')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget instanceof HTMLButtonElement ? e.currentTarget : null;
+    if (btn) {
+      btn.disabled = true;
+    }
+    try {
+      const res = await apiPost(
+        `/api/devices/${encodeURIComponent(dev.serial)}/wifi/disable`,
+        {}
+      );
+      const removed = Array.isArray(res.removed_targets) ? res.removed_targets.join(', ') : '';
+      showToast(`${dev.name}: Wi-Fi解除完了${removed ? ` (${removed})` : ''}`, 'info');
+      await scheduleRefresh({ immediate: true });
+    } catch (err) {
+      showToast(`Wi-Fi解除に失敗しました: ${err.message}`, 'fail');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+      }
+    }
+  });
+
   document.getElementById('btnToggleCharge80')?.addEventListener('click', async () => {
     try {
       const res = await apiPost(`/api/hardware/${encodeURIComponent(dev.serial)}/charge-limit`, {
@@ -6063,6 +6154,9 @@ function renderAll() {
 }
 
 function renderLiveControls() {
+  if (els.liveIntervalSelect) {
+    els.liveIntervalSelect.value = String(state.liveMonitorIntervalMs);
+  }
   if (!els.btnLiveMonitor) return;
   els.btnLiveMonitor.classList.toggle('is-on', state.liveMonitorEnabled);
   els.btnLiveMonitor.setAttribute('aria-pressed', String(state.liveMonitorEnabled));
@@ -7956,12 +8050,17 @@ function bindEvents() {
 
   els.liveIntervalSelect?.addEventListener('change', (e) => {
     const ms = Number(e.target.value);
-    if (Number.isFinite(ms) && ms >= 500) {
+    if (VALID_LIVE_MONITOR_INTERVALS.has(ms)) {
       state.liveMonitorIntervalMs = ms;
+      saveLiveMonitorInterval(ms);
       if (state.liveMonitorEnabled && !document.hidden) {
         scheduleLiveMonitor();
       }
     }
+  });
+
+  document.getElementById('btnPwaReload')?.addEventListener('click', () => {
+    window.location.reload();
   });
 
   document.addEventListener('visibilitychange', () => {

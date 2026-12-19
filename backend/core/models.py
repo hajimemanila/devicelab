@@ -45,6 +45,8 @@ class DeviceInfo(BaseModel):
     current_url: str = "http://localhost:3000/checkout"
     active_job: str | None = None
     capabilities: list[str] = Field(default_factory=list)
+    connection_type: Literal["usb", "wifi"] | None = None
+    wifi_target: str | None = None
 
 
 class UiNode(BaseModel):

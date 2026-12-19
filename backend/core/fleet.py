@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from backend.core.drivers.base import DeviceDriver, PowerDriver, is_black_screen
+from backend.core.drivers.base import PNG_MAGIC, DeviceDriver, PowerDriver, is_black_screen
 from backend.core.models import (
     ActionStep,
     DeviceInfo,
@@ -275,6 +275,9 @@ class DeviceSession:
 
     async def take_screenshot(self) -> bytes:
         png = await self.fleet.driver.take_screenshot(self.serial)
+        if not png or not png.startswith(PNG_MAGIC):
+            self.last_black_screen_detected = False
+            return png
         black = await asyncio.to_thread(is_black_screen, png)
         self.last_black_screen_detected = black
         if black:
@@ -639,6 +642,18 @@ class Fleet:
         self._discovery_cache = None
         self._discovery_cache_updated_at = None
         self._discovery_inflight = None
+
+    def is_device_in_discovery_cache(self, serial: str) -> bool:
+        """Return True if `serial` is present in a fresh 2.0s discovery cache snapshot."""
+        clean = validate_serial(serial)
+        if (
+            self._discovery_cache is None
+            or self._discovery_cache_updated_at is None
+            or (time.monotonic() - self._discovery_cache_updated_at)
+            >= self._discovery_cache_ttl_sec
+        ):
+            return False
+        return any(dev.serial == clean for dev in self._discovery_cache)
 
     async def broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
         if event_type == "devices_changed":

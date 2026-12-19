@@ -11,7 +11,7 @@ from backend.core.audit_bundle import (
     DEFAULT_MAX_AUDIT_BYTES,
     AuditBundleGenerator,
 )
-from backend.core.drivers.android_adb import AndroidAdbDriver, parse_adb_wifi_targets
+from backend.core.drivers.android_adb import AndroidAdbDriver
 from backend.core.drivers.base import DeviceDriver, PowerDriver
 from backend.core.drivers.composite import CompositeDeviceDriver
 from backend.core.drivers.ios_webkit import IosWebKitDriver
@@ -94,13 +94,11 @@ def create_fleet_runtime(
 
 
 async def autoconnect_wifi_adb_targets(runtime: FleetRuntime) -> list[str]:
-    """Best-effort startup auto-connect for DEVICELAB_ADB_WIFI_TARGETS.
+    """Best-effort startup auto-connect for env + JSON-store Wi-Fi ADB targets.
 
-    No-op when DEVICELAB_ADB_WIFI_TARGETS is unset or no AndroidAdbDriver is active.
+    No-op when no targets are configured or no AndroidAdbDriver is active.
     Broadcasts `devices_changed` only when at least one new target connects.
     """
-    if not parse_adb_wifi_targets():
-        return []
     driver = runtime.fleet.driver
     candidates: list[AndroidAdbDriver] = []
     if isinstance(driver, AndroidAdbDriver):
@@ -111,6 +109,8 @@ async def autoconnect_wifi_adb_targets(runtime: FleetRuntime) -> list[str]:
         return []
     connected: list[str] = []
     for android_driver in candidates:
+        if not android_driver._get_wifi_targets():
+            continue
         connected.extend(await android_driver.ensure_wifi_targets_connected())
     if connected:
         await runtime.fleet.broadcast(
