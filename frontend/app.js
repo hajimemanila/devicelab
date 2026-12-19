@@ -3776,6 +3776,74 @@ function handleGlobalStreamDeckShortcut(payload) {
   return false;
 }
 
+const OVERVIEW_QUICK_ACTION_COOLDOWN_MS = 600;
+const OVERVIEW_QUICK_ACTIONS = Object.freeze([
+  { action: 'f5', label: 'F5', keycode: 'KEYCODE_F5', title: 'F5（再読み込み）を送信' },
+  { action: 'page_up', label: 'PgUp', keycode: 'KEYCODE_PAGE_UP', title: 'Page Up を送信' },
+  { action: 'page_down', label: 'PgDn', keycode: 'KEYCODE_PAGE_DOWN', title: 'Page Down を送信' },
+  { action: 'shot', label: 'Shot', keycode: null, title: 'この端末のプレビューを更新' },
+]);
+const overviewQuickActionCooldowns = new Map();
+
+function buildOverviewQuickActionsHtml(dev) {
+  const canKeyevent = hasDeviceCapability(dev, 'keyevent');
+  return OVERVIEW_QUICK_ACTIONS.map((spec) => {
+    const isUnsupported = Boolean(spec.keycode) && !canKeyevent;
+    const ariaDisabled = isUnsupported ? ' aria-disabled="true"' : '';
+    const extraClass = isUnsupported ? ' is-unsupported' : '';
+    const labelTitle = isUnsupported
+      ? `${dev.name}: ${spec.label} はこの端末では非対応です`
+      : `${dev.name}: ${spec.title}`;
+    return `<button type="button" class="btn btn-secondary btn-sm card-quick-btn${extraClass}" data-card-quick-action="${spec.action}" data-serial="${escapeHtml(dev.serial)}" aria-label="${escapeHtml(labelTitle)}" title="${escapeHtml(labelTitle)}"${ariaDisabled}>${spec.label}</button>`;
+  }).join('');
+}
+
+async function handleOverviewQuickAction(buttonEl) {
+  if (!(buttonEl instanceof HTMLButtonElement)) return;
+  const serial = buttonEl.getAttribute('data-serial') || '';
+  const action = buttonEl.getAttribute('data-card-quick-action') || '';
+  const spec = OVERVIEW_QUICK_ACTIONS.find((item) => item.action === action);
+  const dev = state.devices.find((d) => d.serial === serial);
+  if (!serial || !spec || !dev) return;
+
+  if (spec.keycode && !hasDeviceCapability(dev, 'keyevent')) {
+    showToast(`${dev.name}: ${spec.label} はこの端末では非対応です (${dev.platform})`, 'warn');
+    return;
+  }
+
+  const cooldownKey = `${serial}\0${action}`;
+  const now = Date.now();
+  const until = overviewQuickActionCooldowns.get(cooldownKey) || 0;
+  if (now < until || buttonEl.disabled) {
+    return;
+  }
+  overviewQuickActionCooldowns.set(cooldownKey, now + OVERVIEW_QUICK_ACTION_COOLDOWN_MS);
+
+  if (action === 'shot') {
+    await refreshDevicePreview(serial, {
+      buttonEl,
+      showFeedback: true,
+      deviceName: dev.name,
+    });
+    return;
+  }
+
+  buttonEl.disabled = true;
+  buttonEl.setAttribute('aria-busy', 'true');
+  try {
+    await apiPost(`/api/devices/${encodeURIComponent(serial)}/keyevent`, {
+      keycode: spec.keycode,
+    });
+    showToast(`${dev.name}: ${spec.label} を送信しました`, 'pass');
+    await refreshDevicePreview(serial);
+  } catch (err) {
+    showToast(`${dev.name}: ${spec.label} 送信失敗: ${err.message}`, 'fail');
+  } finally {
+    buttonEl.disabled = false;
+    buttonEl.removeAttribute('aria-busy');
+  }
+}
+
 function buildGridCardViewModel(dev) {
   const isSelected = dev.serial === state.selectedSerial;
   const st = statusMeta(dev);
@@ -3801,7 +3869,9 @@ function buildGridCardViewModel(dev) {
               <div class="metric-pill"><span class="metric-pill__k">Prog</span><span class="metric-pill__v" title="${escapeHtml(fleetJobProgress)}">${escapeHtml(fleetJobProgress)}</span></div>
               <div class="metric-pill"><span class="metric-pill__k">Lock</span><span class="metric-pill__v" title="${escapeHtml(fleetLockLabel)}">${escapeHtml(fleetLockLabel)}</span></div>
             `
-      : `
+      : state.mode === 'overview'
+        ? buildOverviewQuickActionsHtml(dev)
+        : `
               <div class="metric-pill"><span class="metric-pill__k">${escapeHtml(proto)}</span><span class="metric-pill__v">${dev.latency_ms}ms</span></div>
               <div class="metric-pill"><span class="metric-pill__k">ERR</span><span class="metric-pill__v${errCls}">${consoleErrors}</span></div>
               <div class="metric-pill"><span class="metric-pill__k">QA</span><span class="metric-pill__v${qaCls}">${qaIssues.length}</span></div>
@@ -3939,7 +4009,11 @@ function renderGrid() {
       nextBboxSigs[dev.serial] = vm.bboxesHtml;
       const selected = vm.isSelected ? ' is-selected' : '';
       const metricsClass =
-        state.mode === 'fleet' ? 'card-metrics card-metrics--fleet mono' : 'card-metrics mono';
+        state.mode === 'fleet'
+          ? 'card-metrics card-metrics--fleet mono'
+          : state.mode === 'overview'
+            ? 'card-metrics card-metrics--overview-actions mono'
+            : 'card-metrics mono';
 
       return `
         <article class="device-card${selected}" data-serial="${escapeHtml(dev.serial)}" tabindex="0" aria-current="${vm.isSelected ? 'true' : 'false'}" aria-label="${escapeHtml(dev.name)} (${vm.st.label})">
@@ -7247,6 +7321,13 @@ function bindEvents() {
     if (retryBtn && els.gridView.contains(retryBtn)) {
       e.stopPropagation();
       handleRetryDevicesClick(retryBtn);
+      return;
+    }
+
+    const quickBtn = target.closest('[data-card-quick-action]');
+    if (quickBtn && els.gridView.contains(quickBtn)) {
+      e.stopPropagation();
+      void handleOverviewQuickAction(quickBtn);
       return;
     }
 

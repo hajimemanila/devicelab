@@ -1568,6 +1568,39 @@ body:not([data-cockpit-mode="qa"]) .preview-overlay-layer {
   gap: 4px;
 }
 
+.card-metrics--overview-actions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.card-quick-btn {
+  width: 100%;
+  min-width: 0;
+  height: 20px;
+  min-height: 20px;
+  padding: 0 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  touch-action: manipulation;
+}
+
+.card-quick-btn.is-unsupported {
+  opacity: 0.48;
+  border-style: dashed;
+  cursor: not-allowed;
+  pointer-events: auto;
+}
+
+.card-quick-btn.is-unsupported:hover {
+  border-color: var(--border);
+  color: var(--text-muted);
+}
+
 .metric-pill {
   flex: 1 1 auto;
   min-width: 0;
@@ -1614,6 +1647,10 @@ body:not([data-cockpit-mode="qa"]) .preview-overlay-layer {
 @container (max-width: 240px) {
   .card-metrics {
     display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .card-metrics--overview-actions {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -4404,6 +4441,26 @@ dialog.live-touch-modal::backdrop {
     font-size: 12px;
     flex-shrink: 0;
     touch-action: manipulation;
+  }
+
+  .card-quick-btn {
+    position: relative;
+    min-height: var(--touch-target-compact);
+    height: auto;
+    padding: 6px 4px;
+    font-size: 11.5px;
+  }
+
+  .card-quick-btn::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    min-width: var(--touch-target-primary);
+    min-height: var(--touch-target-primary);
+    width: 100%;
+    height: 100%;
   }
 
   .inspector-tabs {

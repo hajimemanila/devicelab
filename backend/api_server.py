@@ -1230,12 +1230,18 @@ def create_app(
     async def keyevent_device(serial: str, body: KeyeventRequest) -> dict[str, Any]:
         async def _run(clean: str) -> dict[str, Any]:
             validate_keycode(body.keycode)
-            return await runtime.fleet.keyevent(clean, body.keycode)
+            res = await runtime.fleet.keyevent(clean, body.keycode)
+            status = str(res.get("status") or "") if isinstance(res, dict) else ""
+            if status.startswith("unsupported"):
+                raise NotImplementedError(
+                    f"keyevent {body.keycode} is not supported on {clean} ({status})"
+                )
+            return res
 
         return await _execute_device_route(
             serial,
             _run,
-            error_status_map={ValueError: 400, KeyError: 404},
+            error_status_map={ValueError: 400, KeyError: 404, NotImplementedError: 501},
             invalidate_cache=_invalidate_preview_cache,
         )
 
