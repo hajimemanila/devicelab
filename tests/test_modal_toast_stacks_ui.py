@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory
-from tests.helpers import run_mock_server
+from tests.helpers import route_mock_embed, run_mock_server
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
 
@@ -20,17 +20,6 @@ VIEWPORTS = [
 
 def _expect(target: Any) -> Any:
     return pytest.importorskip("playwright.sync_api").expect(target)
-
-
-def _route_mock_embed(page: Any) -> None:
-    page.route(
-        "**/embed.html*",
-        lambda route: route.fulfill(
-            status=200,
-            content_type="text/html",
-            body="<!doctype html><html><body>mock scrcpy embed</body></html>",
-        ),
-    )
 
 
 def _ensure_mobile_chrome_expanded(page: Any) -> None:
@@ -337,7 +326,7 @@ def test_notify_modal_from_live_touch_host_precedence_and_fallback(
 
         with browser_page(width, height, has_touch=has_touch) as page:
             page.context.grant_permissions(["clipboard-read", "clipboard-write"])
-            _route_mock_embed(page)
+            route_mock_embed(page)
             page.goto(f"{handle.url}/?mode=qa", wait_until="networkidle")
             fullscreen_btn = page.locator(
                 '.btn-open-fullscreen[data-fullscreen-serial="mock-android-01"]'

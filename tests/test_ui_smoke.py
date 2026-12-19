@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import BrowserPageFactory, run_uvicorn_server
+from tests.helpers import route_mock_embed
 
 pytestmark = pytest.mark.ui
 
@@ -1046,14 +1047,7 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
     from urllib.parse import parse_qs, urlparse
 
     with browser_page(1440, 900) as page:
-        page.route(
-            "**/embed.html*",
-            lambda route: route.fulfill(
-                status=200,
-                content_type="text/html",
-                body="<!doctype html><html><body>mock scrcpy</body></html>",
-            ),
-        )
+        route_mock_embed(page)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
         page.click("#btnLiveMonitor")
@@ -1335,14 +1329,7 @@ def test_live_touch_modal_stream_dimensions_sync_and_validation(
     import json
 
     with browser_page(1440, 900) as page:
-        page.route(
-            "**/embed.html*",
-            lambda route: route.fulfill(
-                status=200,
-                content_type="text/html",
-                body="<!doctype html><html><body>mock scrcpy</body></html>",
-            ),
-        )
+        route_mock_embed(page)
 
         # Make mock-android-02 report landscape device dimensions (915x412) via /api/devices
         def _patch_devices_route(route) -> None:
@@ -1546,14 +1533,7 @@ def test_live_touch_iframe_load_requests_dimensions(
 </html>"""
 
     with browser_page(1440, 900) as page:
-        page.route(
-            "**/embed.html*",
-            lambda route: route.fulfill(
-                status=200,
-                content_type="text/html",
-                body=mock_embed_html,
-            ),
-        )
+        route_mock_embed(page, mock_embed_html)
 
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)

@@ -129,6 +129,22 @@ def pause_live_monitor(
         )
 
 
+_DEFAULT_MOCK_EMBED_HTML = "<!doctype html><html><body>mock scrcpy embed</body></html>"
+
+
+def route_mock_embed(page: Any, html: str | None = None) -> None:
+    """Intercept **/embed.html* requests with HTTP 200 text/html mock markup."""
+    body = html if html is not None else _DEFAULT_MOCK_EMBED_HTML
+    page.route(
+        "**/embed.html*",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="text/html",
+            body=body,
+        ),
+    )
+
+
 def open_ios_live_touch(page: Any, url: str) -> None:
     """Navigate to url, pause live polling, and open the iOS WDA Live Touch modal."""
     page.goto(url, wait_until="networkidle")
