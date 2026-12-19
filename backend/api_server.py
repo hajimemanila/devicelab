@@ -8,6 +8,7 @@ import hashlib
 import io
 import logging
 import os
+import subprocess
 import time
 import weakref
 from collections import OrderedDict
@@ -34,6 +35,9 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from backend.core.drivers.android_adb import AndroidAdbDriver
+from backend.core.drivers.base import PNG_MAGIC
+from backend.core.drivers.composite import CompositeDeviceDriver
 from backend.core.runtime import autoconnect_wifi_adb_targets, create_fleet_runtime
 from backend.core.security import (
     MAX_SERIALS_PER_REQUEST,
@@ -337,6 +341,11 @@ class ScrollRequest(BaseModel):
 
 class SoftKeyboardRequest(BaseModel):
     visible: bool | None = None
+
+
+class EnableWifiAdbRequest(BaseModel):
+    host: str | None = None
+    port: int = Field(default=5555, ge=1, le=65535)
 
 
 class DeviceActionRequest(BaseModel):
@@ -830,11 +839,13 @@ def create_app(
         if cached_response is not None:
             return cached_response
 
-        try:
-            await runtime.fleet.get_device(clean)
-        except KeyError as exc:
-            _evict_disconnected_preview_state(clean)
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not runtime.fleet.is_device_in_discovery_cache(clean):
+            try:
+                await runtime.fleet.get_device(clean)
+            except KeyError as exc:
+                _evict_disconnected_preview_state(clean)
+                runtime.fleet.invalidate_discovery_cache()
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         try:
             async with _preview_lock(clean):
@@ -845,6 +856,8 @@ def create_app(
                     return cached_response
                 async with get_screenshot_semaphore():
                     raw_png = await runtime.fleet.take_screenshot(clean)
+                if not raw_png or not raw_png.startswith(PNG_MAGIC):
+                    raise RuntimeError(f"Invalid PNG screenshot for {clean}")
                 encoded, media_type, etag = await asyncio.to_thread(
                     _encode_preview_with_etag, raw_png, max_edge=max_edge, fmt=format
                 )
@@ -857,7 +870,17 @@ def create_app(
                     allow_not_modified=not fresh,
                 )
         except KeyError as exc:
+            _evict_disconnected_preview_state(clean)
+            runtime.fleet.invalidate_discovery_cache()
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            raise HTTPException(
+                status_code=504, detail=f"Screenshot timed out for {clean}: {exc}"
+            ) from exc
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise HTTPException(
+                status_code=502, detail=f"Screenshot capture failed for {clean}: {exc}"
+            ) from exc
 
     @app.get("/api/devices/{serial}/inspect")
     async def device_inspect(
@@ -1215,6 +1238,73 @@ def create_app(
             error_status_map={ValueError: 400, KeyError: 404},
             invalidate_cache=_invalidate_preview_cache,
         )
+
+    def _resolve_android_driver() -> AndroidAdbDriver | None:
+        driver = runtime.fleet.driver
+        if isinstance(driver, AndroidAdbDriver):
+            return driver
+        if isinstance(driver, CompositeDeviceDriver):
+            for sub in driver.drivers:
+                if isinstance(sub, AndroidAdbDriver):
+                    return sub
+        return None
+
+    @app.post("/api/devices/{serial}/wifi/enable", dependencies=[Depends(require_auth)])
+    async def enable_wifi_device(
+        serial: str, body: EnableWifiAdbRequest | None = None
+    ) -> dict[str, Any]:
+        clean = _safe_serial(serial)
+        android_driver = _resolve_android_driver()
+        if android_driver is None:
+            raise HTTPException(
+                status_code=501,
+                detail="Wi-Fi ADB is only available on Android drivers",
+            )
+        req = body or EnableWifiAdbRequest()
+        try:
+            res = await android_driver.enable_wifi_adb(clean, host=req.host, port=req.port)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        await runtime.fleet.broadcast(
+            "devices_changed",
+            {"reason": "wifi_enabled", "serial": clean, "target": res["target"]},
+        )
+        return res
+
+    @app.post("/api/devices/{serial}/wifi/disable", dependencies=[Depends(require_auth)])
+    async def disable_wifi_device(serial: str) -> dict[str, Any]:
+        clean = _safe_serial(serial)
+        android_driver = _resolve_android_driver()
+        if android_driver is None:
+            raise HTTPException(
+                status_code=501,
+                detail="Wi-Fi ADB is only available on Android drivers",
+            )
+        try:
+            res = await android_driver.disable_wifi_adb(clean)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        await runtime.fleet.broadcast(
+            "devices_changed",
+            {
+                "reason": "wifi_disabled",
+                "serial": clean,
+                "removed_targets": res["removed_targets"],
+            },
+        )
+        return res
 
     @app.post("/api/devices/{serial}/action", dependencies=[Depends(require_auth)])
     async def action_device(serial: str, body: DeviceActionRequest) -> dict[str, Any]:

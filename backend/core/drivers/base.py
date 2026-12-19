@@ -80,6 +80,9 @@ def compress_ui_xml(xml_str: str, xpath: str | None = None) -> list[UiNode]:
     return nodes
 
 
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
 def is_black_screen(png_bytes: bytes) -> bool:
     """Detect FLAG_SECURE / blank black screenshots via grayscale luminance statistics."""
     if not png_bytes:
