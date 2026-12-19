@@ -1914,6 +1914,34 @@ async function loadPreviewFrame(
   return previewRequestPool.enqueue(serial, { maxEdge, fresh, scheduled, timeoutMs });
 }
 
+async function refreshDevicePreview(
+  serial,
+  { buttonEl = null, maxEdge = 480, showFeedback = false, deviceName = '' } = {}
+) {
+  if (!serial || !isActiveDeviceSerial(serial)) return null;
+  if (buttonEl instanceof HTMLButtonElement) {
+    buttonEl.disabled = true;
+    buttonEl.setAttribute('aria-busy', 'true');
+  }
+  try {
+    clearPreviewEtags([serial]);
+    const nextUrl = await loadPreviewFrame(serial, { maxEdge, fresh: true });
+    if (showFeedback && nextUrl) {
+      const label = deviceName || serial;
+      showToast(`${label} のプレビューを更新しました`, 'info');
+    } else if (showFeedback && !crossViewCoordinator.isGridSuspended()) {
+      const label = deviceName || serial;
+      showToast(`${label} のプレビュー更新に失敗しました`, 'warn');
+    }
+    return nextUrl;
+  } finally {
+    if (buttonEl instanceof HTMLButtonElement) {
+      buttonEl.disabled = false;
+      buttonEl.removeAttribute('aria-busy');
+    }
+  }
+}
+
 function getEmbedBaseUrl() {
   if (state.scrcpyEmbedBaseUrl) {
     return state.scrcpyEmbedBaseUrl.replace(/\/+$/, '');
@@ -4896,7 +4924,7 @@ function renderInspector() {
       y_pct: Number(yPct.toFixed(1)),
     });
     showToast(`Tap sent to ${dev.name}: (${res.x}, ${res.y})`, 'info');
-    await loadPreviewFrame(dev.serial, { fresh: true });
+    await refreshDevicePreview(dev.serial);
   });
 
   document.getElementById('btnOpenFullscreenTouch')?.addEventListener('click', () => {
@@ -4907,8 +4935,13 @@ function renderInspector() {
     openNotifyModal((getSelectedDevice() || dev)?.serial);
   });
 
-  document.getElementById('btnRefreshTouchShot')?.addEventListener('click', () => {
-    loadPreviewFrame(dev.serial, { fresh: true });
+  document.getElementById('btnRefreshTouchShot')?.addEventListener('click', (e) => {
+    const btn = e.currentTarget instanceof HTMLButtonElement ? e.currentTarget : null;
+    void refreshDevicePreview(dev.serial, {
+      buttonEl: btn,
+      showFeedback: true,
+      deviceName: dev.name,
+    });
   });
 
   for (const b of els.inspectorBody.querySelectorAll('[data-stream]')) {
@@ -4926,7 +4959,7 @@ function renderInspector() {
         `${dev.name}: ソフトキーボード ${visible ? '表示 (100dvh 検証)' : '非表示'}`,
         'info'
       );
-      await loadPreviewFrame(dev.serial, { fresh: true });
+      await refreshDevicePreview(dev.serial);
     } catch (err) {
       showToast(`ソフトキーボード切替に失敗: ${err.message}`, 'warn');
     }
