@@ -108,6 +108,30 @@ def make_mcp_stack(
     return driver, fleet, mcp
 
 
+def set_mobile_chrome_expanded(
+    page: Any,
+    *,
+    expanded: bool = True,
+    timeout_ms: int = 5_000,
+) -> None:
+    """Expand or collapse #btnToggleMobileChrome if visible, waiting for aria-expanded sync."""
+    toggle = page.locator("#btnToggleMobileChrome")
+    if not toggle.is_visible():
+        return
+    is_expanded = toggle.get_attribute("aria-expanded") == "true"
+    if is_expanded != expanded:
+        toggle.click()
+        expected = "true" if expanded else "false"
+        page.wait_for_function(
+            """(expected) => {
+                const el = document.getElementById('btnToggleMobileChrome');
+                return Boolean(el && el.getAttribute('aria-expanded') === expected);
+            }""",
+            arg=expected,
+            timeout=timeout_ms,
+        )
+
+
 def pause_live_monitor(
     page: Any,
     *,
@@ -117,16 +141,7 @@ def pause_live_monitor(
     """Pause Live Monitor polling if active, optionally expanding mobile chrome first."""
     btn = page.locator("#btnLiveMonitor")
     if expand_mobile_chrome and not btn.is_visible():
-        toggle = page.locator("#btnToggleMobileChrome")
-        if toggle.is_visible() and toggle.get_attribute("aria-expanded") != "true":
-            toggle.click()
-            page.wait_for_function(
-                """() => {
-                    const el = document.getElementById('btnToggleMobileChrome');
-                    return Boolean(el && el.getAttribute('aria-expanded') === 'true');
-                }""",
-                timeout=timeout_ms,
-            )
+        set_mobile_chrome_expanded(page, expanded=True, timeout_ms=timeout_ms)
     if btn.is_visible() and btn.get_attribute("aria-pressed") == "true":
         btn.click()
         page.wait_for_function(
@@ -158,7 +173,7 @@ def open_ios_live_touch(page: Any, url: str) -> None:
     """Navigate to url, pause live polling, and open the iOS WDA Live Touch modal."""
     page.goto(url, wait_until="networkidle")
     page.wait_for_selector('.device-card[data-serial="mock-ios-01"]', timeout=10_000)
-    page.click("#btnLiveMonitor")
+    pause_live_monitor(page)
     page.click('.device-card[data-serial="mock-ios-01"] .btn-open-fullscreen')
     page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
 

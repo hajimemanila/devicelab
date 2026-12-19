@@ -30,6 +30,7 @@ from tests.helpers import (
     pause_live_monitor,
     run_mock_server,
     seed_extra_mock_devices,
+    set_mobile_chrome_expanded,
     wait_for_page_event_until,
 )
 
@@ -450,9 +451,7 @@ def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(
         )
 
         # Switch to row-scroll so the 4th card (mock-ipad-01) overflows offscreen
-        toggle = page.locator("#btnToggleMobileChrome")
-        if toggle.is_visible() and toggle.get_attribute("aria-expanded") != "true":
-            toggle.click()
+        set_mobile_chrome_expanded(page)
         page.click('[data-grid-layout="row-scroll"]')
         assert page.get_attribute("#gridView", "data-layout") == "row-scroll"
         flush_animation_frames(page)
@@ -526,24 +525,19 @@ def test_row_scroll_skips_offscreen_cards_and_recovers_across_switches(
         )
 
         # Switch row-scroll -> fit-all -> grid-2x2 -> compare -> grid
-        def _expand_if_compact() -> None:
-            btn = page.locator("#btnToggleMobileChrome")
-            if btn.is_visible() and btn.get_attribute("aria-expanded") == "false":
-                btn.click()
-
-        _expand_if_compact()
+        set_mobile_chrome_expanded(page)
         page.click('[data-grid-layout="fit-all"]')
         assert page.get_attribute("#gridView", "data-layout") == "fit-all"
-        _expand_if_compact()
+        set_mobile_chrome_expanded(page)
         page.click('[data-grid-layout="grid-2x2"]')
         assert page.get_attribute("#gridView", "data-layout") == "grid-2x2"
-        _expand_if_compact()
+        set_mobile_chrome_expanded(page)
         page.click('[data-view="compare"]')
         page.wait_for_selector("#compareSlots .compare-slot", timeout=10_000)
-        _expand_if_compact()
+        set_mobile_chrome_expanded(page)
         page.click('[data-view="grid"]')
         page.wait_for_selector("#gridView .device-card", timeout=10_000)
-        _expand_if_compact()
+        set_mobile_chrome_expanded(page)
         page.click('[data-grid-layout="fit-all"]')
         flush_animation_frames(page)
 
@@ -1917,9 +1911,7 @@ def test_paused_grid_observer_skips_cached_reentry_and_compare_switch_but_loads_
         page.click('[data-view="compare"]')
         page.wait_for_selector("#compareSlots .compare-slot", timeout=5_000)
         flush_animation_frames(page)
-        toggle_btn = page.locator("#btnToggleMobileChrome")
-        if toggle_btn.is_visible() and toggle_btn.get_attribute("aria-expanded") == "false":
-            toggle_btn.click()
+        set_mobile_chrome_expanded(page)
         page.click('[data-view="grid"]')
         page.wait_for_selector("#gridView .device-card", timeout=5_000)
         flush_animation_frames(page)

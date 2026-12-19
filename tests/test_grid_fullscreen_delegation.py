@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import pause_live_monitor
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -55,7 +56,7 @@ def test_grid_fullscreen_click_delegation_no_listener_leak(
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Pause live monitor so periodic screenshot ticks do not add noise
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # Confirm initial selected device is card 0
         first_serial = page.locator(".device-card").nth(0).get_attribute("data-serial")
@@ -133,7 +134,7 @@ def test_grid_card_selection_keyboard_and_inspector_live_touch(
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Pause live monitor so periodic screenshot ticks do not add noise
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # Confirm #gridView patches cards in-place without childList innerHTML replacement
         page.evaluate(

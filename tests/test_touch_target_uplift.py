@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import set_mobile_chrome_expanded
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -103,8 +104,7 @@ def test_handheld_touch_targets_and_zero_overflow(
         assert collapsed_overflow["s"] <= collapsed_overflow["w"], collapsed_overflow
 
         # Expand mobile chrome drawer and stacked inspector so all handheld controls are visible
-        if page.locator("#btnToggleMobileChrome").is_visible():
-            page.click("#btnToggleMobileChrome")
+        set_mobile_chrome_expanded(page)
         if page.get_attribute("#btnToggleDrawer", "aria-expanded") == "false":
             page.click("#btnToggleDrawer")
         page.wait_for_selector(".accordion-header", state="visible", timeout=5_000)
@@ -213,11 +213,7 @@ def test_handheld_touch_targets_and_zero_overflow(
 
         # Switch to Compare view and verify compact scroll presets >= 36px & slider >= 44px
         page.click('[data-view="compare"]')
-        if (
-            page.locator("#btnToggleMobileChrome").is_visible()
-            and page.get_attribute("#btnToggleMobileChrome", "aria-expanded") == "false"
-        ):
-            page.click("#btnToggleMobileChrome")
+        set_mobile_chrome_expanded(page)
         page.wait_for_selector(".compare-scroll-presets .seg-btn", state="visible", timeout=5_000)
         compare_metrics = page.evaluate(
             """() => ({
@@ -278,11 +274,7 @@ def test_handheld_touch_targets_and_zero_overflow(
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
 
         # Verify Audit Modal tabs and device toggle >= 44x44px
-        if (
-            page.locator("#btnToggleMobileChrome").is_visible()
-            and page.get_attribute("#btnToggleMobileChrome", "aria-expanded") == "false"
-        ):
-            page.click("#btnToggleMobileChrome")
+        set_mobile_chrome_expanded(page)
         page.click("#btnAuditBundle")
         page.wait_for_selector("#auditModal[open]", timeout=10_000)
         audit_btns = page.evaluate(
@@ -304,11 +296,7 @@ def test_handheld_touch_targets_and_zero_overflow(
 
         # Switch to Fleet Dispatch mode and verify primary controls >= 44px & zero overflow
         page.click('[data-mode="fleet"]')
-        if (
-            page.locator("#btnToggleMobileChrome").is_visible()
-            and page.get_attribute("#btnToggleMobileChrome", "aria-expanded") == "false"
-        ):
-            page.click("#btnToggleMobileChrome")
+        set_mobile_chrome_expanded(page)
         page.wait_for_selector("#fleetBar:not([hidden])", timeout=5_000)
         fleet_metrics = page.evaluate(
             """() => ({

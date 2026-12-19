@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import set_mobile_chrome_expanded
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
 
@@ -36,8 +37,7 @@ ALL_EXPORT_IDS = [
 def _open_audit_modal(page, live_server_url: str) -> None:
     page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
     page.wait_for_selector(".device-card", timeout=10_000)
-    if page.locator("#btnToggleMobileChrome").is_visible():
-        page.click("#btnToggleMobileChrome")
+    set_mobile_chrome_expanded(page)
     page.click("#btnAuditBundle")
     page.wait_for_selector("#auditModal[open]", timeout=10_000)
     page.wait_for_function(

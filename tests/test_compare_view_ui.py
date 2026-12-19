@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory, MockApiClient
+from tests.helpers import pause_live_monitor, set_mobile_chrome_expanded
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
 
@@ -15,9 +16,7 @@ pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
 def _open_compare_view(page: Any, url: str) -> None:
     page.goto(f"{url}/?mode=qa", wait_until="networkidle")
     page.wait_for_selector(".device-card", timeout=10_000)
-    toggle = page.locator("#btnToggleMobileChrome")
-    if toggle.is_visible() and toggle.get_attribute("aria-expanded") != "true":
-        toggle.click()
+    set_mobile_chrome_expanded(page)
     page.click('[data-view="compare"]')
     page.wait_for_selector("#compareSlots .compare-slot", timeout=10_000)
 
@@ -151,7 +150,7 @@ def test_sync_scroll_refreshes_previews_when_live_paused_and_scoped_audit_persis
         )
 
         # Pause Live Monitor
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
         assert page.locator("#btnLiveMonitor").inner_text().strip() == "Live: OFF"
 
         before_srcs = page.evaluate(
@@ -292,7 +291,7 @@ def test_compare_view_non_selected_network_errors_three_slot_summary_and_rotatio
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Pause live monitor so polling doesn't race assertions
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # Sync /checkout across all devices while mock-android-01 remains selected
         page.fill("#targetUrlInput", "http://localhost:3000/checkout")
@@ -438,7 +437,7 @@ def test_compare_in_place_patching_updates_alt_dims_overlay_and_status(
     """Compare in-place patching updates img.alt, dimensions, QA overlays, and status dot."""
     with browser_page(1280, 800) as page:
         _open_compare_view(page, fresh_server_url)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # Observe #compareSlots childList to guarantee slots are patched in place, not rebuilt
         initial = page.evaluate(

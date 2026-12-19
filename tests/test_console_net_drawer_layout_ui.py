@@ -7,22 +7,14 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import set_mobile_chrome_expanded
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
 
 def _ensure_qa_logs_loaded(page: Any) -> None:
     """Populate mock console and network logs via QA sync and select mock-android-02."""
-    mobile_toggle = page.locator("#btnToggleMobileChrome")
-    if mobile_toggle.is_visible() and mobile_toggle.get_attribute("aria-expanded") != "true":
-        mobile_toggle.click()
-        page.wait_for_function(
-            """() => {
-                const el = document.getElementById('btnToggleMobileChrome');
-                return Boolean(el && el.getAttribute('aria-expanded') === 'true');
-            }""",
-            timeout=5_000,
-        )
+    set_mobile_chrome_expanded(page)
 
     page.fill("#targetUrlInput", "http://localhost:3000/checkout")
     with page.expect_response(
