@@ -3396,3 +3396,146 @@ def test_audit_bundle_modal_hitl_and_viewport_tags(
         assert '"blackScreenDetected": true' in json_text
         assert '"scrollPercent": 45' in json_text
         assert '"softKeyboardVisible": true' in json_text
+
+
+@pytest.mark.ui_core
+def test_sticky_top_offset_sync_coalesced_and_memoized(
+    live_server_url: str,
+    browser_page,
+):
+    """Repeated renderAll triggers coalesce into one rAF sync and skip unchanged offset writes."""
+    with browser_page(1280, 800) as page:
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
+        page.wait_for_selector(".device-card", timeout=10_000)
+        page.evaluate(
+            "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        )
+
+        # Install instrumentation on documentElement.style.setProperty and anchor bounding rect
+        page.evaluate(
+            """() => {
+                window.__stickyOffsetWrites = [];
+                const rootStyle = document.documentElement.style;
+                const origSetProperty = rootStyle.setProperty.bind(rootStyle);
+                rootStyle.setProperty = (prop, value, priority) => {
+                    if (prop === '--sticky-top-offset') {
+                        window.__stickyOffsetWrites.push(String(value));
+                    }
+                    return origSetProperty(prop, value, priority);
+                };
+
+                window.__stickyAnchorRectReads = 0;
+                const topBar = document.querySelector('.top-bar');
+                const shell = document.getElementById('commandChromeShell');
+                const anchor =
+                    getComputedStyle(topBar).display === 'contents' && shell ? shell : topBar;
+                const origGetRect = anchor.getBoundingClientRect.bind(anchor);
+                anchor.getBoundingClientRect = () => {
+                    window.__stickyAnchorRectReads += 1;
+                    return origGetRect();
+                };
+            }"""
+        )
+
+        # 1. Burst of repeated renderAll triggers via device card clicks in a single tick:
+        #    - 0 synchronous rect reads / writes during the burst
+        #    - coalesced into 1 rect read on the next animation frame
+        #    - 0 --sticky-top-offset writes because the offset is unchanged
+        card_burst = page.evaluate(
+            """async () => {
+                window.__stickyOffsetWrites = [];
+                window.__stickyAnchorRectReads = 0;
+                const cards = Array.from(document.querySelectorAll('.device-card'));
+                for (let i = 0; i < Math.min(cards.length, 4); i++) {
+                    cards[i].click();
+                }
+                const syncReads = window.__stickyAnchorRectReads;
+                const syncWrites = window.__stickyOffsetWrites.length;
+                await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                return {
+                    cardCount: cards.length,
+                    syncReads,
+                    syncWrites,
+                    afterReads: window.__stickyAnchorRectReads,
+                    afterWrites: window.__stickyOffsetWrites.length,
+                };
+            }"""
+        )
+        assert card_burst["cardCount"] >= 2, card_burst
+        assert card_burst["syncReads"] == 0, card_burst
+        assert card_burst["syncWrites"] == 0, card_burst
+        assert card_burst["afterReads"] == 1, card_burst
+        assert card_burst["afterWrites"] == 0, card_burst
+
+        # 2. Burst of mode switches (qa -> fleet -> qa -> fleet) in one tick:
+        #    - 0 synchronous reads/writes
+        #    - coalesced into 1 frame read
+        #    - final --sticky-top-offset matches expected height after frame settles
+        mode_burst = page.evaluate(
+            """async () => {
+                window.__stickyOffsetWrites = [];
+                window.__stickyAnchorRectReads = 0;
+                const fleetBtn = document.querySelector('[data-mode="fleet"]');
+                const qaBtn = document.querySelector('[data-mode="qa"]');
+                fleetBtn.click();
+                qaBtn.click();
+                fleetBtn.click();
+                const syncReads = window.__stickyAnchorRectReads;
+                const syncWrites = window.__stickyOffsetWrites.length;
+                await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const topBar = document.querySelector('.top-bar');
+                const shell = document.getElementById('commandChromeShell');
+                const anchor =
+                    getComputedStyle(topBar).display === 'contents' && shell ? shell : topBar;
+                const expected =
+                    getComputedStyle(anchor).position === 'sticky'
+                        ? `${Math.ceil(anchor.getBoundingClientRect().height) + 8}px`
+                        : '0px';
+                const actual = document.documentElement.style
+                    .getPropertyValue('--sticky-top-offset')
+                    .trim();
+                return {
+                    syncReads,
+                    syncWrites,
+                    afterReads: window.__stickyAnchorRectReads - 1,
+                    expected,
+                    actual,
+                    scrollPaddingTop: getComputedStyle(document.documentElement).scrollPaddingTop,
+                };
+            }"""
+        )
+        assert mode_burst["syncReads"] == 0, mode_burst
+        assert mode_burst["syncWrites"] == 0, mode_burst
+        assert mode_burst["afterReads"] == 1, mode_burst
+        assert mode_burst["actual"] == mode_burst["expected"], mode_burst
+        assert mode_burst["scrollPaddingTop"] == mode_burst["expected"], mode_burst
+
+        # 3. Viewport resize to compact (320x640) and back to desktop (1280x800):
+        #    --sticky-top-offset updates to '0px' on compact and back to sticky height on desktop
+        page.set_viewport_size({"width": 320, "height": 640})
+        page.wait_for_function(
+            """() =>
+                document.documentElement.style
+                    .getPropertyValue('--sticky-top-offset')
+                    .trim() === '0px'""",
+            timeout=5_000,
+        )
+        compact_writes = page.evaluate("() => window.__stickyOffsetWrites.slice()")
+        assert "0px" in compact_writes, compact_writes
+
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.wait_for_function(
+            """() => {
+                const topBar = document.querySelector('.top-bar');
+                const shell = document.getElementById('commandChromeShell');
+                const anchor =
+                    getComputedStyle(topBar).display === 'contents' && shell ? shell : topBar;
+                const expected = `${Math.ceil(anchor.getBoundingClientRect().height) + 8}px`;
+                const actual = document.documentElement.style
+                    .getPropertyValue('--sticky-top-offset')
+                    .trim();
+                return getComputedStyle(anchor).position === 'sticky' && actual === expected;
+            }""",
+            timeout=5_000,
+        )
+
