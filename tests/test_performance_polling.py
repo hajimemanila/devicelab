@@ -24,6 +24,7 @@ from tests.helpers import (
     flush_animation_frames,
     pause_live_monitor,
     run_mock_server,
+    seed_extra_mock_devices,
     wait_for_page_event_until,
 )
 
@@ -1281,36 +1282,6 @@ def test_disconnected_device_prunes_blob_urls_state_and_stops_404_polling(
         assert page_errors == [], f"Unexpected page errors during disconnect flow: {page_errors}"
 
 
-def _add_extra_mock_devices(app: Any, target_count: int) -> None:
-    driver = app.state.runtime.fleet.driver
-    if target_count <= 4:
-        return
-    for idx in range(5, target_count + 1):
-        serial = f"mock-android-{idx:02d}"
-        driver._devices[serial] = DeviceInfo(
-            serial=serial,
-            name=f"Pixel Extra {idx:02d} (Mock)",
-            os="Android 15",
-            browser="Chrome 134",
-            viewport="412x915 · 2.6x",
-            width=412,
-            height=915,
-            dpr=2.6,
-            form_factor=DeviceFormFactor.PHONE,
-            protocol="Playwright CDP",
-            usb_port=f"1-1.{idx}",
-            battery_pct=82,
-            charging_cutoff_80=True,
-            thermal_headroom=0.95,
-            shizuku_status="ShizukuPlus v2 active",
-            adb_reverse="tcp:3000 -> tcp:3000",
-            status=DeviceStatus.IDLE,
-            latency_ms=42,
-            lcp_sec=0.9,
-            current_url="http://localhost:3000/checkout",
-        )
-
-
 async def test_device_screenshot_enforces_cross_device_semaphore_and_bypasses_on_cache_hits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1327,7 +1298,7 @@ async def test_device_screenshot_enforces_cross_device_semaphore_and_bypasses_on
     monkeypatch.setenv("DEVICELAB_SCREENSHOT_CONCURRENCY", "2")
     monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 5.0)
     app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    _add_extra_mock_devices(app, 6)
+    seed_extra_mock_devices(app, 6)
     fleet = app.state.runtime.fleet
     real_take_screenshot = fleet.take_screenshot
 
@@ -1519,7 +1490,7 @@ def test_fit_all_12_devices_caps_concurrent_screenshots_at_4(
     # Raise backend semaphore above 4 so this test proves the frontend pool enforces <= 4
     monkeypatch.setenv("DEVICELAB_SCREENSHOT_CONCURRENCY", "12")
     app = create_app(driver_mode="mock", output_dir=tmp_path)
-    _add_extra_mock_devices(app, 12)
+    seed_extra_mock_devices(app, 12)
     fleet = app.state.runtime.fleet
     real_take_screenshot = fleet.take_screenshot
 
@@ -1611,7 +1582,7 @@ def test_hung_and_failing_device_times_out_enters_backoff_without_stalling_fleet
 ) -> None:
     monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.0)
     app = create_app(driver_mode="mock", output_dir=tmp_path)
-    _add_extra_mock_devices(app, 12)
+    seed_extra_mock_devices(app, 12)
     fleet = app.state.runtime.fleet
     real_take_screenshot = fleet.take_screenshot
 
@@ -1742,7 +1713,7 @@ def test_live_touch_open_aborts_queued_and_active_12_device_grid_screenshots(
 ) -> None:
     monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.0)
     app = create_app(driver_mode="mock", output_dir=tmp_path)
-    _add_extra_mock_devices(app, 12)
+    seed_extra_mock_devices(app, 12)
     fleet = app.state.runtime.fleet
     real_take_screenshot = fleet.take_screenshot
     slow_mode = {"enabled": False}

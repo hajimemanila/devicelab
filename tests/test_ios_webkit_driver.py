@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import subprocess
 import threading
@@ -14,7 +13,6 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
 
 from backend.api_server import create_app
 from backend.core.drivers import ios_webkit as ios_mod
@@ -25,13 +23,7 @@ from backend.core.drivers.ios_webkit import (
     parse_usbmux_devices,
 )
 from backend.core.models import DeviceFormFactor
-
-
-def _png_bytes(color: tuple[int, int, int]) -> bytes:
-    img = Image.new("RGB", (60, 100), color=color)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
+from tests.helpers import make_solid_png
 
 
 def test_parse_usbmux_devices_iphone_and_ipad_mapping() -> None:
@@ -214,7 +206,7 @@ async def test_ios_driver_webkit_proxy_inspect_scroll_and_visual_qa(
         ]
 
     async def _fake_shot(serial: str) -> bytes:
-        return _png_bytes((40, 80, 120))
+        return make_solid_png((40, 80, 120), width=60, height=100)
 
     monkeypatch.setattr(driver, "_fetch_proxy_targets", _fake_targets)
     monkeypatch.setattr(ios_mod.websockets, "connect", _fake_ws_connect)
@@ -248,7 +240,7 @@ async def test_ios_driver_webkit_proxy_inspect_scroll_and_visual_qa(
     assert issues[0].id == "ios-horizontal-overflow-1"
 
     async def _black_shot(serial: str) -> bytes:
-        return _png_bytes((0, 0, 0))
+        return make_solid_png((0, 0, 0), width=60, height=100)
 
     monkeypatch.setattr(driver, "take_screenshot", _black_shot)
     black_issues = await driver.run_visual_qa("mock-ios-udid-01", "http://localhost:3000/secure")
@@ -266,7 +258,7 @@ async def test_ios_driver_degrades_gracefully_when_proxy_unavailable(
         return []
 
     async def _fake_shot(serial: str) -> bytes:
-        return _png_bytes((20, 40, 80))
+        return make_solid_png((20, 40, 80), width=60, height=100)
 
     monkeypatch.setattr(driver, "_fetch_proxy_targets", _empty_targets)
     monkeypatch.setattr(driver, "take_screenshot", _fake_shot)
@@ -304,7 +296,7 @@ async def test_take_screenshot_writes_and_reads_temp_file(
 ) -> None:
     driver = IosWebKitDriver()
     captured: dict[str, Any] = {}
-    expected_png = _png_bytes((20, 40, 80))
+    expected_png = make_solid_png((20, 40, 80), width=60, height=100)
 
     def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
         captured["cmd"] = cmd
@@ -350,7 +342,7 @@ async def test_ios_screenshot_global_semaphore_limits_peak_concurrency(
 ) -> None:
     monkeypatch.delenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", raising=False)
     driver = IosWebKitDriver()
-    expected_png = _png_bytes((20, 40, 80))
+    expected_png = make_solid_png((20, 40, 80), width=60, height=100)
 
     lock = threading.Lock()
     state = {"active": 0, "peak": 0, "total": 0}
@@ -383,8 +375,8 @@ async def test_android_screenshot_not_blocked_by_ios_semaphore(
     monkeypatch.delenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", raising=False)
     ios_driver = IosWebKitDriver()
     android_driver = AndroidAdbDriver()
-    ios_png = _png_bytes((10, 20, 30))
-    android_png = _png_bytes((40, 50, 60))
+    ios_png = make_solid_png((10, 20, 30), width=60, height=100)
+    android_png = make_solid_png((40, 50, 60), width=60, height=100)
 
     gate = threading.Event()
     entered_lock = threading.Lock()
@@ -516,7 +508,11 @@ async def test_web_open_and_inspect_post_wda_skips_duplicate_page_navigate(
 
     monkeypatch.setattr(driver, "_resolve_debugger_ws_url", _fake_resolve)
     monkeypatch.setattr(driver, "_send_inspector_commands", _fake_send)
-    monkeypatch.setattr(driver, "take_screenshot", AsyncMock(return_value=_png_bytes((20, 40, 80))))
+    monkeypatch.setattr(
+        driver,
+        "take_screenshot",
+        AsyncMock(return_value=make_solid_png((20, 40, 80), width=60, height=100)),
+    )
     monkeypatch.setattr(ios_mod.asyncio, "sleep", _fast_sleep)
 
     res = await driver.web_open_and_inspect(
@@ -559,7 +555,11 @@ async def test_web_open_and_inspect_post_wda_clear_cache_clears_and_reloads(
 
     monkeypatch.setattr(driver, "_resolve_debugger_ws_url", _fake_resolve)
     monkeypatch.setattr(driver, "_send_inspector_commands", _fake_send)
-    monkeypatch.setattr(driver, "take_screenshot", AsyncMock(return_value=_png_bytes((20, 40, 80))))
+    monkeypatch.setattr(
+        driver,
+        "take_screenshot",
+        AsyncMock(return_value=make_solid_png((20, 40, 80), width=60, height=100)),
+    )
     monkeypatch.setattr(ios_mod.asyncio, "sleep", _fast_sleep)
 
     res = await driver.web_open_and_inspect(
@@ -600,7 +600,11 @@ async def test_web_open_and_inspect_wda_failure_falls_back_to_webkit_inspector(
     monkeypatch.setattr(driver, "_resolve_debugger_ws_url", _fake_resolve)
     monkeypatch.setattr(driver, "_ensure_safari_foreground", AsyncMock(return_value=True))
     monkeypatch.setattr(driver, "_send_inspector_commands", _fake_send)
-    monkeypatch.setattr(driver, "take_screenshot", AsyncMock(return_value=_png_bytes((20, 40, 80))))
+    monkeypatch.setattr(
+        driver,
+        "take_screenshot",
+        AsyncMock(return_value=make_solid_png((20, 40, 80), width=60, height=100)),
+    )
 
     res = await driver.web_open_and_inspect(
         "mock-ios-udid-01", "https://example.com/qa", clear_cache=False
@@ -675,7 +679,7 @@ async def test_run_visual_qa_hits_recent_cache_after_web_open_and_inspect(
     ensure_fg = AsyncMock(return_value=True)
     resolve_ws = AsyncMock(return_value="ws://127.0.0.1:9222/devtools/page/1")
     send_cmds = AsyncMock(return_value=[_overflow_eval_reply(".hero-banner")])
-    take_shot = AsyncMock(return_value=_png_bytes((40, 80, 120)))
+    take_shot = AsyncMock(return_value=make_solid_png((40, 80, 120), width=60, height=100))
 
     monkeypatch.setattr(driver, "_ensure_safari_foreground", ensure_fg)
     monkeypatch.setattr(driver, "_resolve_debugger_ws_url", resolve_ws)
@@ -715,7 +719,7 @@ async def test_run_visual_qa_populates_cache_on_direct_eval_miss_for_repeat_call
     ensure_fg = AsyncMock(return_value=True)
     resolve_ws = AsyncMock(return_value="ws://127.0.0.1:9222/devtools/page/1")
     send_cmds = AsyncMock(return_value=[_overflow_eval_reply(".pricing-grid")])
-    take_shot = AsyncMock(return_value=_png_bytes((40, 80, 120)))
+    take_shot = AsyncMock(return_value=make_solid_png((40, 80, 120), width=60, height=100))
 
     monkeypatch.setattr(driver, "_ensure_safari_foreground", ensure_fg)
     monkeypatch.setattr(driver, "_resolve_debugger_ws_url", resolve_ws)
@@ -755,7 +759,7 @@ async def test_run_visual_qa_cache_misses_on_different_url_or_ttl_expiry(
     ensure_fg = AsyncMock(return_value=True)
     resolve_ws = AsyncMock(return_value="ws://127.0.0.1:9222/devtools/page/1")
     send_cmds = AsyncMock(return_value=[_overflow_eval_reply(".card")])
-    take_shot = AsyncMock(return_value=_png_bytes((40, 80, 120)))
+    take_shot = AsyncMock(return_value=make_solid_png((40, 80, 120), width=60, height=100))
 
     async def _fast_sleep(_delay: float) -> None:
         return None
@@ -804,7 +808,7 @@ async def test_qa_cache_invalidated_by_set_scroll_open_app_and_clear_cache(
     ensure_fg = AsyncMock(return_value=True)
     resolve_ws = AsyncMock(return_value="ws://127.0.0.1:9222/devtools/page/1")
     send_cmds = AsyncMock(return_value=[_overflow_eval_reply(".table")])
-    take_shot = AsyncMock(return_value=_png_bytes((40, 80, 120)))
+    take_shot = AsyncMock(return_value=make_solid_png((40, 80, 120), width=60, height=100))
 
     async def _fast_sleep(_delay: float) -> None:
         return None
@@ -868,7 +872,7 @@ async def test_web_open_and_inspect_skips_qa_cache_on_black_screen_or_eval_failu
     ensure_fg = AsyncMock(return_value=True)
     resolve_ws = AsyncMock(return_value="ws://127.0.0.1:9222/devtools/page/1")
     send_cmds = AsyncMock(return_value=[_overflow_eval_reply(".modal")])
-    take_shot = AsyncMock(return_value=_png_bytes((0, 0, 0)))
+    take_shot = AsyncMock(return_value=make_solid_png((0, 0, 0), width=60, height=100))
 
     async def _fast_sleep(_delay: float) -> None:
         return None
@@ -891,7 +895,7 @@ async def test_web_open_and_inspect_skips_qa_cache_on_black_screen_or_eval_failu
     assert "mock-ios-udid-01" not in driver._recent_qa_cache
 
     # Case B: failed _IOS_INSPECT_JS evaluation (eval_metrics is None) must not be cached.
-    take_shot.return_value = _png_bytes((40, 80, 120))
+    take_shot.return_value = make_solid_png((40, 80, 120), width=60, height=100)
     send_cmds.return_value = [{"id": 1, "error": {"code": -32000, "message": "eval failed"}}]
     res_fail = await driver.web_open_and_inspect("mock-ios-udid-01", "https://example.com/flaky")
     assert res_fail.qa_issues == []
