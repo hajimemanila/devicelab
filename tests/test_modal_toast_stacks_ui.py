@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory
-from tests.helpers import route_mock_embed, run_mock_server
+from tests.helpers import route_mock_embed, run_mock_server, set_mobile_chrome_expanded
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
 
@@ -20,12 +20,6 @@ VIEWPORTS = [
 
 def _expect(target: Any) -> Any:
     return pytest.importorskip("playwright.sync_api").expect(target)
-
-
-def _ensure_mobile_chrome_expanded(page: Any) -> None:
-    toggle = page.locator("#btnToggleMobileChrome")
-    if toggle.is_visible() and toggle.get_attribute("aria-expanded") != "true":
-        toggle.click()
 
 
 def _assert_toast_visible_in_modal(
@@ -171,7 +165,7 @@ def test_audit_modal_toast_stack_visibility_and_cleanup(
         page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         _expect(page.locator(".device-card").first).to_be_visible()
 
-        _ensure_mobile_chrome_expanded(page)
+        set_mobile_chrome_expanded(page)
         page.click("#btnAuditBundle")
         _expect(page.locator("#auditModal")).to_be_visible()
         page.wait_for_function(
@@ -382,7 +376,7 @@ def test_notify_modal_from_live_touch_host_precedence_and_fallback(
             _expect(page.locator("#liveTouchModal")).to_be_hidden()
             _expect(page.locator("#liveTouchToastStack .toast")).to_have_count(0)
 
-            _ensure_mobile_chrome_expanded(page)
+            set_mobile_chrome_expanded(page)
             page.click("#btnPinUrl")
             _expect(page.locator("#toastStack .toast").first).to_be_visible()
             _expect(page.locator("#auditToastStack .toast")).to_have_count(0)

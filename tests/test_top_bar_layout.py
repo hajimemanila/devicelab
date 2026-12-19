@@ -7,7 +7,11 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory
-from tests.helpers import assert_same_vertical_band, assert_within_horizontal_viewport
+from tests.helpers import (
+    assert_same_vertical_band,
+    assert_within_horizontal_viewport,
+    set_mobile_chrome_expanded,
+)
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -202,7 +206,7 @@ def test_tablet_qa_bar_single_row_and_desktop_hint_visibility(
         tablet_page.wait_for_selector(".device-card", timeout=10_000)
 
         # Expand compact chrome so #qaBar is revealed on tablet
-        tablet_page.click("#btnToggleMobileChrome")
+        set_mobile_chrome_expanded(tablet_page)
         qa_metrics = tablet_page.evaluate(
             """() => {
                 const qaBar = document.getElementById('qaBar');

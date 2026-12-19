@@ -14,7 +14,7 @@ from tests.helpers import (
 from tests.helpers import (
     assert_within_horizontal_viewport as _assert_within_horizontal_viewport,
 )
-from tests.helpers import pause_live_monitor
+from tests.helpers import pause_live_monitor, set_mobile_chrome_expanded
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -52,25 +52,6 @@ VIEWPORT_CASES: tuple[ViewportCase, ...] = (
         safe_area_insets=STANDALONE_SAFE_AREA_INSETS,
     ),
 )
-
-
-def _set_mobile_chrome_expanded(page: Any, *, expanded: bool) -> None:
-    """Expand or collapse #btnToggleMobileChrome if it is visible at this viewport."""
-    toggle = page.locator("#btnToggleMobileChrome")
-    if not toggle.is_visible():
-        return
-    is_expanded = toggle.get_attribute("aria-expanded") == "true"
-    if is_expanded != expanded:
-        toggle.click()
-        expected = "true" if expanded else "false"
-        page.wait_for_function(
-            """(expected) => {
-                const el = document.getElementById('btnToggleMobileChrome');
-                return Boolean(el && el.getAttribute('aria-expanded') === expected);
-            }""",
-            arg=expected,
-            timeout=5_000,
-        )
 
 
 def _measure_grid_cockpit(page: Any) -> dict[str, Any]:
@@ -177,7 +158,7 @@ def test_grid_mode_web_qa_and_fleet_dispatch_responsive_layout(
         _assert_first_card_above_fold(initial)
 
         # 2. Reveal #qaBar (expanding compact mobile chrome if present) and verify controls
-        _set_mobile_chrome_expanded(page, expanded=True)
+        set_mobile_chrome_expanded(page, expanded=True)
         qa_metrics = _measure_grid_cockpit(page)
         assert qa_metrics["docScrollWidth"] <= qa_metrics["viewportWidth"], qa_metrics
         assert qa_metrics["qaBarHidden"] is False, qa_metrics
@@ -195,7 +176,7 @@ def test_grid_mode_web_qa_and_fleet_dispatch_responsive_layout(
         )
 
         # 3. Switch to Fleet Dispatch mode and verify #fleetBar + Grid card visibility
-        _set_mobile_chrome_expanded(page, expanded=False)
+        set_mobile_chrome_expanded(page, expanded=False)
         page.click('[data-mode="fleet"]')
         page.wait_for_selector("#fleetBar:not([hidden])", timeout=5_000)
         fleet_metrics = _measure_grid_cockpit(page)
@@ -270,7 +251,7 @@ def test_grid_modals_usability_and_dismissal_across_viewports(
 
         # 1. Open #auditModal via #btnAuditBundle
         if not page.locator("#btnAuditBundle").is_visible():
-            _set_mobile_chrome_expanded(page, expanded=True)
+            set_mobile_chrome_expanded(page, expanded=True)
         with page.expect_response(
             lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
             timeout=10_000,
@@ -371,7 +352,7 @@ def test_grid_modals_usability_and_dismissal_across_viewports(
         assert page.evaluate("() => Boolean(document.getElementById('auditModal')?.open)") is False
 
         # Collapse mobile chrome before opening #liveTouchModal from a device card
-        _set_mobile_chrome_expanded(page, expanded=False)
+        set_mobile_chrome_expanded(page, expanded=False)
 
         # 2. Open #liveTouchModal from the first .device-card
         page.locator(".device-card .btn-open-fullscreen").first.click()
@@ -752,7 +733,7 @@ def test_audit_modal_handheld_sheet_and_desktop_regression(
 
             page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
             page.wait_for_selector(".device-card", timeout=10_000)
-            page.click("#btnToggleMobileChrome")
+            set_mobile_chrome_expanded(page)
             page.click("#btnAuditBundle")
             page.wait_for_selector("#auditModal[open]", timeout=10_000)
             page.wait_for_function(
@@ -1250,7 +1231,7 @@ def test_audit_modal_safe_area_strip_padding_and_desktop_regression(
             pause_live_monitor(page, expand_mobile_chrome=True)
 
             if not page.locator("#btnAuditBundle").is_visible():
-                _set_mobile_chrome_expanded(page, expanded=True)
+                set_mobile_chrome_expanded(page, expanded=True)
             with page.expect_response(
                 lambda r: r.request.method == "POST" and r.url.endswith("/api/audit-bundle"),
                 timeout=10_000,

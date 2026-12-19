@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import BrowserPageFactory, run_uvicorn_server
-from tests.helpers import route_mock_embed
+from tests.helpers import pause_live_monitor, route_mock_embed
 
 pytestmark = pytest.mark.ui
 
@@ -590,7 +590,7 @@ def test_grid_layout_switcher_modes_persistence_overlay_and_inspector_tabs(
     with browser_page(1440, 900) as page:
         page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # 1. Default mode is fit-all (2x2 for 4 devices) with zero vertical scroll
         assert page.get_attribute("#gridView", "data-layout") == "fit-all"
@@ -766,7 +766,7 @@ def test_fit_all_3col_no_clipped_metrics_and_grid_2x2_scroll_with_8_devices(
             "() => document.querySelectorAll('.device-card').length === 8",
             timeout=10_000,
         )
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         fit8 = page.evaluate(
             """() => {
@@ -866,7 +866,7 @@ def test_card_selection_uses_cache_only_inspect_and_explicit_actions_run_active_
         page.wait_for_selector(".device-card", timeout=10_000)
 
         # Pause Live monitor to avoid background noise
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # Click multiple device cards -> every inspect request must include cache_only=1
         for serial in ("mock-android-02", "mock-ios-01", "mock-ipad-01"):
@@ -931,7 +931,7 @@ def test_live_touch_modal_responsive_aspect_fit_width(
     with browser_page(1440, 900) as page:
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # 1. Portrait phone (Pixel 8 Pro: 412x915)
         page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
@@ -1050,7 +1050,7 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
         route_mock_embed(page)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         def post_stream_dimensions(width: int, height: int) -> None:
             iframe_frame = page.locator("#liveTouchIframe").element_handle().content_frame()
@@ -1349,7 +1349,7 @@ def test_live_touch_modal_stream_dimensions_sync_and_validation(
         page.route("**/api/devices", _patch_devices_route)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         def post_from_live_iframe(payload: dict) -> None:
             iframe_frame = page.locator("#liveTouchIframe").element_handle().content_frame()
@@ -1537,7 +1537,7 @@ def test_live_touch_iframe_load_requests_dimensions(
 
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # Track any postMessage attempts to about:blank when the iframe resets on modal close
         page.evaluate(
@@ -1622,7 +1622,7 @@ def test_url_history_bookmarks_and_two_tier_mode_bars(
     with browser_page(1440, 900) as page:
         page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # 1. Fresh state: default URL is http://localhost:3000 with no prototype routes
         assert page.input_value("#targetUrlInput") == "http://localhost:3000"
@@ -1688,7 +1688,7 @@ def test_url_history_bookmarks_and_two_tier_mode_bars(
         # 5. Reload page -> restores most recently used URL & bookmarks from localStorage
         page.reload(wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
         assert page.input_value("#targetUrlInput") == url_two
 
         reloaded_options = page.eval_on_selector_all(
@@ -1753,7 +1753,7 @@ def test_compare_view_diff_strip_swap_sync_toggle_and_inspector_selection(
     with browser_page(1280, 800) as page:
         page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # Switch to Compare View
         page.click('[data-view="compare"]')
@@ -1887,7 +1887,7 @@ def test_audit_bundle_modal_summary_breakdown_and_actions_mixed_os(
         )
         page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # Run Visual QA on /checkout so mixed Android + iOS devices have PASS/QA/ERR states
         page.fill("#targetUrlInput", "http://localhost:3000/checkout")
@@ -1968,7 +1968,7 @@ def test_wcag_landmarks_headings_tablists_accordions_and_labels(
     with browser_page(1280, 800) as page:
         page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # 1. Landmarks & single h1 -> h2 -> h3 heading hierarchy
         structure = page.evaluate(
@@ -2200,7 +2200,7 @@ def test_wcag_keyboard_focus_visibility_navigation_and_restoration(
     with browser_page(1280, 800) as page:
         page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # 1. Keyboard Tab triggers visible :focus-visible outline on interactive controls
         page.locator("#targetUrlInput").focus()
@@ -2368,7 +2368,7 @@ def test_wcag_1280px_zero_horizontal_overflow_across_modes_and_views(
     with browser_page(1280, 800) as page:
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         for mode, views in (
             ("overview", ("grid",)),
@@ -2400,8 +2400,7 @@ def test_wcag_320px_reflow_grid_toolbar_and_audit_modal(
     with browser_page(320, 640) as page:
         page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnToggleMobileChrome")
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page, expand_mobile_chrome=True)
 
         grid_metrics = page.evaluate(
             """() => {
@@ -2584,8 +2583,7 @@ def test_mobile_audit_modal_scroll_collapsible_overview_and_footer(
     with browser_page(390, 844) as page:
         page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnToggleMobileChrome")
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page, expand_mobile_chrome=True)
         page.click("#btnAuditBundle")
         page.wait_for_selector("#auditModal[open]", timeout=10_000)
         page.wait_for_selector("#auditModalBody .audit-sheet-img", timeout=10_000)
@@ -2648,8 +2646,7 @@ def test_mobile_audit_modal_scroll_collapsible_overview_and_footer(
     with browser_page(844, 390) as page:
         page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnToggleMobileChrome")
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page, expand_mobile_chrome=True)
         page.click("#btnAuditBundle")
         page.wait_for_selector("#auditModal[open]", timeout=10_000)
         page.wait_for_selector("#auditModalBody .audit-sheet-img", timeout=10_000)
@@ -2780,9 +2777,8 @@ def test_wcag_focus_not_obscured_and_sticky_scroll_padding(
         # 1. 320x640 mobile viewport: static .top-bar, 0px overflow, zero obscured controls
         page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnToggleMobileChrome")
+        pause_live_monitor(page, expand_mobile_chrome=True)
         page.click("#btnToggleDrawer")
-        page.click("#btnLiveMonitor")
 
         mobile_state = page.evaluate(
             """() => {
@@ -3294,7 +3290,7 @@ def test_audit_bundle_modal_hitl_and_viewport_tags(
     with browser_page(1280, 800) as page:
         page.goto(f"{fresh_server_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # Set scroll=45% and soft keyboard open on mock-android-01 via API using session token
         token_resp = page.evaluate(

@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from tests.conftest import BrowserPageFactory
-from tests.helpers import route_mock_embed
+from tests.helpers import pause_live_monitor, route_mock_embed
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -62,7 +62,7 @@ def test_live_touch_toast_stack_anchored_inside_modal_clear_of_toolbar(
         route_mock_embed(page)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
         page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
         page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
 
@@ -218,7 +218,7 @@ def test_android_scrcpy_embed_timeout_fallback_retry_and_cleanup(
         page.route("**/embed.html*", _handle_embed)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # 1. Initial open hangs -> loading overlay -> 10s timeout -> error fallback card.
         page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
@@ -311,7 +311,7 @@ def test_live_touch_postmessage_origin_validation_and_malformed_embed_url(
         route_mock_embed(page, embed_html)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
         page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
         page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
         # Wait for iframe document load (loading overlay must stay visible until trusted message).
@@ -377,7 +377,7 @@ def test_live_touch_postmessage_origin_validation_and_malformed_embed_url(
         )
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
         page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
         page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
         page.evaluate(
@@ -416,7 +416,7 @@ def test_ios_https_notice_suppressed_and_popover_copy_adapted(
         page.route(f"{fake_origin}/**", _proxy_fake_origin)
         page.goto(f"{fake_origin}/", wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-ios-01"]', timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # 1. On non-secure HTTP host, Android shows HTTPS notice and Android popover copy.
         page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
@@ -538,7 +538,7 @@ def test_android_scrcpy_iframe_load_without_trusted_message_times_out_to_fallbac
         page.route("**/embed.html*", _handle_embed)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
         page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
@@ -674,7 +674,7 @@ def test_live_touch_preapplies_width_and_metadata_before_show_modal(
 
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
         page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
         page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
 
@@ -724,7 +724,7 @@ def test_live_touch_tablet_to_phone_switch_refines_width_without_stale_offset(
 
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-ipad-01"]', timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # Open landscape tablet first.
         page.click('.device-card[data-serial="mock-ipad-01"] .btn-open-fullscreen')
@@ -792,7 +792,7 @@ def test_live_touch_https_notice_wrap_reflow_refines_modal_width(
         page.route(f"{fake_origin}/**", _proxy_fake_origin)
         page.goto(f"{fake_origin}/", wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
 
         # 1. Fresh open on non-secure host shows #liveTouchHttpsNotice and settles accurately.
         page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
@@ -853,7 +853,7 @@ def test_android_live_touch_stage_has_zero_gap_and_tight_aspect_width(
             page.goto(live_server_url, wait_until="networkidle")
             page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
             if viewport_w >= 1025:
-                page.click("#btnLiveMonitor")
+                pause_live_monitor(page)
 
             # 1. Android 1200x2670 portrait: flush stage, tight iframe width, no header overflow.
             page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
@@ -1205,7 +1205,7 @@ def test_live_touch_popover_tab_trap_and_escape_focus_restoration(
         route_mock_embed(page)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
         page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
         page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
 
@@ -1408,7 +1408,7 @@ def test_live_touch_popover_blocks_alt_hotkeys_until_closed(
         page.on("request", _record_device_action)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
-        page.click("#btnLiveMonitor")
+        pause_live_monitor(page)
         page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
         page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
 
