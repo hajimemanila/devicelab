@@ -142,3 +142,110 @@ async def test_web_open_and_inspect_does_not_persist_qa_issues_but_run_visual_qa
     vqa_state = fleet.get_visual_qa_state(s1)
     assert vqa_state is not None
     assert vqa_state.qa_issues == issues
+
+
+@pytest.mark.asyncio
+async def test_clear_visual_qa_state_tracks_only_affected_serials() -> None:
+    fleet = Fleet(MockFleetDriver())
+    devices = await fleet.list_devices()
+    s1 = devices[0].serial
+    s2 = devices[1].serial
+
+    # No cached state at all -> empty cleared list.
+    assert fleet.clear_visual_qa_state(s1) == []
+    assert fleet.clear_visual_qa_state() == []
+
+    # Cached inspect entry with empty qa_issues should not count as cleared.
+    async with fleet.session(s1, "sync") as sess:
+        await sess.web_open_and_inspect(devices[0].current_url)
+    assert fleet.clear_visual_qa_state(s1) == []
+    assert fleet.clear_visual_qa_state() == []
+
+    # Cached inspect entry with non-empty qa_issues (without visual_qa_cache entry) counts.
+    cached_s1 = fleet.get_cached_inspect(s1)
+    assert cached_s1 is not None
+    cached_s1.qa_issues = [_sample_issue("inspect-only")]
+    assert fleet.clear_visual_qa_state(s1) == [s1]
+    assert cached_s1.qa_issues == []
+    assert fleet.clear_visual_qa_state(s1) == []
+
+    # Visual QA cache entries return only affected serials.
+    fleet.set_visual_qa_state(s1, devices[0].current_url, [_sample_issue("i1")])
+    fleet.set_visual_qa_state(s2, devices[1].current_url, [_sample_issue("i2")])
+    assert fleet.clear_visual_qa_state(s1) == [s1]
+    assert fleet.clear_visual_qa_state(s1) == []
+    assert fleet.clear_visual_qa_state() == [s2]
+    assert fleet.clear_visual_qa_state() == []
+
+
+def test_post_qa_visual_clear_skips_broadcast_when_noop() -> None:
+    app = create_app(driver_mode="mock", api_token="test-token")
+    headers = {"Authorization": "Bearer test-token"}
+
+    def _drain_visual_qa_cleared(queue) -> list[dict]:
+        events: list[dict] = []
+        while not queue.empty():
+            msg = queue.get_nowait()
+            if msg.get("type") == "visual_qa_cleared":
+                events.append(msg)
+        return events
+
+    with TestClient(app) as client:
+        devs = client.get("/api/devices").json()
+        assert len(devs) >= 2
+        s1 = devs[0]["serial"]
+        target_url = devs[0]["current_url"]
+
+        fleet = app.state.runtime.fleet
+        queue = fleet.subscribe()
+        try:
+            # No-op single clear and fleet-wide clear when nothing is cached.
+            resp_single = client.post("/api/qa/visual/clear", json={"serial": s1}, headers=headers)
+            assert resp_single.status_code == 200
+            assert resp_single.json() == {"status": "ok", "serial": s1, "cleared": []}
+            assert _drain_visual_qa_cleared(queue) == []
+
+            resp_all = client.post("/api/qa/visual/clear", headers=headers)
+            assert resp_all.status_code == 200
+            assert resp_all.json() == {"status": "ok", "serial": None, "cleared": []}
+            assert _drain_visual_qa_cleared(queue) == []
+
+            # Sync without Visual QA still leaves no Visual QA state to clear.
+            sync_resp = client.post(
+                "/api/qa/sync",
+                json={"url": target_url, "serials": [s1]},
+                headers=headers,
+            )
+            assert sync_resp.status_code == 200
+            _drain_visual_qa_cleared(queue)
+
+            resp_after_sync = client.post(
+                "/api/qa/visual/clear", json={"serial": s1}, headers=headers
+            )
+            assert resp_after_sync.status_code == 200
+            assert resp_after_sync.json() == {"status": "ok", "serial": s1, "cleared": []}
+            assert _drain_visual_qa_cleared(queue) == []
+
+            # Seed Visual QA on s1, then clear once -> 1 broadcast; clear again -> 0 broadcasts.
+            qa_resp = client.post(
+                "/api/qa/visual",
+                json={"url": target_url, "serials": [s1]},
+                headers=headers,
+            )
+            assert qa_resp.status_code == 200
+            _drain_visual_qa_cleared(queue)
+
+            resp_cleared = client.post("/api/qa/visual/clear", json={"serial": s1}, headers=headers)
+            assert resp_cleared.status_code == 200
+            assert resp_cleared.json() == {"status": "ok", "serial": s1, "cleared": [s1]}
+            events = _drain_visual_qa_cleared(queue)
+            assert len(events) == 1
+            assert events[0]["payload"] == {"serial": s1, "cleared": [s1]}
+
+            resp_repeat = client.post("/api/qa/visual/clear", json={"serial": s1}, headers=headers)
+            assert resp_repeat.status_code == 200
+            assert resp_repeat.json() == {"status": "ok", "serial": s1, "cleared": []}
+            assert _drain_visual_qa_cleared(queue) == []
+        finally:
+            fleet.unsubscribe(queue)
+

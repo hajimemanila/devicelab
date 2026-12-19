@@ -1002,10 +1002,11 @@ def create_app(
             raise HTTPException(status_code=400, detail="serial must be a string")
         clean_serial = _safe_serial(raw_serial) if raw_serial else None
         cleared = runtime.fleet.clear_visual_qa_state(clean_serial)
-        await runtime.fleet.broadcast(
-            "visual_qa_cleared",
-            {"serial": clean_serial, "cleared": cleared},
-        )
+        if cleared:
+            await runtime.fleet.broadcast(
+                "visual_qa_cleared",
+                {"serial": clean_serial, "cleared": cleared},
+            )
         return {"status": "ok", "serial": clean_serial, "cleared": cleared}
 
     @app.post("/api/audit-bundle", dependencies=[Depends(require_auth)])

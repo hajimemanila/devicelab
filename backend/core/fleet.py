@@ -495,16 +495,19 @@ class Fleet:
         """Clear persisted Visual QA issues for one serial or the entire fleet."""
         if serial is not None:
             clean = validate_serial(serial)
-            self._visual_qa_cache.pop(clean, None)
+            had_visual_qa = self._visual_qa_cache.pop(clean, None) is not None
             cached = self._inspect_cache.get(clean)
+            had_inspect_issues = bool(cached is not None and cached.qa_issues)
             if cached is not None:
                 cached.qa_issues = []
-            return [clean]
-        cleared = sorted(set(self._visual_qa_cache) | set(self._inspect_cache))
+            return [clean] if (had_visual_qa or had_inspect_issues) else []
+        cleared: set[str] = set(self._visual_qa_cache)
         self._visual_qa_cache.clear()
-        for cached in self._inspect_cache.values():
-            cached.qa_issues = []
-        return cleared
+        for key, cached in self._inspect_cache.items():
+            if cached.qa_issues:
+                cleared.add(key)
+                cached.qa_issues = []
+        return sorted(cleared)
 
     def get_scroll_percent(self, serial: str, *, current_url: str | None = None) -> int:
         clean = validate_serial(serial)
