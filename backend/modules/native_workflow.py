@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-import math
-import re
 from collections.abc import Iterable
 from typing import Any
 
 from backend.core.security import validate_keycode
+from backend.core.validation import (
+    PACKAGE_ID_RE,
+    validate_bounded_float,
+    validate_optional_str,
+)
 from backend.modules.notifications import compile_notification_regex
 
 MAX_WORKFLOW_STEPS = 20
@@ -22,20 +25,10 @@ SUPPORTED_WORKFLOW_ACTIONS: frozenset[str] = frozenset(
         "keyevent",
     }
 )
-_PACKAGE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
-
-
-def _validate_optional_nonempty_str(name: str, value: Any) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise ValueError(f"Invalid {name}: {value!r} (must be a string)")
-    cleaned = value.strip()
-    return cleaned or None
 
 
 def _validate_required_str(name: str, value: Any) -> str:
-    cleaned = _validate_optional_nonempty_str(name, value)
+    cleaned = validate_optional_str(name, value)
     if not cleaned:
         raise ValueError(f"Missing or empty required string field {name!r}")
     return cleaned
@@ -47,19 +40,18 @@ def _validate_bool_field(name: str, value: Any) -> bool:
     return value
 
 
-def _validate_float_range(
-    name: str, value: Any, *, minimum: float, maximum: float
-) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float):
+def _validate_element_selector(
+    idx: int, action: str, raw: dict[str, Any]
+) -> tuple[str | None, str | None, str | None]:
+    text = validate_optional_str(f"steps[{idx}].text", raw.get("text"))
+    resource_id = validate_optional_str(f"steps[{idx}].resource_id", raw.get("resource_id"))
+    content_desc = validate_optional_str(f"steps[{idx}].content_desc", raw.get("content_desc"))
+    if not any((text, resource_id, content_desc)):
         raise ValueError(
-            f"Invalid {name}: {value!r} (must be a finite number between {minimum} and {maximum})"
+            f"Step {idx} ({action}): requires at least one of "
+            "text, resource_id, or content_desc"
         )
-    val = float(value)
-    if not math.isfinite(val) or val < minimum or val > maximum:
-        raise ValueError(
-            f"Invalid {name}: {value!r} (must be between {minimum} and {maximum})"
-        )
-    return val
+    return text, resource_id, content_desc
 
 
 def validate_native_workflow_steps(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -84,31 +76,20 @@ def validate_native_workflow_steps(steps: list[dict[str, Any]]) -> list[dict[str
 
         if action == "open_app":
             package = raw.get("package")
-            if not isinstance(package, str) or not _PACKAGE_ID_RE.fullmatch(package):
+            if not isinstance(package, str) or not PACKAGE_ID_RE.fullmatch(package):
                 raise ValueError(
                     f"Step {idx} (open_app): invalid package {package!r}"
                 )
             normalized.append({"action": "open_app", "package": package})
         elif action == "wait_for_element":
-            text = _validate_optional_nonempty_str(f"steps[{idx}].text", raw.get("text"))
-            resource_id = _validate_optional_nonempty_str(
-                f"steps[{idx}].resource_id", raw.get("resource_id")
-            )
-            content_desc = _validate_optional_nonempty_str(
-                f"steps[{idx}].content_desc", raw.get("content_desc")
-            )
-            if not any((text, resource_id, content_desc)):
-                raise ValueError(
-                    f"Step {idx} (wait_for_element): requires at least one of "
-                    "text, resource_id, or content_desc"
-                )
-            timeout_s = _validate_float_range(
+            text, resource_id, content_desc = _validate_element_selector(idx, action, raw)
+            timeout_s = validate_bounded_float(
                 f"steps[{idx}].timeout_s",
                 raw.get("timeout_s", 10.0),
                 minimum=0.1,
                 maximum=30.0,
             )
-            poll_interval_s = _validate_float_range(
+            poll_interval_s = validate_bounded_float(
                 f"steps[{idx}].poll_interval_s",
                 raw.get("poll_interval_s", 0.5),
                 minimum=0.05,
@@ -125,18 +106,7 @@ def validate_native_workflow_steps(steps: list[dict[str, Any]]) -> list[dict[str
                 }
             )
         elif action == "tap_element":
-            text = _validate_optional_nonempty_str(f"steps[{idx}].text", raw.get("text"))
-            resource_id = _validate_optional_nonempty_str(
-                f"steps[{idx}].resource_id", raw.get("resource_id")
-            )
-            content_desc = _validate_optional_nonempty_str(
-                f"steps[{idx}].content_desc", raw.get("content_desc")
-            )
-            if not any((text, resource_id, content_desc)):
-                raise ValueError(
-                    f"Step {idx} (tap_element): requires at least one of "
-                    "text, resource_id, or content_desc"
-                )
+            text, resource_id, content_desc = _validate_element_selector(idx, action, raw)
             normalized.append(
                 {
                     "action": "tap_element",
@@ -149,7 +119,7 @@ def validate_native_workflow_steps(steps: list[dict[str, Any]]) -> list[dict[str
             raw_text = raw.get("text")
             if not isinstance(raw_text, str) or not raw_text.strip():
                 raise ValueError(f"Step {idx} (input_text): text must be a non-empty string")
-            resource_id = _validate_optional_nonempty_str(
+            resource_id = validate_optional_str(
                 f"steps[{idx}].resource_id", raw.get("resource_id")
             )
             clear_first = _validate_bool_field(
@@ -164,19 +134,19 @@ def validate_native_workflow_steps(steps: list[dict[str, Any]]) -> list[dict[str
                 }
             )
         elif action == "wait_for_notification":
-            package = _validate_optional_nonempty_str(f"steps[{idx}].package", raw.get("package"))
-            query = _validate_optional_nonempty_str(f"steps[{idx}].query", raw.get("query"))
+            package = validate_optional_str(f"steps[{idx}].package", raw.get("package"))
+            query = validate_optional_str(f"steps[{idx}].query", raw.get("query"))
             raw_regex = raw.get("regex")
             compile_notification_regex(raw_regex)
             otp_only = _validate_bool_field(f"steps[{idx}].otp_only", raw.get("otp_only", True))
             save_otp = _validate_bool_field(f"steps[{idx}].save_otp", raw.get("save_otp", True))
-            timeout_s = _validate_float_range(
+            timeout_s = validate_bounded_float(
                 f"steps[{idx}].timeout_s",
                 raw.get("timeout_s", 10.0),
                 minimum=0.1,
                 maximum=60.0,
             )
-            poll_interval_s = _validate_float_range(
+            poll_interval_s = validate_bounded_float(
                 f"steps[{idx}].poll_interval_s",
                 raw.get("poll_interval_s", 0.5),
                 minimum=0.05,

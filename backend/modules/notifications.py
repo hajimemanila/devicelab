@@ -6,6 +6,8 @@ import re
 import re._parser as _re_parser
 from typing import Any
 
+from backend.core.validation import validate_optional_str
+
 MAX_REGEX_LENGTH = 200
 MAX_NOTIFICATIONS_LIMIT = 100
 MAX_NOTIFICATION_REGEX_TEXT_LENGTH = 4096
@@ -270,15 +272,6 @@ def extract_otp_codes(text: str) -> list[str]:
     return codes
 
 
-def _validate_optional_str(name: str, value: str | None) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise ValueError(f"Invalid {name}: {value!r} (must be a string)")
-    cleaned = value.strip()
-    return cleaned or None
-
-
 def triage_notifications(
     notifications: list[dict[str, Any]],
     *,
@@ -304,9 +297,9 @@ def triage_notifications(
             f"Invalid limit: {limit!r} (must be an integer between 1 and {MAX_NOTIFICATIONS_LIMIT})"
         )
 
-    pkg_filter = _validate_optional_str("package", package)
+    pkg_filter = validate_optional_str("package", package)
     pkg_needle = pkg_filter.lower() if pkg_filter is not None else None
-    query_filter = _validate_optional_str("query", query)
+    query_filter = validate_optional_str("query", query)
     query_needle = query_filter.lower() if query_filter is not None else None
     compiled_regex = compile_notification_regex(regex)
 

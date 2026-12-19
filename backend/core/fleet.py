@@ -7,7 +7,6 @@ import base64
 import io
 import logging
 import math
-import re
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
@@ -34,6 +33,11 @@ from backend.core.security import (
     validate_url,
     validate_xpath,
 )
+from backend.core.validation import (
+    PACKAGE_ID_RE,
+    validate_bounded_float,
+    validate_optional_str,
+)
 from backend.modules.native_workflow import (
     OTP_REDACTED_VALUE,
     redact_otp_payload,
@@ -51,7 +55,6 @@ from backend.modules.notifications import (
 logger = logging.getLogger(__name__)
 MAX_BATCH_STEP_WAIT_SEC = 10.0
 DEFAULT_DISCOVERY_CACHE_TTL_SEC = 2.0
-_PACKAGE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
 
 
 def _consume_discovery_task_exception(task: asyncio.Task[list[DeviceInfo]]) -> None:
@@ -61,7 +64,7 @@ def _consume_discovery_task_exception(task: asyncio.Task[list[DeviceInfo]]) -> N
 
 
 def _validate_package_or_bundle_id(value: str) -> str:
-    if not isinstance(value, str) or not _PACKAGE_ID_RE.fullmatch(value):
+    if not isinstance(value, str) or not PACKAGE_ID_RE.fullmatch(value):
         raise ValueError(
             f"Invalid package_or_bundle_id: {value!r} "
             "(must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$)"
@@ -71,17 +74,6 @@ def _validate_package_or_bundle_id(value: str) -> str:
 
 def _b64_encode_ascii(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
-
-
-def _validate_percentage(name: str, value: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError(
-            f"Invalid {name}: {value!r} (must be a finite number between 0.0 and 100.0)"
-        )
-    val = float(value)
-    if not math.isfinite(val) or val < 0.0 or val > 100.0:
-        raise ValueError(f"Invalid {name}: {value!r} (must be between 0.0 and 100.0)")
-    return val
 
 
 def _validate_bounded_int(name: str, value: int, *, minimum: int, maximum: int) -> int:
@@ -96,28 +88,18 @@ def _validate_bounded_int(name: str, value: int, *, minimum: int, maximum: int) 
     return value
 
 
-def _validate_bounded_float(
-    name: str, value: float, *, minimum: float, maximum: float
-) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError(
-            f"Invalid {name}: {value!r} (must be a finite number between {minimum} and {maximum})"
-        )
-    val = float(value)
-    if not math.isfinite(val) or val < minimum or val > maximum:
-        raise ValueError(
-            f"Invalid {name}: {value!r} (must be between {minimum} and {maximum})"
-        )
-    return val
-
-
-def _validate_optional_matcher(name: str, value: str | None) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise ValueError(f"Invalid {name}: {value!r} (must be a string)")
-    stripped = value.strip()
-    return stripped or None
+def _validate_notification_filter_args(
+    *,
+    package: str | None,
+    query: str | None,
+    regex: str | None,
+    otp_only: bool,
+) -> None:
+    validate_optional_str("package", package)
+    validate_optional_str("query", query)
+    compile_notification_regex(regex)
+    if not isinstance(otp_only, bool):
+        raise ValueError(f"Invalid otp_only: {otp_only!r} (must be a boolean)")
 
 
 def _inspect_screenshot_png(png_bytes: bytes) -> tuple[int | None, int | None, bool]:
@@ -701,20 +683,20 @@ class Fleet:
         poll_interval_sec: float = 0.5,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
-        clean_text = _validate_optional_matcher("text", text)
-        clean_resource_id = _validate_optional_matcher("resource_id", resource_id)
-        clean_desc = _validate_optional_matcher("desc", desc)
-        raw_xpath = _validate_optional_matcher("xpath", xpath)
+        clean_text = validate_optional_str("text", text)
+        clean_resource_id = validate_optional_str("resource_id", resource_id)
+        clean_desc = validate_optional_str("desc", desc)
+        raw_xpath = validate_optional_str("xpath", xpath)
         clean_xpath = validate_xpath(raw_xpath) if raw_xpath is not None else None
         if not any((clean_text, clean_resource_id, clean_desc, clean_xpath)):
             raise ValueError(
                 "wait_for_element requires at least one non-empty selector: "
                 "text, resource_id, desc, or xpath"
             )
-        clean_timeout = _validate_bounded_float(
+        clean_timeout = validate_bounded_float(
             "timeout_sec", timeout_sec, minimum=0.1, maximum=30.0
         )
-        clean_poll = _validate_bounded_float(
+        clean_poll = validate_bounded_float(
             "poll_interval_sec", poll_interval_sec, minimum=0.05, maximum=5.0
         )
 
@@ -800,8 +782,8 @@ class Fleet:
 
     async def tap_coordinates(self, serial: str, x_pct: float, y_pct: float) -> dict[str, Any]:
         clean = validate_serial(serial)
-        clean_x = _validate_percentage("x_pct", x_pct)
-        clean_y = _validate_percentage("y_pct", y_pct)
+        clean_x = validate_bounded_float("x_pct", x_pct, minimum=0.0, maximum=100.0)
+        clean_y = validate_bounded_float("y_pct", y_pct, minimum=0.0, maximum=100.0)
         async with self.session(clean, "tap_coordinates") as sess:
             res = await sess.tap_coordinates(clean_x, clean_y)
         self.clear_visual_qa_state(clean)
@@ -817,10 +799,10 @@ class Fleet:
         duration_ms: int = 250,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
-        clean_x1 = _validate_percentage("x1_pct", x1_pct)
-        clean_y1 = _validate_percentage("y1_pct", y1_pct)
-        clean_x2 = _validate_percentage("x2_pct", x2_pct)
-        clean_y2 = _validate_percentage("y2_pct", y2_pct)
+        clean_x1 = validate_bounded_float("x1_pct", x1_pct, minimum=0.0, maximum=100.0)
+        clean_y1 = validate_bounded_float("y1_pct", y1_pct, minimum=0.0, maximum=100.0)
+        clean_x2 = validate_bounded_float("x2_pct", x2_pct, minimum=0.0, maximum=100.0)
+        clean_y2 = validate_bounded_float("y2_pct", y2_pct, minimum=0.0, maximum=100.0)
         clean_duration = _validate_bounded_int("duration_ms", duration_ms, minimum=50, maximum=3000)
         if not callable(getattr(self.driver, "swipe", None)):
             raise NotImplementedError("Driver does not support swipe gestures")
@@ -925,13 +907,12 @@ class Fleet:
         limit: int = 50,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
-        if package is not None and not isinstance(package, str):
-            raise ValueError(f"Invalid package: {package!r} (must be a string)")
-        if query is not None and not isinstance(query, str):
-            raise ValueError(f"Invalid query: {query!r} (must be a string)")
-        compile_notification_regex(regex)
-        if not isinstance(otp_only, bool):
-            raise ValueError(f"Invalid otp_only: {otp_only!r} (must be a boolean)")
+        _validate_notification_filter_args(
+            package=package,
+            query=query,
+            regex=regex,
+            otp_only=otp_only,
+        )
         clean_limit = _validate_bounded_int("limit", limit, minimum=1, maximum=100)
 
         raw = await self.get_notifications(clean, limit=100)
@@ -969,17 +950,16 @@ class Fleet:
         poll_interval_s: float = 0.5,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
-        if package is not None and not isinstance(package, str):
-            raise ValueError(f"Invalid package: {package!r} (must be a string)")
-        if query is not None and not isinstance(query, str):
-            raise ValueError(f"Invalid query: {query!r} (must be a string)")
-        compile_notification_regex(regex)
-        if not isinstance(otp_only, bool):
-            raise ValueError(f"Invalid otp_only: {otp_only!r} (must be a boolean)")
-        clean_timeout = _validate_bounded_float(
+        _validate_notification_filter_args(
+            package=package,
+            query=query,
+            regex=regex,
+            otp_only=otp_only,
+        )
+        clean_timeout = validate_bounded_float(
             "timeout_s", timeout_s, minimum=0.1, maximum=60.0
         )
-        clean_poll = _validate_bounded_float(
+        clean_poll = validate_bounded_float(
             "poll_interval_s", poll_interval_s, minimum=0.05, maximum=5.0
         )
         await self.driver.get_device(clean)
