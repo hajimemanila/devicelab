@@ -10,21 +10,14 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from tests.conftest import BrowserPageFactory
-from tests.helpers import flush_animation_frames, wait_for_page_event_until
+from tests.helpers import (
+    flush_animation_frames,
+    pause_live_monitor,
+    wait_for_page_event_until,
+)
 from tests.helpers import run_mock_server as _run_mock_server
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
-
-
-def _disable_live_monitor(page: Any) -> None:
-    btn = page.locator("#btnLiveMonitor")
-    if btn.get_attribute("aria-pressed") == "true":
-        btn.click()
-        page.wait_for_function(
-            "() => document.getElementById('btnLiveMonitor')"
-            "?.getAttribute('aria-pressed') === 'false'",
-            timeout=5_000,
-        )
 
 
 def test_health_cached_at_startup_and_zero_health_calls_after_load(
@@ -52,7 +45,7 @@ def test_health_cached_at_startup_and_zero_health_calls_after_load(
         page.on("request", on_request)
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        _disable_live_monitor(page)
+        pause_live_monitor(page)
 
         assert api_paths.count("/api/health") == 1
 
@@ -93,7 +86,7 @@ def test_sync_all_devices_coalesces_to_single_refresh(
         page.clock.install()
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        _disable_live_monitor(page)
+        pause_live_monitor(page)
         page.clock.run_for(250)
 
         follow_up_paths: list[str] = []
@@ -149,7 +142,7 @@ def test_fleet_dispatch_4_devices_coalesces_and_matches_server_state(
         page.clock.install()
         page.goto(base_url, wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        _disable_live_monitor(page)
+        pause_live_monitor(page)
 
         # Switch to Fleet mode and Fleet Job inspector tab
         page.click('[data-mode="fleet"]')
@@ -268,7 +261,7 @@ def test_fleet_dispatch_10_devices_coalesces_with_scoped_screenshots(
             "() => document.querySelectorAll('.device-card').length === 10",
             timeout=10_000,
         )
-        _disable_live_monitor(page)
+        pause_live_monitor(page)
 
         page.click('[data-mode="fleet"]')
         page.fill("#fleetInstruction", "全10台ヘルス巡回テスト")
@@ -340,7 +333,7 @@ def test_reverify_device_deduplicates_screenshot_and_flushes_immediately(
             page.clock.install()
             page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
             page.wait_for_selector(".device-card", timeout=10_000)
-            _disable_live_monitor(page)
+            pause_live_monitor(page)
 
             # Select mock-android-02 and ensure its initial preview blob is loaded
             page.click('.device-card[data-serial="mock-android-02"]')
@@ -435,7 +428,7 @@ def test_interactive_qa_actions_flush_immediately_without_duplicate_cycles(
         page.clock.install()
         page.goto(f"{base_url}/?mode=qa", wait_until="networkidle")
         page.wait_for_selector(".device-card", timeout=10_000)
-        _disable_live_monitor(page)
+        pause_live_monitor(page)
         page.clock.run_for(250)
 
         def run_and_assert_immediate(

@@ -8,28 +8,16 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import pause_live_monitor
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
-
-
-def _pause_live_monitor(page: Any) -> None:
-    btn = page.locator("#btnLiveMonitor")
-    if btn.is_visible() and btn.get_attribute("aria-pressed") == "true":
-        btn.click()
-        page.wait_for_function(
-            """() => {
-                const el = document.getElementById('btnLiveMonitor');
-                return Boolean(el && el.getAttribute('aria-pressed') === 'false');
-            }""",
-            timeout=5_000,
-        )
 
 
 def _open_fleet_mode(page: Any, live_server_url: str) -> None:
     page.goto(f"{live_server_url}/?mode=fleet", wait_until="domcontentloaded")
     page.locator(".device-card").first.wait_for(state="visible", timeout=10_000)
     page.locator("#fleetBar").wait_for(state="visible", timeout=5_000)
-    _pause_live_monitor(page)
+    pause_live_monitor(page)
 
 
 def test_fleet_target_url_chip_sync_inline_edit_escape_and_dispatch(
@@ -54,7 +42,7 @@ def test_fleet_target_url_chip_sync_inline_edit_escape_and_dispatch(
         # Start in Web QA, set a custom URL, and switch to Fleet mode
         page.goto(f"{live_server_url}/?mode=qa", wait_until="domcontentloaded")
         page.locator(".device-card").first.wait_for(state="visible", timeout=10_000)
-        _pause_live_monitor(page)
+        pause_live_monitor(page)
 
         page.fill("#targetUrlInput", "http://localhost:4173/checkout")
         page.click('[data-mode="fleet"]')

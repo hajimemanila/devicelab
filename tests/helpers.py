@@ -99,6 +99,36 @@ def make_mcp_stack(
     return driver, fleet, mcp
 
 
+def pause_live_monitor(
+    page: Any,
+    *,
+    expand_mobile_chrome: bool = False,
+    timeout_ms: int = 5_000,
+) -> None:
+    """Pause Live Monitor polling if active, optionally expanding mobile chrome first."""
+    btn = page.locator("#btnLiveMonitor")
+    if expand_mobile_chrome and not btn.is_visible():
+        toggle = page.locator("#btnToggleMobileChrome")
+        if toggle.is_visible() and toggle.get_attribute("aria-expanded") != "true":
+            toggle.click()
+            page.wait_for_function(
+                """() => {
+                    const el = document.getElementById('btnToggleMobileChrome');
+                    return Boolean(el && el.getAttribute('aria-expanded') === 'true');
+                }""",
+                timeout=timeout_ms,
+            )
+    if btn.is_visible() and btn.get_attribute("aria-pressed") == "true":
+        btn.click()
+        page.wait_for_function(
+            """() => {
+                const el = document.getElementById('btnLiveMonitor');
+                return Boolean(el && el.getAttribute('aria-pressed') === 'false');
+            }""",
+            timeout=timeout_ms,
+        )
+
+
 def open_ios_live_touch(page: Any, url: str) -> None:
     """Navigate to url, pause live polling, and open the iOS WDA Live Touch modal."""
     page.goto(url, wait_until="networkidle")
