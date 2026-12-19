@@ -218,6 +218,9 @@ const state = {
   auditDiffLoading: false,
   auditDiffError: null,
   auditDiffSeq: 0,
+  auditDiffAbortController: null,
+  auditHistorySeq: 0,
+  auditHistoryAbortController: null,
   auditGenerationInFlight: false,
   auditGenerationSeq: 0,
   auditGenerationAbortController: null,
@@ -4924,8 +4927,31 @@ function syncAuditSheetButtons(sheetMode) {
   }
 }
 
+function abortAuditDiff({ bumpSeq = true } = {}) {
+  const controller = state.auditDiffAbortController;
+  state.auditDiffAbortController = null;
+  if (controller && !controller.signal.aborted) {
+    controller.abort();
+  }
+  if (bumpSeq) {
+    state.auditDiffSeq += 1;
+  }
+  state.auditDiffLoading = false;
+}
+
+function abortAuditHistoryLoad({ bumpSeq = true } = {}) {
+  const controller = state.auditHistoryAbortController;
+  state.auditHistoryAbortController = null;
+  if (controller && !controller.signal.aborted) {
+    controller.abort();
+  }
+  if (bumpSeq) {
+    state.auditHistorySeq += 1;
+  }
+}
+
 function clearAuditDiffState() {
-  state.auditDiffSeq += 1;
+  abortAuditDiff({ bumpSeq: true });
   state.auditBaselineId = '';
   state.auditDiff = null;
   state.auditDiffLoading = false;
@@ -4945,7 +4971,7 @@ function populateAuditBaselineOptions(targetBundleId) {
     candidates.some((item) => item.bundle_id === state.auditBaselineId);
   let invalidated = false;
   if (!currentStillValid && state.auditBaselineId) {
-    state.auditDiffSeq += 1;
+    abortAuditDiff({ bumpSeq: true });
     state.auditBaselineId = '';
     state.auditDiff = null;
     state.auditDiffLoading = false;
@@ -4972,7 +4998,10 @@ async function loadAuditDiff(baselineId, targetId) {
     renderAuditModalBody();
     return;
   }
+  abortAuditDiff({ bumpSeq: false });
   const seq = ++state.auditDiffSeq;
+  const controller = new AbortController();
+  state.auditDiffAbortController = controller;
   state.auditBaselineId = baselineId;
   state.auditDiff = null;
   state.auditDiffLoading = true;
@@ -4980,19 +5009,29 @@ async function loadAuditDiff(baselineId, targetId) {
   renderAuditModalBody();
   try {
     const query = new URLSearchParams({ baseline: baselineId, target: targetId }).toString();
-    const diff = await apiGet(`/api/audit-bundles/diff?${query}`);
-    if (seq !== state.auditDiffSeq) return;
+    const diff = await apiGet(`/api/audit-bundles/diff?${query}`, { signal: controller.signal });
+    if (seq !== state.auditDiffSeq || !els.auditModal?.open) return;
     state.auditDiff = diff;
     state.auditDiffLoading = false;
     state.auditDiffError = null;
     renderAuditModalBody();
   } catch (err) {
-    if (seq !== state.auditDiffSeq) return;
+    if (
+      crossViewCoordinator.isAbortError(err) ||
+      controller.signal.aborted ||
+      seq !== state.auditDiffSeq
+    ) {
+      return;
+    }
     state.auditDiff = null;
     state.auditDiffLoading = false;
     state.auditDiffError = err.message || '差分の取得に失敗しました';
     renderAuditModalBody();
     showToast(`差分比較に失敗しました: ${state.auditDiffError}`, 'fail');
+  } finally {
+    if (state.auditDiffAbortController === controller) {
+      state.auditDiffAbortController = null;
+    }
   }
 }
 
@@ -5026,6 +5065,11 @@ async function refreshAuditHistory(selectedBundleId = null) {
 async function loadAuditBundleFromHistory(bundleId) {
   if (!bundleId) return;
   abortAuditGeneration({ bumpSeq: true });
+  abortAuditHistoryLoad({ bumpSeq: false });
+  abortAuditDiff({ bumpSeq: true });
+  const historySeq = ++state.auditHistorySeq;
+  const historyController = new AbortController();
+  state.auditHistoryAbortController = historyController;
   const baselineId =
     state.auditBaselineId &&
     state.auditBaselineId !== bundleId &&
@@ -5034,6 +5078,10 @@ async function loadAuditBundleFromHistory(bundleId) {
       ? state.auditBaselineId
       : '';
   const diffSeq = baselineId ? ++state.auditDiffSeq : state.auditDiffSeq;
+  const diffController = baselineId ? new AbortController() : null;
+  if (diffController) {
+    state.auditDiffAbortController = diffController;
+  }
   let diffSettled = false;
   let settledDiffOutcome = null;
   const diffPromise = baselineId
@@ -5041,7 +5089,8 @@ async function loadAuditBundleFromHistory(bundleId) {
         `/api/audit-bundles/diff?${new URLSearchParams({
           baseline: baselineId,
           target: bundleId,
-        }).toString()}`
+        }).toString()}`,
+        { signal: diffController.signal }
       ).then(
         (diff) => {
           diffSettled = true;
@@ -5058,14 +5107,15 @@ async function loadAuditBundleFromHistory(bundleId) {
   try {
     const base = `/api/audit-bundle/${encodeURIComponent(bundleId)}/file`;
     const [jsonRes, mdRes] = await Promise.all([
-      fetch(`${base}/audit-bundle.json`),
-      fetch(`${base}/fix-plan.md`),
+      fetch(`${base}/audit-bundle.json`, { signal: historyController.signal }),
+      fetch(`${base}/fix-plan.md`, { signal: historyController.signal }),
     ]);
+    if (historySeq !== state.auditHistorySeq || !els.auditModal?.open) return;
     if (!jsonRes.ok || !mdRes.ok) {
       throw new Error(`HTTP ${!jsonRes.ok ? jsonRes.status : mdRes.status}`);
     }
-    const auditJson = await jsonRes.json();
-    const fixPlanMd = await mdRes.text();
+    const [auditJson, fixPlanMd] = await Promise.all([jsonRes.json(), mdRes.text()]);
+    if (historySeq !== state.auditHistorySeq || !els.auditModal?.open) return;
     const historyRecord =
       state.auditHistory.find((item) => item.bundle_id === bundleId) || null;
     const resolvedScope =
@@ -5113,13 +5163,17 @@ async function loadAuditBundleFromHistory(bundleId) {
         renderAuditModalBody();
       }
       const diffOutcome = diffSettled ? settledDiffOutcome : await diffPromise;
+      if (historySeq !== state.auditHistorySeq || !els.auditModal?.open) return;
       if (diffSeq === state.auditDiffSeq && state.auditBaselineId === baselineId) {
         state.auditDiffLoading = false;
         if (diffOutcome.ok) {
           state.auditDiff = diffOutcome.diff;
           state.auditDiffError = null;
           renderAuditModalBody();
-        } else {
+        } else if (
+          !crossViewCoordinator.isAbortError(diffOutcome.err) &&
+          !diffController?.signal.aborted
+        ) {
           state.auditDiff = null;
           state.auditDiffError = diffOutcome.err?.message || '差分の取得に失敗しました';
           renderAuditModalBody();
@@ -5127,7 +5181,7 @@ async function loadAuditBundleFromHistory(bundleId) {
         }
       }
     } else if (!baselineId) {
-      state.auditDiffSeq += 1;
+      abortAuditDiff({ bumpSeq: true });
       state.auditDiff = null;
       state.auditDiffLoading = false;
       state.auditDiffError = null;
@@ -5138,15 +5192,32 @@ async function loadAuditBundleFromHistory(bundleId) {
       diffSeq === state.auditDiffSeq
     ) {
       await loadAuditDiff(state.auditBaselineId, bundleId);
+      if (historySeq !== state.auditHistorySeq || !els.auditModal?.open) return;
     } else {
       renderAuditModalBody();
     }
+    if (historySeq !== state.auditHistorySeq || !els.auditModal?.open) return;
     showToast(`過去の監査バンドル (${bundleId}) を読み込みました`, 'info');
   } catch (err) {
     if (diffPromise && diffSeq === state.auditDiffSeq) {
-      state.auditDiffSeq += 1;
+      abortAuditDiff({ bumpSeq: true });
+    }
+    if (
+      crossViewCoordinator.isAbortError(err) ||
+      historyController.signal.aborted ||
+      historySeq !== state.auditHistorySeq ||
+      !els.auditModal?.open
+    ) {
+      return;
     }
     showToast(`履歴バンドル読み込み失敗: ${err.message}`, 'fail');
+  } finally {
+    if (state.auditHistoryAbortController === historyController) {
+      state.auditHistoryAbortController = null;
+    }
+    if (diffController && state.auditDiffAbortController === diffController) {
+      state.auditDiffAbortController = null;
+    }
   }
 }
 
@@ -5779,6 +5850,8 @@ function abortAuditGeneration({ bumpSeq = true } = {}) {
 async function generateAndShowAuditModal(serials = state.auditSerials, { triggerEl = null } = {}) {
   const pendingReturnFocus = !els.auditModal?.open ? captureFocusTarget() : null;
   abortAuditGeneration({ bumpSeq: false });
+  abortAuditHistoryLoad({ bumpSeq: true });
+  abortAuditDiff({ bumpSeq: true });
   const seq = ++state.auditGenerationSeq;
   const controller = new AbortController();
   state.auditGenerationAbortController = controller;
@@ -7526,6 +7599,8 @@ function bindEvents() {
     unregisterOpenModal(els.auditModal);
     clearModalToastStack(els.auditToastStack);
     abortAuditGeneration({ bumpSeq: true });
+    abortAuditHistoryLoad({ bumpSeq: true });
+    abortAuditDiff({ bumpSeq: true });
     setAuditMoreExportsOpen(false);
     const returnFocus = state.auditModalReturnFocus;
     state.auditModalReturnFocus = null;
