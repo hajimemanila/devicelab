@@ -1523,6 +1523,9 @@ function ensurePreviewOverlayObserver() {
   }
 }
 
+let lastStickyTopOffset = null;
+let stickyTopOffsetRafId = null;
+
 function syncStickyTopOffset() {
   const topBar = els.topBar || document.querySelector('.top-bar');
   if (!topBar) return;
@@ -1531,7 +1534,21 @@ function syncStickyTopOffset() {
   const anchor = topBarStyle.display === 'contents' && shell ? shell : topBar;
   const isSticky = window.getComputedStyle(anchor).position === 'sticky';
   const offset = isSticky ? `${Math.ceil(anchor.getBoundingClientRect().height) + 8}px` : '0px';
+  if (offset === lastStickyTopOffset) return;
+  lastStickyTopOffset = offset;
   document.documentElement.style.setProperty('--sticky-top-offset', offset);
+}
+
+function scheduleStickyTopOffsetSync() {
+  if (typeof window.requestAnimationFrame !== 'function') {
+    syncStickyTopOffset();
+    return;
+  }
+  if (stickyTopOffsetRafId !== null) return;
+  stickyTopOffsetRafId = window.requestAnimationFrame(() => {
+    stickyTopOffsetRafId = null;
+    syncStickyTopOffset();
+  });
 }
 
 let stickyTopOffsetResizeObserver = null;
@@ -1542,11 +1559,11 @@ function ensureStickyTopOffsetObserver() {
   syncStickyTopOffset();
   if (!stickyTopOffsetResizeBound) {
     stickyTopOffsetResizeBound = true;
-    window.addEventListener('resize', syncStickyTopOffset, { passive: true });
+    window.addEventListener('resize', scheduleStickyTopOffsetSync, { passive: true });
   }
   if (stickyTopOffsetResizeObserver || typeof ResizeObserver === 'undefined') return;
   stickyTopOffsetResizeObserver = new ResizeObserver(() => {
-    syncStickyTopOffset();
+    scheduleStickyTopOffsetSync();
   });
   stickyTopOffsetResizeObserver.observe(topBar);
 }
@@ -4296,7 +4313,7 @@ function syncMobileChromeUi() {
 function setMobileChromeExpanded(expanded) {
   state.mobileChromeExpanded = Boolean(expanded);
   syncMobileChromeUi();
-  syncStickyTopOffset();
+  scheduleStickyTopOffsetSync();
 }
 
 function collapseMobileChromeOnCompact() {
@@ -5973,7 +5990,7 @@ function renderAll() {
   if (compareViewBtn) {
     compareViewBtn.hidden = !isQa;
   }
-  syncStickyTopOffset();
+  scheduleStickyTopOffsetSync();
   if (els.gridToolbar) {
     els.gridToolbar.hidden = state.view !== 'grid';
   }
