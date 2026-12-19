@@ -69,3 +69,7 @@ DEVICELAB_DRIVER=mock pytest -q -m "not ui"
 - Hardware power/VBUS operations are disabled by default and require `DEVICELAB_ALLOW_WRITE=1`.
 - Shell execution gates (`DEVICELAB_ALLOW_SHELL`) default to `0`.
 - Physical device drivers live exclusively under `backend/core/drivers/` and are isolated from core fleet, audit bundle, MCP, and API layers.
+
+## Documentation
+
+- [現行構成・MCP・接続設定リファレンス（トラブルシュート早見表含む）](docs/CURRENT_ARCHITECTURE_AND_MCP.md)
