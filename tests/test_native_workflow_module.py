@@ -8,11 +8,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
 from mcp.server.fastmcp.exceptions import ToolError
 
 from backend import mcp_server as mcp_server_module
-from backend.api_server import create_app
 from backend.core import fleet as fleet_module
 from backend.core.models import DeviceStatus, UiNode
 from backend.modules.native_workflow import (
@@ -20,6 +18,7 @@ from backend.modules.native_workflow import (
     redact_otp_payload,
     redact_otp_text,
 )
+from tests.conftest import MockApiClient
 from tests.helpers import FakeMonotonicClock, make_mcp_stack
 
 
@@ -258,12 +257,9 @@ async def test_native_workflow_hitl_handoff_on_timeout_exception_and_disabled(
 
 
 def test_http_native_workflow_endpoint_and_ws_hitl_broadcast(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    api_client: MockApiClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    token = "test-native-workflow-token"
-    app = create_app(driver_mode="mock", output_dir=tmp_path, api_token=token)
-    client = TestClient(app)
-    auth = {"Authorization": f"Bearer {token}"}
+    app, client, token, auth = api_client
 
     # Requires Bearer auth
     assert (
@@ -490,12 +486,9 @@ async def test_native_workflow_redacts_multiple_otps_across_steps(
 
 
 def test_http_and_ws_redact_otp_on_success_and_input_exception(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    api_client: MockApiClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    token = "test-otp-redaction-token"
-    app = create_app(driver_mode="mock", output_dir=tmp_path, api_token=token)
-    client = TestClient(app)
-    auth = {"Authorization": f"Bearer {token}"}
+    app, client, token, auth = api_client
     driver = app.state.runtime.fleet.driver
 
     async def _otp_notifs(serial: str, *, limit: int = 20) -> dict[str, Any]:

@@ -5,12 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
-from backend.api_server import create_app
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
 from backend.core.models import BBox, QaIssue
+from tests.conftest import MockApiClient
 
 
 def _sample_issue(issue_id: str = "qa-1") -> QaIssue:
@@ -69,11 +68,10 @@ async def test_screen_changing_operations_invalidate_visual_qa_state() -> None:
     assert fleet.get_visual_qa_state(s2) is not None
 
 
-def test_post_qa_visual_clear_single_and_all_devices() -> None:
-    app = create_app(driver_mode="mock", api_token="test-token")
-    headers = {"Authorization": "Bearer test-token"}
+def test_post_qa_visual_clear_single_and_all_devices(api_client: MockApiClient) -> None:
+    headers = api_client.auth_headers
 
-    with TestClient(app) as client:
+    with api_client.client as client:
         devs = client.get("/api/devices").json()
         assert len(devs) >= 2
         s1 = devs[0]["serial"]
@@ -178,9 +176,9 @@ async def test_clear_visual_qa_state_tracks_only_affected_serials() -> None:
     assert fleet.clear_visual_qa_state() == []
 
 
-def test_post_qa_visual_clear_skips_broadcast_when_noop() -> None:
-    app = create_app(driver_mode="mock", api_token="test-token")
-    headers = {"Authorization": "Bearer test-token"}
+def test_post_qa_visual_clear_skips_broadcast_when_noop(api_client: MockApiClient) -> None:
+    app = api_client.app
+    headers = api_client.auth_headers
 
     def _drain_visual_qa_cleared(queue) -> list[dict]:
         events: list[dict] = []
@@ -190,7 +188,7 @@ def test_post_qa_visual_clear_skips_broadcast_when_noop() -> None:
                 events.append(msg)
         return events
 
-    with TestClient(app) as client:
+    with api_client.client as client:
         devs = client.get("/api/devices").json()
         assert len(devs) >= 2
         s1 = devs[0]["serial"]

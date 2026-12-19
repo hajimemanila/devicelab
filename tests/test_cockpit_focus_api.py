@@ -2,24 +2,14 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
-from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from backend.api_server import create_app
-
-TOKEN = "test-focus-token"
+from tests.conftest import MockApiClient
 
 
-def _auth_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {TOKEN}"}
-
-
-def test_cockpit_focus_requires_bearer_auth(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", output_dir=tmp_path, api_token=TOKEN)
-    client = TestClient(app)
+def test_cockpit_focus_requires_bearer_auth(api_client: MockApiClient) -> None:
+    client = api_client.client
 
     res_no_auth = client.post("/api/cockpit/focus", json={"action": "live_touch", "slot": 1})
     assert res_no_auth.status_code == 401
@@ -32,21 +22,21 @@ def test_cockpit_focus_requires_bearer_auth(tmp_path: Path) -> None:
     assert res_bad_auth.status_code == 401
 
 
-def test_cockpit_focus_resolves_slot_and_broadcasts_ws_event(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", output_dir=tmp_path, api_token=TOKEN)
-    client = TestClient(app)
+def test_cockpit_focus_resolves_slot_and_broadcasts_ws_event(api_client: MockApiClient) -> None:
+    client = api_client.client
+    headers = api_client.auth_headers
 
     devices = client.get("/api/devices").json()
     assert len(devices) >= 2
     first_serial = devices[0]["serial"]
     second_serial = devices[1]["serial"]
 
-    with client.websocket_connect(f"/ws/events?token={TOKEN}") as ws:
+    with client.websocket_connect(f"/ws/events?token={api_client.token}") as ws:
         # 1. slot=1 resolves to devices[0].serial and broadcasts cockpit_focus
         res1 = client.post(
             "/api/cockpit/focus",
             json={"action": "live_touch", "slot": 1},
-            headers=_auth_headers(),
+            headers=headers,
         )
         assert res1.status_code == 200
         body1 = res1.json()
@@ -78,7 +68,7 @@ def test_cockpit_focus_resolves_slot_and_broadcasts_ws_event(tmp_path: Path) -> 
                 "mode": "qa",
                 "layout": "grid-2x2",
             },
-            headers=_auth_headers(),
+            headers=headers,
         )
         assert res2.status_code == 200
         assert res2.json()["serial"] == second_serial
@@ -99,7 +89,7 @@ def test_cockpit_focus_resolves_slot_and_broadcasts_ws_event(tmp_path: Path) -> 
             {"action": "mode", "mode": "fleet"},
             {"action": "layout", "layout": "row-scroll"},
         ):
-            res = client.post("/api/cockpit/focus", json=req_body, headers=_auth_headers())
+            res = client.post("/api/cockpit/focus", json=req_body, headers=headers)
             assert res.status_code == 200
             assert res.json()["ok"] is True
             ev = ws.receive_json()
@@ -108,11 +98,10 @@ def test_cockpit_focus_resolves_slot_and_broadcasts_ws_event(tmp_path: Path) -> 
 
 
 def test_cockpit_focus_mode_overview_and_ws_reconnect_no_subscriber_leak(
-    tmp_path: Path,
+    api_client: MockApiClient,
 ) -> None:
     """mode=overview broadcasts cleanly and sequential WS reconnect leaks no subscribers."""
-    app = create_app(driver_mode="mock", output_dir=tmp_path, api_token=TOKEN)
-    client = TestClient(app)
+    app, client, token, headers = api_client
     fleet = app.state.runtime.fleet
 
     devices = client.get("/api/devices").json()
@@ -130,13 +119,13 @@ def test_cockpit_focus_mode_overview_and_ws_reconnect_no_subscriber_leak(
     assert len(fleet._subscribers) == 0
 
     # First connection receives qa -> overview transitions
-    with client.websocket_connect(f"/ws/events?token={TOKEN}") as ws1:
+    with client.websocket_connect(f"/ws/events?token={token}") as ws1:
         assert len(fleet._subscribers) == 1
 
         res_qa = client.post(
             "/api/cockpit/focus",
             json={"action": "mode", "mode": "qa", "layout": "grid-2x2"},
-            headers=_auth_headers(),
+            headers=headers,
         )
         assert res_qa.status_code == 200
         ev_qa = ws1.receive_json()
@@ -152,7 +141,7 @@ def test_cockpit_focus_mode_overview_and_ws_reconnect_no_subscriber_leak(
         res_overview = client.post(
             "/api/cockpit/focus",
             json={"action": "mode", "mode": "overview"},
-            headers=_auth_headers(),
+            headers=headers,
         )
         assert res_overview.status_code == 200
         assert res_overview.json() == {
@@ -179,19 +168,19 @@ def test_cockpit_focus_mode_overview_and_ws_reconnect_no_subscriber_leak(
     res_while_disconnected = client.post(
         "/api/cockpit/focus",
         json={"action": "mode", "mode": "fleet"},
-        headers=_auth_headers(),
+        headers=headers,
     )
     assert res_while_disconnected.status_code == 200
     assert len(fleet._subscribers) == 0
 
     # Sequential reconnect subscribes cleanly and receives subsequent cockpit_focus broadcasts
-    with client.websocket_connect(f"/ws/events?token={TOKEN}") as ws2:
+    with client.websocket_connect(f"/ws/events?token={token}") as ws2:
         assert len(fleet._subscribers) == 1
 
         res_post_reconnect = client.post(
             "/api/cockpit/focus",
             json={"action": "mode", "mode": "overview"},
-            headers=_auth_headers(),
+            headers=headers,
         )
         assert res_post_reconnect.status_code == 200
         ev_post_reconnect = ws2.receive_json()
@@ -207,7 +196,7 @@ def test_cockpit_focus_mode_overview_and_ws_reconnect_no_subscriber_leak(
         res_focus = client.post(
             "/api/cockpit/focus",
             json={"action": "live_touch", "slot": 1},
-            headers=_auth_headers(),
+            headers=headers,
         )
         assert res_focus.status_code == 200
         ev_focus = ws2.receive_json()
@@ -223,10 +212,9 @@ def test_cockpit_focus_mode_overview_and_ws_reconnect_no_subscriber_leak(
     assert len(fleet._subscribers) == 0
 
 
-def test_cockpit_focus_validation_and_error_codes(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", output_dir=tmp_path, api_token=TOKEN)
-    client = TestClient(app)
-    headers = _auth_headers()
+def test_cockpit_focus_validation_and_error_codes(api_client: MockApiClient) -> None:
+    client = api_client.client
+    headers = api_client.auth_headers
 
     # Out-of-range slot (0, 10) -> 422
     assert (

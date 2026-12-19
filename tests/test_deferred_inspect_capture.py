@@ -3,27 +3,22 @@
 from __future__ import annotations
 
 import base64
-from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
 import backend.core.fleet as fleet_mod
-from backend.api_server import create_app
 from backend.core.models import DeviceStatus
 from backend.mcp_server import create_mcp_server
+from tests.conftest import MockApiClient
 from tests.helpers import make_solid_png as _make_solid_png
 
-TOKEN = "deferred-capture-test-token"
-AUTH_HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 TARGET_URL = "http://localhost:3000/checkout"
 
 
 def test_scroll_and_soft_keyboard_avoid_double_capture_when_inspect_cache_warm(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    api_client: MockApiClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+    app, client, _, auth_headers = api_client
     fleet = app.state.runtime.fleet
     driver = fleet.driver
     serial = "mock-android-01"
@@ -32,7 +27,7 @@ def test_scroll_and_soft_keyboard_avoid_double_capture_when_inspect_cache_warm(
     sync_resp = client.post(
         "/api/qa/sync",
         json={"url": TARGET_URL, "serials": [serial]},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert sync_resp.status_code == 200
     assert fleet.get_cached_inspect(serial) is not None
@@ -63,7 +58,7 @@ def test_scroll_and_soft_keyboard_avoid_double_capture_when_inspect_cache_warm(
     scroll_resp = client.post(
         f"/api/devices/{serial}/scroll",
         json={"percent": 50},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert scroll_resp.status_code == 200
     assert scroll_resp.json()["scroll_percent"] == 50
@@ -86,7 +81,7 @@ def test_scroll_and_soft_keyboard_avoid_double_capture_when_inspect_cache_warm(
     kbd_resp = client.post(
         f"/api/devices/{serial}/soft-keyboard",
         json={"visible": True},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert kbd_resp.status_code == 200
     assert kbd_resp.json()["soft_keyboard_visible"] is True
@@ -125,10 +120,9 @@ def test_scroll_and_soft_keyboard_avoid_double_capture_when_inspect_cache_warm(
 
 
 async def test_audit_bundle_and_mcp_export_refresh_stale_inspect_screenshots(
-    tmp_path: Path,
+    api_client: MockApiClient,
 ) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+    app, client, _, auth_headers = api_client
     runtime = app.state.runtime
     fleet = runtime.fleet
     serial = "mock-android-01"
@@ -137,7 +131,7 @@ async def test_audit_bundle_and_mcp_export_refresh_stale_inspect_screenshots(
     sync_resp = client.post(
         "/api/qa/sync",
         json={"url": TARGET_URL, "serials": [serial]},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert sync_resp.status_code == 200
     cached_initial = fleet.get_cached_inspect(serial)
@@ -148,7 +142,7 @@ async def test_audit_bundle_and_mcp_export_refresh_stale_inspect_screenshots(
     initial_bundle_resp = client.post(
         "/api/audit-bundle",
         json={"url": TARGET_URL, "scope": "all", "sheet_mode": "single", "serials": [serial]},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert initial_bundle_resp.status_code == 200
     initial_bundle = initial_bundle_resp.json()
@@ -160,7 +154,7 @@ async def test_audit_bundle_and_mcp_export_refresh_stale_inspect_screenshots(
     # Scroll to 50% and show soft keyboard -> inspect screenshot becomes stale
     assert (
         client.post(
-            f"/api/devices/{serial}/scroll", json={"percent": 50}, headers=AUTH_HEADERS
+            f"/api/devices/{serial}/scroll", json={"percent": 50}, headers=auth_headers
         ).status_code
         == 200
     )
@@ -168,7 +162,7 @@ async def test_audit_bundle_and_mcp_export_refresh_stale_inspect_screenshots(
         client.post(
             f"/api/devices/{serial}/soft-keyboard",
             json={"visible": True},
-            headers=AUTH_HEADERS,
+            headers=auth_headers,
         ).status_code
         == 200
     )
@@ -183,7 +177,7 @@ async def test_audit_bundle_and_mcp_export_refresh_stale_inspect_screenshots(
     post_bundle_resp = client.post(
         "/api/audit-bundle",
         json={"url": TARGET_URL, "scope": "all", "sheet_mode": "single", "serials": [serial]},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert post_bundle_resp.status_code == 200
     assert not fleet.is_inspect_screenshot_stale(serial)
@@ -201,7 +195,7 @@ async def test_audit_bundle_and_mcp_export_refresh_stale_inspect_screenshots(
     # Mutate again (scroll 100%, keyboard hidden) and verify MCP export_audit_bundle refreshes it
     assert (
         client.post(
-            f"/api/devices/{serial}/scroll", json={"percent": 100}, headers=AUTH_HEADERS
+            f"/api/devices/{serial}/scroll", json={"percent": 100}, headers=auth_headers
         ).status_code
         == 200
     )
@@ -209,7 +203,7 @@ async def test_audit_bundle_and_mcp_export_refresh_stale_inspect_screenshots(
         client.post(
             f"/api/devices/{serial}/soft-keyboard",
             json={"visible": False},
-            headers=AUTH_HEADERS,
+            headers=auth_headers,
         ).status_code
         == 200
     )
@@ -237,10 +231,9 @@ async def test_audit_bundle_and_mcp_export_refresh_stale_inspect_screenshots(
 
 @pytest.mark.parametrize("action", ["scroll", "soft_keyboard"])
 def test_black_screen_detection_after_scroll_or_keyboard_on_screenshot_audit_and_vqa(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+    api_client: MockApiClient, monkeypatch: pytest.MonkeyPatch, action: str
 ) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+    app, client, _, auth_headers = api_client
     fleet = app.state.runtime.fleet
     driver = fleet.driver
     serial = "mock-android-01"
@@ -253,13 +246,13 @@ def test_black_screen_detection_after_scroll_or_keyboard_on_screenshot_audit_and
     def _trigger_action() -> None:
         if action == "scroll":
             resp = client.post(
-                f"/api/devices/{serial}/scroll", json={"percent": 50}, headers=AUTH_HEADERS
+                f"/api/devices/{serial}/scroll", json={"percent": 50}, headers=auth_headers
             )
         else:
             resp = client.post(
                 f"/api/devices/{serial}/soft-keyboard",
                 json={"visible": True},
-                headers=AUTH_HEADERS,
+                headers=auth_headers,
             )
         assert resp.status_code == 200
 
@@ -268,7 +261,7 @@ def test_black_screen_detection_after_scroll_or_keyboard_on_screenshot_audit_and
         client.post(
             "/api/qa/sync",
             json={"url": TARGET_URL, "serials": [serial]},
-            headers=AUTH_HEADERS,
+            headers=auth_headers,
         ).status_code
         == 200
     )
@@ -286,7 +279,7 @@ def test_black_screen_detection_after_scroll_or_keyboard_on_screenshot_audit_and
     bundle_resp = client.post(
         "/api/audit-bundle",
         json={"url": TARGET_URL, "scope": "all", "sheet_mode": "single", "serials": [serial]},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert bundle_resp.status_code == 200
     devices = {d["serial"]: d for d in client.get("/api/devices").json()}
@@ -304,7 +297,7 @@ def test_black_screen_detection_after_scroll_or_keyboard_on_screenshot_audit_and
     vqa_resp = client.post(
         "/api/qa/visual",
         json={"url": TARGET_URL, "serials": [serial]},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert vqa_resp.status_code == 200
     assert vqa_resp.json() == {serial: []}

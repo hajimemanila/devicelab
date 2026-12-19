@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from backend.api_server import create_app
@@ -16,9 +15,7 @@ from backend.core.drivers.base import Phase2InteractionDriver
 from backend.core.drivers.ios_webkit import IosWebKitDriver
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
-
-TOKEN = "contract-test-token"
-AUTH_HEADERS = {"Authorization": f"Bearer {TOKEN}"}
+from tests.conftest import ApiClientFactory, MockApiClient
 
 
 class _MinimalDriverWithoutPhase2:
@@ -80,9 +77,9 @@ async def test_mock_driver_swipe_soft_keyboard_and_scroll_state() -> None:
     assert png_scrolled != png_before
 
 
-def test_touch_scroll_and_soft_keyboard_endpoints(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+def test_touch_scroll_and_soft_keyboard_endpoints(api_client: MockApiClient) -> None:
+    client = api_client.client
+    auth_headers = api_client.auth_headers
 
     # Unauthenticated calls must be rejected with 401
     assert (
@@ -100,7 +97,7 @@ def test_touch_scroll_and_soft_keyboard_endpoints(tmp_path: Path) -> None:
     touch = client.post(
         "/api/devices/mock-android-01/touch",
         json={"x_pct": 50.0, "y_pct": 25.0},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert touch.status_code == 200
     t_body = touch.json()
@@ -112,7 +109,7 @@ def test_touch_scroll_and_soft_keyboard_endpoints(tmp_path: Path) -> None:
         client.post(
             "/api/devices/mock-unknown-99/touch",
             json={"x_pct": 10.0, "y_pct": 10.0},
-            headers=AUTH_HEADERS,
+            headers=auth_headers,
         ).status_code
         == 404
     )
@@ -121,7 +118,7 @@ def test_touch_scroll_and_soft_keyboard_endpoints(tmp_path: Path) -> None:
     scroll = client.post(
         "/api/devices/mock-android-01/scroll",
         json={"percent": 72},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert scroll.status_code == 200
     assert scroll.json() == {"status": "ok", "serial": "mock-android-01", "scroll_percent": 72}
@@ -132,7 +129,7 @@ def test_touch_scroll_and_soft_keyboard_endpoints(tmp_path: Path) -> None:
         client.post(
             "/api/devices/mock-unknown-99/scroll",
             json={"percent": 20},
-            headers=AUTH_HEADERS,
+            headers=auth_headers,
         ).status_code
         == 404
     )
@@ -140,7 +137,7 @@ def test_touch_scroll_and_soft_keyboard_endpoints(tmp_path: Path) -> None:
     # Soft-keyboard endpoint toggles state, reflects in GET /api/devices, and updates screenshot
     shot_off = client.get("/api/devices/mock-android-01/screenshot?format=png&max_edge=0&fresh=1")
     kbd_on = client.post(
-        "/api/devices/mock-android-01/soft-keyboard", json={}, headers=AUTH_HEADERS
+        "/api/devices/mock-android-01/soft-keyboard", json={}, headers=auth_headers
     )
     assert kbd_on.status_code == 200
     assert kbd_on.json()["soft_keyboard_visible"] is True
@@ -153,7 +150,7 @@ def test_touch_scroll_and_soft_keyboard_endpoints(tmp_path: Path) -> None:
     kbd_off = client.post(
         "/api/devices/mock-android-01/soft-keyboard",
         json={"visible": False},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert kbd_off.status_code == 200
     assert kbd_off.json()["soft_keyboard_visible"] is False
@@ -161,35 +158,34 @@ def test_touch_scroll_and_soft_keyboard_endpoints(tmp_path: Path) -> None:
         client.post(
             "/api/devices/mock-unknown-99/soft-keyboard",
             json={},
-            headers=AUTH_HEADERS,
+            headers=auth_headers,
         ).status_code
         == 404
     )
 
 
-def test_unsupported_driver_returns_http_501(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+def test_unsupported_driver_returns_http_501(api_client: MockApiClient) -> None:
+    app, client, _, auth_headers = api_client
     app.state.runtime.fleet = Fleet(driver=_MinimalDriverWithoutPhase2(), power_driver=None)  # type: ignore[arg-type]
-    client = TestClient(app)
 
     swipe_resp = client.post(
         "/api/devices/mock-android-01/swipe",
         json={"x1_pct": 50, "y1_pct": 70, "x2_pct": 50, "y2_pct": 30},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert swipe_resp.status_code == 501
 
     kbd_resp = client.post(
         "/api/devices/mock-android-01/soft-keyboard",
         json={"visible": True},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert kbd_resp.status_code == 501
 
 
-def test_visual_qa_and_serials_scoped_audit_bundle_contracts(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+def test_visual_qa_and_serials_scoped_audit_bundle_contracts(api_client: MockApiClient) -> None:
+    client = api_client.client
+    auth_headers = api_client.auth_headers
 
     assert (
         client.post("/api/qa/visual", json={"url": "http://localhost:3000/checkout"}).status_code
@@ -202,7 +198,7 @@ def test_visual_qa_and_serials_scoped_audit_bundle_contracts(tmp_path: Path) -> 
             "url": "http://localhost:3000/checkout",
             "serials": ["mock-ios-01", "mock-android-02"],
         },
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert vqa.status_code == 200
     vqa_data = vqa.json()
@@ -219,7 +215,7 @@ def test_visual_qa_and_serials_scoped_audit_bundle_contracts(tmp_path: Path) -> 
             "sheet_mode": "single",
             "serials": ["mock-android-01", "mock-ios-01"],
         },
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert bundle.status_code == 200
     b_data = bundle.json()
@@ -228,16 +224,15 @@ def test_visual_qa_and_serials_scoped_audit_bundle_contracts(tmp_path: Path) -> 
 
 
 def test_fleet_job_cancel_and_charge_limit_contracts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    api_client: MockApiClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    app, client, _, auth_headers = api_client
     app.state.runtime.fleet.driver.simulated_delay_sec = 0.25
-    client = TestClient(app)
 
     # Cancel requires auth and returns 404 when no job exists
     assert client.post("/api/fleet/jobs/mock-android-01/cancel").status_code == 401
     assert (
-        client.post("/api/fleet/jobs/mock-android-01/cancel", headers=AUTH_HEADERS).status_code
+        client.post("/api/fleet/jobs/mock-android-01/cancel", headers=auth_headers).status_code
         == 404
     )
 
@@ -245,10 +240,10 @@ def test_fleet_job_cancel_and_charge_limit_contracts(
     dispatch = client.post(
         "/api/fleet/dispatch",
         json={"instruction": "全端末で /checkout を並列検証", "wait": False},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert dispatch.status_code == 200
-    cancel = client.post("/api/fleet/jobs/mock-android-01/cancel", headers=AUTH_HEADERS)
+    cancel = client.post("/api/fleet/jobs/mock-android-01/cancel", headers=auth_headers)
     assert cancel.status_code == 200
     assert cancel.json()["serial"] == "mock-android-01"
     assert cancel.json()["status"] == "cancelled"
@@ -266,7 +261,7 @@ def test_fleet_job_cancel_and_charge_limit_contracts(
         client.post(
             "/api/hardware/mock-android-01/charge-limit",
             json={"enabled": False},
-            headers=AUTH_HEADERS,
+            headers=auth_headers,
         ).status_code
         == 403
     )
@@ -275,15 +270,14 @@ def test_fleet_job_cancel_and_charge_limit_contracts(
     ok = client.post(
         "/api/hardware/mock-android-01/charge-limit",
         json={"enabled": False},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert ok.status_code == 200
     assert ok.json()["charging_cutoff_80"] is False
 
 
-def test_websocket_events_auth_and_broadcast(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+def test_websocket_events_auth_and_broadcast(api_client: MockApiClient) -> None:
+    _, client, token, auth_headers = api_client
 
     # Missing or invalid token closes connection with policy violation code 1008
     with pytest.raises(WebSocketDisconnect) as exc_info, client.websocket_connect("/ws/events"):
@@ -298,11 +292,11 @@ def test_websocket_events_auth_and_broadcast(tmp_path: Path) -> None:
     assert bad_exc.value.code == 1008
 
     # Authenticated websocket receives lock_changed and soft_keyboard_changed broadcasts
-    with client.websocket_connect(f"/ws/events?token={TOKEN}") as ws:
+    with client.websocket_connect(f"/ws/events?token={token}") as ws:
         res = client.post(
             "/api/devices/mock-android-01/soft-keyboard",
             json={"visible": True},
-            headers=AUTH_HEADERS,
+            headers=auth_headers,
         )
         assert res.status_code == 200
 
@@ -319,9 +313,8 @@ def test_websocket_events_auth_and_broadcast(tmp_path: Path) -> None:
         assert "soft_keyboard_changed" in received_types
 
 
-def test_unknown_serials_do_not_leak_fleet_or_preview_locks(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+def test_unknown_serials_do_not_leak_fleet_or_preview_locks(api_client: MockApiClient) -> None:
+    app, client, _, _ = api_client
     fleet = app.state.runtime.fleet
     preview_locks = app.state.preview_locks
 
@@ -343,10 +336,9 @@ def test_unknown_serials_do_not_leak_fleet_or_preview_locks(tmp_path: Path) -> N
 
 
 def test_screenshot_disconnect_evicts_preview_and_fleet_locks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    api_client: MockApiClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+    app, client, _, _ = api_client
     fleet = app.state.runtime.fleet
     preview_locks = app.state.preview_locks
     serial = "mock-android-01"
@@ -364,10 +356,9 @@ def test_screenshot_disconnect_evicts_preview_and_fleet_locks(
 
 
 def test_real_disconnect_evicts_preview_locks_and_cache_on_404_and_list_devices(
-    tmp_path: Path,
+    api_client: MockApiClient,
 ) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+    app, client, _, _ = api_client
     fleet = app.state.runtime.fleet
     preview_locks = app.state.preview_locks
     preview_cache = app.state.preview_cache
@@ -408,7 +399,7 @@ async def test_list_devices_preserves_locked_preview_lock_until_released(
 ) -> None:
     import httpx
 
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    app = create_app(driver_mode="mock", api_token="contract-test-token", output_dir=tmp_path)
     fleet = app.state.runtime.fleet
     preview_locks = app.state.preview_locks
     preview_cache = app.state.preview_cache
@@ -440,10 +431,9 @@ async def test_list_devices_preserves_locked_preview_lock_until_released(
 
 
 def test_device_inspect_cache_only_does_not_navigate_when_uncached(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    api_client: MockApiClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+    app, client, _, auth_headers = api_client
     fleet = app.state.runtime.fleet
     sync_calls: list[tuple[list[str] | None, str]] = []
     original_sync = fleet.web_sync_and_inspect
@@ -486,7 +476,7 @@ def test_device_inspect_cache_only_does_not_navigate_when_uncached(
     sync_resp = client.post(
         "/api/qa/sync",
         json={"url": url, "serials": ["mock-android-02"]},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert sync_resp.status_code == 200
     assert len(sync_calls) == 1
@@ -516,9 +506,9 @@ def test_device_inspect_cache_only_does_not_navigate_when_uncached(
     assert other_data["url"] == url
 
 
-def test_device_capabilities_and_unified_action_endpoint(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+def test_device_capabilities_and_unified_action_endpoint(api_client: MockApiClient) -> None:
+    client = api_client.client
+    auth_headers = api_client.auth_headers
 
     devices = {d["serial"]: d for d in client.get("/api/devices").json()}
     expected_android_caps = [
@@ -559,7 +549,7 @@ def test_device_capabilities_and_unified_action_endpoint(tmp_path: Path) -> None
         resp = client.post(
             "/api/devices/mock-android-01/action",
             json={"action": action_name},
-            headers=AUTH_HEADERS,
+            headers=auth_headers,
         )
         assert resp.status_code == 200, f"{action_name} failed: {resp.text}"
         assert resp.json()["status"] == "ok"
@@ -568,7 +558,7 @@ def test_device_capabilities_and_unified_action_endpoint(tmp_path: Path) -> None
     open_url_resp = client.post(
         "/api/devices/mock-android-01/action",
         json={"action": "open_url", "params": {"url": "http://localhost:3000/pricing"}},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert open_url_resp.status_code == 200
     assert open_url_resp.json()["url"] == "http://localhost:3000/pricing"
@@ -577,14 +567,14 @@ def test_device_capabilities_and_unified_action_endpoint(tmp_path: Path) -> None
     bad_action = client.post(
         "/api/devices/mock-android-01/action",
         json={"action": "nonexistent_action"},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert bad_action.status_code == 400
 
     missing_url = client.post(
         "/api/devices/mock-android-01/action",
         json={"action": "open_url", "params": {}},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert missing_url.status_code == 400
 
@@ -592,7 +582,7 @@ def test_device_capabilities_and_unified_action_endpoint(tmp_path: Path) -> None
     ios_action = client.post(
         "/api/devices/mock-ios-01/action",
         json={"action": "open_notifications"},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert ios_action.status_code == 501
 
@@ -759,41 +749,39 @@ _DEVICE_AND_HARDWARE_POST_ROUTES: list[tuple[str, dict[str, Any] | None]] = [
 
 @pytest.mark.parametrize(("path_template", "payload"), _DEVICE_AND_HARDWARE_POST_ROUTES)
 def test_device_and_hardware_post_routes_reject_invalid_and_unknown_serials(
-    tmp_path: Path,
+    make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
     path_template: str,
     payload: dict[str, Any] | None,
 ) -> None:
     monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "1")
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+    _, client, _, auth_headers = make_api_client()
 
     bad_serial_resp = client.post(
         path_template.format(serial="bad;serial"),
         json=payload,
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert bad_serial_resp.status_code == 400
 
     unknown_serial_resp = client.post(
         path_template.format(serial="mock-unknown-99"),
         json=payload,
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert unknown_serial_resp.status_code == 404
 
 
 def test_device_post_route_edge_cases_and_cache_invalidation_boundaries(
-    tmp_path: Path,
+    make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "1")
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+    app, client, _, auth_headers = make_api_client()
     serial = "mock-android-01"
 
     # Omitted request body on soft-keyboard still passes visible=None and toggles state
-    no_body_resp = client.post(f"/api/devices/{serial}/soft-keyboard", headers=AUTH_HEADERS)
+    no_body_resp = client.post(f"/api/devices/{serial}/soft-keyboard", headers=auth_headers)
     assert no_body_resp.status_code == 200
     assert no_body_resp.json()["soft_keyboard_visible"] is True
 
@@ -804,7 +792,7 @@ def test_device_post_route_edge_cases_and_cache_invalidation_boundaries(
     bad_key_resp = client.post(
         f"/api/devices/{serial}/keyevent",
         json={"keycode": "BAD;KEY"},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert bad_key_resp.status_code == 400
     assert any(k[0] == serial for k in app.state.preview_cache)
@@ -813,7 +801,7 @@ def test_device_post_route_edge_cases_and_cache_invalidation_boundaries(
     vbus_resp = client.post(
         f"/api/hardware/{serial}/vbus-cycle",
         json={"delay_sec": 3},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert vbus_resp.status_code == 200
     assert any(k[0] == serial for k in app.state.preview_cache)
@@ -821,7 +809,7 @@ def test_device_post_route_edge_cases_and_cache_invalidation_boundaries(
     charge_resp = client.post(
         f"/api/hardware/{serial}/charge-limit",
         json={"enabled": False},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert charge_resp.status_code == 200
     assert any(k[0] == serial for k in app.state.preview_cache)
@@ -835,13 +823,12 @@ def test_device_post_route_edge_cases_and_cache_invalidation_boundaries(
         client.post(
             f"/api/devices/{serial}/touch",
             json={"x_pct": 10.0, "y_pct": 20.0},
-            headers=AUTH_HEADERS,
+            headers=auth_headers,
         )
 
 
-def test_ui_tree_xpath_validation_and_error_mapping(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+def test_ui_tree_xpath_validation_and_error_mapping(api_client: MockApiClient) -> None:
+    client = api_client.client
 
     # Default, empty, and whitespace-only xpath return full compressed tree
     default_resp = client.get("/api/devices/mock-android-01/ui-tree")

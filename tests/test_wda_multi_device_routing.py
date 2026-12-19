@@ -9,7 +9,6 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 from backend.api_server import create_app
 from backend.core.drivers.composite import CompositeDeviceDriver
@@ -20,6 +19,7 @@ from backend.wda_proxy import (
     WdaProxyRegistry,
     resolve_wda_client,
 )
+from tests.conftest import ApiClientFactory
 
 
 def _make_port_recording_transport(recorded_urls: list[str]) -> httpx.MockTransport:
@@ -47,7 +47,7 @@ def _make_port_recording_transport(recorded_urls: list[str]) -> httpx.MockTransp
 
 
 def test_two_udid_routing_isolation_across_wda_and_action_endpoints(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_api_client: ApiClientFactory
 ) -> None:
     endpoints = {
         "udid-12pro": {
@@ -64,15 +64,10 @@ def test_two_udid_routing_isolation_across_wda_and_action_endpoints(
 
     recorded: list[str] = []
     registry = WdaProxyRegistry(transport=_make_port_recording_transport(recorded))
-    app = create_app(
-        driver_mode="mock",
-        api_token="test-token",
-        output_dir=tmp_path,
-        wda_registry=registry,
-    )
-    headers = {"Authorization": "Bearer test-token"}
+    api = make_api_client(wda_registry=registry)
+    headers = api.auth_headers
 
-    with TestClient(app) as client:
+    with api.client as client:
         r1 = client.get("/api/devices/udid-12pro/wda/status")
         assert r1.status_code == 200
         assert r1.json()["serial"] == "udid-12pro"
@@ -109,7 +104,7 @@ def test_two_udid_routing_isolation_across_wda_and_action_endpoints(
 
 
 def test_action_route_uses_per_serial_wda_registry_for_ios_devices(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, make_api_client: ApiClientFactory
 ) -> None:
     endpoints = {
         "mock-ipad-01": {
@@ -121,15 +116,10 @@ def test_action_route_uses_per_serial_wda_registry_for_ios_devices(
 
     recorded: list[str] = []
     registry = WdaProxyRegistry(transport=_make_port_recording_transport(recorded))
-    app = create_app(
-        driver_mode="mock",
-        api_token="test-token",
-        output_dir=tmp_path,
-        wda_registry=registry,
-    )
-    headers = {"Authorization": "Bearer test-token"}
+    api = make_api_client(wda_registry=registry)
+    headers = api.auth_headers
 
-    with TestClient(app) as client:
+    with api.client as client:
         resp = client.post(
             "/api/devices/mock-ipad-01/action",
             json={"action": "nav_home"},
@@ -143,7 +133,7 @@ def test_action_route_uses_per_serial_wda_registry_for_ios_devices(
 
 
 def test_fail_closed_when_map_active_and_udid_missing_no_8100_fallback(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_api_client: ApiClientFactory
 ) -> None:
     map_file = tmp_path / "wda_map.json"
     map_file.write_text(
@@ -162,14 +152,9 @@ def test_fail_closed_when_map_active_and_udid_missing_no_8100_fallback(
 
     recorded: list[str] = []
     registry = WdaProxyRegistry(transport=_make_port_recording_transport(recorded))
-    app = create_app(
-        driver_mode="mock",
-        api_token="test-token",
-        output_dir=tmp_path,
-        wda_registry=registry,
-    )
+    api = make_api_client(wda_registry=registry)
 
-    with TestClient(app) as client:
+    with api.client as client:
         resp = client.get("/api/devices/udid-ipad/wda/status")
         assert resp.status_code == 503
         assert resp.json()["detail"] == "WDA is not running for device udid-ipad"
@@ -177,7 +162,7 @@ def test_fail_closed_when_map_active_and_udid_missing_no_8100_fallback(
         tap_resp = client.post(
             "/api/devices/udid-ipad/wda/tap",
             json={"x": 0.5, "y": 0.5},
-            headers={"Authorization": "Bearer test-token"},
+            headers=api.auth_headers,
         )
         assert tap_resp.status_code == 503
         assert tap_resp.json()["detail"] == "WDA is not running for device udid-ipad"
@@ -425,7 +410,7 @@ async def test_alternating_ios_driver_open_url_and_api_action_zero_404_invalidat
 
 
 def test_fastapi_shutdown_closes_wda_registry_http_clients(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_api_client: ApiClientFactory
 ) -> None:
     serial = "udid-shutdown-01"
     endpoints = {
@@ -439,14 +424,9 @@ def test_fastapi_shutdown_closes_wda_registry_http_clients(
 
     recorded: list[str] = []
     registry = WdaProxyRegistry(transport=_make_port_recording_transport(recorded))
-    app = create_app(
-        driver_mode="ios",
-        api_token="test-token",
-        output_dir=tmp_path,
-        wda_registry=registry,
-    )
+    api = make_api_client(driver_mode="ios", wda_registry=registry)
 
-    with TestClient(app) as client:
+    with api.client as client:
         resp = client.get(f"/api/devices/{serial}/wda/status")
         assert resp.status_code == 200
         wda_client = registry.resolve(serial)

@@ -12,7 +12,6 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
 
 import backend.api_server as api_server_mod
-from backend.api_server import create_app
 from backend.core.drivers.android_adb import AndroidAdbDriver
 from backend.core.drivers.ios_webkit import IosWebKitDriver
 from backend.core.models import DeviceInfo
@@ -23,6 +22,7 @@ from backend.wda_proxy import (
     WdaProxyClient,
     create_wda_router,
 )
+from tests.conftest import ApiClientFactory, MockApiClient
 
 
 class FakeWdaBackend:
@@ -302,9 +302,10 @@ def test_wda_unreachable_returns_503() -> None:
     )
 
 
-def test_wda_router_mounted_on_main_app_enforces_auth_and_serial() -> None:
-    app = create_app(driver_mode="mock", api_token="secret-tok")
-    tc = TestClient(app)
+def test_wda_router_mounted_on_main_app_enforces_auth_and_serial(
+    api_client: MockApiClient,
+) -> None:
+    tc = api_client.client
 
     # Unauthorized writes are rejected
     assert tc.post("/api/devices/mock-ios-01/wda/home").status_code == 401
@@ -322,16 +323,14 @@ def test_wda_router_mounted_on_main_app_enforces_auth_and_serial() -> None:
     assert tc.get("/api/devices/bad;serial/wda/mjpeg").status_code == 400
 
 
-def test_ios_action_and_input_text_route_to_wda() -> None:
+def test_ios_action_and_input_text_route_to_wda(make_api_client: ApiClientFactory) -> None:
     fake = FakeWdaBackend()
     wda_client = WdaProxyClient(
         wda_url="http://127.0.0.1:8100",
         mjpeg_url="http://127.0.0.1:9100",
         transport=httpx.MockTransport(fake.handler),
     )
-    app = create_app(driver_mode="mock", api_token="secret-tok", wda_client=wda_client)
-    tc = TestClient(app)
-    headers = {"Authorization": "Bearer secret-tok"}
+    _, tc, _, headers = make_api_client(wda_client=wda_client)
 
     # iOS capabilities enriched for sidebar parity when WDA routing is active
     devices = {d["serial"]: d for d in tc.get("/api/devices").json()}
@@ -481,16 +480,14 @@ def test_ios_action_and_input_text_route_to_wda() -> None:
     )
 
 
-def test_wda_low_latency_settings_and_caching() -> None:
+def test_wda_low_latency_settings_and_caching(make_api_client: ApiClientFactory) -> None:
     fake = FakeWdaBackend()
     wda_client = WdaProxyClient(
         wda_url="http://127.0.0.1:8100",
         mjpeg_url="http://127.0.0.1:9100",
         transport=httpx.MockTransport(fake.handler),
     )
-    app = create_app(driver_mode="mock", api_token="secret-tok", wda_client=wda_client)
-    tc = TestClient(app)
-    headers = {"Authorization": "Bearer secret-tok"}
+    _, tc, _, headers = make_api_client(wda_client=wda_client)
 
     # Initial status creates session once, applies low-latency settings, and caches windowSize
     status_resp = tc.get("/api/devices/mock-ios-01/wda/status")
@@ -580,6 +577,7 @@ def _make_device_info(serial: str, *, is_ios: bool) -> DeviceInfo:
 
 
 def test_android_mode_disables_wda_routing_and_calls_get_device_once(
+    make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     android_dev = _make_device_info("sim-android-01", is_ios=False)
@@ -619,9 +617,7 @@ def test_android_mode_disables_wda_routing_and_calls_get_device_once(
         mjpeg_url="http://127.0.0.1:9100",
         transport=httpx.MockTransport(fake_wda.handler),
     )
-    app = create_app(driver_mode="android", api_token="secret-tok", wda_client=wda_client)
-    tc = TestClient(app)
-    headers = {"Authorization": "Bearer secret-tok"}
+    _, tc, _, headers = make_api_client(driver_mode="android", wda_client=wda_client)
 
     resp_action = tc.post(
         "/api/devices/sim-android-01/action",
@@ -649,6 +645,7 @@ def test_android_mode_disables_wda_routing_and_calls_get_device_once(
 
 
 def test_ios_mode_caches_platform_and_skips_list_devices_on_warm_requests(
+    make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ios_dev = _make_device_info("sim-ios-01", is_ios=True)
@@ -667,9 +664,7 @@ def test_ios_mode_caches_platform_and_skips_list_devices_on_warm_requests(
         mjpeg_url="http://127.0.0.1:9100",
         transport=httpx.MockTransport(fake_wda.handler),
     )
-    app = create_app(driver_mode="ios", api_token="secret-tok", wda_client=wda_client)
-    tc = TestClient(app)
-    headers = {"Authorization": "Bearer secret-tok"}
+    app, tc, _, headers = make_api_client(driver_mode="ios", wda_client=wda_client)
 
     # Passively warm cache via GET /api/devices
     assert tc.get("/api/devices").status_code == 200
@@ -730,6 +725,7 @@ def test_ios_mode_caches_platform_and_skips_list_devices_on_warm_requests(
 
 
 def test_hybrid_mode_warm_ios_zero_list_devices_and_android_single_get_device(
+    make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ios_dev = _make_device_info("sim-ios-01", is_ios=True)
@@ -782,9 +778,7 @@ def test_hybrid_mode_warm_ios_zero_list_devices_and_android_single_get_device(
         mjpeg_url="http://127.0.0.1:9100",
         transport=httpx.MockTransport(fake_wda.handler),
     )
-    app = create_app(driver_mode="hybrid", api_token="secret-tok", wda_client=wda_client)
-    tc = TestClient(app)
-    headers = {"Authorization": "Bearer secret-tok"}
+    _, tc, _, headers = make_api_client(driver_mode="hybrid", wda_client=wda_client)
 
     # Warm routing and platform cache via GET /api/devices
     assert tc.get("/api/devices").status_code == 200
@@ -834,10 +828,11 @@ def test_hybrid_mode_warm_ios_zero_list_devices_and_android_single_get_device(
 
 
 def test_mock_mode_wda_routing_gate_and_platform_cache(
+    make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Mock mode without WDA client/registry disables WDA routing -> 1 get_device per call
-    app_plain = create_app(driver_mode="mock", api_token="secret-tok")
+    app_plain, tc_plain, _, headers = make_api_client()
     plain_driver = app_plain.state.runtime.fleet.driver
     orig_plain_get = plain_driver.get_device
     plain_calls = 0
@@ -848,8 +843,6 @@ def test_mock_mode_wda_routing_gate_and_platform_cache(
         return await orig_plain_get(serial)
 
     monkeypatch.setattr(plain_driver, "get_device", counting_plain_get)
-    tc_plain = TestClient(app_plain)
-    headers = {"Authorization": "Bearer secret-tok"}
 
     assert (
         tc_plain.post(
@@ -868,7 +861,7 @@ def test_mock_mode_wda_routing_gate_and_platform_cache(
         mjpeg_url="http://127.0.0.1:9100",
         transport=httpx.MockTransport(fake_wda.handler),
     )
-    app_wda = create_app(driver_mode="mock", api_token="secret-tok", wda_client=wda_client)
+    app_wda, tc_wda, _, headers_wda = make_api_client(wda_client=wda_client)
     wda_driver = app_wda.state.runtime.fleet.driver
     orig_wda_get = wda_driver.get_device
     wda_get_calls = 0
@@ -879,7 +872,6 @@ def test_mock_mode_wda_routing_gate_and_platform_cache(
         return await orig_wda_get(serial)
 
     monkeypatch.setattr(wda_driver, "get_device", counting_wda_get)
-    tc_wda = TestClient(app_wda)
 
     assert tc_wda.get("/api/devices").status_code == 200
     wda_get_calls = 0
@@ -887,7 +879,7 @@ def test_mock_mode_wda_routing_gate_and_platform_cache(
     assert (
         tc_wda.post(
             "/api/devices/mock-ios-01/action",
-            headers=headers,
+            headers=headers_wda,
             json={"action": "nav_home"},
         ).status_code
         == 200
@@ -895,7 +887,7 @@ def test_mock_mode_wda_routing_gate_and_platform_cache(
     assert (
         tc_wda.post(
             "/api/devices/mock-ios-01/input-text",
-            headers=headers,
+            headers=headers_wda,
             json={"text": "ok", "clear_first": False},
         ).status_code
         == 200
@@ -905,7 +897,7 @@ def test_mock_mode_wda_routing_gate_and_platform_cache(
     assert (
         tc_wda.post(
             "/api/devices/mock-android-01/action",
-            headers=headers,
+            headers=headers_wda,
             json={"action": "nav_home"},
         ).status_code
         == 200
@@ -914,6 +906,7 @@ def test_mock_mode_wda_routing_gate_and_platform_cache(
 
 
 def test_platform_cache_eviction_on_errors_disconnect_ttl_and_cap(
+    make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ios_dev = _make_device_info("sim-ios-01", is_ios=True)
@@ -946,12 +939,10 @@ def test_platform_cache_eviction_on_errors_disconnect_ttl_and_cap(
         mjpeg_url="http://127.0.0.1:9100",
         transport=httpx.MockTransport(fake_wda.handler),
     )
-    app = create_app(driver_mode="hybrid", api_token="secret-tok", wda_client=wda_client)
+    app, tc, _, headers = make_api_client(driver_mode="hybrid", wda_client=wda_client)
     # This test mutates connected_ios between back-to-back GET /api/devices calls
     # to verify platform_cache eviction independently of Fleet's discovery TTL cache.
     app.state.runtime.fleet._discovery_cache_ttl_sec = 0.0
-    tc = TestClient(app)
-    headers = {"Authorization": "Bearer secret-tok"}
 
     # Warm cache via GET /api/devices
     assert tc.get("/api/devices").status_code == 200

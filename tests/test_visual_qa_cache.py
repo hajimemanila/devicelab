@@ -2,22 +2,14 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
-from fastapi.testclient import TestClient
-
-from backend.api_server import create_app
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
 from backend.core.models import DeviceStatus
-
-TOKEN = "visual-qa-cache-test-token"
-AUTH_HEADERS = {"Authorization": f"Bearer {TOKEN}"}
+from tests.conftest import MockApiClient
 
 
-def test_fresh_visual_qa_persists_issues_in_api_devices(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+def test_fresh_visual_qa_persists_issues_in_api_devices(api_client: MockApiClient) -> None:
+    app, client, _, auth_headers = api_client
 
     # Fresh app has no cached inspections yet
     before = {d["serial"]: d for d in client.get("/api/devices").json()}
@@ -28,7 +20,7 @@ def test_fresh_visual_qa_persists_issues_in_api_devices(tmp_path: Path) -> None:
     resp = client.post(
         "/api/qa/visual",
         json={"url": "http://localhost:3000/checkout"},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert resp.status_code == 200
 
@@ -48,16 +40,15 @@ def test_fresh_visual_qa_persists_issues_in_api_devices(tmp_path: Path) -> None:
 
 
 def test_visual_qa_url_change_replaces_stale_issues_and_evicts_inspect_cache(
-    tmp_path: Path,
+    api_client: MockApiClient,
 ) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+    app, client, _, auth_headers = api_client
 
     # Sync /checkout first (populates _inspect_cache including console errors on mock-android-02)
     sync_resp = client.post(
         "/api/qa/sync",
         json={"url": "http://localhost:3000/checkout"},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert sync_resp.status_code == 200
 
@@ -72,7 +63,7 @@ def test_visual_qa_url_change_replaces_stale_issues_and_evicts_inspect_cache(
     vqa_resp = client.post(
         "/api/qa/visual",
         json={"url": "http://localhost:3000/pricing"},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert vqa_resp.status_code == 200
 
@@ -86,15 +77,15 @@ def test_visual_qa_url_change_replaces_stale_issues_and_evicts_inspect_cache(
     assert app.state.runtime.fleet.get_cached_inspect("mock-android-02") is None
 
 
-def test_visual_qa_invalidates_preview_cache_on_url_change(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+def test_visual_qa_invalidates_preview_cache_on_url_change(api_client: MockApiClient) -> None:
+    client = api_client.client
+    auth_headers = api_client.auth_headers
 
     # Prime both _inspect_cache and preview_cache with /checkout screenshot
     sync_resp = client.post(
         "/api/qa/sync",
         json={"url": "http://localhost:3000/checkout"},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert sync_resp.status_code == 200
 
@@ -105,7 +96,7 @@ def test_visual_qa_invalidates_preview_cache_on_url_change(tmp_path: Path) -> No
     vqa_resp = client.post(
         "/api/qa/visual",
         json={"url": "http://localhost:3000/pricing"},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert vqa_resp.status_code == 200
 
@@ -115,14 +106,15 @@ def test_visual_qa_invalidates_preview_cache_on_url_change(tmp_path: Path) -> No
     assert shot_pricing.content != shot_checkout.content
 
 
-def test_visual_qa_flag_secure_without_prior_sync_transitions_to_hitl(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+def test_visual_qa_flag_secure_without_prior_sync_transitions_to_hitl(
+    api_client: MockApiClient,
+) -> None:
+    client = api_client.client
 
     vqa_resp = client.post(
         "/api/qa/visual",
         json={"url": "http://localhost:3000/secure-pay", "serials": ["mock-ios-01"]},
-        headers=AUTH_HEADERS,
+        headers=api_client.auth_headers,
     )
     assert vqa_resp.status_code == 200
     assert vqa_resp.json() == {"mock-ios-01": []}
@@ -160,15 +152,16 @@ async def test_visual_qa_skips_vlm_driver_when_black_screen_already_present() ->
     assert vqa_state.qa_issues == []
 
 
-def test_audit_bundle_after_fresh_visual_qa_runs_full_inspection(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+def test_audit_bundle_after_fresh_visual_qa_runs_full_inspection(
+    api_client: MockApiClient,
+) -> None:
+    app, client, _, auth_headers = api_client
 
     # Fresh Visual QA scan without prior sync
     vqa_resp = client.post(
         "/api/qa/visual",
         json={"url": "http://localhost:3000/checkout"},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert vqa_resp.status_code == 200
     assert app.state.runtime.fleet.get_cached_inspect("mock-android-02") is None
@@ -177,7 +170,7 @@ def test_audit_bundle_after_fresh_visual_qa_runs_full_inspection(tmp_path: Path)
     bundle_resp = client.post(
         "/api/audit-bundle",
         json={"url": "http://localhost:3000/checkout", "scope": "all", "sheet_mode": "single"},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert bundle_resp.status_code == 200
     audit_json = bundle_resp.json()["audit_json"]

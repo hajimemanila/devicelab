@@ -4,24 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from pathlib import Path
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
-from backend.api_server import create_app
 from backend.core.drivers.composite import CompositeDeviceDriver
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
 from backend.core.models import DeviceStatus
 from backend.core.orchestrator import FleetOrchestrator
+from tests.conftest import ApiClientFactory, MockApiClient
 
 TARGET_URL = "http://localhost:3000/checkout"
 ANDROID_SERIALS = ("mock-android-01", "mock-android-02")
 IOS_SERIALS = ("mock-ios-01", "mock-ipad-01")
-COMPOSITE_API_TOKEN = "composite-isolation-test-token"
-COMPOSITE_AUTH_HEADERS = {"Authorization": f"Bearer {COMPOSITE_API_TOKEN}"}
 
 
 def _drain_events(queue: asyncio.Queue[dict[str, object]]) -> list[dict[str, object]]:
@@ -585,19 +580,15 @@ def _make_composite_fleet() -> (
 
 
 def _make_composite_app(
-    tmp_path: Path,
-) -> tuple[MockFleetDriver, MockFleetDriver, Fleet, FleetOrchestrator, FastAPI, TestClient]:
-    """Create a FastAPI TestClient wired to a composite-backed app.state.runtime."""
+    make_api_client: ApiClientFactory,
+) -> tuple[MockFleetDriver, MockFleetDriver, Fleet, FleetOrchestrator, MockApiClient]:
+    """Create a MockApiClient wired to a composite-backed app.state.runtime."""
     android_driver, ios_driver, _composite, fleet = _make_composite_fleet()
     orchestrator = FleetOrchestrator(fleet=fleet)
-    app = create_app(
-        driver_mode="mock",
-        api_token=COMPOSITE_API_TOKEN,
-        output_dir=tmp_path,
-    )
-    app.state.runtime.fleet = fleet
-    app.state.runtime.orchestrator = orchestrator
-    return android_driver, ios_driver, fleet, orchestrator, app, TestClient(app)
+    api = make_api_client()
+    api.app.state.runtime.fleet = fleet
+    api.app.state.runtime.orchestrator = orchestrator
+    return android_driver, ios_driver, fleet, orchestrator, api
 
 
 def _assert_fleet_locks_empty(fleet: Fleet) -> None:
@@ -984,11 +975,12 @@ async def test_composite_orchestrator_dispatch_total_os_failure_cleans_up_locks(
 @pytest.mark.parametrize("failing_os", ["ios", "android"])
 def test_composite_api_qa_sync_partial_success(
     failing_os: str,
-    tmp_path: Path,
+    make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    android_driver, ios_driver, fleet, _orchestrator, _app, client = _make_composite_app(tmp_path)
+    android_driver, ios_driver, fleet, _orchestrator, api = _make_composite_app(make_api_client)
+    client = api.client
     failing_driver, failing_serial, healthy_serial, err_msg = _select_os_pair(
         failing_os, android_driver, ios_driver
     )
@@ -1002,7 +994,7 @@ def test_composite_api_qa_sync_partial_success(
         resp = client.post(
             "/api/qa/sync",
             json={"url": TARGET_URL, "serials": ["mock-android-01", "mock-ios-01"]},
-            headers=COMPOSITE_AUTH_HEADERS,
+            headers=api.auth_headers,
         )
 
     assert resp.status_code == 200
@@ -1020,11 +1012,12 @@ def test_composite_api_qa_sync_partial_success(
 @pytest.mark.parametrize("failing_os", ["ios", "android"])
 def test_composite_api_qa_visual_partial_success(
     failing_os: str,
-    tmp_path: Path,
+    make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    android_driver, ios_driver, fleet, _orchestrator, _app, client = _make_composite_app(tmp_path)
+    android_driver, ios_driver, fleet, _orchestrator, api = _make_composite_app(make_api_client)
+    client = api.client
     failing_driver, failing_serial, healthy_serial, err_msg = _select_os_pair(
         failing_os, android_driver, ios_driver
     )
@@ -1038,7 +1031,7 @@ def test_composite_api_qa_visual_partial_success(
         resp = client.post(
             "/api/qa/visual",
             json={"url": TARGET_URL, "serials": ["mock-android-01", "mock-ios-01"]},
-            headers=COMPOSITE_AUTH_HEADERS,
+            headers=api.auth_headers,
         )
 
     assert resp.status_code == 200
@@ -1055,11 +1048,12 @@ def test_composite_api_qa_visual_partial_success(
 @pytest.mark.parametrize("failing_os", ["ios", "android"])
 def test_composite_api_audit_bundle_partial_success(
     failing_os: str,
-    tmp_path: Path,
+    make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    android_driver, ios_driver, fleet, _orchestrator, _app, client = _make_composite_app(tmp_path)
+    android_driver, ios_driver, fleet, _orchestrator, api = _make_composite_app(make_api_client)
+    client = api.client
     failing_driver, failing_serial, healthy_serial, err_msg = _select_os_pair(
         failing_os, android_driver, ios_driver
     )
@@ -1078,7 +1072,7 @@ def test_composite_api_audit_bundle_partial_success(
                 "sheet_mode": "single",
                 "serials": ["mock-android-01", "mock-ios-01"],
             },
-            headers=COMPOSITE_AUTH_HEADERS,
+            headers=api.auth_headers,
         )
 
     assert resp.status_code == 200
@@ -1096,10 +1090,11 @@ def test_composite_api_audit_bundle_partial_success(
 @pytest.mark.parametrize("failing_os", ["ios", "android"])
 def test_composite_api_fleet_dispatch_partial_failure(
     failing_os: str,
-    tmp_path: Path,
+    make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    android_driver, ios_driver, _fleet, orchestrator, _app, client = _make_composite_app(tmp_path)
+    android_driver, ios_driver, _fleet, orchestrator, api = _make_composite_app(make_api_client)
+    client = api.client
     failing_driver, failing_serial, healthy_serial, err_msg = _select_os_pair(
         failing_os, android_driver, ios_driver
     )
@@ -1120,7 +1115,7 @@ def test_composite_api_fleet_dispatch_partial_failure(
             "target_url": TARGET_URL,
             "wait": True,
         },
-        headers=COMPOSITE_AUTH_HEADERS,
+        headers=api.auth_headers,
     )
 
     assert resp.status_code == 200

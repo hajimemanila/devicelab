@@ -11,14 +11,19 @@ from urllib.parse import urlparse
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 import backend.api_server as api_server
 import backend.core.drivers.ios_webkit as ios_webkit
 import backend.core.fleet as fleet_mod
 from backend.api_server import create_app
 from backend.core.models import DeviceFormFactor, DeviceInfo, DeviceStatus
-from tests.conftest import BrowserPageFactory, run_uvicorn_server
+from tests.conftest import (
+    DEFAULT_API_TEST_TOKEN,
+    ApiClientFactory,
+    BrowserPageFactory,
+    MockApiClient,
+    run_uvicorn_server,
+)
 from tests.helpers import (
     AsyncGate,
     flush_animation_frames,
@@ -28,15 +33,11 @@ from tests.helpers import (
     wait_for_page_event_until,
 )
 
-TOKEN = "perf-polling-test-token"
-AUTH_HEADERS = {"Authorization": f"Bearer {TOKEN}"}
-
 
 def test_screenshot_etag_and_if_none_match_returns_304(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    api_client: MockApiClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+    client = api_client.client
 
     # First fetch returns 200 with quoted ETag and no-store
     first = client.get("/api/devices/mock-android-01/screenshot?max_edge=480&format=webp")
@@ -82,15 +83,17 @@ def test_screenshot_etag_and_if_none_match_returns_304(
     assert forced.headers.get("etag") == etag
 
 
-def test_screenshot_etag_invalidates_on_mutations_and_visual_qa(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
-    client = TestClient(app)
+def test_screenshot_etag_invalidates_on_mutations_and_visual_qa(
+    api_client: MockApiClient,
+) -> None:
+    client = api_client.client
+    auth_headers = api_client.auth_headers
 
     # Seed preview_cache via /api/qa/sync and verify ETag works immediately
     sync_resp = client.post(
         "/api/qa/sync",
         json={"url": "http://localhost:3000/checkout", "serials": ["mock-android-01"]},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert sync_resp.status_code == 200
 
@@ -108,7 +111,7 @@ def test_screenshot_etag_invalidates_on_mutations_and_visual_qa(tmp_path: Path) 
     scroll_resp = client.post(
         "/api/devices/mock-android-01/scroll",
         json={"percent": 50},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert scroll_resp.status_code == 200
 
@@ -125,7 +128,7 @@ def test_screenshot_etag_invalidates_on_mutations_and_visual_qa(tmp_path: Path) 
     kbd_resp = client.post(
         "/api/devices/mock-android-01/soft-keyboard",
         json={"visible": True},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert kbd_resp.status_code == 200
 
@@ -145,7 +148,7 @@ def test_screenshot_etag_invalidates_on_mutations_and_visual_qa(tmp_path: Path) 
     vqa_resp = client.post(
         "/api/qa/visual",
         json={"url": "http://localhost:3000/pricing", "serials": ["mock-ios-01"]},
-        headers=AUTH_HEADERS,
+        headers=auth_headers,
     )
     assert vqa_resp.status_code == 200
 
@@ -158,9 +161,9 @@ def test_screenshot_etag_invalidates_on_mutations_and_visual_qa(tmp_path: Path) 
 
 
 async def test_blocking_helpers_offloaded_via_asyncio_to_thread(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    api_client: MockApiClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    app, client, _, _ = api_client
     fleet = app.state.runtime.fleet
 
     offloaded_names: list[str] = []
@@ -176,7 +179,6 @@ async def test_blocking_helpers_offloaded_via_asyncio_to_thread(
     await fleet.take_screenshot("mock-android-01")
     assert "is_black_screen" in offloaded_names
 
-    client = TestClient(app)
     resp = client.get("/api/audit-bundles")
     assert resp.status_code == 200
     assert "list_bundles" in offloaded_names
@@ -1297,7 +1299,7 @@ async def test_device_screenshot_enforces_cross_device_semaphore_and_bypasses_on
 
     monkeypatch.setenv("DEVICELAB_SCREENSHOT_CONCURRENCY", "2")
     monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 5.0)
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    app = create_app(driver_mode="mock", api_token=DEFAULT_API_TEST_TOKEN, output_dir=tmp_path)
     seed_extra_mock_devices(app, 6)
     fleet = app.state.runtime.fleet
     real_take_screenshot = fleet.take_screenshot
@@ -1391,7 +1393,7 @@ async def test_device_screenshot_releases_semaphore_before_encoding(
 ) -> None:
     monkeypatch.setenv("DEVICELAB_SCREENSHOT_CONCURRENCY", "1")
     monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 5.0)
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    app = create_app(driver_mode="mock", api_token=DEFAULT_API_TEST_TOKEN, output_dir=tmp_path)
     fleet = app.state.runtime.fleet
     real_take_screenshot = fleet.take_screenshot
     real_encode = api_server._encode_preview_with_etag
@@ -2564,10 +2566,11 @@ def test_grid_observer_resync_fetches_scrolled_in_and_newly_connected_devices(
 @pytest.mark.ui
 @pytest.mark.ui_qa
 def test_audit_modal_opens_immediately_pauses_live_monitor_and_parallelizes_followups(
-    tmp_path: Path,
+    make_api_client: ApiClientFactory,
     browser_page: BrowserPageFactory,
 ) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    api = make_api_client()
+    app = api.app
 
     gate_enabled = {"post": False, "followups": False}
     post_gate = AsyncGate()
@@ -2596,11 +2599,10 @@ def test_audit_modal_opens_immediately_pauses_live_monitor_and_parallelizes_foll
         return await call_next(request)
 
     # Pre-seed an initial bundle so a baseline can be selected before the second generation
-    seed_client = TestClient(app)
-    seed_resp = seed_client.post(
+    seed_resp = api.client.post(
         "/api/audit-bundle",
         json={"url": "http://localhost:3000/checkout", "scope": "all", "sheet_mode": "single"},
-        headers=AUTH_HEADERS,
+        headers=api.auth_headers,
     )
     assert seed_resp.status_code == 200
     baseline_id = seed_resp.json()["bundle_id"]
@@ -2817,10 +2819,11 @@ def test_audit_generation_failure_resumes_live_monitor_automatically(
 @pytest.mark.ui
 @pytest.mark.ui_qa
 def test_audit_history_selection_parallelizes_diff_and_guards_failed_load(
-    tmp_path: Path,
+    make_api_client: ApiClientFactory,
     browser_page: BrowserPageFactory,
 ) -> None:
-    app = create_app(driver_mode="mock", api_token=TOKEN, output_dir=tmp_path)
+    api = make_api_client()
+    app = api.app
 
     files_gate = AsyncGate()
     gate_target = {"bundle_id": None, "fail_bundle_id": None}
@@ -2852,13 +2855,12 @@ def test_audit_history_selection_parallelizes_diff_and_guards_failed_load(
         return await call_next(request)
 
     # Create 3 distinct historical bundles
-    seed_client = TestClient(app)
     bundle_ids: list[str] = []
     for route in ("/checkout", "/pricing", "/settings"):
-        resp = seed_client.post(
+        resp = api.client.post(
             "/api/audit-bundle",
             json={"url": f"http://localhost:3000{route}", "scope": "all", "sheet_mode": "single"},
-            headers=AUTH_HEADERS,
+            headers=api.auth_headers,
         )
         assert resp.status_code == 200
         bundle_ids.append(resp.json()["bundle_id"])

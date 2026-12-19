@@ -15,12 +15,30 @@ from contextlib import (
     suppress,
 )
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 import uvicorn
 
+DEFAULT_API_TEST_TOKEN = "test-api-token"
 BrowserPageFactory = Callable[..., AbstractContextManager[Any]]
+
+
+class MockApiClient(NamedTuple):
+    """Container for a test FastAPI app, TestClient, Bearer token, and auth headers."""
+
+    app: Any
+    client: Any
+    token: str
+    auth_headers: dict[str, str]
+
+
+ApiClientFactory = Callable[..., MockApiClient]
+
+
+def bearer_headers(token: str) -> dict[str, str]:
+    """Return an Authorization Bearer header dict for API tests."""
+    return {"Authorization": f"Bearer {token}"}
 
 
 def find_free_port(*, min_port: int | None = None) -> int:
@@ -248,6 +266,53 @@ def fresh_server_url(tmp_path: Path) -> Iterator[str]:
     app = create_app(driver_mode="mock", output_dir=tmp_path)
     with run_uvicorn_server(app, env_overrides={"DEVICELAB_DRIVER": "mock"}) as url:
         yield url
+
+
+@pytest.fixture()
+def make_api_client(tmp_path: Path) -> Iterator[ApiClientFactory]:
+    """Return a factory creating isolated FastAPI apps and TestClients with automatic teardown."""
+    from fastapi.testclient import TestClient
+
+    from backend.api_server import create_app
+
+    created_clients: list[Any] = []
+
+    def _factory(
+        *,
+        driver_mode: str = "mock",
+        api_token: str | None = DEFAULT_API_TEST_TOKEN,
+        output_dir: Path | str | None = None,
+        raise_server_exceptions: bool = True,
+        **app_kwargs: Any,
+    ) -> MockApiClient:
+        resolved_output_dir = tmp_path if output_dir is None else output_dir
+        app = create_app(
+            driver_mode=driver_mode,
+            api_token=api_token,
+            output_dir=resolved_output_dir,
+            **app_kwargs,
+        )
+        client = TestClient(app, raise_server_exceptions=raise_server_exceptions)
+        created_clients.append(client)
+        resolved_token = str(app.state.api_token)
+        return MockApiClient(
+            app=app,
+            client=client,
+            token=resolved_token,
+            auth_headers=bearer_headers(resolved_token),
+        )
+
+    try:
+        yield _factory
+    finally:
+        for client in reversed(created_clients):
+            client.close()
+
+
+@pytest.fixture()
+def api_client(make_api_client: ApiClientFactory) -> MockApiClient:
+    """Create a standard mock FastAPI app and TestClient with Bearer auth helpers."""
+    return make_api_client()
 
 
 @pytest.fixture()

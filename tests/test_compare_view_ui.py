@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from tests.conftest import BrowserPageFactory
+from tests.conftest import BrowserPageFactory, MockApiClient
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
 
@@ -255,15 +255,11 @@ def test_compare_toggle_hides_grid_toolbar_and_preserves_grid_layout_mode(
         assert page.get_attribute('[data-grid-layout="row-scroll"]', "aria-pressed") == "true"
 
 
-def test_api_devices_exposes_network_errors_after_checkout_sync(tmp_path: Any) -> None:
+def test_api_devices_exposes_network_errors_after_checkout_sync(
+    api_client: MockApiClient,
+) -> None:
     """GET /api/devices returns network_errors=1 on mock-android-02 after /checkout sync."""
-    from fastapi.testclient import TestClient
-
-    from backend.api_server import create_app
-
-    token = "compare-network-errors-test-token"
-    app = create_app(driver_mode="mock", api_token=token, output_dir=tmp_path)
-    client = TestClient(app)
+    client = api_client.client
 
     before = {d["serial"]: d for d in client.get("/api/devices").json()}
     assert before["mock-android-01"]["network_errors"] == 0
@@ -273,7 +269,7 @@ def test_api_devices_exposes_network_errors_after_checkout_sync(tmp_path: Any) -
     sync_resp = client.post(
         "/api/qa/sync",
         json={"url": "http://localhost:3000/checkout"},
-        headers={"Authorization": f"Bearer {token}"},
+        headers=api_client.auth_headers,
     )
     assert sync_resp.status_code == 200
 
