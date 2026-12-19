@@ -3823,16 +3823,65 @@ async function resolvePreviewDownloadSrcAndExt(serial) {
     const match = src.match(/^data:([^;,]+)/i);
     mimeType = match ? match[1] : '';
   }
-  if (!mimeType && src.startsWith('blob:')) {
-    try {
-      const res = await fetch(src);
-      const blob = await res.blob();
-      mimeType = blob.type || '';
-    } catch {
-      mimeType = '';
-    }
-  }
   return { src, ext: mimeTypeToImageExt(mimeType) };
+}
+
+async function loadImageSourceForCanvas(src, existingImg = null) {
+  if (
+    existingImg instanceof HTMLImageElement &&
+    existingImg.complete &&
+    existingImg.naturalWidth > 0 &&
+    existingImg.naturalHeight > 0 &&
+    (existingImg.currentSrc === src || existingImg.getAttribute('src') === src)
+  ) {
+    return { source: existingImg, width: existingImg.naturalWidth, height: existingImg.naturalHeight, cleanup: () => {} };
+  }
+  const img = new Image();
+  img.src = src;
+  if (typeof img.decode === 'function') {
+    await img.decode();
+  } else {
+    await new Promise((resolve, reject) => {
+      img.addEventListener('load', () => resolve(), { once: true });
+      img.addEventListener('error', () => reject(new Error('image load failed')), { once: true });
+    });
+  }
+  if (!img.naturalWidth || !img.naturalHeight) {
+    throw new Error('empty image dimensions');
+  }
+  return { source: img, width: img.naturalWidth, height: img.naturalHeight, cleanup: () => {} };
+}
+
+async function convertPreviewSrcToPngBlob(src, existingImg = null) {
+  const loaded = await loadImageSourceForCanvas(src, existingImg);
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = loaded.width;
+    canvas.height = loaded.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('canvas 2d context unavailable');
+    }
+    ctx.drawImage(loaded.source, 0, 0, loaded.width, loaded.height);
+    const pngBlob = await new Promise((resolve) => {
+      canvas.toBlob((blob) => resolve(blob), 'image/png');
+    });
+    if (!pngBlob) {
+      throw new Error('canvas.toBlob returned null');
+    }
+    return pngBlob;
+  } finally {
+    loaded.cleanup();
+  }
+}
+
+function triggerAnchorDownload(href, filename) {
+  const a = document.createElement('a');
+  a.href = href;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }
 
 async function downloadDisplayedCardPreview(dev) {
@@ -3841,16 +3890,34 @@ async function downloadDisplayedCardPreview(dev) {
     showToast(`${dev.name}: 表示中のプレビュー画像がありません`, 'warn');
     return;
   }
+  const cardImg = document.querySelector(
+    `.device-card[data-serial="${CSS.escape(dev.serial)}"] img[data-preview-serial]`
+  );
   const safeSerial =
     String(dev.serial).replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'device';
-  const filename = `${safeSerial}_${formatDownloadTimestamp()}.${resolved.ext}`;
-  const a = document.createElement('a');
-  a.href = resolved.src;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  showToast(`${dev.name} の表示中画像を保存しました`, 'pass');
+  const baseName = `${safeSerial}_${formatDownloadTimestamp()}`;
+  const isAlreadyPng = resolved.ext === 'png';
+
+  if (!isAlreadyPng) {
+    try {
+      const pngBlob = await convertPreviewSrcToPngBlob(resolved.src, cardImg);
+      const pngUrl = URL.createObjectURL(pngBlob);
+      triggerAnchorDownload(pngUrl, `${baseName}.png`);
+      setTimeout(() => URL.revokeObjectURL(pngUrl), 1000);
+      showToast(`${dev.name} の表示中画像を PNG で保存しました`, 'pass');
+      return;
+    } catch {
+      triggerAnchorDownload(resolved.src, `${baseName}.${resolved.ext}`);
+      showToast(
+        `${dev.name}: PNG変換に失敗したため ${resolved.ext.toUpperCase()} で保存しました`,
+        'warn'
+      );
+      return;
+    }
+  }
+
+  triggerAnchorDownload(resolved.src, `${baseName}.png`);
+  showToast(`${dev.name} の表示中画像を PNG で保存しました`, 'pass');
 }
 
 function buildOverviewQuickActionsHtml(dev) {

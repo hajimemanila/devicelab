@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import pause_live_monitor
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -189,20 +190,111 @@ def test_overview_quick_actions_keyevents_client_shot_download_and_cooldown(
         shots.clear()
         page.click(_quick_btn_selector(android, "shot"))
         page.click(_quick_btn_selector(ios, "shot"))
+        page.wait_for_function("() => window.__downloads.length === 2", timeout=5_000)
         downloads = page.evaluate("() => window.__downloads")
         assert shots == [], f"Shot must not re-fetch screenshot API: {shots}"
         assert len(downloads) == 2, downloads
         assert downloads[0]["href"].startswith("blob:")
         assert re.fullmatch(
-            rf"{re.escape(android)}_\d{{8}}_\d{{6}}\.(webp|png|jpg)",
+            rf"{re.escape(android)}_\d{{8}}_\d{{6}}\.png",
             downloads[0]["download"],
         ), downloads[0]
         assert downloads[1]["href"].startswith("blob:")
         assert re.fullmatch(
-            rf"{re.escape(ios)}_\d{{8}}_\d{{6}}\.(webp|png|jpg)",
+            rf"{re.escape(ios)}_\d{{8}}_\d{{6}}\.png",
             downloads[1]["download"],
         ), downloads[1]
-        assert "表示中画像を保存しました" in page.locator(".toast.is-pass").last.inner_text()
+        assert "PNG で保存しました" in page.locator(".toast.is-pass").last.inner_text()
+
+
+def test_overview_shot_converts_webp_to_png_and_falls_back_on_error(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """WebP preview converts to PNG Blob via canvas; toBlob failure falls back with warn toast."""
+    android = "mock-android-01"
+    ios = "mock-ios-01"
+    with browser_page(1440, 900) as page:
+        # Serve a real minimal WebP image for /screenshot responses so app stores image/webp.
+        webp_bytes = page.evaluate(
+            """async () => {
+                const canvas = document.createElement('canvas');
+                canvas.width = 24;
+                canvas.height = 24;
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#38bdf8';
+                ctx.fillRect(0, 0, 24, 24);
+                const blob = await new Promise((r) => canvas.toBlob(r, 'image/webp'));
+                if (!blob || blob.type !== 'image/webp') {
+                    throw new Error('Browser did not encode WebP');
+                }
+                return Array.from(new Uint8Array(await blob.arrayBuffer()));
+            }"""
+        )
+        page.route(
+            "**/api/devices/*/screenshot*",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="image/webp",
+                body=bytes(webp_bytes),
+            ),
+        )
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_function(
+            """(serials) => serials.every((serial) => {
+                const img = document.querySelector(
+                    `.device-card[data-serial="${serial}"] img[data-preview-serial]`
+                );
+                return img?.complete && img.naturalWidth > 0 && img.src.startsWith('blob:');
+            })""",
+            arg=[android, ios],
+            timeout=10_000,
+        )
+
+        page.evaluate(
+            """() => {
+                window.__downloads = [];
+                window.__blobTypes = {};
+                const origCreate = URL.createObjectURL.bind(URL);
+                URL.createObjectURL = (blob) => {
+                    const url = origCreate(blob);
+                    window.__blobTypes[url] = blob?.type || '';
+                    return url;
+                };
+                const origClick = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function () {
+                    if (this.hasAttribute('download')) {
+                        window.__downloads.push({
+                            href: this.href,
+                            download: this.download,
+                            type: window.__blobTypes[this.href] || null,
+                        });
+                        return;
+                    }
+                    return origClick.call(this);
+                };
+            }"""
+        )
+
+        # 1. Android WebP preview converts to real image/png Blob.
+        page.click(_quick_btn_selector(android, "shot"))
+        page.wait_for_function("() => window.__downloads.length === 1", timeout=5_000)
+        first = page.evaluate("() => window.__downloads[0]")
+        assert first["download"].endswith(".png"), first
+        assert first["type"] == "image/png", first
+        assert "PNG で保存しました" in page.locator(".toast.is-pass").last.inner_text()
+
+        # 2. When canvas.toBlob returns null, iOS falls back to original .webp + warn toast.
+        page.evaluate("() => { HTMLCanvasElement.prototype.toBlob = (cb) => cb(null); }")
+        page.click(_quick_btn_selector(ios, "shot"))
+        page.wait_for_function("() => window.__downloads.length === 2", timeout=5_000)
+        second = page.evaluate("() => window.__downloads[1]")
+        assert second["download"].endswith(".webp"), second
+        assert second["type"] in (None, "image/webp"), second
+        warn_toast = page.locator(".toast.is-warn").last
+        warn_toast.wait_for(state="visible", timeout=5_000)
+        assert "PNG変換に失敗" in warn_toast.inner_text()
+        assert "WEBP" in warn_toast.inner_text()
 
 
 def test_overview_shot_warns_when_no_preview_image(
@@ -222,6 +314,7 @@ def test_overview_shot_warns_when_no_preview_image(
         )
         page.goto(live_server_url, wait_until="domcontentloaded")
         page.wait_for_selector(_quick_btn_selector(android, "shot"), timeout=10_000)
+        pause_live_monitor(page)
         page.evaluate(
             """(serial) => {
                 const img = document.querySelector(
