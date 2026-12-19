@@ -1145,6 +1145,57 @@ def test_android_live_touch_ignores_prestream_canvas_default_and_tracks_real_rot
         )
 
 
+def test_live_touch_text_popover_soft_keyboard_controls(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Text popover provides 1-click Enter, Backspace, and IME toggle without closing."""
+    with browser_page(1440, 900) as page:
+        route_mock_embed(page)
+        page.goto(live_server_url, wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+
+        page.click('.live-touch-toolbar [data-lt-popover="text"]')
+        page.wait_for_selector("#liveTouchTextPopover", state="visible", timeout=5_000)
+
+        with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and "/api/devices/mock-android-01/keyevent" in r.url
+        ) as enter_info:
+            page.click("#btnLiveTouchEnter")
+        assert enter_info.value.status == 200
+        assert enter_info.value.request.post_data_json == {"keycode": "KEYCODE_ENTER"}
+        assert page.locator("#liveTouchTextPopover").is_visible()
+
+        with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and "/api/devices/mock-android-01/keyevent" in r.url
+        ) as del_info:
+            page.click("#btnLiveTouchBackspace")
+        assert del_info.value.status == 200
+        assert del_info.value.request.post_data_json == {"keycode": "KEYCODE_DEL"}
+        assert page.locator("#liveTouchTextPopover").is_visible()
+
+        with page.expect_response(
+            lambda r: r.request.method == "POST"
+            and "/api/devices/mock-android-01/soft-keyboard" in r.url
+        ) as ime_info:
+            page.click("#btnLiveTouchSoftKbd")
+        assert ime_info.value.status == 200
+        assert ime_info.value.json()["soft_keyboard_visible"] is True
+        assert page.locator("#liveTouchTextPopover").is_visible()
+        assert page.locator("#liveTouchToastStack .toast").count() >= 1
+
+        # Escape still closes popover and restores focus to the text toolbar button.
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#liveTouchTextPopover", state="hidden", timeout=5_000)
+        assert page.evaluate(
+            "() => document.activeElement?.getAttribute('data-lt-popover') === 'text'"
+        )
+
+
 def test_live_touch_popover_tab_trap_and_escape_focus_restoration(
     live_server_url: str,
     browser_page: BrowserPageFactory,

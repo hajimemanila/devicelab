@@ -1313,8 +1313,8 @@ def test_live_touch_toolbar_actions_capabilities_native_bar_and_hotkeys(
         # When WDA is offline, WDA-dependent [data-lt-cap] buttons are disabled
         # while Visual QA remains enabled if declared in dev.capabilities.
         assert not page.locator('[data-lt-action="visual_qa"]').is_disabled()
-        assert page.locator("#liveTouchModal [data-lt-cap]").count() == 17
-        assert page.locator("#liveTouchModal [data-lt-cap]:disabled").count() == 16
+        assert page.locator("#liveTouchModal [data-lt-cap]").count() == 20
+        assert page.locator("#liveTouchModal [data-lt-cap]:disabled").count() == 19
 
         page.click("#btnCloseLiveTouch")
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)

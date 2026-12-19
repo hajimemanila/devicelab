@@ -1611,7 +1611,8 @@ const previewRequestPool = (() => {
 
       if (
         crossViewCoordinator.isGridSuspended() ||
-        (entry.scheduled && (isBlockingModalOpen() || document.hidden)) ||
+        (entry.scheduled &&
+          (isBlockingModalOpen() || state.auditGenerationInFlight || document.hidden)) ||
         !isActiveDeviceSerial(entry.serial) ||
         state.previewSeq[entry.serial] !== entry.seq ||
         (entry.scheduled && !entry.fresh && isPreviewBackedOff(entry.serial))
@@ -1651,7 +1652,10 @@ const previewRequestPool = (() => {
     if (crossViewCoordinator.isGridSuspended()) return Promise.resolve(null);
     const gridSignal = crossViewCoordinator.getGridSignal();
     if (gridSignal?.aborted) return Promise.resolve(null);
-    if (scheduled && (isBlockingModalOpen() || document.hidden)) {
+    if (
+      scheduled &&
+      (isBlockingModalOpen() || state.auditGenerationInFlight || document.hidden)
+    ) {
       return Promise.resolve(null);
     }
 
@@ -1912,6 +1916,34 @@ async function loadPreviewFrame(
   } = {}
 ) {
   return previewRequestPool.enqueue(serial, { maxEdge, fresh, scheduled, timeoutMs });
+}
+
+async function refreshDevicePreview(
+  serial,
+  { buttonEl = null, maxEdge = 480, showFeedback = false, deviceName = '' } = {}
+) {
+  if (!serial || !isActiveDeviceSerial(serial)) return null;
+  if (buttonEl instanceof HTMLButtonElement) {
+    buttonEl.disabled = true;
+    buttonEl.setAttribute('aria-busy', 'true');
+  }
+  try {
+    clearPreviewEtags([serial]);
+    const nextUrl = await loadPreviewFrame(serial, { maxEdge, fresh: true });
+    if (showFeedback && nextUrl) {
+      const label = deviceName || serial;
+      showToast(`${label} のプレビューを更新しました`, 'info');
+    } else if (showFeedback && !crossViewCoordinator.isGridSuspended()) {
+      const label = deviceName || serial;
+      showToast(`${label} のプレビュー更新に失敗しました`, 'warn');
+    }
+    return nextUrl;
+  } finally {
+    if (buttonEl instanceof HTMLButtonElement) {
+      buttonEl.disabled = false;
+      buttonEl.removeAttribute('aria-busy');
+    }
+  }
 }
 
 function getEmbedBaseUrl() {
@@ -3244,6 +3276,57 @@ async function sendLiveTouchText() {
   } catch (err) {
     if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
     showToast(`テキスト送信失敗: ${err.message}`, 'fail');
+  }
+}
+
+async function sendLiveTouchKeyevent(keycode) {
+  const dev = getLiveTouchDevice();
+  if (!dev || !keycode) return;
+  if (!hasDeviceCapability(dev, 'keyevent')) {
+    showToast('この端末ではキー送信は非対応です', 'warn');
+    return;
+  }
+  const signal = crossViewCoordinator.getLiveTouchSignal();
+  if (!signal || signal.aborted) return;
+  try {
+    await apiPost(
+      `/api/devices/${encodeURIComponent(dev.serial)}/keyevent`,
+      { keycode },
+      { signal }
+    );
+    if (signal.aborted || !crossViewCoordinator.isLiveTouchActive()) return;
+    const label = keycode === 'KEYCODE_ENTER' ? 'Enter' : keycode === 'KEYCODE_DEL' ? 'Backspace' : keycode;
+    showToast(`${label} を送信しました`, 'pass');
+  } catch (err) {
+    if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
+    showToast(`キー送信失敗 (${keycode}): ${err.message}`, 'fail');
+  }
+}
+
+async function toggleLiveTouchSoftKeyboard() {
+  const dev = getLiveTouchDevice();
+  if (!dev) return;
+  if (!hasDeviceCapability(dev, 'keyevent')) {
+    showToast('この端末ではソフトキーボード操作は非対応です', 'warn');
+    return;
+  }
+  const signal = crossViewCoordinator.getLiveTouchSignal();
+  if (!signal || signal.aborted) return;
+  try {
+    const res = await apiPost(
+      `/api/devices/${encodeURIComponent(dev.serial)}/soft-keyboard`,
+      {},
+      { signal }
+    );
+    if (signal.aborted || !crossViewCoordinator.isLiveTouchActive()) return;
+    const visible = Boolean(res?.soft_keyboard_visible);
+    showToast(
+      `${dev.name}: ソフトキーボード ${visible ? '表示' : '非表示'}`,
+      'info'
+    );
+  } catch (err) {
+    if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
+    showToast(`ソフトキーボード切替に失敗: ${err.message}`, 'warn');
   }
 }
 
@@ -4845,7 +4928,7 @@ function renderInspector() {
       y_pct: Number(yPct.toFixed(1)),
     });
     showToast(`Tap sent to ${dev.name}: (${res.x}, ${res.y})`, 'info');
-    await loadPreviewFrame(dev.serial, { fresh: true });
+    await refreshDevicePreview(dev.serial);
   });
 
   document.getElementById('btnOpenFullscreenTouch')?.addEventListener('click', () => {
@@ -4856,8 +4939,13 @@ function renderInspector() {
     openNotifyModal((getSelectedDevice() || dev)?.serial);
   });
 
-  document.getElementById('btnRefreshTouchShot')?.addEventListener('click', () => {
-    loadPreviewFrame(dev.serial, { fresh: true });
+  document.getElementById('btnRefreshTouchShot')?.addEventListener('click', (e) => {
+    const btn = e.currentTarget instanceof HTMLButtonElement ? e.currentTarget : null;
+    void refreshDevicePreview(dev.serial, {
+      buttonEl: btn,
+      showFeedback: true,
+      deviceName: dev.name,
+    });
   });
 
   for (const b of els.inspectorBody.querySelectorAll('[data-stream]')) {
@@ -4875,7 +4963,7 @@ function renderInspector() {
         `${dev.name}: ソフトキーボード ${visible ? '表示 (100dvh 検証)' : '非表示'}`,
         'info'
       );
-      await loadPreviewFrame(dev.serial, { fresh: true });
+      await refreshDevicePreview(dev.serial);
     } catch (err) {
       showToast(`ソフトキーボード切替に失敗: ${err.message}`, 'warn');
     }
@@ -7918,6 +8006,21 @@ function bindEvents() {
     const popoverBtn = target.closest('[data-lt-popover]');
     if (popoverBtn && !popoverBtn.disabled) {
       toggleLiveTouchPopover(popoverBtn.getAttribute('data-lt-popover'));
+      return;
+    }
+
+    const keyBtn = target.closest('[data-lt-key]');
+    if (keyBtn && !keyBtn.disabled) {
+      const keycode = keyBtn.getAttribute('data-lt-key');
+      if (keycode) {
+        sendLiveTouchKeyevent(keycode);
+      }
+      return;
+    }
+
+    const softKbdBtn = target.closest('#btnLiveTouchSoftKbd');
+    if (softKbdBtn && !softKbdBtn.disabled) {
+      toggleLiveTouchSoftKeyboard();
       return;
     }
 

@@ -12,7 +12,7 @@ import time
 import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from backend.core.runtime import create_fleet_runtime
+from backend.core.runtime import autoconnect_wifi_adb_targets, create_fleet_runtime
 from backend.core.security import (
     MAX_SERIALS_PER_REQUEST,
     generate_api_token,
@@ -474,9 +474,16 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        wifi_task: asyncio.Task[list[str]] | None = None
+        if runtime.driver_mode in {"android", "hybrid"}:
+            wifi_task = asyncio.create_task(autoconnect_wifi_adb_targets(runtime))
         try:
             yield
         finally:
+            if wifi_task is not None and not wifi_task.done():
+                wifi_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await wifi_task
             await reg.aclose()
 
     app = FastAPI(title="DeviceLab API", version="0.1.0", lifespan=_lifespan)
