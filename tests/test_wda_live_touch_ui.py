@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -11,13 +10,9 @@ import pytest
 
 from tests.conftest import BrowserPageFactory
 from tests.helpers import open_ios_live_touch as _open_ios_live_touch
+from tests.helpers import route_ios_wda
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
-
-# Valid 1x1 dark PNG returned when simulating a recovered MJPEG frame.
-_TINY_PNG_BYTES = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-)
 
 
 def test_wda_mjpeg_503_shows_error_pill_banner_and_recovers_on_backoff(
@@ -25,40 +20,8 @@ def test_wda_mjpeg_503_shows_error_pill_banner_and_recovers_on_backoff(
     browser_page: BrowserPageFactory,
 ) -> None:
     """MJPEG 503 marks status pill .is-error, shows retry banner, and recovers on backoff."""
-    mjpeg_urls: list[str] = []
-
     with browser_page(1440, 900) as page:
-        page.route(
-            "**/api/devices/mock-ios-01/wda/status",
-            lambda route: route.fulfill(
-                status=200,
-                content_type="application/json",
-                body=json.dumps(
-                    {
-                        "serial": "mock-ios-01",
-                        "ready": True,
-                        "windowSize": {"width": 393, "height": 852},
-                    }
-                ),
-            ),
-        )
-
-        def _handle_mjpeg(route: Any) -> None:
-            mjpeg_urls.append(route.request.url)
-            if len(mjpeg_urls) == 1:
-                route.fulfill(
-                    status=503,
-                    content_type="application/json",
-                    body=json.dumps({"detail": "WDA MJPEG unavailable"}),
-                )
-            else:
-                route.fulfill(
-                    status=200,
-                    content_type="image/png",
-                    body=_TINY_PNG_BYTES,
-                )
-
-        page.route("**/api/devices/mock-ios-01/wda/mjpeg*", _handle_mjpeg)
+        mjpeg_urls = route_ios_wda(page, mjpeg_fail_count=1).mjpeg_urls
 
         _open_ios_live_touch(page, live_server_url)
 
@@ -94,8 +57,6 @@ def test_wda_mjpeg_backoff_exhaustion_and_manual_retry(
     browser_page: BrowserPageFactory,
 ) -> None:
     """Backoff uses [1s,2s,4s,8s,15s], stops after 5 retries, and recovers on manual click."""
-    mjpeg_urls: list[str] = []
-
     with browser_page(1440, 900) as page:
         page.add_init_script(
             """
@@ -115,32 +76,8 @@ def test_wda_mjpeg_backoff_exhaustion_and_manual_retry(
             """
         )
 
-        page.route(
-            "**/api/devices/mock-ios-01/wda/status",
-            lambda route: route.fulfill(
-                status=200,
-                content_type="application/json",
-                body=json.dumps({"serial": "mock-ios-01", "ready": True}),
-            ),
-        )
-
-        def _handle_mjpeg(route: Any) -> None:
-            mjpeg_urls.append(route.request.url)
-            # Initial attempt + 5 automatic retries all fail; 7th (manual click) succeeds.
-            if len(mjpeg_urls) <= 6:
-                route.fulfill(
-                    status=503,
-                    content_type="application/json",
-                    body=json.dumps({"detail": "WDA MJPEG unavailable"}),
-                )
-            else:
-                route.fulfill(
-                    status=200,
-                    content_type="image/png",
-                    body=_TINY_PNG_BYTES,
-                )
-
-        page.route("**/api/devices/mock-ios-01/wda/mjpeg*", _handle_mjpeg)
+        # Initial attempt + 5 automatic retries all fail; 7th (manual click) succeeds.
+        mjpeg_urls = route_ios_wda(page, window_size=None, mjpeg_fail_count=6).mjpeg_urls
 
         _open_ios_live_touch(page, live_server_url)
 
@@ -178,14 +115,7 @@ def test_wda_offline_503_parses_json_detail_sets_error_pill_and_keeps_visual_qa_
 ) -> None:
     """WDA 503 disables WDA-dependent buttons while keeping visual_qa enabled per capabilities."""
     with browser_page(1440, 900) as page:
-        page.route(
-            "**/api/devices/mock-ios-01/wda/status",
-            lambda route: route.fulfill(
-                status=503,
-                content_type="application/json",
-                body=json.dumps({"detail": "WDA unreachable"}),
-            ),
-        )
+        route_ios_wda(page, status_code=503, mjpeg_status=None)
 
         _open_ios_live_touch(page, live_server_url)
 
@@ -223,14 +153,7 @@ def test_wda_offline_503_parses_json_detail_sets_error_pill_and_keeps_visual_qa_
             )
 
         page.route("**/api/devices", _strip_visual_qa)
-        page.route(
-            "**/api/devices/mock-ios-01/wda/status",
-            lambda route: route.fulfill(
-                status=503,
-                content_type="application/json",
-                body=json.dumps({"detail": "WDA unreachable"}),
-            ),
-        )
+        route_ios_wda(page, status_code=503, mjpeg_status=None)
 
         _open_ios_live_touch(page, live_server_url)
         page.wait_for_selector("#liveTouchWdaUnavailable", state="visible", timeout=5_000)
@@ -243,28 +166,8 @@ def test_wda_modal_close_during_backoff_cancels_timers_and_stops_requests(
     browser_page: BrowserPageFactory,
 ) -> None:
     """Closing Live Touch during MJPEG backoff clears timers and stops background requests."""
-    mjpeg_urls: list[str] = []
-
     with browser_page(1440, 900) as page:
-        page.route(
-            "**/api/devices/mock-ios-01/wda/status",
-            lambda route: route.fulfill(
-                status=200,
-                content_type="application/json",
-                body=json.dumps({"serial": "mock-ios-01", "ready": True}),
-            ),
-        )
-        page.route(
-            "**/api/devices/mock-ios-01/wda/mjpeg*",
-            lambda route: (
-                mjpeg_urls.append(route.request.url),
-                route.fulfill(
-                    status=503,
-                    content_type="application/json",
-                    body=json.dumps({"detail": "WDA MJPEG unavailable"}),
-                ),
-            ),
-        )
+        mjpeg_urls = route_ios_wda(page, window_size=None, mjpeg_status=503).mjpeg_urls
 
         _open_ios_live_touch(page, live_server_url)
         page.wait_for_selector("#liveTouchStatusPill.is-error", timeout=5_000)

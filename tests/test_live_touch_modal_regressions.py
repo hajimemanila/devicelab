@@ -4,7 +4,6 @@ scrcpy fallback, postMessage origin validation, and iOS copy/notices.
 
 from __future__ import annotations
 
-import base64
 import contextlib
 import json
 from typing import Any
@@ -13,44 +12,9 @@ from urllib.parse import urlsplit
 import pytest
 
 from tests.conftest import BrowserPageFactory
-from tests.helpers import pause_live_monitor, route_mock_embed
+from tests.helpers import pause_live_monitor, route_ios_wda, route_mock_embed
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
-
-_TINY_PNG_BYTES = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-)
-
-
-def _route_ios_wda_ready(
-    page: Any,
-    serial: str = "mock-ios-01",
-    *,
-    width: int = 393,
-    height: int = 852,
-) -> None:
-    page.route(
-        f"**/api/devices/{serial}/wda/status",
-        lambda route: route.fulfill(
-            status=200,
-            content_type="application/json",
-            body=json.dumps(
-                {
-                    "serial": serial,
-                    "ready": True,
-                    "windowSize": {"width": width, "height": height},
-                }
-            ),
-        ),
-    )
-    page.route(
-        f"**/api/devices/{serial}/wda/mjpeg*",
-        lambda route: route.fulfill(
-            status=200,
-            content_type="image/png",
-            body=_TINY_PNG_BYTES,
-        ),
-    )
 
 
 def test_live_touch_toast_stack_anchored_inside_modal_clear_of_toolbar(
@@ -405,7 +369,7 @@ def test_ios_https_notice_suppressed_and_popover_copy_adapted(
 
     with browser_page(1440, 900) as page:
         route_mock_embed(page)
-        _route_ios_wda_ready(page)
+        route_ios_wda(page)
 
         def _proxy_fake_origin(route: Any) -> None:
             rel = route.request.url.removeprefix(fake_origin)
@@ -719,7 +683,7 @@ def test_live_touch_tablet_to_phone_switch_refines_width_without_stale_offset(
     phone_aspect = 1200 / 2670
     with browser_page(1440, 900) as page:
         route_mock_embed(page)
-        _route_ios_wda_ready(page, serial="mock-ipad-01", width=1180, height=820)
+        route_ios_wda(page, serial="mock-ipad-01", window_size=(1180, 820))
         _route_custom_android_phone_device(page, width=1200, height=2670)
 
         page.goto(live_server_url, wait_until="networkidle")
@@ -766,7 +730,7 @@ def test_live_touch_https_notice_wrap_reflow_refines_modal_width(
     with browser_page(1440, 900) as page:
         _install_show_modal_probe(page)
         route_mock_embed(page)
-        _route_ios_wda_ready(page, serial="mock-ipad-01", width=1180, height=820)
+        route_ios_wda(page, serial="mock-ipad-01", window_size=(1180, 820))
 
         def _proxy_fake_origin(route: Any) -> None:
             rel = route.request.url.removeprefix(fake_origin)
@@ -848,7 +812,7 @@ def test_android_live_touch_stage_has_zero_gap_and_tight_aspect_width(
         with browser_page(viewport_w, viewport_h) as page:
             route_mock_embed(page)
             _route_custom_android_phone_device(page, width=1200, height=2670)
-            _route_ios_wda_ready(page, serial="mock-ios-01", width=393, height=852)
+            route_ios_wda(page, serial="mock-ios-01", window_size=(393, 852))
 
             page.goto(live_server_url, wait_until="networkidle")
             page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
