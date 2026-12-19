@@ -3263,15 +3263,25 @@ function resetLiveTouchModalState() {
 
 function clearLiveTouchVisualQa(serial) {
   if (!serial) return;
+  let hasVisualQaState = false;
   for (const dev of state.devices) {
-    if (dev.serial === serial) {
+    if (dev.serial === serial && Array.isArray(dev.qa_issues) && dev.qa_issues.length > 0) {
+      hasVisualQaState = true;
       dev.qa_issues = [];
     }
   }
-  if (state.inspections[serial]) {
-    state.inspections[serial].qa_issues = [];
+  const inspection = state.inspections[serial];
+  if (inspection && Array.isArray(inspection.qa_issues) && inspection.qa_issues.length > 0) {
+    hasVisualQaState = true;
+    inspection.qa_issues = [];
   }
-  state.highlightedIssueId = null;
+  const hadHighlight = Boolean(state.highlightedIssueId);
+  if (hadHighlight) {
+    state.highlightedIssueId = null;
+  }
+  if (!hasVisualQaState && !hadHighlight) {
+    return;
+  }
   renderAll();
   apiPost('/api/qa/visual/clear', { serial }).catch(() => {});
 }
@@ -6892,6 +6902,67 @@ function setupWebSocket() {
             crossViewCoordinator.requestRefresh({ shotSerials: serials });
           } else {
             crossViewCoordinator.requestRefresh({ refreshShots: true });
+          }
+          return;
+        }
+        if (msg.type === 'visual_qa_cleared') {
+          const payload = msg.payload && typeof msg.payload === 'object' ? msg.payload : {};
+          const scopedSerials = new Set();
+          if (typeof payload.serial === 'string' && payload.serial) {
+            scopedSerials.add(payload.serial);
+          }
+          if (Array.isArray(payload.cleared)) {
+            for (const s of payload.cleared) {
+              if (typeof s === 'string' && s) {
+                scopedSerials.add(s);
+              }
+            }
+          }
+          const clearAll = scopedSerials.size === 0;
+          let changed = false;
+          const removedIssueIds = new Set();
+
+          for (const dev of state.devices) {
+            if (
+              (clearAll || scopedSerials.has(dev.serial)) &&
+              Array.isArray(dev.qa_issues) &&
+              dev.qa_issues.length > 0
+            ) {
+              for (const issue of dev.qa_issues) {
+                if (issue?.id) removedIssueIds.add(issue.id);
+              }
+              dev.qa_issues = [];
+              changed = true;
+            }
+          }
+
+          for (const [key, inspection] of Object.entries(state.inspections)) {
+            if (
+              (clearAll || scopedSerials.has(key)) &&
+              inspection &&
+              Array.isArray(inspection.qa_issues) &&
+              inspection.qa_issues.length > 0
+            ) {
+              for (const issue of inspection.qa_issues) {
+                if (issue?.id) removedIssueIds.add(issue.id);
+              }
+              inspection.qa_issues = [];
+              changed = true;
+            }
+          }
+
+          if (
+            state.highlightedIssueId &&
+            (clearAll ||
+              removedIssueIds.has(state.highlightedIssueId) ||
+              (state.selectedSerial && scopedSerials.has(state.selectedSerial)))
+          ) {
+            state.highlightedIssueId = null;
+            changed = true;
+          }
+
+          if (changed) {
+            crossViewCoordinator.requestRenderOrDefer();
           }
           return;
         }

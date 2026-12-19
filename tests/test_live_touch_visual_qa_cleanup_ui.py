@@ -247,3 +247,228 @@ def test_live_touch_popover_escape_preserves_visual_qa_state(
 
         assert clear_payloads == [{"serial": TARGET_SERIAL}]
         assert _fetch_backend_qa_issues(page, live_server_url, TARGET_SERIAL) == []
+
+
+def _dismiss_live_touch(page: Any, dismiss_method: str) -> None:
+    if dismiss_method == "escape":
+        page.keyboard.press("Escape")
+    elif dismiss_method == "backdrop":
+        box = page.locator("#liveTouchModal").bounding_box()
+        assert box is not None
+        click_x = max(2.0, box["x"] / 2.0)
+        click_y = max(2.0, box["y"] + 20.0)
+        page.mouse.click(click_x, click_y)
+    elif dismiss_method == "close_button":
+        page.click("#btnCloseLiveTouch")
+    elif dismiss_method == "shortcut":
+        page.keyboard.press("Control+Alt+Shift+Digit0")
+    else:
+        raise AssertionError(f"Unsupported dismiss_method: {dismiss_method}")
+
+
+@pytest.mark.parametrize(
+    "dismiss_method",
+    ["escape", "backdrop", "close_button", "shortcut"],
+)
+def test_live_touch_dismissal_without_visual_qa_fires_zero_api_requests(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+    dismiss_method: str,
+) -> None:
+    """Closing Live Touch with 0 active qa_issues fires 0 clear/devices/jobs requests."""
+    with browser_page(1440, 900) as page:
+        _open_qa_cockpit(page, live_server_url)
+        # Ensure clean starting state on backend and UI.
+        initial_state = _read_card_qa_state(page, TARGET_SERIAL)
+        if initial_state and (initial_state["qaText"] != "0" or initial_state["bboxCount"] > 0):
+            with page.expect_response(
+                lambda r: r.url.endswith("/api/qa/visual/clear") and r.request.method == "POST"
+            ) as clear_resp_info:
+                page.click("#btnClearVisualQa")
+            assert clear_resp_info.value.status == 200
+            page.wait_for_timeout(200)
+
+        card_state = _read_card_qa_state(page, TARGET_SERIAL)
+        assert card_state is not None
+        assert card_state["qaText"] == "0"
+        assert card_state["bboxCount"] == 0
+
+        _open_live_touch_modal(page, TARGET_SERIAL)
+        page.wait_for_timeout(150)
+
+        recorded: list[tuple[str, str]] = []
+
+        def _on_request(req: Any) -> None:
+            url = req.url
+            if url.endswith("/api/qa/visual/clear") and req.method == "POST":
+                recorded.append(("POST", "/api/qa/visual/clear"))
+            elif url.endswith("/api/devices") and req.method == "GET":
+                recorded.append(("GET", "/api/devices"))
+            elif url.endswith("/api/jobs") and req.method == "GET":
+                recorded.append(("GET", "/api/jobs"))
+
+        page.on("request", _on_request)
+        try:
+            _dismiss_live_touch(page, dismiss_method)
+            page.wait_for_function(
+                "() => !document.getElementById('liveTouchModal')?.open",
+                timeout=5_000,
+            )
+            page.wait_for_timeout(400)
+            _flush_animation_frames(page)
+        finally:
+            page.remove_listener("request", _on_request)
+
+        assert recorded == [], (
+            f"Expected 0 API requests closing Live Touch ({dismiss_method}) with 0 QA issues, "
+            f"got {recorded}"
+        )
+
+
+def test_live_touch_dismissal_with_visual_qa_fires_zero_dashboard_refreshes(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Closing Live Touch with seeded qa_issues fires 1 clear POST and 0 devices/jobs GETs."""
+    with browser_page(1440, 900) as page:
+        _open_qa_cockpit(page, live_server_url)
+        _seed_visual_qa(page, live_server_url, TARGET_SERIAL)
+        _open_live_touch_modal(page, TARGET_SERIAL)
+        page.wait_for_timeout(150)
+
+        recorded: list[tuple[str, str]] = []
+
+        def _on_request(req: Any) -> None:
+            url = req.url
+            if url.endswith("/api/qa/visual/clear") and req.method == "POST":
+                recorded.append(("POST", "/api/qa/visual/clear"))
+            elif url.endswith("/api/devices") and req.method == "GET":
+                recorded.append(("GET", "/api/devices"))
+            elif url.endswith("/api/jobs") and req.method == "GET":
+                recorded.append(("GET", "/api/jobs"))
+
+        page.on("request", _on_request)
+        try:
+            with page.expect_response(
+                lambda r: r.url.endswith("/api/qa/visual/clear") and r.request.method == "POST"
+            ) as clear_resp_info:
+                page.keyboard.press("Escape")
+            assert clear_resp_info.value.status == 200
+
+            page.wait_for_function(
+                "() => !document.getElementById('liveTouchModal')?.open",
+                timeout=5_000,
+            )
+            page.wait_for_timeout(400)
+            _flush_animation_frames(page)
+        finally:
+            page.remove_listener("request", _on_request)
+
+        assert recorded == [("POST", "/api/qa/visual/clear")], (
+            f"Expected only 1 POST /api/qa/visual/clear and 0 refreshes, got {recorded}"
+        )
+
+
+def test_clear_visual_qa_button_updates_second_client_in_place_without_refresh(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Clicking #btnClearVisualQa updates a second connected client in place with 0 refreshes."""
+    with browser_page(1440, 900) as page1:
+        assert page1.context.browser is not None
+        ctx2 = page1.context.browser.new_context(viewport={"width": 1440, "height": 900})
+        page2 = ctx2.new_page()
+        try:
+            _open_qa_cockpit(page1, live_server_url)
+            _open_qa_cockpit(page2, live_server_url)
+
+            _seed_visual_qa(page1, live_server_url, TARGET_SERIAL)
+
+            # Wait for page2 to receive visual_qa_completed and display the seeded issues.
+            page2.wait_for_function(
+                """(targetSerial) => {
+                    const sel = `.device-card[data-serial="${targetSerial}"]`;
+                    const card = document.querySelector(sel);
+                    if (!card) return false;
+                    const pills = Array.from(card.querySelectorAll('.metric-pill'));
+                    const qaPill = pills.find((pill) => {
+                        const key = pill.querySelector('.metric-pill__k');
+                        return key && key.textContent?.trim() === 'QA';
+                    });
+                    const valEl = qaPill?.querySelector('.metric-pill__v');
+                    const qaCount = Number(valEl?.textContent?.trim() || '0');
+                    return qaCount > 0 && card.querySelectorAll('.qa-bbox').length > 0;
+                }""",
+                arg=TARGET_SERIAL,
+                timeout=10_000,
+            )
+            page1.wait_for_timeout(300)
+            page2.wait_for_timeout(300)
+
+            recorded_p1: list[tuple[str, str]] = []
+            recorded_p2: list[tuple[str, str]] = []
+
+            def _make_tracker(bucket: list[tuple[str, str]]) -> Any:
+                def _on_request(req: Any) -> None:
+                    url = req.url
+                    if url.endswith("/api/qa/visual/clear") and req.method == "POST":
+                        bucket.append(("POST", "/api/qa/visual/clear"))
+                    elif url.endswith("/api/devices") and req.method == "GET":
+                        bucket.append(("GET", "/api/devices"))
+                    elif url.endswith("/api/jobs") and req.method == "GET":
+                        bucket.append(("GET", "/api/jobs"))
+
+                return _on_request
+
+            tracker_p1 = _make_tracker(recorded_p1)
+            tracker_p2 = _make_tracker(recorded_p2)
+            page1.on("request", tracker_p1)
+            page2.on("request", tracker_p2)
+            try:
+                with page1.expect_response(
+                    lambda r: r.url.endswith("/api/qa/visual/clear") and r.request.method == "POST"
+                ) as clear_resp_info:
+                    page1.click("#btnClearVisualQa")
+                assert clear_resp_info.value.status == 200
+
+                for p in (page1, page2):
+                    p.wait_for_function(
+                        """(targetSerial) => {
+                            const sel = `.device-card[data-serial="${targetSerial}"]`;
+                            const card = document.querySelector(sel);
+                            if (!card) return false;
+                            const pills = Array.from(card.querySelectorAll('.metric-pill'));
+                            const qaPill = pills.find((pill) => {
+                                const key = pill.querySelector('.metric-pill__k');
+                                return key && key.textContent?.trim() === 'QA';
+                            });
+                            const valEl = qaPill?.querySelector('.metric-pill__v');
+                            const qaText = valEl?.textContent?.trim();
+                            return qaText === '0' && card.querySelectorAll('.qa-bbox').length === 0;
+                        }""",
+                        arg=TARGET_SERIAL,
+                        timeout=5_000,
+                    )
+
+                page1.wait_for_timeout(400)
+                page2.wait_for_timeout(400)
+                _flush_animation_frames(page1)
+                _flush_animation_frames(page2)
+            finally:
+                page1.remove_listener("request", tracker_p1)
+                page2.remove_listener("request", tracker_p2)
+
+            assert recorded_p1 == [("POST", "/api/qa/visual/clear")], (
+                f"Expected 1 POST /api/qa/visual/clear and 0 refreshes on page1, got {recorded_p1}"
+            )
+            assert recorded_p2 == [], (
+                f"Expected 0 API requests on page2 (in-place WS update), got {recorded_p2}"
+            )
+
+            state_p2 = _read_card_qa_state(page2, TARGET_SERIAL)
+            assert state_p2 is not None
+            assert state_p2["qaText"] == "0"
+            assert state_p2["bboxCount"] == 0
+        finally:
+            ctx2.close()
+
