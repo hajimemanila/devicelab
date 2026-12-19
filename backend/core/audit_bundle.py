@@ -64,10 +64,7 @@ def _load_font(size: int, *, bold: bool = False) -> ImageFont.FreeTypeFont | Ima
                 return ImageFont.truetype(path, size=size)
             except OSError:
                 continue
-    try:
-        return ImageFont.load_default(size=size)
-    except TypeError:
-        return ImageFont.load_default()
+    return ImageFont.load_default(size=size)
 
 
 def _format_tile_meta_lines(
