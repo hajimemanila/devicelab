@@ -944,8 +944,7 @@ body {
     display: none;
   }
 
-  .compare-diff-baseline,
-  .compare-diff-peers {
+  .compare-diff-baseline {
     flex: 0 0 auto;
     flex-wrap: nowrap;
     white-space: nowrap;
@@ -4837,11 +4836,6 @@ dialog.live-touch-modal::backdrop {
   .compare-diff-strip {
     padding: 0 8px;
     margin-bottom: 1px;
-  }
-
-  .compare-diff-chip {
-    padding: 1px 6px;
-    font-size: 10.5px;
   }
 
   .compare-slot {
