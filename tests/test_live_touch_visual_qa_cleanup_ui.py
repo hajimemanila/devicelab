@@ -7,26 +7,15 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory
-from tests.helpers import pause_live_monitor
+from tests.helpers import pause_live_monitor, route_mock_embed
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_qa]
 
 TARGET_SERIAL = "mock-android-02"
 
 
-def _route_mock_embed(page: Any) -> None:
-    page.route(
-        "**/embed.html*",
-        lambda route: route.fulfill(
-            status=200,
-            content_type="text/html",
-            body="<!doctype html><html><body>mock scrcpy embed</body></html>",
-        ),
-    )
-
-
 def _open_qa_cockpit(page: Any, live_server_url: str) -> None:
-    _route_mock_embed(page)
+    route_mock_embed(page)
     page.goto(f"{live_server_url}/?mode=qa", wait_until="domcontentloaded")
     page.locator(f'.device-card[data-serial="{TARGET_SERIAL}"]').wait_for(
         state="visible", timeout=10_000

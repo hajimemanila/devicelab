@@ -13,24 +13,13 @@ from urllib.parse import urlsplit
 import pytest
 
 from tests.conftest import BrowserPageFactory
+from tests.helpers import route_mock_embed
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
 _TINY_PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 )
-
-
-def _route_mock_embed(page: Any, html: str | None = None) -> None:
-    body = html or "<!doctype html><html><body>mock scrcpy embed</body></html>"
-    page.route(
-        "**/embed.html*",
-        lambda route: route.fulfill(
-            status=200,
-            content_type="text/html",
-            body=body,
-        ),
-    )
 
 
 def _route_ios_wda_ready(
@@ -70,7 +59,7 @@ def test_live_touch_toast_stack_anchored_inside_modal_clear_of_toolbar(
 ) -> None:
     """#liveTouchToastStack uses absolute modal positioning clear of header and right toolbar."""
     with browser_page(1440, 900) as page:
-        _route_mock_embed(page)
+        route_mock_embed(page)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
         page.click("#btnLiveMonitor")
@@ -136,7 +125,7 @@ def test_live_touch_safari_closedby_fallback_dismiss_resets_state_and_resumes_po
     """Without closedBy (Safari), clicking outside #liveTouchModal closes it and resumes polling."""
     with browser_page(1440, 900) as page:
         page.add_init_script("delete HTMLDialogElement.prototype.closedBy;")
-        _route_mock_embed(page)
+        route_mock_embed(page)
 
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
@@ -319,7 +308,7 @@ def test_live_touch_postmessage_origin_validation_and_malformed_embed_url(
 </html>"""
 
     with browser_page(1440, 900) as page:
-        _route_mock_embed(page, embed_html)
+        route_mock_embed(page, embed_html)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
         page.click("#btnLiveMonitor")
@@ -415,7 +404,7 @@ def test_ios_https_notice_suppressed_and_popover_copy_adapted(
     fake_origin = f"http://devicelab.local:{parsed.port}"
 
     with browser_page(1440, 900) as page:
-        _route_mock_embed(page)
+        route_mock_embed(page)
         _route_ios_wda_ready(page)
 
         def _proxy_fake_origin(route: Any) -> None:
@@ -680,7 +669,7 @@ def test_live_touch_preapplies_width_and_metadata_before_show_modal(
     aspect_ratio = 1200 / 2670
     with browser_page(1440, 900) as page:
         _install_show_modal_probe(page)
-        _route_mock_embed(page)
+        route_mock_embed(page)
         _route_custom_android_phone_device(page, width=1200, height=2670)
 
         page.goto(live_server_url, wait_until="networkidle")
@@ -729,7 +718,7 @@ def test_live_touch_tablet_to_phone_switch_refines_width_without_stale_offset(
     """Switching from a landscape tablet to a 1200x2670 phone settles to exact phone width."""
     phone_aspect = 1200 / 2670
     with browser_page(1440, 900) as page:
-        _route_mock_embed(page)
+        route_mock_embed(page)
         _route_ios_wda_ready(page, serial="mock-ipad-01", width=1180, height=820)
         _route_custom_android_phone_device(page, width=1200, height=2670)
 
@@ -776,7 +765,7 @@ def test_live_touch_https_notice_wrap_reflow_refines_modal_width(
 
     with browser_page(1440, 900) as page:
         _install_show_modal_probe(page)
-        _route_mock_embed(page)
+        route_mock_embed(page)
         _route_ios_wda_ready(page, serial="mock-ipad-01", width=1180, height=820)
 
         def _proxy_fake_origin(route: Any) -> None:
@@ -857,7 +846,7 @@ def test_android_live_touch_stage_has_zero_gap_and_tight_aspect_width(
 
     for viewport_w, viewport_h in ((1440, 900), (1280, 720), (375, 667)):
         with browser_page(viewport_w, viewport_h) as page:
-            _route_mock_embed(page)
+            route_mock_embed(page)
             _route_custom_android_phone_device(page, width=1200, height=2670)
             _route_ios_wda_ready(page, serial="mock-ios-01", width=393, height=852)
 
@@ -1047,7 +1036,7 @@ def test_android_live_touch_ignores_prestream_canvas_default_and_tracks_real_rot
 ) -> None:
     """Pre-stream 300x150 canvas defaults do not flash width; real stream & rotation work."""
     with browser_page(1440, 900) as page:
-        _route_mock_embed(page)
+        route_mock_embed(page)
 
         def _override_devices(route: Any) -> None:
             resp = route.fetch()
@@ -1162,7 +1151,7 @@ def test_live_touch_popover_tab_trap_and_escape_focus_restoration(
 ) -> None:
     """Tab/Shift+Tab wrap inside all Live Touch popovers and Escape restores trigger focus."""
     with browser_page(1440, 900) as page:
-        _route_mock_embed(page)
+        route_mock_embed(page)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
         page.click("#btnLiveMonitor")
@@ -1359,7 +1348,7 @@ def test_live_touch_popover_blocks_alt_hotkeys_until_closed(
     dispatched_actions: list[str] = []
 
     with browser_page(1440, 900) as page:
-        _route_mock_embed(page)
+        route_mock_embed(page)
 
         def _record_device_action(req: Any) -> None:
             if req.method == "POST" and "/api/devices/mock-android-01/" in req.url:
@@ -1416,7 +1405,7 @@ def test_live_touch_hotkeys_popover_keyboard_scrolling_on_short_landscape(
 ) -> None:
     """At 844x390, #liveTouchHotkeysPopover .lt-popover__body is Tab-focusable and scrolls."""
     with browser_page(844, 390) as page:
-        _route_mock_embed(page)
+        route_mock_embed(page)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
         page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')

@@ -11,9 +11,15 @@ import pytest
 
 from tests.conftest import BrowserPageFactory
 from tests.helpers import dispatch_shortcut as _dispatch_shortcut
-from tests.helpers import flush_animation_frames
+from tests.helpers import flush_animation_frames, route_mock_embed
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
+
+_THEME_READY_EMBED_HTML = (
+    "<!doctype html><html><body>mock scrcpy"
+    "<script>window.parent.postMessage({type:'ws-scrcpy-web:theme-ready'},'*');</script>"
+    "</body></html>"
+)
 
 
 def test_stream_deck_live_touch_switch_close_and_no_redundant_reload(
@@ -26,12 +32,6 @@ def test_stream_deck_live_touch_switch_close_and_no_redundant_reload(
     console_errors: list[str] = []
     page_errors: list[str] = []
 
-    embed_html = (
-        "<!doctype html><html><body>mock scrcpy"
-        "<script>window.parent.postMessage({type:'ws-scrcpy-web:theme-ready'},'*');</script>"
-        "</body></html>"
-    )
-
     with browser_page(1440, 900) as page:
         page.on(
             "console",
@@ -41,7 +41,7 @@ def test_stream_deck_live_touch_switch_close_and_no_redundant_reload(
 
         def _track_embed(route: Any) -> None:
             embed_requests.append(route.request.url)
-            route.fulfill(status=200, content_type="text/html", body=embed_html)
+            route.fulfill(status=200, content_type="text/html", body=_THEME_READY_EMBED_HTML)
 
         page.route("**/embed.html*", _track_embed)
         page.route(
@@ -142,11 +142,6 @@ def test_stream_deck_postmessage_bridge_origin_validation(
     browser_page: BrowserPageFactory,
 ) -> None:
     """Trusted embed iframe postMessage switches devices; untrusted origins are ignored."""
-    embed_html = (
-        "<!doctype html><html><body>mock scrcpy"
-        "<script>window.parent.postMessage({type:'ws-scrcpy-web:theme-ready'},'*');</script>"
-        "</body></html>"
-    )
     console_errors: list[str] = []
 
     with browser_page(1440, 900) as page:
@@ -154,10 +149,7 @@ def test_stream_deck_postmessage_bridge_origin_validation(
             "console",
             lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
         )
-        page.route(
-            "**/embed.html*",
-            lambda route: route.fulfill(status=200, content_type="text/html", body=embed_html),
-        )
+        route_mock_embed(page, _THEME_READY_EMBED_HTML)
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
 
@@ -221,17 +213,8 @@ def test_ws_cockpit_focus_opens_switches_and_closes_live_touch(
     browser_page: BrowserPageFactory,
 ) -> None:
     """POST /api/cockpit/focus drives Live Touch, mode, and layout over WS /ws/events."""
-    embed_html = (
-        "<!doctype html><html><body>mock scrcpy"
-        "<script>window.parent.postMessage({type:'ws-scrcpy-web:theme-ready'},'*');</script>"
-        "</body></html>"
-    )
-
     with browser_page(1440, 900) as page:
-        page.route(
-            "**/embed.html*",
-            lambda route: route.fulfill(status=200, content_type="text/html", body=embed_html),
-        )
+        route_mock_embed(page, _THEME_READY_EMBED_HTML)
         proxied_sockets: list[Any] = []
         page.route_web_socket(
             "**/ws/events*",
@@ -296,11 +279,6 @@ def test_ws_reconnect_delivers_focus_and_overview_clears_qa_pollution(
     browser_page: BrowserPageFactory,
 ) -> None:
     """/ws/events reconnects after unexpected close and mode=overview clears Web QA overlays."""
-    embed_html = (
-        "<!doctype html><html><body>mock scrcpy"
-        "<script>window.parent.postMessage({type:'ws-scrcpy-web:theme-ready'},'*');</script>"
-        "</body></html>"
-    )
     console_errors: list[str] = []
     page_errors: list[str] = []
     proxied_sockets: list[Any] = []
@@ -311,10 +289,7 @@ def test_ws_reconnect_delivers_focus_and_overview_clears_qa_pollution(
             lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
         )
         page.on("pageerror", lambda err: page_errors.append(str(err)))
-        page.route(
-            "**/embed.html*",
-            lambda route: route.fulfill(status=200, content_type="text/html", body=embed_html),
-        )
+        route_mock_embed(page, _THEME_READY_EMBED_HTML)
 
         def _proxy_ws(ws: Any) -> None:
             ws.connect_to_server()
@@ -533,18 +508,9 @@ def test_url_deep_link_focus_opens_live_touch_once(
     browser_page: BrowserPageFactory,
 ) -> None:
     """/?focus=<serial>&live_touch=1 and /?slot=1 open Live Touch once on initial load."""
-    embed_html = (
-        "<!doctype html><html><body>mock scrcpy"
-        "<script>window.parent.postMessage({type:'ws-scrcpy-web:theme-ready'},'*');</script>"
-        "</body></html>"
-    )
-
     with browser_page(1440, 900) as page:
         page.clock.install()
-        page.route(
-            "**/embed.html*",
-            lambda route: route.fulfill(status=200, content_type="text/html", body=embed_html),
-        )
+        route_mock_embed(page, _THEME_READY_EMBED_HTML)
 
         page.goto(
             f"{live_server_url}/?focus=mock-android-02&live_touch=1",
@@ -599,11 +565,6 @@ def test_stream_deck_shortcuts_blocked_by_modals_popovers_and_inputs(
     browser_page: BrowserPageFactory,
 ) -> None:
     """Global Stream Deck shortcuts are ignored while dialogs, popovers, or inputs are active."""
-    embed_html = (
-        "<!doctype html><html><body>mock scrcpy"
-        "<script>window.parent.postMessage({type:'ws-scrcpy-web:theme-ready'},'*');</script>"
-        "</body></html>"
-    )
     console_errors: list[str] = []
     page_errors: list[str] = []
 
@@ -613,10 +574,7 @@ def test_stream_deck_shortcuts_blocked_by_modals_popovers_and_inputs(
             lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
         )
         page.on("pageerror", lambda err: page_errors.append(str(err)))
-        page.route(
-            "**/embed.html*",
-            lambda route: route.fulfill(status=200, content_type="text/html", body=embed_html),
-        )
+        route_mock_embed(page, _THEME_READY_EMBED_HTML)
 
         page.goto(fresh_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
@@ -705,11 +663,6 @@ def test_stream_deck_postmessage_blocked_by_popover_and_modal_then_recovers(
     browser_page: BrowserPageFactory,
 ) -> None:
     """Trusted devicelab:hotkey postMessage is ignored during popover/modal and works after."""
-    embed_html = (
-        "<!doctype html><html><body>mock scrcpy"
-        "<script>window.parent.postMessage({type:'ws-scrcpy-web:theme-ready'},'*');</script>"
-        "</body></html>"
-    )
     console_errors: list[str] = []
     page_errors: list[str] = []
 
@@ -719,10 +672,7 @@ def test_stream_deck_postmessage_blocked_by_popover_and_modal_then_recovers(
             lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
         )
         page.on("pageerror", lambda err: page_errors.append(str(err)))
-        page.route(
-            "**/embed.html*",
-            lambda route: route.fulfill(status=200, content_type="text/html", body=embed_html),
-        )
+        route_mock_embed(page, _THEME_READY_EMBED_HTML)
 
         page.goto(fresh_server_url, wait_until="networkidle")
         page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
