@@ -6222,6 +6222,33 @@ async function refreshAuditHistory(selectedBundleId = null) {
   }
 }
 
+function resolveAuditBundleMetadata(bundleId, auditJson, fallbacks = {}) {
+  const historyRecord =
+    state.auditHistory.find((item) => item.bundle_id === bundleId) || null;
+  const scope =
+    auditJson?.scope === 'all' || auditJson?.scope === 'issues'
+      ? auditJson.scope
+      : historyRecord?.scope === 'all' || historyRecord?.scope === 'issues'
+        ? historyRecord.scope
+        : fallbacks.scope;
+  const sheetMode =
+    auditJson?.sheetMode === 'per_device' || auditJson?.sheetMode === 'single'
+      ? auditJson.sheetMode
+      : historyRecord?.sheetMode === 'per_device' || historyRecord?.sheetMode === 'single'
+        ? historyRecord.sheetMode
+        : fallbacks.sheetMode;
+  const rawSerials = Array.isArray(auditJson?.serials)
+    ? auditJson.serials
+    : auditJson && Object.prototype.hasOwnProperty.call(auditJson, 'serials')
+      ? null
+      : Array.isArray(historyRecord?.serials)
+        ? historyRecord.serials
+        : fallbacks.serials;
+  const filteredSerials = Array.isArray(rawSerials) ? rawSerials.filter(Boolean) : [];
+  const serials = filteredSerials.length ? [...new Set(filteredSerials)] : null;
+  return { historyRecord, scope, sheetMode, serials };
+}
+
 async function loadAuditBundleFromHistory(bundleId) {
   if (!bundleId) return;
   abortAuditGeneration({ bumpSeq: true });
@@ -6276,31 +6303,16 @@ async function loadAuditBundleFromHistory(bundleId) {
     }
     const [auditJson, fixPlanMd] = await Promise.all([jsonRes.json(), mdRes.text()]);
     if (historySeq !== state.auditHistorySeq || !els.auditModal?.open) return;
-    const historyRecord =
-      state.auditHistory.find((item) => item.bundle_id === bundleId) || null;
-    const resolvedScope =
-      auditJson.scope === 'all' || auditJson.scope === 'issues'
-        ? auditJson.scope
-        : historyRecord?.scope === 'all' || historyRecord?.scope === 'issues'
-          ? historyRecord.scope
-          : 'issues';
-    const resolvedSheetMode =
-      auditJson.sheetMode === 'per_device' || auditJson.sheetMode === 'single'
-        ? auditJson.sheetMode
-        : historyRecord?.sheetMode === 'per_device' || historyRecord?.sheetMode === 'single'
-          ? historyRecord.sheetMode
-          : 'single';
-    const rawSerials = Array.isArray(auditJson.serials)
-      ? auditJson.serials
-      : Object.prototype.hasOwnProperty.call(auditJson, 'serials')
-        ? null
-        : Array.isArray(historyRecord?.serials)
-          ? historyRecord.serials
-          : null;
-    const resolvedSerials =
-      Array.isArray(rawSerials) && rawSerials.filter(Boolean).length
-        ? [...new Set(rawSerials.filter(Boolean))]
-        : null;
+    const {
+      historyRecord,
+      scope: resolvedScope,
+      sheetMode: resolvedSheetMode,
+      serials: resolvedSerials,
+    } = resolveAuditBundleMetadata(bundleId, auditJson, {
+      scope: 'issues',
+      sheetMode: 'single',
+      serials: null,
+    });
 
     state.lastBundle = {
       bundle_id: bundleId,
@@ -9018,33 +9030,17 @@ function bindEvents() {
   document.getElementById('btnSendMcp').addEventListener('click', async () => {
     const b = state.lastBundle;
     if (!b) return;
-    const historyRecord =
-      state.auditHistory.find((item) => item.bundle_id === b.bundle_id) || null;
+    const { historyRecord, scope, sheetMode, serials } = resolveAuditBundleMetadata(
+      b.bundle_id,
+      b.audit_json,
+      {
+        scope: state.auditScope,
+        sheetMode: state.auditSheetMode,
+        serials: state.auditSerials,
+      }
+    );
     const url =
       b.audit_json?.targetUrl || historyRecord?.targetUrl || els.targetUrlInput.value.trim();
-    const scope =
-      b.audit_json?.scope === 'all' || b.audit_json?.scope === 'issues'
-        ? b.audit_json.scope
-        : historyRecord?.scope === 'all' || historyRecord?.scope === 'issues'
-          ? historyRecord.scope
-          : state.auditScope;
-    const sheetMode =
-      b.audit_json?.sheetMode === 'per_device' || b.audit_json?.sheetMode === 'single'
-        ? b.audit_json.sheetMode
-        : historyRecord?.sheetMode === 'per_device' || historyRecord?.sheetMode === 'single'
-          ? historyRecord.sheetMode
-          : state.auditSheetMode;
-    const rawSerials = Array.isArray(b.audit_json?.serials)
-      ? b.audit_json.serials
-      : b.audit_json && Object.prototype.hasOwnProperty.call(b.audit_json, 'serials')
-        ? null
-        : Array.isArray(historyRecord?.serials)
-          ? historyRecord.serials
-          : state.auditSerials;
-    const serials =
-      Array.isArray(rawSerials) && rawSerials.filter(Boolean).length
-        ? [...new Set(rawSerials.filter(Boolean))]
-        : null;
     const payload = {
       tool: 'export_audit_bundle',
       bundle_id: b.bundle_id,

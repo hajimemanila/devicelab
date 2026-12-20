@@ -700,7 +700,7 @@ def test_grid_layout_switcher_modes_persistence_overlay_and_inspector_tabs(
         assert page.get_attribute("#gridView", "data-layout") == "grid-2x2"
         assert page.get_attribute('[data-grid-layout="grid-2x2"]', "aria-pressed") == "true"
 
-        # 4. Right-side inspector top 5 tabs fit completely at 340px and 420px panel widths
+        # 4. Right-side inspector top 6 tabs fit completely at 340px and 420px panel widths
         for panel_width in (340, 420):
             tab_metrics = page.evaluate(
                 """(w) => {
@@ -734,7 +734,7 @@ def test_grid_layout_switcher_modes_persistence_overlay_and_inspector_tabs(
             )
             assert tab_metrics["panelWidth"] == panel_width, tab_metrics
             assert tab_metrics["wrapScrollW"] <= tab_metrics["wrapClientW"] + 1, tab_metrics
-            assert len(tab_metrics["tabs"]) == 5, tab_metrics
+            assert len(tab_metrics["tabs"]) == 6, tab_metrics
             for tab in tab_metrics["tabs"]:
                 assert tab["left"] >= tab_metrics["wrapLeft"] - 1, (panel_width, tab)
                 assert tab["right"] <= tab_metrics["wrapRight"] + 1, (panel_width, tab)
@@ -2808,7 +2808,7 @@ def test_wcag_focus_not_obscured_and_sticky_scroll_padding(
         )
         assert any(item["inTopBar"] for item in mobile_visited), mobile_visited
         assert any(item["id"] == "btnToggleDrawer" for item in mobile_visited), mobile_visited
-        assert len({item["dataTab"] for item in mobile_visited if item["dataTab"]}) == 5, (
+        assert len({item["dataTab"] for item in mobile_visited if item["dataTab"]}) == 6, (
             mobile_visited
         )
         assert any(
