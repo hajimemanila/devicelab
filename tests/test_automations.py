@@ -9,10 +9,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
-from backend.api_server import create_app
 from backend.automations import (
     AutomationContext,
     AutomationResult,
@@ -28,6 +26,7 @@ from backend.automations.scripts.the_tower_watch import (
     find_best_gem_slot,
     parse_wave_label,
 )
+from tests.conftest import MockApiClient
 from tests.helpers import make_solid_png
 
 
@@ -358,54 +357,54 @@ async def test_runner_reuses_preview_cache_and_honors_interval_and_persistence(
     assert "mock-android-01" not in runner.snapshot()["metric_by_serial"]
 
 
-def test_automations_api_auth_validation_and_toggle(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", output_dir=tmp_path)
-    headers = {"Authorization": f"Bearer {app.state.api_token}"}
+def test_automations_api_auth_validation_and_toggle(
+    api_client: MockApiClient, tmp_path: Path
+) -> None:
+    _, client, _, headers = api_client
 
-    with TestClient(app) as client:
-        res_get = client.get("/api/automations")
-        assert res_get.status_code == 200
-        body = res_get.json()
-        assert any(s["id"] == "the_tower_watch" for s in body["scripts"])
+    res_get = client.get("/api/automations")
+    assert res_get.status_code == 200
+    body = res_get.json()
+    assert any(s["id"] == "the_tower_watch" for s in body["scripts"])
 
-        # Missing Bearer token -> 401.
-        res_unauth = client.post(
-            "/api/automations/mock-android-01/the_tower_watch",
-            json={"enabled": True},
-        )
-        assert res_unauth.status_code == 401
+    # Missing Bearer token -> 401.
+    res_unauth = client.post(
+        "/api/automations/mock-android-01/the_tower_watch",
+        json={"enabled": True},
+    )
+    assert res_unauth.status_code == 401
 
-        # Invalid script_id -> 400.
-        res_bad = client.post(
-            "/api/automations/mock-android-01/bad$id",
-            headers=headers,
-            json={"enabled": True},
-        )
-        assert res_bad.status_code == 400
+    # Invalid script_id -> 400.
+    res_bad = client.post(
+        "/api/automations/mock-android-01/bad$id",
+        headers=headers,
+        json={"enabled": True},
+    )
+    assert res_bad.status_code == 400
 
-        # Unknown script_id -> 404.
-        res_missing = client.post(
-            "/api/automations/mock-android-01/nonexistent_script",
-            headers=headers,
-            json={"enabled": True},
-        )
-        assert res_missing.status_code == 404
+    # Unknown script_id -> 404.
+    res_missing = client.post(
+        "/api/automations/mock-android-01/nonexistent_script",
+        headers=headers,
+        json={"enabled": True},
+    )
+    assert res_missing.status_code == 404
 
-        # Toggle ON -> 200 and persisted.
-        res_on = client.post(
-            "/api/automations/mock-android-01/the_tower_watch",
-            headers=headers,
-            json={"enabled": True},
-        )
-        assert res_on.status_code == 200
-        assert res_on.json()["enabled"] is True
-        assert (tmp_path / "automations_state.json").is_file()
+    # Toggle ON -> 200 and persisted.
+    res_on = client.post(
+        "/api/automations/mock-android-01/the_tower_watch",
+        headers=headers,
+        json={"enabled": True},
+    )
+    assert res_on.status_code == 200
+    assert res_on.json()["enabled"] is True
+    assert (tmp_path / "automations_state.json").is_file()
 
-        # Toggle OFF -> 200.
-        res_off = client.post(
-            "/api/automations/mock-android-01/the_tower_watch",
-            headers=headers,
-            json={"enabled": False},
-        )
-        assert res_off.status_code == 200
-        assert res_off.json()["enabled"] is False
+    # Toggle OFF -> 200.
+    res_off = client.post(
+        "/api/automations/mock-android-01/the_tower_watch",
+        headers=headers,
+        json={"enabled": False},
+    )
+    assert res_off.status_code == 200
+    assert res_off.json()["enabled"] is False

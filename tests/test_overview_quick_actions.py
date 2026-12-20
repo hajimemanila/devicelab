@@ -3,41 +3,38 @@
 from __future__ import annotations
 
 import subprocess
-from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
 
-from backend.api_server import create_app
 from backend.core.drivers.android_adb import AndroidAdbDriver, _parse_foreground_package
+from tests.conftest import MockApiClient
 
 
-def test_keyevent_requires_auth_and_accepts_overview_quick_keys(tmp_path: Path) -> None:
+def test_keyevent_requires_auth_and_accepts_overview_quick_keys(
+    api_client: MockApiClient,
+) -> None:
     """POST /api/devices/{serial}/keyevent requires Bearer auth and accepts F5/PgUp/PgDn."""
-    app = create_app(driver_mode="mock", output_dir=tmp_path)
-    token = app.state.api_token
-    headers = {"Authorization": f"Bearer {token}"}
+    app, client, _, headers = api_client
     serial = "mock-android-01"
 
-    with TestClient(app) as client:
-        unauth = client.post(
-            f"/api/devices/{serial}/keyevent",
-            json={"keycode": "KEYCODE_F5"},
-        )
-        assert unauth.status_code == 401
+    unauth = client.post(
+        f"/api/devices/{serial}/keyevent",
+        json={"keycode": "KEYCODE_F5"},
+    )
+    assert unauth.status_code == 401
 
-        for keycode in ("KEYCODE_F5", "KEYCODE_PAGE_UP", "KEYCODE_PAGE_DOWN"):
-            resp = client.post(
-                f"/api/devices/{serial}/keyevent",
-                headers=headers,
-                json={"keycode": keycode},
-            )
-            assert resp.status_code == 200, (keycode, resp.text)
-            payload = resp.json()
-            assert payload["status"] == "ok"
-            assert payload["serial"] == serial
-            assert payload["keycode"] == keycode
+    for keycode in ("KEYCODE_F5", "KEYCODE_PAGE_UP", "KEYCODE_PAGE_DOWN"):
+        resp = client.post(
+            f"/api/devices/{serial}/keyevent",
+            headers=headers,
+            json={"keycode": keycode},
+        )
+        assert resp.status_code == 200, (keycode, resp.text)
+        payload = resp.json()
+        assert payload["status"] == "ok"
+        assert payload["serial"] == serial
+        assert payload["keycode"] == keycode
 
     history = app.state.runtime.fleet.driver._tap_history[serial]
     assert history[-3:] == [
@@ -52,14 +49,12 @@ def test_keyevent_requires_auth_and_accepts_overview_quick_keys(tmp_path: Path) 
     ["unsupported_tier2_keyevent", "unsupported_platform"],
 )
 def test_keyevent_unsupported_driver_status_returns_501(
-    tmp_path: Path,
+    api_client: MockApiClient,
     monkeypatch: pytest.MonkeyPatch,
     status_value: str,
 ) -> None:
     """Unsupported driver responses (e.g. IosWebKitDriver) must return HTTP 501, not 200."""
-    app = create_app(driver_mode="mock", output_dir=tmp_path)
-    token = app.state.api_token
-    headers = {"Authorization": f"Bearer {token}"}
+    app, client, _, headers = api_client
     serial = "mock-ios-01"
 
     async def _fake_keyevent(target_serial: str, keycode: str | int) -> dict[str, Any]:
@@ -68,12 +63,11 @@ def test_keyevent_unsupported_driver_status_returns_501(
 
     monkeypatch.setattr(app.state.runtime.fleet, "keyevent", _fake_keyevent)
 
-    with TestClient(app) as client:
-        resp = client.post(
-            f"/api/devices/{serial}/keyevent",
-            headers=headers,
-            json={"keycode": "KEYCODE_F5"},
-        )
+    resp = client.post(
+        f"/api/devices/{serial}/keyevent",
+        headers=headers,
+        json={"keycode": "KEYCODE_F5"},
+    )
 
     assert resp.status_code == 501, resp.text
     detail = resp.json()["detail"]
@@ -82,13 +76,11 @@ def test_keyevent_unsupported_driver_status_returns_501(
 
 
 def test_keyevent_skipped_push_app_returns_200_without_cache_invalidation(
-    tmp_path: Path,
+    api_client: MockApiClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """skipped_push_app returns HTTP 200 and leaves preview cache intact."""
-    app = create_app(driver_mode="mock", output_dir=tmp_path)
-    token = app.state.api_token
-    headers = {"Authorization": f"Bearer {token}"}
+    app, client, _, headers = api_client
     serial = "mock-android-01"
     app.state.preview_cache[(serial, 480)] = (b"cached", "etag-1", 9999.0)
 
@@ -104,12 +96,11 @@ def test_keyevent_skipped_push_app_returns_200_without_cache_invalidation(
 
     monkeypatch.setattr(app.state.runtime.fleet, "keyevent", _fake_keyevent)
 
-    with TestClient(app) as client:
-        resp = client.post(
-            f"/api/devices/{serial}/keyevent",
-            headers=headers,
-            json={"keycode": "KEYCODE_F5"},
-        )
+    resp = client.post(
+        f"/api/devices/{serial}/keyevent",
+        headers=headers,
+        json={"keycode": "KEYCODE_F5"},
+    )
 
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "skipped_push_app"
@@ -425,13 +416,11 @@ async def test_android_landscape_tablet_swipe_uses_rotated_display_size(
 
 
 def test_keyevent_unsupported_reason_included_in_http_501_detail(
-    tmp_path: Path,
+    api_client: MockApiClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """API surfaces driver unsupported reason inside HTTP 501 detail."""
-    app = create_app(driver_mode="mock", output_dir=tmp_path)
-    token = app.state.api_token
-    headers = {"Authorization": f"Bearer {token}"}
+    app, client, _, headers = api_client
     serial = "mock-ios-01"
 
     async def _fake_keyevent(target_serial: str, keycode: str | int) -> dict[str, Any]:
@@ -441,11 +430,10 @@ def test_keyevent_unsupported_reason_included_in_http_501_detail(
         }
 
     monkeypatch.setattr(app.state.runtime.fleet, "keyevent", _fake_keyevent)
-    with TestClient(app) as client:
-        resp = client.post(
-            f"/api/devices/{serial}/keyevent",
-            headers=headers,
-            json={"keycode": "KEYCODE_F5"},
-        )
+    resp = client.post(
+        f"/api/devices/{serial}/keyevent",
+        headers=headers,
+        json={"keycode": "KEYCODE_F5"},
+    )
     assert resp.status_code == 501
     assert "no_webkit_inspector_target" in resp.json()["detail"]
