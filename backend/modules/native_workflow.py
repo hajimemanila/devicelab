@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from typing import Any
 
@@ -23,8 +24,29 @@ SUPPORTED_WORKFLOW_ACTIONS: frozenset[str] = frozenset(
         "input_text",
         "wait_for_notification",
         "keyevent",
+        "wait_for_settled",
+        "tap_ocr",
+        "scroll_to_ocr",
     }
 )
+
+
+def _validate_ocr_pattern(idx: int, action: str, value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Step {idx} ({action}): pattern must be a non-empty string")
+    try:
+        re.compile(value, re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"Step {idx} ({action}): invalid regex pattern: {exc}") from exc
+    return value
+
+
+def _validate_int_field(name: str, value: Any, *, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"Invalid {name}: {value!r} (must be an integer)")
+    if value < minimum or value > maximum:
+        raise ValueError(f"Invalid {name}: {value!r} (must be between {minimum} and {maximum})")
+    return value
 
 
 def _validate_bool_field(name: str, value: Any) -> bool:
@@ -163,6 +185,102 @@ def validate_native_workflow_steps(steps: list[dict[str, Any]]) -> list[dict[str
                 raise ValueError(f"Step {idx} (keyevent): key must be a non-empty string")
             clean_key = validate_keycode(raw_key)
             normalized.append({"action": "keyevent", "key": clean_key})
+        elif action == "wait_for_settled":
+            timeout_s = validate_bounded_float(
+                f"steps[{idx}].timeout_s",
+                raw.get("timeout_s", 6.0),
+                minimum=0.2,
+                maximum=20.0,
+            )
+            poll_interval_s = validate_bounded_float(
+                f"steps[{idx}].poll_interval_s",
+                raw.get("poll_interval_s", 0.45),
+                minimum=0.1,
+                maximum=3.0,
+            )
+            diff_threshold = validate_bounded_float(
+                f"steps[{idx}].diff_threshold",
+                raw.get("diff_threshold", 0.012),
+                minimum=0.001,
+                maximum=0.25,
+            )
+            fail_on_timeout = _validate_bool_field(
+                f"steps[{idx}].fail_on_timeout", raw.get("fail_on_timeout", False)
+            )
+            normalized.append(
+                {
+                    "action": "wait_for_settled",
+                    "timeout_s": timeout_s,
+                    "poll_interval_s": poll_interval_s,
+                    "diff_threshold": diff_threshold,
+                    "fail_on_timeout": fail_on_timeout,
+                }
+            )
+        elif action == "tap_ocr":
+            pattern = _validate_ocr_pattern(idx, action, raw.get("pattern"))
+            min_confidence = validate_bounded_float(
+                f"steps[{idx}].min_confidence",
+                raw.get("min_confidence", 0.3),
+                minimum=0.0,
+                maximum=1.0,
+            )
+            occurrence = _validate_int_field(
+                f"steps[{idx}].occurrence",
+                raw.get("occurrence", 0),
+                minimum=-100,
+                maximum=100,
+            )
+            settle_first = _validate_bool_field(
+                f"steps[{idx}].settle_first", raw.get("settle_first", False)
+            )
+            normalized.append(
+                {
+                    "action": "tap_ocr",
+                    "pattern": pattern,
+                    "min_confidence": min_confidence,
+                    "occurrence": occurrence,
+                    "settle_first": settle_first,
+                }
+            )
+        elif action == "scroll_to_ocr":
+            pattern = _validate_ocr_pattern(idx, action, raw.get("pattern"))
+            direction = raw.get("direction", "down")
+            if not isinstance(direction, str) or direction.strip().lower() not in {"down", "up"}:
+                raise ValueError(
+                    f"Step {idx} (scroll_to_ocr): direction must be 'down' or 'up'"
+                )
+            max_swipes = _validate_int_field(
+                f"steps[{idx}].max_swipes",
+                raw.get("max_swipes", 8),
+                minimum=1,
+                maximum=20,
+            )
+            min_confidence = validate_bounded_float(
+                f"steps[{idx}].min_confidence",
+                raw.get("min_confidence", 0.3),
+                minimum=0.0,
+                maximum=1.0,
+            )
+            occurrence = _validate_int_field(
+                f"steps[{idx}].occurrence",
+                raw.get("occurrence", 0),
+                minimum=-100,
+                maximum=100,
+            )
+            tap_on_match = _validate_bool_field(
+                f"steps[{idx}].tap_on_match", raw.get("tap_on_match", False)
+            )
+            normalized.append(
+                {
+                    "action": "scroll_to_ocr",
+                    "pattern": pattern,
+                    "direction": direction.strip().lower(),
+                    "max_swipes": max_swipes,
+                    "min_confidence": min_confidence,
+                    "occurrence": occurrence,
+                    "tap_on_match": tap_on_match,
+                }
+            )
 
     return normalized
 

@@ -1,0 +1,148 @@
+"""Pure synchronous image analysis helpers for Vision Assist (Pillow + stdlib only)."""
+
+from __future__ import annotations
+
+import base64
+import io
+import re
+
+from PIL import Image, ImageDraw
+
+from backend.automations.ocr_vision import OcrBox, ocr_boxes_from_image
+
+
+def _image_pixels(image: Image.Image) -> list[int]:
+    if hasattr(image, "get_flattened_data"):
+        return list(image.get_flattened_data())
+    return list(image.getdata())
+
+
+def decode_png_image(png_bytes: bytes) -> Image.Image:
+    """Decode raw PNG/image bytes into an RGB PIL Image."""
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        return img.convert("RGB")
+
+
+def compute_dhash(
+    image: Image.Image,
+    *,
+    hash_size: int = 8,
+    crop_vertical: tuple[float, float] = (0.15, 0.85),
+) -> int:
+    """Compute a difference hash (dHash) over the cropped vertical content band."""
+    w, h = image.size
+    top_frac = max(0.0, min(1.0, float(crop_vertical[0])))
+    bot_frac = max(top_frac, min(1.0, float(crop_vertical[1])))
+    y1 = max(0, min(h - 1, int(round(top_frac * h))))
+    y2 = max(y1 + 1, min(h, int(round(bot_frac * h))))
+
+    band = image.crop((0, y1, w, y2)).convert("L")
+    resized = band.resize((hash_size + 1, hash_size), Image.Resampling.BICUBIC)
+    pixels = _image_pixels(resized)
+
+    bits = 0
+    stride = hash_size + 1
+    for row in range(hash_size):
+        row_start = row * stride
+        for col in range(hash_size):
+            bits = (bits << 1) | (1 if pixels[row_start + col] > pixels[row_start + col + 1] else 0)
+    return bits
+
+
+def hamming_distance(hash_a: int, hash_b: int) -> int:
+    """Return Hamming distance between two integer perceptual hashes."""
+    return (hash_a ^ hash_b).bit_count()
+
+
+def frame_diff_ratio(
+    img_a: Image.Image,
+    img_b: Image.Image,
+    *,
+    size: tuple[int, int] = (64, 64),
+) -> float:
+    """Compute mean absolute grayscale pixel difference normalized to 0.0..1.0."""
+    gray_a = img_a.convert("L").resize(size, Image.Resampling.BILINEAR)
+    gray_b = img_b.convert("L").resize(size, Image.Resampling.BILINEAR)
+    px_a = _image_pixels(gray_a)
+    px_b = _image_pixels(gray_b)
+    if not px_a or len(px_a) != len(px_b):
+        return 0.0
+    total_diff = sum(abs(a - b) for a, b in zip(px_a, px_b, strict=True))
+    return total_diff / (len(px_a) * 255.0)
+
+
+def render_som_png_b64(
+    image: Image.Image,
+    boxes: list[OcrBox],
+    *,
+    max_edge: int = 960,
+) -> str:
+    """Draw Set-of-Mark bounding boxes and numeric ID badges onto a resized copy."""
+    canvas_img = image.convert("RGB").copy()
+    if max_edge > 0 and max(canvas_img.size) > max_edge:
+        canvas_img.thumbnail((max_edge, max_edge), Image.Resampling.BICUBIC)
+
+    w, h = canvas_img.size
+    draw = ImageDraw.Draw(canvas_img)
+    for box in boxes:
+        x1 = max(0, min(w - 1, int(round(box.bbox_norm[0] * w))))
+        y1 = max(0, min(h - 1, int(round(box.bbox_norm[1] * h))))
+        x2 = max(x1 + 1, min(w - 1, int(round(box.bbox_norm[2] * w))))
+        y2 = max(y1 + 1, min(h - 1, int(round(box.bbox_norm[3] * h))))
+        draw.rectangle([x1, y1, x2, y2], outline=(255, 77, 79), width=2)
+
+        label = str(box.id)
+        badge_w = max(16, 8 * len(label) + 6)
+        badge_h = 16
+        bx1 = x1
+        by1 = max(0, y1 - badge_h)
+        bx2 = min(w - 1, bx1 + badge_w)
+        by2 = min(h - 1, by1 + badge_h)
+        draw.rectangle([bx1, by1, bx2, by2], fill=(255, 77, 79))
+        draw.text((bx1 + 4, by1 + 2), label, fill=(255, 255, 255))
+
+    buf = io.BytesIO()
+    canvas_img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def analyze_frame_semantics(
+    png_bytes: bytes,
+    *,
+    min_confidence: float = 0.3,
+    include_som_image: bool = False,
+    som_max_edge: int = 960,
+) -> dict[str, object]:
+    """Analyze a screenshot frame and return OCR semantics, orientation, and dHash."""
+    image = decode_png_image(png_bytes)
+    width, height = image.size
+    orientation = "landscape" if width > height else "portrait"
+    dhash_val = compute_dhash(image)
+    boxes = ocr_boxes_from_image(image, min_confidence=min_confidence)
+
+    result: dict[str, object] = {
+        "width": width,
+        "height": height,
+        "orientation": orientation,
+        "dhash": f"{dhash_val:016x}",
+        "boxes": [box.to_dict() for box in boxes],
+        "element_count": len(boxes),
+    }
+    if include_som_image:
+        result["som_image_b64"] = render_som_png_b64(image, boxes, max_edge=som_max_edge)
+    return result
+
+
+def match_ocr_pattern(
+    boxes: list[OcrBox],
+    pattern: re.Pattern[str],
+    *,
+    occurrence: int = 0,
+) -> OcrBox | None:
+    """Return the Nth OCR box whose text matches pattern (negative indices supported)."""
+    matches = [box for box in boxes if pattern.search(box.text)]
+    if not matches:
+        return None
+    if -len(matches) <= occurrence < len(matches):
+        return matches[occurrence]
+    return None

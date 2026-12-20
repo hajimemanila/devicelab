@@ -49,6 +49,10 @@ TOOL_TAGS: dict[str, str] = {
     "triage_notifications": "notify",
     "wait_for_notification": "notify",
     "run_native_workflow": "native",
+    "get_semantic_view": "vision",
+    "wait_for_screen_settled": "vision",
+    "tap_ocr_text": "vision",
+    "scroll_to_ocr_anchor": "vision",
 }
 
 
@@ -342,6 +346,92 @@ def _register_fleet_and_workflow_tools(
         )
 
 
+def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None:
+    @_register_tool(
+        "Inspect current screen via Vision OCR and return normalized text boxes, "
+        "orientation, dHash, and optional Set-of-Mark PNG."
+    )
+    async def get_semantic_view(
+        serial: str,
+        min_confidence: float = 0.3,
+        settle_first: bool = False,
+        settle_timeout_sec: float = 3.0,
+        include_som_image: bool = False,
+        som_max_edge: int = 960,
+    ) -> dict[str, Any]:
+        return await fleet.get_semantic_view(
+            serial,
+            min_confidence=min_confidence,
+            settle_first=settle_first,
+            settle_timeout_sec=settle_timeout_sec,
+            include_som_image=include_som_image,
+            som_max_edge=som_max_edge,
+        )
+
+    @_register_tool(
+        "Poll screenshots without holding device lock until consecutive frame "
+        "difference falls below diff_threshold."
+    )
+    async def wait_for_screen_settled(
+        serial: str,
+        timeout_sec: float = 6.0,
+        poll_interval_sec: float = 0.45,
+        diff_threshold: float = 0.012,
+    ) -> dict[str, Any]:
+        return await fleet.wait_for_screen_settled(
+            serial,
+            timeout_sec=timeout_sec,
+            poll_interval_sec=poll_interval_sec,
+            diff_threshold=diff_threshold,
+        )
+
+    @_register_tool(
+        "Match an OCR regex pattern against the screen and tap the Nth matching "
+        "element center."
+    )
+    async def tap_ocr_text(
+        serial: str,
+        pattern: str,
+        min_confidence: float = 0.3,
+        occurrence: int = 0,
+        settle_first: bool = False,
+        hitl_on_not_found: bool = True,
+    ) -> dict[str, Any]:
+        return await fleet.tap_ocr_text(
+            serial,
+            pattern,
+            min_confidence=min_confidence,
+            occurrence=occurrence,
+            settle_first=settle_first,
+            hitl_on_not_found=hitl_on_not_found,
+        )
+
+    @_register_tool(
+        "Scroll down or up until an OCR regex anchor appears (or end of scroll "
+        "is detected via dHash + OCR text stability)."
+    )
+    async def scroll_to_ocr_anchor(
+        serial: str,
+        pattern: str,
+        direction: str = "down",
+        max_swipes: int = 8,
+        min_confidence: float = 0.3,
+        occurrence: int = 0,
+        tap_on_match: bool = False,
+        hitl_on_not_found: bool = True,
+    ) -> dict[str, Any]:
+        return await fleet.scroll_to_ocr_anchor(
+            serial,
+            pattern,
+            direction=direction,
+            max_swipes=max_swipes,
+            min_confidence=min_confidence,
+            occurrence=occurrence,
+            tap_on_match=tap_on_match,
+            hitl_on_not_found=hitl_on_not_found,
+        )
+
+
 def create_mcp_server(
     fleet: Fleet,
     orchestrator: FleetOrchestrator,
@@ -382,6 +472,7 @@ def create_mcp_server(
     _register_app_and_notification_tools(_register_tool, fleet)
     _register_qa_tools(_register_tool, fleet, bundle_gen)
     _register_fleet_and_workflow_tools(_register_tool, fleet, orchestrator)
+    _register_vision_tools(_register_tool, fleet)
     return mcp
 
 
@@ -441,7 +532,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--include-tags",
         default="",
-        help="Comma-separated tags (qa,fleet,hardware,notify,native)",
+        help="Comma-separated tags (qa,fleet,hardware,notify,native,vision)",
     )
     parser.add_argument(
         "--transport",

@@ -36,6 +36,7 @@ from tests.helpers import make_mcp_stack
         pytest.param({"hardware"}, id="hardware"),
         pytest.param({"notify"}, id="notify"),
         pytest.param({"native"}, id="native"),
+        pytest.param({"vision"}, id="vision"),
         pytest.param({"core"}, id="core"),
         pytest.param({"unknown"}, id="unknown"),
         pytest.param(None, id="none"),
@@ -58,6 +59,23 @@ async def test_mcp_tag_filtering(
     assert set(tools) == expected_names
     for name, tool in tools.items():
         assert (tool.meta or {}).get("tags") == [TOOL_TAGS[name]]
+
+
+async def test_mcp_vision_tag_isolation(tmp_path: Path) -> None:
+    vision_tools = {
+        "get_semantic_view",
+        "wait_for_screen_settled",
+        "tap_ocr_text",
+        "scroll_to_ocr_anchor",
+    }
+
+    _, _, qa_fleet_mcp = make_mcp_stack(tmp_path, include_tags={"qa", "fleet"})
+    qa_fleet_names = {t.name for t in await qa_fleet_mcp.list_tools()}
+    assert qa_fleet_names.isdisjoint(vision_tools)
+
+    _, _, vision_mcp = make_mcp_stack(tmp_path, include_tags={"vision"})
+    vision_names = {t.name for t in await vision_mcp.list_tools()}
+    assert vision_names == {"list_devices"} | vision_tools
 
 
 @pytest.mark.parametrize(
@@ -512,7 +530,7 @@ async def test_mcp_streamable_http_bearer_auth(tmp_path: Path) -> None:
         assert list_resp.status_code == 200
         list_data = _parse_mcp_http_response(list_resp)
         tool_names = {t["name"] for t in list_data["result"]["tools"]}
-        assert len(tool_names) == 18
+        assert len(tool_names) == 22
         assert "list_devices" in tool_names
 
         call_resp = await client.post("/mcp", json=call_payload, headers=auth_headers)
@@ -610,7 +628,7 @@ async def test_mcp_sse_bearer_auth(tmp_path: Path) -> None:
             ev, data = await asyncio.wait_for(_next_event(), timeout=3.0)
             assert ev == "message"
             list_msg = json.loads(data)
-            assert len(list_msg["result"]["tools"]) == 18
+            assert len(list_msg["result"]["tools"]) == 22
 
             call_post = await client.post(
                 endpoint_path,
@@ -819,9 +837,9 @@ async def test_mcp_streamable_http_rejects_oversized_batch_actions(tmp_path: Pat
 
 async def test_mcp_export_audit_bundle_with_baseline_diff(tmp_path: Path) -> None:
     _, _, mcp = make_mcp_stack(tmp_path)
-    # TOOL_TAGS stays strictly at 18 tools
-    assert len(mcp_server_module.TOOL_TAGS) == 18
-    assert len(await mcp.list_tools()) == 18
+    # TOOL_TAGS stays strictly at 22 tools
+    assert len(mcp_server_module.TOOL_TAGS) == 22
+    assert len(await mcp.list_tools()) == 22
 
     checkout_url = "http://localhost:3000/checkout"
     pricing_url = "http://localhost:3000/pricing"

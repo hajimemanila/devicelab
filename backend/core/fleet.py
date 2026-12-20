@@ -7,6 +7,7 @@ import base64
 import io
 import logging
 import math
+import re
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
@@ -14,6 +15,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from backend.automations.ocr_vision import OcrBox, ocr_boxes_from_image
+from backend.automations.vision_assist import (
+    analyze_frame_semantics,
+    compute_dhash,
+    decode_png_image,
+    frame_diff_ratio,
+    hamming_distance,
+    match_ocr_pattern,
+)
 from backend.core.drivers.base import PNG_MAGIC, DeviceDriver, PowerDriver, is_black_screen
 from backend.core.models import (
     ActionStep,
@@ -170,6 +180,15 @@ async def _poll_until_deadline[T](
         if remaining <= 0:
             return on_timeout(attempts, time.monotonic() - start)
         await asyncio.sleep(min(poll_interval_sec, remaining))
+
+
+def _compile_ocr_regex(pattern: str) -> re.Pattern[str]:
+    if not isinstance(pattern, str) or not pattern.strip():
+        raise ValueError("OCR pattern must be a non-empty string")
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"Invalid OCR regex pattern: {exc}") from exc
 
 
 def _attach_partial_failure_payload(
@@ -1299,6 +1318,67 @@ class Fleet:
                             action,
                             str(res.get("reason") or f"keyevent {step['key']} failed"),
                         )
+                elif action == "wait_for_settled":
+                    res = await self.wait_for_screen_settled(
+                        clean,
+                        timeout_sec=step["timeout_s"],
+                        poll_interval_sec=step["poll_interval_s"],
+                        diff_threshold=step["diff_threshold"],
+                    )
+                    if res.get("flag_secure"):
+                        return await _fail_workflow(
+                            idx,
+                            action,
+                            str(res.get("error") or "FLAG_SECURE or black screen detected"),
+                        )
+                    if step["fail_on_timeout"] and not res.get("settled"):
+                        return await _fail_workflow(
+                            idx,
+                            action,
+                            f"Screen did not settle within {step['timeout_s']}s",
+                        )
+                elif action == "tap_ocr":
+                    res = await self.tap_ocr_text(
+                        clean,
+                        step["pattern"],
+                        min_confidence=step["min_confidence"],
+                        occurrence=step["occurrence"],
+                        settle_first=step["settle_first"],
+                        hitl_on_not_found=False,
+                    )
+                    if not res.get("ok"):
+                        return await _fail_workflow(
+                            idx,
+                            action,
+                            str(res.get("error") or "OCR target not found"),
+                        )
+                elif action == "scroll_to_ocr":
+                    res = await self.scroll_to_ocr_anchor(
+                        clean,
+                        step["pattern"],
+                        direction=step["direction"],
+                        max_swipes=step["max_swipes"],
+                        min_confidence=step["min_confidence"],
+                        occurrence=step["occurrence"],
+                        tap_on_match=step["tap_on_match"],
+                        hitl_on_not_found=False,
+                    )
+                    if not res.get("found"):
+                        if res.get("flag_secure"):
+                            reason = str(
+                                res.get("error") or "FLAG_SECURE or black screen detected"
+                            )
+                        elif res.get("reached_end"):
+                            reason = str(
+                                res.get("error")
+                                or f"Reached scroll end before finding {step['pattern']!r}"
+                            )
+                        else:
+                            reason = str(
+                                res.get("error")
+                                or f"OCR pattern not found after {step['max_swipes']} swipes"
+                            )
+                        return await _fail_workflow(idx, action, reason)
                 else:  # pragma: no cover
                     raise ValueError(f"Unsupported action: {action}")
             except Exception as exc:
@@ -1570,3 +1650,400 @@ class Fleet:
             res = await self.power_driver.set_charge_limit(validate_serial(serial), enabled)
         await self.broadcast("charge_limit_changed", res)
         return res
+
+    async def _trigger_vision_hitl(
+        self,
+        serial: str,
+        *,
+        source: str,
+        reason: str,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        self.mark_status(serial, DeviceStatus.HITL_REQUIRED)
+        payload: dict[str, Any] = {
+            "action": "live_touch",
+            "mode": "live_touch",
+            "serial": serial,
+            "source": source,
+            "reason": reason,
+        }
+        if extra:
+            payload.update(extra)
+        await self.broadcast("cockpit_focus", payload)
+        return payload
+
+    async def wait_for_screen_settled(
+        self,
+        serial: str,
+        *,
+        timeout_sec: float = 6.0,
+        poll_interval_sec: float = 0.45,
+        diff_threshold: float = 0.012,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        clean_timeout = validate_bounded_float(
+            "timeout_sec", timeout_sec, minimum=0.05, maximum=60.0
+        )
+        clean_interval = validate_bounded_float(
+            "poll_interval_sec", poll_interval_sec, minimum=0.05, maximum=10.0
+        )
+        clean_threshold = validate_bounded_float(
+            "diff_threshold", diff_threshold, minimum=0.0, maximum=1.0
+        )
+
+        prev_img: Any = None
+        last_diff: float | None = None
+
+        async def _attempt() -> bytes:
+            return await self.take_screenshot(clean)
+
+        async def _evaluate(
+            png_bytes: bytes,
+            attempts: int,
+            elapsed_fn: Callable[[], float],
+        ) -> dict[str, Any] | None:
+            nonlocal prev_img, last_diff
+            if await asyncio.to_thread(is_black_screen, png_bytes):
+                self.mark_status(clean, DeviceStatus.HITL_REQUIRED)
+                return {
+                    "ok": False,
+                    "settled": False,
+                    "flag_secure": True,
+                    "error": "FLAG_SECURE or black screen detected",
+                }
+            curr_img = await asyncio.to_thread(decode_png_image, png_bytes)
+            if prev_img is None:
+                prev_img = curr_img
+                return None
+            diff = await asyncio.to_thread(frame_diff_ratio, prev_img, curr_img)
+            prev_img = curr_img
+            last_diff = diff
+            if diff <= clean_threshold:
+                return {
+                    "ok": True,
+                    "settled": True,
+                    "diff_ratio": round(diff, 6),
+                    "attempts": attempts,
+                    "elapsed_sec": round(elapsed_fn(), 3),
+                }
+            return None
+
+        def _on_timeout(attempts: int, elapsed: float) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "settled": False,
+                "timed_out": True,
+                "last_diff_ratio": round(last_diff, 6) if last_diff is not None else None,
+                "attempts": attempts,
+                "elapsed_sec": round(elapsed, 3),
+            }
+
+        return await _poll_until_deadline(
+            timeout_sec=clean_timeout,
+            poll_interval_sec=clean_interval,
+            attempt_fn=_attempt,
+            evaluate_fn=_evaluate,
+            on_timeout=_on_timeout,
+        )
+
+    async def get_semantic_view(
+        self,
+        serial: str,
+        *,
+        min_confidence: float = 0.3,
+        settle_first: bool = False,
+        settle_timeout_sec: float = 3.0,
+        include_som_image: bool = False,
+        som_max_edge: int = 960,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        clean_conf = validate_bounded_float(
+            "min_confidence", min_confidence, minimum=0.0, maximum=1.0
+        )
+        clean_settle = validate_bounded_float(
+            "settle_timeout_sec", settle_timeout_sec, minimum=0.05, maximum=60.0
+        )
+        clean_max_edge = _validate_bounded_int(
+            "som_max_edge", som_max_edge, minimum=128, maximum=2048
+        )
+
+        if settle_first:
+            settle_res = await self.wait_for_screen_settled(
+                clean, timeout_sec=clean_settle
+            )
+            if settle_res.get("flag_secure"):
+                err = str(settle_res.get("error") or "FLAG_SECURE or black screen detected")
+                await self._trigger_vision_hitl(
+                    clean, source="get_semantic_view", reason=err
+                )
+                return {
+                    "ok": False,
+                    "serial": clean,
+                    "flag_secure": True,
+                    "hitl_triggered": True,
+                    "error": err,
+                }
+
+        png_bytes = await self.take_screenshot(clean)
+        if await asyncio.to_thread(is_black_screen, png_bytes):
+            err = "FLAG_SECURE or black screen detected"
+            await self._trigger_vision_hitl(clean, source="get_semantic_view", reason=err)
+            return {
+                "ok": False,
+                "serial": clean,
+                "flag_secure": True,
+                "hitl_triggered": True,
+                "error": err,
+            }
+
+        semantics = await asyncio.to_thread(
+            analyze_frame_semantics,
+            png_bytes,
+            min_confidence=clean_conf,
+            include_som_image=include_som_image,
+            som_max_edge=clean_max_edge,
+        )
+        return {"ok": True, "serial": clean, **semantics}
+
+    async def _capture_ocr_frame(
+        self,
+        serial: str,
+        *,
+        min_confidence: float,
+        source: str,
+        settle_first: bool = False,
+        settle_timeout_sec: float = 3.0,
+        trigger_hitl: bool = True,
+    ) -> tuple[bool, list[OcrBox], str, int, dict[str, Any] | None]:
+        if settle_first:
+            settle_res = await self.wait_for_screen_settled(
+                serial, timeout_sec=settle_timeout_sec
+            )
+            if settle_res.get("flag_secure"):
+                err = str(settle_res.get("error") or "FLAG_SECURE or black screen detected")
+                if trigger_hitl:
+                    await self._trigger_vision_hitl(serial, source=source, reason=err)
+                else:
+                    self.mark_status(serial, DeviceStatus.HITL_REQUIRED)
+                return (
+                    False,
+                    [],
+                    "portrait",
+                    0,
+                    {
+                        "ok": False,
+                        "serial": serial,
+                        "flag_secure": True,
+                        "hitl_triggered": bool(trigger_hitl),
+                        "error": err,
+                    },
+                )
+
+        png_bytes = await self.take_screenshot(serial)
+        if await asyncio.to_thread(is_black_screen, png_bytes):
+            err = "FLAG_SECURE or black screen detected"
+            if trigger_hitl:
+                await self._trigger_vision_hitl(serial, source=source, reason=err)
+            else:
+                self.mark_status(serial, DeviceStatus.HITL_REQUIRED)
+            return (
+                False,
+                [],
+                "portrait",
+                0,
+                {
+                    "ok": False,
+                    "serial": serial,
+                    "flag_secure": True,
+                    "hitl_triggered": bool(trigger_hitl),
+                    "error": err,
+                },
+            )
+
+        def _extract() -> tuple[list[OcrBox], str, int]:
+            img = decode_png_image(png_bytes)
+            w, h = img.size
+            orient = "landscape" if w > h else "portrait"
+            dhash_val = compute_dhash(img)
+            boxes = ocr_boxes_from_image(img, min_confidence=min_confidence)
+            return boxes, orient, dhash_val
+
+        boxes, orientation, dhash_val = await asyncio.to_thread(_extract)
+        return True, boxes, orientation, dhash_val, None
+
+    async def tap_ocr_text(
+        self,
+        serial: str,
+        pattern: str,
+        *,
+        min_confidence: float = 0.3,
+        occurrence: int = 0,
+        settle_first: bool = False,
+        hitl_on_not_found: bool = True,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        compiled = _compile_ocr_regex(pattern)
+        clean_conf = validate_bounded_float(
+            "min_confidence", min_confidence, minimum=0.0, maximum=1.0
+        )
+
+        ok, boxes, _orient, _dhash, err_payload = await self._capture_ocr_frame(
+            clean,
+            min_confidence=clean_conf,
+            source="tap_ocr_text",
+            settle_first=settle_first,
+            trigger_hitl=hitl_on_not_found,
+        )
+        if not ok and err_payload is not None:
+            return err_payload
+
+        matched = match_ocr_pattern(boxes, compiled, occurrence=occurrence)
+        if matched is None:
+            err = f"OCR pattern not found: {pattern!r} (occurrence={occurrence})"
+            if hitl_on_not_found:
+                await self._trigger_vision_hitl(
+                    clean,
+                    source="tap_ocr_text",
+                    reason=err,
+                    extra={"pattern": pattern},
+                )
+            return {
+                "ok": False,
+                "serial": clean,
+                "error": err,
+                "hitl_triggered": bool(hitl_on_not_found),
+            }
+
+        cx, cy = matched.center_pct
+        tap_res = await self.tap_coordinates(clean, cx, cy)
+        return {
+            "ok": True,
+            "serial": clean,
+            "matched": matched.to_dict(),
+            "tap": tap_res,
+        }
+
+    async def scroll_to_ocr_anchor(
+        self,
+        serial: str,
+        pattern: str,
+        *,
+        direction: str = "down",
+        max_swipes: int = 8,
+        min_confidence: float = 0.3,
+        occurrence: int = 0,
+        tap_on_match: bool = False,
+        hitl_on_not_found: bool = True,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        compiled = _compile_ocr_regex(pattern)
+        clean_direction = direction.strip().lower()
+        if clean_direction not in {"down", "up"}:
+            raise ValueError("direction must be 'down' or 'up'")
+        clean_max_swipes = _validate_bounded_int("max_swipes", max_swipes, minimum=1, maximum=30)
+        clean_conf = validate_bounded_float(
+            "min_confidence", min_confidence, minimum=0.0, maximum=1.0
+        )
+
+        prev_dhash: int | None = None
+        prev_texts: set[str] | None = None
+        swipes_done = 0
+
+        for step in range(clean_max_swipes + 1):
+            ok, boxes, orientation, curr_dhash, err_payload = await self._capture_ocr_frame(
+                clean,
+                min_confidence=clean_conf,
+                source="scroll_to_ocr_anchor",
+                trigger_hitl=hitl_on_not_found,
+            )
+            if not ok and err_payload is not None:
+                return err_payload
+
+            matched = match_ocr_pattern(boxes, compiled, occurrence=occurrence)
+            if matched is not None:
+                result: dict[str, Any] = {
+                    "ok": True,
+                    "found": True,
+                    "serial": clean,
+                    "swipes": swipes_done,
+                    "matched": matched.to_dict(),
+                }
+                if tap_on_match:
+                    cx, cy = matched.center_pct
+                    result["tap"] = await self.tap_coordinates(clean, cx, cy)
+                return result
+
+            curr_texts = {b.text for b in boxes}
+            if (
+                prev_dhash is not None
+                and prev_texts is not None
+                and hamming_distance(prev_dhash, curr_dhash) <= 2
+                and curr_texts == prev_texts
+            ):
+                err = f"Reached scroll end before finding OCR pattern: {pattern!r}"
+                if hitl_on_not_found:
+                    await self._trigger_vision_hitl(
+                        clean,
+                        source="scroll_to_ocr_anchor",
+                        reason=err,
+                        extra={"pattern": pattern, "reached_end": True},
+                    )
+                return {
+                    "ok": False,
+                    "found": False,
+                    "reached_end": True,
+                    "serial": clean,
+                    "swipes": swipes_done,
+                    "error": err,
+                    "hitl_triggered": bool(hitl_on_not_found),
+                }
+
+            if step >= clean_max_swipes:
+                break
+
+            prev_dhash = curr_dhash
+            prev_texts = curr_texts
+            y_start, y_end = (68.0, 32.0) if orientation == "landscape" else (74.0, 26.0)
+            if clean_direction == "up":
+                y_start, y_end = y_end, y_start
+            await self.swipe(clean, 50.0, y_start, 50.0, y_end, duration_ms=650)
+            swipes_done += 1
+
+            settle_res = await self.wait_for_screen_settled(
+                clean, timeout_sec=2.5, poll_interval_sec=0.35
+            )
+            if settle_res.get("flag_secure"):
+                err = str(settle_res.get("error") or "FLAG_SECURE or black screen detected")
+                if hitl_on_not_found:
+                    await self._trigger_vision_hitl(
+                        clean, source="scroll_to_ocr_anchor", reason=err
+                    )
+                else:
+                    self.mark_status(clean, DeviceStatus.HITL_REQUIRED)
+                return {
+                    "ok": False,
+                    "found": False,
+                    "flag_secure": True,
+                    "serial": clean,
+                    "swipes": swipes_done,
+                    "hitl_triggered": bool(hitl_on_not_found),
+                    "error": err,
+                }
+
+        err = f"OCR pattern not found after {clean_max_swipes} swipes: {pattern!r}"
+        if hitl_on_not_found:
+            await self._trigger_vision_hitl(
+                clean,
+                source="scroll_to_ocr_anchor",
+                reason=err,
+                extra={"pattern": pattern, "reached_end": False},
+            )
+        return {
+            "ok": False,
+            "found": False,
+            "reached_end": False,
+            "serial": clean,
+            "swipes": swipes_done,
+            "error": err,
+            "hitl_triggered": bool(hitl_on_not_found),
+        }
