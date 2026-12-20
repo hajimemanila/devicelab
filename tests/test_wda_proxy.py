@@ -23,6 +23,7 @@ from backend.wda_proxy import (
     create_wda_router,
 )
 from tests.conftest import ApiClientFactory, MockApiClient
+from tests.helpers import make_test_device
 
 
 class FakeWdaBackend:
@@ -552,20 +553,12 @@ def test_wda_low_latency_settings_and_caching(make_api_client: ApiClientFactory)
     assert len([r for r in fake.requests if r[1].endswith("/appium/settings")]) == 2
 
 
-def _make_device_info(serial: str, *, is_ios: bool) -> DeviceInfo:
-    if is_ios:
-        return DeviceInfo(
-            serial=serial,
-            name="Sim iPhone",
-            os="iOS 18.0",
-            browser="Safari",
-            viewport="390x844",
-            width=390,
-            height=844,
-            protocol="WebKit Inspector",
-        )
-    return DeviceInfo(
-        serial=serial,
+def test_android_mode_disables_wda_routing_and_calls_get_device_once(
+    make_api_client: ApiClientFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    android_dev = make_test_device(
+        serial="sim-android-01",
         name="Sim Android",
         os="Android 15",
         browser="Chrome",
@@ -574,13 +567,6 @@ def _make_device_info(serial: str, *, is_ios: bool) -> DeviceInfo:
         height=915,
         protocol="CDP",
     )
-
-
-def test_android_mode_disables_wda_routing_and_calls_get_device_once(
-    make_api_client: ApiClientFactory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    android_dev = _make_device_info("sim-android-01", is_ios=False)
     get_device_calls: list[str] = []
 
     async def fake_get_device(self: AndroidAdbDriver, serial: str) -> DeviceInfo:
@@ -648,7 +634,16 @@ def test_ios_mode_caches_platform_and_skips_list_devices_on_warm_requests(
     make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ios_dev = _make_device_info("sim-ios-01", is_ios=True)
+    ios_dev = make_test_device(
+        serial="sim-ios-01",
+        name="Sim iPhone",
+        os="iOS 18.0",
+        browser="Safari",
+        viewport="390x844",
+        width=390,
+        height=844,
+        protocol="WebKit Inspector",
+    )
     ios_list_calls = 0
 
     async def fake_ios_list_devices(self: IosWebKitDriver) -> list[DeviceInfo]:
@@ -728,8 +723,26 @@ def test_hybrid_mode_warm_ios_zero_list_devices_and_android_single_get_device(
     make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ios_dev = _make_device_info("sim-ios-01", is_ios=True)
-    android_dev = _make_device_info("sim-android-01", is_ios=False)
+    ios_dev = make_test_device(
+        serial="sim-ios-01",
+        name="Sim iPhone",
+        os="iOS 18.0",
+        browser="Safari",
+        viewport="390x844",
+        width=390,
+        height=844,
+        protocol="WebKit Inspector",
+    )
+    android_dev = make_test_device(
+        serial="sim-android-01",
+        name="Sim Android",
+        os="Android 15",
+        browser="Chrome",
+        viewport="412x915",
+        width=412,
+        height=915,
+        protocol="CDP",
+    )
     ios_list_calls = 0
     android_get_calls = 0
 
@@ -909,8 +922,26 @@ def test_platform_cache_eviction_on_errors_disconnect_ttl_and_cap(
     make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ios_dev = _make_device_info("sim-ios-01", is_ios=True)
-    android_dev = _make_device_info("sim-android-01", is_ios=False)
+    ios_dev = make_test_device(
+        serial="sim-ios-01",
+        name="Sim iPhone",
+        os="iOS 18.0",
+        browser="Safari",
+        viewport="390x844",
+        width=390,
+        height=844,
+        protocol="WebKit Inspector",
+    )
+    android_dev = make_test_device(
+        serial="sim-android-01",
+        name="Sim Android",
+        os="Android 15",
+        browser="Chrome",
+        viewport="412x915",
+        width=412,
+        height=915,
+        protocol="CDP",
+    )
     connected_ios: list[DeviceInfo] = [ios_dev]
     connected_android: list[DeviceInfo] = [android_dev]
     ios_list_calls = 0
@@ -1028,9 +1059,36 @@ def test_platform_cache_eviction_on_errors_disconnect_ttl_and_cap(
     # Bounded entry cap evicts oldest entries deterministically
     monkeypatch.setattr(api_server_mod, "PLATFORM_CACHE_MAX_ENTRIES", 2)
     connected_ios[:] = [
-        _make_device_info("sim-ios-a", is_ios=True),
-        _make_device_info("sim-ios-b", is_ios=True),
-        _make_device_info("sim-ios-c", is_ios=True),
+        make_test_device(
+            serial="sim-ios-a",
+            name="Sim iPhone",
+            os="iOS 18.0",
+            browser="Safari",
+            viewport="390x844",
+            width=390,
+            height=844,
+            protocol="WebKit Inspector",
+        ),
+        make_test_device(
+            serial="sim-ios-b",
+            name="Sim iPhone",
+            os="iOS 18.0",
+            browser="Safari",
+            viewport="390x844",
+            width=390,
+            height=844,
+            protocol="WebKit Inspector",
+        ),
+        make_test_device(
+            serial="sim-ios-c",
+            name="Sim iPhone",
+            os="iOS 18.0",
+            browser="Safari",
+            viewport="390x844",
+            width=390,
+            height=844,
+            protocol="WebKit Inspector",
+        ),
     ]
     assert tc.get("/api/devices").status_code == 200
     assert len(app.state.platform_cache) == 2

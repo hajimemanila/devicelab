@@ -14,27 +14,14 @@ from backend.core.drivers.android_adb import (
     AndroidAdbDriver,
     deduplicate_usb_wifi_devices,
 )
-from backend.core.models import DeviceFormFactor, DeviceInfo
+from backend.core.models import DeviceFormFactor
 from backend.core.wifi_store import (
     WifiTargetStore,
     select_preferred_ipv4,
     validate_wifi_host,
     validate_wifi_target,
 )
-
-
-def _make_dev(serial: str, name: str = "MockPad") -> DeviceInfo:
-    return DeviceInfo(
-        serial=serial,
-        name=name,
-        os="Android SDK 37",
-        browser="Chrome",
-        viewport="1200x2000",
-        width=1200,
-        height=2000,
-        form_factor=DeviceFormFactor.TABLET,
-        protocol="Playwright CDP",
-    )
+from tests.helpers import make_test_device
 
 
 def test_wifi_store_atomic_upsert_remove_merge_and_validation(
@@ -96,9 +83,39 @@ def test_select_preferred_ipv4_prefers_tailscale_then_wlan_private() -> None:
 
 
 def test_usb_wifi_dedup_prefers_usb_and_falls_back_to_wifi() -> None:
-    usb = _make_dev("usb-pad-01")
-    wifi = _make_dev("100.64.0.10:5555")
-    other_usb = _make_dev("usb-phone-02")
+    usb = make_test_device(
+        serial="usb-pad-01",
+        name="MockPad",
+        os="Android SDK 37",
+        browser="Chrome",
+        viewport="1200x2000",
+        width=1200,
+        height=2000,
+        form_factor=DeviceFormFactor.TABLET,
+        protocol="Playwright CDP",
+    )
+    wifi = make_test_device(
+        serial="100.64.0.10:5555",
+        name="MockPad",
+        os="Android SDK 37",
+        browser="Chrome",
+        viewport="1200x2000",
+        width=1200,
+        height=2000,
+        form_factor=DeviceFormFactor.TABLET,
+        protocol="Playwright CDP",
+    )
+    other_usb = make_test_device(
+        serial="usb-phone-02",
+        name="MockPad",
+        os="Android SDK 37",
+        browser="Chrome",
+        viewport="1200x2000",
+        width=1200,
+        height=2000,
+        form_factor=DeviceFormFactor.TABLET,
+        protocol="Playwright CDP",
+    )
     hw_map = {
         "usb-pad-01": "HW-PAD-01",
         "100.64.0.10:5555": "HW-PAD-01",
@@ -113,7 +130,17 @@ def test_usb_wifi_dedup_prefers_usb_and_falls_back_to_wifi() -> None:
     assert merged[1].wifi_target is None
 
     # USB unplugged -> Wi-Fi device appears as automatic fallback
-    wifi_only = _make_dev("100.64.0.10:5555")
+    wifi_only = make_test_device(
+        serial="100.64.0.10:5555",
+        name="MockPad",
+        os="Android SDK 37",
+        browser="Chrome",
+        viewport="1200x2000",
+        width=1200,
+        height=2000,
+        form_factor=DeviceFormFactor.TABLET,
+        protocol="Playwright CDP",
+    )
     fallback = deduplicate_usb_wifi_devices([wifi_only, other_usb], hw_map)
     assert [d.serial for d in fallback] == ["100.64.0.10:5555", "usb-phone-02"]
     assert fallback[0].connection_type == "wifi"
