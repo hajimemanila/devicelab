@@ -22,6 +22,7 @@ from backend.core.runtime import create_fleet_runtime
 from backend.core.security import (
     generate_api_token,
     validate_safe_filename,
+    validate_serial,
     validate_serials,
     validate_url,
     validate_xpath,
@@ -49,11 +50,15 @@ TOOL_TAGS: dict[str, str] = {
     "triage_notifications": "notify",
     "wait_for_notification": "notify",
     "run_native_workflow": "native",
+    "open_deep_link": "native",
     "get_semantic_view": "vision",
     "get_screen_delta": "vision",
     "wait_for_screen_settled": "vision",
     "tap_ocr_text": "vision",
     "scroll_to_ocr_anchor": "vision",
+    "list_automations": "automation",
+    "set_automation_enabled": "automation",
+    "run_automation_once": "automation",
 }
 
 
@@ -346,6 +351,12 @@ def _register_fleet_and_workflow_tools(
             workflow_name=workflow_name,
         )
 
+    @register_tool(
+        "Open a validated http(s) or custom-scheme deep link URI on a device."
+    )
+    async def open_deep_link(serial: str, uri: str) -> dict[str, Any]:
+        return await fleet.open_deep_link(serial, uri)
+
 
 def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None:
     @_register_tool(
@@ -462,6 +473,59 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
         )
 
 
+def _register_automation_tools(
+    _register_tool: _ToolRegistrar,
+    automation_runner: Any | None,
+) -> None:
+    @_register_tool(
+        "List registered automation plugins and their per-device runtime status snapshot."
+    )
+    async def list_automations() -> dict[str, Any]:
+        if automation_runner is None:
+            return {"ok": False, "error": "Automation runner is not configured"}
+        return {"ok": True, **automation_runner.snapshot()}
+
+    @_register_tool(
+        "Enable or disable an automation plugin for a specific device serial."
+    )
+    async def set_automation_enabled(
+        serial: str, script_id: str, enabled: bool
+    ) -> dict[str, Any]:
+        if automation_runner is None:
+            return {"ok": False, "error": "Automation runner is not configured"}
+        try:
+            clean = validate_serial(serial)
+            clean_script_id = script_id.strip()
+            result = automation_runner.set_enabled(clean, clean_script_id, bool(enabled))
+        except (KeyError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "serial": clean,
+            "script_id": clean_script_id,
+            "state": result,
+        }
+
+    @_register_tool(
+        "Run an automation plugin once immediately for a specific device serial."
+    )
+    async def run_automation_once(serial: str, script_id: str) -> dict[str, Any]:
+        if automation_runner is None:
+            return {"ok": False, "error": "Automation runner is not configured"}
+        try:
+            clean = validate_serial(serial)
+            clean_script_id = script_id.strip()
+            result = await automation_runner.run_script_for_device(clean, clean_script_id)
+        except (KeyError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "serial": clean,
+            "script_id": clean_script_id,
+            "state": result,
+        }
+
+
 def create_mcp_server(
     fleet: Fleet,
     orchestrator: FleetOrchestrator,
@@ -470,6 +534,7 @@ def create_mcp_server(
     include_tags: set[str] | None = None,
     host: str = "127.0.0.1",
     port: int = 8802,
+    automation_runner: Any | None = None,
 ) -> FastMCP:
     """Create a FastMCP instance filtered by `--include-tags`."""
     if port < 8801:
@@ -503,6 +568,7 @@ def create_mcp_server(
     _register_qa_tools(_register_tool, fleet, bundle_gen)
     _register_fleet_and_workflow_tools(_register_tool, fleet, orchestrator)
     _register_vision_tools(_register_tool, fleet)
+    _register_automation_tools(_register_tool, automation_runner)
     return mcp
 
 
@@ -562,7 +628,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--include-tags",
         default="",
-        help="Comma-separated tags (qa,fleet,hardware,notify,native,vision)",
+        help="Comma-separated tags (qa,fleet,hardware,notify,native,vision,automation)",
     )
     parser.add_argument(
         "--transport",

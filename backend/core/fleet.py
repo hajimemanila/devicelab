@@ -38,6 +38,7 @@ from backend.core.security import (
     MAX_BATCH_STEPS,
     MAX_BATCH_WAIT_SEC,
     allow_write,
+    validate_deep_link,
     validate_keycode,
     validate_serial,
     validate_serials,
@@ -376,6 +377,9 @@ class DeviceSession:
 
     async def open_app(self, package_or_bundle_id: str) -> dict[str, Any]:
         return await self.fleet.driver.open_app(self.serial, package_or_bundle_id)
+
+    async def open_deep_link(self, uri: str) -> dict[str, Any]:
+        return await self.fleet.driver.open_deep_link(self.serial, uri)
 
     async def get_notifications(self, *, limit: int = 20) -> dict[str, Any]:
         return await self.fleet.driver.get_notifications(self.serial, limit=limit)
@@ -1030,6 +1034,15 @@ class Fleet:
         clean_pkg = _validate_package_or_bundle_id(package_or_bundle_id)
         async with self.session(clean, "open_app") as sess:
             res = await sess.open_app(clean_pkg)
+        if res.get("ok"):
+            self.clear_visual_qa_state(clean)
+        return res
+
+    async def open_deep_link(self, serial: str, uri: str) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        safe_uri = validate_deep_link(uri)
+        async with self.session(clean, "open_deep_link") as sess:
+            res = await sess.open_deep_link(safe_uri)
         if res.get("ok"):
             self.clear_visual_qa_state(clean)
         return res

@@ -408,3 +408,103 @@ def test_automations_api_auth_validation_and_toggle(
     )
     assert res_off.status_code == 200
     assert res_off.json()["enabled"] is False
+
+
+async def test_mcp_automation_tools_with_runner_and_none_fallback(tmp_path: Path) -> None:
+    from backend.core.audit_bundle import AuditBundleGenerator
+    from backend.core.drivers.mock_driver import MockFleetDriver
+    from backend.core.fleet import Fleet
+    from backend.core.orchestrator import FleetOrchestrator
+    from backend.mcp_server import create_mcp_server
+
+    class _DummyAutomation(BaseAutomation):
+        id = "dummy_watch"
+        name = "Dummy Watch"
+        description = "Test automation"
+        interval_sec = 30.0
+
+        async def run(self, ctx: AutomationContext) -> AutomationResult:
+            return AutomationResult(
+                metric_text="OK 42",
+                last_action="checked",
+                state={"runs": int(ctx.prev_state.get("runs", 0)) + 1},
+            )
+
+    driver = MockFleetDriver()
+    fleet = Fleet(driver)
+    orchestrator = FleetOrchestrator(fleet)
+    bundle_gen = AuditBundleGenerator(tmp_path / "audit")
+
+    # Fallback when automation_runner is None
+    mcp_none = create_mcp_server(
+        fleet, orchestrator, bundle_gen, include_tags={"automation"}
+    )
+    for tool_name, args in (
+        ("list_automations", {}),
+        (
+            "set_automation_enabled",
+            {"serial": "mock-android-01", "script_id": "dummy_watch", "enabled": True},
+        ),
+        (
+            "run_automation_once",
+            {"serial": "mock-android-01", "script_id": "dummy_watch"},
+        ),
+    ):
+        _, res = await mcp_none.call_tool(tool_name, args)
+        assert res["ok"] is False
+        assert "not configured" in res["error"]
+
+    # Active AutomationRunner
+    class _FakeRuntime:
+        def __init__(self) -> None:
+            self.fleet = fleet
+
+    runner = AutomationRunner(
+        runtime=_FakeRuntime(),
+        preview_cache=OrderedDict(),
+        preview_cache_ttl_fn=lambda: 0.8,
+        is_ios_fn=lambda dev: False,
+        state_path=tmp_path / "mcp_automations_state.json",
+        scripts=[_DummyAutomation()],
+    )
+    mcp_auto = create_mcp_server(
+        fleet,
+        orchestrator,
+        bundle_gen,
+        include_tags={"automation"},
+        automation_runner=runner,
+    )
+
+    _, listed = await mcp_auto.call_tool("list_automations", {})
+    assert listed["ok"] is True
+    assert listed["scripts"][0]["id"] == "dummy_watch"
+
+    _, enabled_res = await mcp_auto.call_tool(
+        "set_automation_enabled",
+        {"serial": "mock-android-01", "script_id": "dummy_watch", "enabled": True},
+    )
+    assert enabled_res["ok"] is True
+    assert enabled_res["state"]["enabled"] is True
+
+    _, run_res = await mcp_auto.call_tool(
+        "run_automation_once",
+        {"serial": "mock-android-01", "script_id": "dummy_watch"},
+    )
+    assert run_res["ok"] is True
+    assert run_res["state"]["metric_text"] == "OK 42"
+    assert run_res["state"]["last_action"] == "checked"
+
+    # Unknown script_id returns ok=False instead of raising
+    _, bad_set = await mcp_auto.call_tool(
+        "set_automation_enabled",
+        {"serial": "mock-android-01", "script_id": "unknown_script", "enabled": True},
+    )
+    assert bad_set["ok"] is False
+    assert "Unknown automation script" in bad_set["error"]
+
+    _, bad_run = await mcp_auto.call_tool(
+        "run_automation_once",
+        {"serial": "mock-android-01", "script_id": "unknown_script"},
+    )
+    assert bad_run["ok"] is False
+    assert "unknown_script" in bad_run["error"]

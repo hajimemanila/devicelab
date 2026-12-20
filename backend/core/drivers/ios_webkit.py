@@ -30,7 +30,12 @@ from backend.core.models import (
     UiNode,
     WebInspectResult,
 )
-from backend.core.security import validate_keycode, validate_serial, validate_url
+from backend.core.security import (
+    validate_deep_link,
+    validate_keycode,
+    validate_serial,
+    validate_url,
+)
 from backend.wda_proxy import WdaProxyClient, WdaProxyRegistry
 
 logger = logging.getLogger(__name__)
@@ -1039,6 +1044,59 @@ class IosWebKitDriver:
             "supported": True,
             "reason": str(last_exc) if last_exc is not None else "WDA launch failed",
             "package_or_bundle_id": package_or_bundle_id,
+        }
+
+    async def open_deep_link(self, serial: str, uri: str) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        safe_uri = validate_deep_link(uri)
+        try:
+            wda = self._get_wda_client(clean)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "serial": clean,
+                "uri": safe_uri,
+                "error": str(exc),
+            }
+        if wda is None:
+            return {
+                "ok": False,
+                "serial": clean,
+                "uri": safe_uri,
+                "error": "WDA client is not configured",
+            }
+        req_fn = getattr(wda, "_request_with_session", None)
+        open_url_fn = getattr(wda, "open_url", None)
+        if not callable(req_fn) and not callable(open_url_fn):
+            return {
+                "ok": False,
+                "serial": clean,
+                "uri": safe_uri,
+                "error": "WDA client does not support opening deep links",
+            }
+        try:
+            if callable(req_fn):
+                wda_res = await req_fn(
+                    "POST",
+                    "/session/{sid}/url",
+                    json_body={"url": safe_uri},
+                )
+            else:
+                wda_res = await open_url_fn(safe_uri)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "serial": clean,
+                "uri": safe_uri,
+                "error": str(exc),
+            }
+        self._invalidate_qa_cache(clean)
+        return {
+            "ok": True,
+            "serial": clean,
+            "uri": safe_uri,
+            "driver": "ios_webkit",
+            "wda_result": wda_res,
         }
 
     async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:

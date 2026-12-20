@@ -1662,3 +1662,104 @@ def test_static_repo_hygiene() -> None:
             assert forbidden_port not in content, f"Forbidden port referenced in {file_path}"
             if folder == "backend":
                 assert "shell=True" not in content, f"shell=True forbidden in {file_path}"
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://example.com/checkout?tab=pay",
+        "http://localhost:3000/items/42",
+        "x://status/123",
+        "myapp://settings/profile",
+        "  https://example.com/path  ",
+    ],
+)
+def test_validate_deep_link_accepts_safe_uris(uri: str) -> None:
+    from backend.core.security import validate_deep_link
+
+    assert validate_deep_link(uri) == uri.strip()
+
+
+@pytest.mark.parametrize(
+    "bad_uri",
+    [
+        "",
+        "   ",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "intent://scan/#Intent;scheme=zxing;end",
+        "data:text/html,hi",
+        "content://settings/secure",
+        "https://example.com/a;id",
+        "https://example.com/a?x=1&y=2",
+        "https://example.com/has space",
+        "https://example.com/ctrl\nline",
+        "https://example.com/" + ("a" * 2048),
+        "https://",
+        "myapp://",
+    ],
+)
+def test_validate_deep_link_rejects_unsafe_uris(bad_uri: str) -> None:
+    from backend.core.security import validate_deep_link
+
+    with pytest.raises(ValueError):
+        validate_deep_link(bad_uri)
+
+
+async def test_open_deep_link_mock_fleet_and_android(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shlex
+
+    from backend.core.drivers.mock_driver import MockFleetDriver
+    from backend.core.fleet import Fleet
+
+    mock_driver = MockFleetDriver()
+    fleet = Fleet(mock_driver)
+
+    mock_res = await mock_driver.open_deep_link("mock-android-01", "x://status/123")
+    assert mock_res == {
+        "ok": True,
+        "serial": "mock-android-01",
+        "uri": "x://status/123",
+        "driver": "mock",
+    }
+    assert mock_driver._last_deep_links["mock-android-01"] == "x://status/123"
+
+    fleet_res = await fleet.open_deep_link("mock-android-01", "myapp://settings/profile")
+    assert fleet_res["ok"] is True
+    assert fleet_res["uri"] == "myapp://settings/profile"
+    assert mock_driver._last_deep_links["mock-android-01"] == "myapp://settings/profile"
+
+    with pytest.raises(ValueError):
+        await fleet.open_deep_link("mock-android-01", "file:///etc/passwd")
+
+    android = AndroidAdbDriver()
+    recorded_cmds: list[tuple[str, ...]] = []
+
+    async def _fake_adb(serial: str, *args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append((serial, *args))
+        return subprocess.CompletedProcess(["adb", *args], 0, "Status: ok\n", "")
+
+    monkeypatch.setattr(android, "_adb", _fake_adb)
+    uri = "myapp://settings/profile?tab=1"
+    adb_res = await android.open_deep_link("mock-android-01", uri)
+    assert adb_res == {
+        "ok": True,
+        "serial": "mock-android-01",
+        "uri": uri,
+        "driver": "android_adb",
+    }
+    assert recorded_cmds == [
+        (
+            "mock-android-01",
+            "shell",
+            "am",
+            "start",
+            "-W",
+            "-a",
+            "android.intent.action.VIEW",
+            "-d",
+            shlex.quote(uri),
+        )
+    ]

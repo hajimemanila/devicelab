@@ -361,7 +361,7 @@ async def test_mcp_native_tag_isolation_and_execution(
 
     _, _, native_mcp = make_mcp_stack(tmp_path, include_tags={"native"})
     native_names = {t.name for t in await native_mcp.list_tools()}
-    assert native_names == {"list_devices", "run_native_workflow"}
+    assert native_names == {"list_devices", "run_native_workflow", "open_deep_link"}
 
     for tag_set in ({"fleet"}, {"notify"}, {"qa"}, {"core"}, {"hardware"}):
         _, _, scoped_mcp = make_mcp_stack(tmp_path, include_tags=tag_set)

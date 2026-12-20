@@ -25,7 +25,12 @@ from backend.core.models import (
     UiNode,
     WebInspectResult,
 )
-from backend.core.security import validate_keycode, validate_serial, validate_url
+from backend.core.security import (
+    validate_deep_link,
+    validate_keycode,
+    validate_serial,
+    validate_url,
+)
 
 _MOCK_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <hierarchy rotation="0">
@@ -324,6 +329,7 @@ class MockFleetDriver:
         self._soft_keyboard_visible: dict[str, bool] = {
             serial: False for serial in self._devices
         }
+        self._last_deep_links: dict[str, str] = {}
         self._last_inspect: dict[str, WebInspectResult] = {}
 
     async def _maybe_delay(self) -> None:
@@ -702,6 +708,19 @@ class MockFleetDriver:
             "ok": True,
             "supported": True,
             "package_or_bundle_id": package_or_bundle_id,
+        }
+
+    async def open_deep_link(self, serial: str, uri: str) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        safe_uri = validate_deep_link(uri)
+        await self._maybe_delay()
+        self._require_device(clean)
+        self._last_deep_links[clean] = safe_uri
+        return {
+            "ok": True,
+            "serial": clean,
+            "uri": safe_uri,
+            "driver": "mock",
         }
 
     async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:

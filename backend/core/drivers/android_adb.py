@@ -16,6 +16,7 @@ import base64
 import inspect
 import logging
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -42,7 +43,13 @@ from backend.core.models import (
     UiNode,
     WebInspectResult,
 )
-from backend.core.security import validate_keycode, validate_serial, validate_url, validate_xpath
+from backend.core.security import (
+    validate_deep_link,
+    validate_keycode,
+    validate_serial,
+    validate_url,
+    validate_xpath,
+)
 from backend.core.wifi_store import (
     WifiTargetStore,
     parse_adb_wifi_targets,
@@ -1464,6 +1471,53 @@ class AndroidAdbDriver:
             "package_or_bundle_id": package_or_bundle_id,
             "returncode": res.returncode,
             "output": stdout or stderr,
+        }
+
+    async def open_deep_link(self, serial: str, uri: str) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        safe_uri = validate_deep_link(uri)
+        try:
+            res = await self._adb(
+                clean,
+                "shell",
+                "am",
+                "start",
+                "-W",
+                "-a",
+                "android.intent.action.VIEW",
+                "-d",
+                shlex.quote(safe_uri),
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return {
+                "ok": False,
+                "serial": clean,
+                "uri": safe_uri,
+                "driver": "android_adb",
+                "error": str(exc),
+            }
+        stdout = (res.stdout or "").strip()
+        stderr = (res.stderr or "").strip()
+        combined_lower = f"{stdout}\n{stderr}".lower()
+        ok = (
+            res.returncode == 0
+            and "error:" not in combined_lower
+            and "unable to resolve intent" not in combined_lower
+        )
+        if ok:
+            self._invalidate_qa_cache(clean)
+            return {
+                "ok": True,
+                "serial": clean,
+                "uri": safe_uri,
+                "driver": "android_adb",
+            }
+        return {
+            "ok": False,
+            "serial": clean,
+            "uri": safe_uri,
+            "driver": "android_adb",
+            "error": stdout or stderr or f"adb exited with code {res.returncode}",
         }
 
     async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:

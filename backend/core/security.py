@@ -88,6 +88,14 @@ def validate_safe_filename(name: str) -> str:
     return name
 
 
+_DEEP_LINK_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]{0,31}$")
+_FORBIDDEN_DEEP_LINK_SCHEMES: frozenset[str] = frozenset(
+    {"javascript", "vbscript", "data", "file", "blob", "about", "content", "intent"}
+)
+_DEEP_LINK_FORBIDDEN_CHARS: frozenset[str] = frozenset(";&|`$()<>\\\"'")
+MAX_DEEP_LINK_LENGTH = 2048
+
+
 def validate_url(url: str) -> str:
     """Validate an HTTP/HTTPS URL with non-empty host and no control characters."""
     if not isinstance(url, str) or not url or any(ord(ch) < 32 for ch in url):
@@ -96,6 +104,36 @@ def validate_url(url: str) -> str:
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError(f"Only http/https URLs with a host are allowed: {url!r}")
     return url.strip()
+
+
+def validate_deep_link(uri: str) -> str:
+    """Validate an http(s) or custom-scheme deep link URI without shell metacharacters."""
+    if not isinstance(uri, str):
+        raise ValueError(f"Invalid deep link URI: {uri!r}")
+    cleaned = uri.strip()
+    if not cleaned:
+        raise ValueError("Invalid deep link URI: must not be empty")
+    if len(cleaned) > MAX_DEEP_LINK_LENGTH:
+        raise ValueError(
+            f"Invalid deep link URI: length exceeds maximum of {MAX_DEEP_LINK_LENGTH}"
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        raise ValueError("Invalid deep link URI: control or whitespace characters are not allowed")
+    if any(ch in _DEEP_LINK_FORBIDDEN_CHARS for ch in cleaned):
+        raise ValueError("Invalid deep link URI: forbidden shell metacharacter detected")
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme
+    if not scheme or not _DEEP_LINK_SCHEME_RE.fullmatch(scheme):
+        raise ValueError(f"Invalid deep link URI scheme: {scheme!r}")
+    scheme_lower = scheme.lower()
+    if scheme_lower in _FORBIDDEN_DEEP_LINK_SCHEMES:
+        raise ValueError(f"Forbidden deep link URI scheme: {scheme!r}")
+    if scheme_lower in {"http", "https"}:
+        if not parsed.netloc:
+            raise ValueError(f"Deep link {scheme} URI requires a host: {cleaned!r}")
+    elif not parsed.netloc and not parsed.path:
+        raise ValueError(f"Custom-scheme deep link URI requires netloc or path: {cleaned!r}")
+    return cleaned
 
 
 def allow_write() -> bool:
