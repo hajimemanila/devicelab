@@ -129,7 +129,7 @@ def test_handheld_touch_targets_and_zero_overflow(
         assert qa_metrics["qaClearCache"]["width"] >= 20, qa_metrics
         assert qa_metrics["qaClearCache"]["height"] >= 20, qa_metrics
 
-        assert len(qa_metrics["accordionHeaders"]) == 5, qa_metrics["accordionHeaders"]
+        assert len(qa_metrics["accordionHeaders"]) == 6, qa_metrics["accordionHeaders"]
         for ctrl in qa_metrics["accordionHeaders"]:
             assert ctrl["height"] >= 44, (width, height, "accordion", ctrl)
 
@@ -142,7 +142,7 @@ def test_handheld_touch_targets_and_zero_overflow(
         for ctrl in qa_metrics["fullscreenBtns"]:
             assert ctrl["height"] >= 36, (width, height, "fullscreen", ctrl)
 
-        assert len(qa_metrics["inspectorTabBtns"]) == 5
+        assert len(qa_metrics["inspectorTabBtns"]) == 6
         for ctrl in qa_metrics["inspectorTabBtns"]:
             assert ctrl["height"] >= 36, (width, height, "inspectorTab", ctrl)
             assert ctrl["scrollWidth"] <= ctrl["clientWidth"] + 1, (width, height, ctrl)

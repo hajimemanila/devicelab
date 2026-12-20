@@ -8,6 +8,7 @@ import hashlib
 import io
 import logging
 import os
+import re
 import subprocess
 import time
 import weakref
@@ -35,6 +36,7 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from backend.automations import AutomationRunner
 from backend.core.drivers.android_adb import AndroidAdbDriver
 from backend.core.drivers.base import PNG_MAGIC
 from backend.core.drivers.composite import CompositeDeviceDriver
@@ -412,6 +414,10 @@ class NativeWorkflowRequest(BaseModel):
         return value
 
 
+class AutomationToggleRequest(BaseModel):
+    enabled: bool
+
+
 async def _execute_device_route(
     serial: str,
     operation: Callable[[str], Awaitable[dict[str, Any]]],
@@ -486,9 +492,11 @@ def create_app(
         wifi_task: asyncio.Task[list[str]] | None = None
         if runtime.driver_mode in {"android", "hybrid"}:
             wifi_task = asyncio.create_task(autoconnect_wifi_adb_targets(runtime))
+        automation_runner.start()
         try:
             yield
         finally:
+            await automation_runner.stop()
             if wifi_task is not None and not wifi_task.done():
                 wifi_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -509,6 +517,20 @@ def create_app(
     app.state.preview_cache = preview_cache
     app.state.preview_locks = preview_locks
     app.state.platform_cache = platform_cache
+    automation_state_path = (
+        Path(output_dir) / "automations_state.json"
+        if runtime.driver_mode == "mock"
+        else None
+    )
+    automation_runner = AutomationRunner(
+        runtime=runtime,
+        preview_cache=preview_cache,
+        preview_cache_ttl_fn=lambda: PREVIEW_CACHE_TTL_SEC,
+        is_ios_fn=_is_ios_device,
+        wda_resolver=_resolve_wda,
+        state_path=automation_state_path,
+    )
+    app.state.automation_runner = automation_runner
 
     def _prune_expired_platform_cache(now: float) -> None:
         ttl = PLATFORM_CACHE_TTL_SEC
@@ -1399,6 +1421,34 @@ def create_app(
         }
         await runtime.fleet.broadcast("cockpit_focus", payload)
         return {"ok": True, **payload}
+
+    @app.get("/api/automations")
+    async def get_automations() -> dict[str, Any]:
+        return automation_runner.snapshot()
+
+    @app.post(
+        "/api/automations/{serial}/{script_id}",
+        dependencies=[Depends(require_auth)],
+    )
+    async def set_automation_enabled(
+        serial: str,
+        script_id: str,
+        body: AutomationToggleRequest,
+    ) -> dict[str, Any]:
+        clean = _safe_serial(serial)
+        clean_script_id = script_id.strip()
+        if not clean_script_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", clean_script_id):
+            raise HTTPException(status_code=400, detail=f"Invalid script_id: {script_id}")
+        try:
+            entry = automation_runner.set_enabled(clean, clean_script_id, body.enabled)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "serial": clean,
+            "script_id": clean_script_id,
+            **entry,
+            "snapshot": automation_runner.snapshot(),
+        }
 
     @app.websocket("/ws/events")
     async def ws_events(

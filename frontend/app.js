@@ -55,6 +55,7 @@ function defaultOpenAccordionsForMode(mode) {
       'console-net': false,
       'live-touch': false,
       hardware: false,
+      automation: false,
     };
   }
   if (mode === 'fleet') {
@@ -64,6 +65,7 @@ function defaultOpenAccordionsForMode(mode) {
       'console-net': false,
       'live-touch': false,
       hardware: false,
+      automation: false,
     };
   }
   return {
@@ -72,6 +74,7 @@ function defaultOpenAccordionsForMode(mode) {
     'console-net': false,
     'live-touch': true,
     hardware: false,
+    automation: false,
   };
 }
 
@@ -341,6 +344,9 @@ const state = {
   previewDiffMetrics: {},
   overviewTapTargets: loadStoredTapTargets(),
   overviewTapAimSerial: null,
+  automations: { scripts: [], devices: {}, metric_by_serial: {} },
+  automationToggleInFlight: {},
+  lastAutomationsFetchAt: 0,
   previewEtags: {},
   previewInFlight: {},
   previewSeq: {},
@@ -4637,7 +4643,8 @@ function buildGridCardViewModel(dev) {
       ? job?.logs?.[job.logs.length - 1] || dev.current_url
       : dev.current_url;
   const bboxesHtml = state.mode === 'qa' ? renderBboxesHtml(qaIssues, dev) : '';
-  const subText = `${dev.browser} · ${dev.viewport}`;
+  const subLead = getAutomationMetricText(dev.serial) || dev.browser;
+  const subText = `${subLead} · ${dev.viewport}`;
   const cardSig = [
     state.mode,
     isSelected ? '1' : '0',
@@ -5305,6 +5312,79 @@ function renderAccordionSection({ key, title, badgeHtml, contentHtml }) {
   `;
 }
 
+function getAutomationMetricText(serial) {
+  if (!serial) return '';
+  const val = state.automations?.metric_by_serial?.[serial];
+  return typeof val === 'string' && val.trim() ? val.trim() : '';
+}
+
+function formatAutomationTimestamp(tsSec) {
+  if (!tsSec) return '未実行';
+  const elapsedSec = Math.max(0, Math.floor(Date.now() / 1000 - Number(tsSec)));
+  if (elapsedSec < 5) return 'たった今';
+  if (elapsedSec < 60) return `${elapsedSec}s前`;
+  if (elapsedSec < 3600) return `${Math.floor(elapsedSec / 60)}m前`;
+  return `${Math.floor(elapsedSec / 3600)}h前`;
+}
+
+async function fetchAutomations({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && now - state.lastAutomationsFetchAt < 10_000) {
+    return;
+  }
+  state.lastAutomationsFetchAt = now;
+  try {
+    const data = await apiGet('/api/automations');
+    if (data && typeof data === 'object') {
+      state.automations = {
+        scripts: Array.isArray(data.scripts) ? data.scripts : [],
+        devices: data.devices && typeof data.devices === 'object' ? data.devices : {},
+        metric_by_serial:
+          data.metric_by_serial && typeof data.metric_by_serial === 'object'
+            ? data.metric_by_serial
+            : {},
+      };
+      renderGrid();
+      renderInspector();
+    }
+  } catch {
+    // Keep last known automation snapshot on transient errors.
+  }
+}
+
+async function toggleAutomationScript(serial, scriptId, nextEnabled) {
+  const key = `${serial}\0${scriptId}`;
+  if (state.automationToggleInFlight[key]) return;
+  state.automationToggleInFlight[key] = true;
+  renderInspector();
+  try {
+    const res = await apiPost(
+      `/api/automations/${encodeURIComponent(serial)}/${encodeURIComponent(scriptId)}`,
+      { enabled: Boolean(nextEnabled) }
+    );
+    if (res?.snapshot && typeof res.snapshot === 'object') {
+      state.automations = {
+        scripts: Array.isArray(res.snapshot.scripts) ? res.snapshot.scripts : [],
+        devices:
+          res.snapshot.devices && typeof res.snapshot.devices === 'object'
+            ? res.snapshot.devices
+            : {},
+        metric_by_serial:
+          res.snapshot.metric_by_serial && typeof res.snapshot.metric_by_serial === 'object'
+            ? res.snapshot.metric_by_serial
+            : {},
+      };
+    }
+    showToast(`Automation ${nextEnabled ? 'ON' : 'OFF'}: ${scriptId}`, nextEnabled ? 'pass' : 'info');
+    renderGrid();
+  } catch (err) {
+    showToast(`Automation 切替失敗: ${err.message}`, 'fail');
+  } finally {
+    delete state.automationToggleInFlight[key];
+    renderInspector();
+  }
+}
+
 function computeInspectorSignature(dev, inspect, job) {
   return JSON.stringify([
     dev.serial,
@@ -5333,6 +5413,8 @@ function computeInspectorSignature(dev, inspect, job) {
     state.consoleFilter,
     state.streamTransport,
     state.openAccordions,
+    state.automations,
+    state.automationToggleInFlight,
     job ? [job?.job_id ?? job?.id, job.status, job.layer, job.progress, job.logs] : null,
     inspect
       ? [inspect.url, inspect.cached, inspect.console_logs, inspect.network_logs]
@@ -5654,6 +5736,56 @@ function renderInspector() {
     </div>
   `;
 
+  const automationScripts = Array.isArray(state.automations?.scripts)
+    ? state.automations.scripts
+    : [];
+  const devAutomations = state.automations?.devices?.[dev.serial] || {};
+  const enabledAutomationCount = automationScripts.filter((s) => devAutomations[s.id]?.enabled).length;
+  const automationBadge =
+    enabledAutomationCount > 0
+      ? `<span class="badge-chip is-pass">${enabledAutomationCount} ON</span>`
+      : '<span class="badge-chip">OFF</span>';
+  const automationContent = automationScripts.length
+    ? `<div class="automation-list">${automationScripts
+        .map((script) => {
+          const entry = devAutomations[script.id] || {};
+          const enabled = Boolean(entry.enabled);
+          const busy = Boolean(state.automationToggleInFlight[`${dev.serial}\0${script.id}`]);
+          const metaParts = [
+            `${Math.round(Number(script.interval_sec) || 60)}s周期`,
+            `実行: ${formatAutomationTimestamp(entry.last_run_at)}`,
+          ];
+          if (entry.last_action) metaParts.push(entry.last_action);
+          const metricHtml = entry.metric_text
+            ? `<span class="badge-chip is-info mono">${escapeHtml(entry.metric_text)}</span>`
+            : '';
+          const errorHtml = entry.last_error
+            ? `<div class="automation-item__err mono">${escapeHtml(entry.last_error)}</div>`
+            : '';
+          return `
+            <div class="automation-item" data-automation-script="${escapeHtml(script.id)}">
+              <div class="automation-item__head">
+                <div class="automation-item__title-wrap">
+                  <div class="automation-item__title">${escapeHtml(script.name || script.id)}</div>
+                  ${metricHtml}
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-sm automation-item__toggle${enabled ? ' btn-info' : ' btn-secondary'}"
+                  data-automation-toggle="${escapeHtml(script.id)}"
+                  data-automation-serial="${escapeHtml(dev.serial)}"
+                  data-automation-enabled="${enabled ? 'true' : 'false'}"
+                  aria-pressed="${enabled ? 'true' : 'false'}"
+                  ${busy ? 'disabled' : ''}
+                >${enabled ? 'ON' : 'OFF'}</button>
+              </div>
+              <div class="device-sub mono automation-item__meta">${escapeHtml(metaParts.join(' · '))}</div>
+              ${errorHtml}
+            </div>`;
+        })
+        .join('')}</div>`
+    : '<div class="device-sub">登録されている Automation スクリプトはありません。</div>';
+
   els.inspectorBody.innerHTML = [
     renderAccordionSection({
       key: 'visual-qa',
@@ -5685,6 +5817,12 @@ function renderInspector() {
       badgeHtml: hardwareBadge,
       contentHtml: hardwareContent,
     }),
+    renderAccordionSection({
+      key: 'automation',
+      title: 'Automation',
+      badgeHtml: automationBadge,
+      contentHtml: automationContent,
+    }),
   ].join('');
 
   els.inspectorBody.scrollTop = prevScrollTop;
@@ -5710,6 +5848,18 @@ function renderInspector() {
       if (nextOpen && key === 'console-net' && state.selectedSerial) {
         ensureInspection(state.selectedSerial);
       }
+      if (nextOpen && key === 'automation') {
+        void fetchAutomations({ force: true });
+      }
+    });
+  }
+
+  for (const autoBtn of els.inspectorBody.querySelectorAll('[data-automation-toggle]')) {
+    autoBtn.addEventListener('click', () => {
+      const scriptId = autoBtn.getAttribute('data-automation-toggle') || '';
+      const serial = autoBtn.getAttribute('data-automation-serial') || dev.serial;
+      const currentlyEnabled = autoBtn.getAttribute('data-automation-enabled') === 'true';
+      void toggleAutomationScript(serial, scriptId, !currentlyEnabled);
     });
   }
 
@@ -7239,6 +7389,7 @@ async function runLiveMonitorTick() {
     if (visibleSerials.length > 0) {
       await previewRequestPool.enqueueMany(visibleSerials, { scheduled: true });
     }
+    void fetchAutomations();
   } finally {
     state.liveMonitorSweepInFlight = false;
     if (
@@ -9367,7 +9518,7 @@ renderLiveControls();
 applyGridLayout();
 renderAll();
 setupWebSocket();
-Promise.all([loadHealth(), refreshAll({ refreshShots: true })])
+Promise.all([loadHealth(), refreshAll({ refreshShots: true }), fetchAutomations({ force: true })])
   .then(() => {
     applyInitialUrlFocusOnce();
   })

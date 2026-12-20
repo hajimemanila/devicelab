@@ -4523,6 +4523,59 @@ dialog.live-touch-modal::backdrop {
 }
 
 /* Non-blocking Toast Stack */
+.automation-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.automation-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+
+.automation-item__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.automation-item__title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.automation-item__title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.automation-item__toggle {
+  flex-shrink: 0;
+  min-width: 48px;
+}
+
+.automation-item__meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.automation-item__err {
+  font-size: 10.5px;
+  color: var(--fail-text);
+  word-break: break-word;
+}
+
 .toast-stack {
   position: fixed;
   top: calc(104px + var(--sat));
