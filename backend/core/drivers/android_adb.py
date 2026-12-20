@@ -54,11 +54,24 @@ from backend.core.wifi_store import (
 logger = logging.getLogger(__name__)
 
 _PUSH_UPDATE_PACKAGES = frozenset({"com.discord"})
-_OVERVIEW_SCROLL_SWIPE_DURATION_MS = 240
 _OVERVIEW_SCROLL_SWIPE_X_PCT = 50.0
-_OVERVIEW_SCROLL_SWIPE_PCT: dict[str, tuple[float, float, float, float]] = {
-    "KEYCODE_PAGE_DOWN": (_OVERVIEW_SCROLL_SWIPE_X_PCT, 72.0, _OVERVIEW_SCROLL_SWIPE_X_PCT, 28.0),
-    "KEYCODE_PAGE_UP": (_OVERVIEW_SCROLL_SWIPE_X_PCT, 28.0, _OVERVIEW_SCROLL_SWIPE_X_PCT, 72.0),
+# (x1_pct, y1_pct, x2_pct, y2_pct, duration_ms)
+# PgUp starts at y=45% to stay below browser toolbars/fixed headers and avoid pull-to-refresh.
+_OVERVIEW_SCROLL_SWIPES: dict[str, tuple[float, float, float, float, int]] = {
+    "KEYCODE_PAGE_DOWN": (
+        _OVERVIEW_SCROLL_SWIPE_X_PCT,
+        72.0,
+        _OVERVIEW_SCROLL_SWIPE_X_PCT,
+        28.0,
+        260,
+    ),
+    "KEYCODE_PAGE_UP": (
+        _OVERVIEW_SCROLL_SWIPE_X_PCT,
+        45.0,
+        _OVERVIEW_SCROLL_SWIPE_X_PCT,
+        82.0,
+        290,
+    ),
 }
 
 
@@ -235,6 +248,8 @@ def parse_display_info(
     )
     if not rot_match:
         rot_match = re.search(r"\bmCurrentRotation=ROTATION_(0|90|180|270)\b", dumpsys_output)
+    if not rot_match:
+        rot_match = re.search(r"\bSurfaceOrientation:\s*(0|1|2|3)\b", dumpsys_output)
     rot_val = rot_match.group(1) if rot_match else "0"
     is_landscape = rot_val in {"1", "3", "90", "270"}
 
@@ -247,7 +262,10 @@ def parse_display_info(
             base_w, base_h = int(init_match.group(1)), int(init_match.group(2))
         else:
             base_w, base_h = 1080, 2400
-        width, height = (base_h, base_w) if is_landscape else (base_w, base_h)
+        if is_landscape and base_w < base_h:
+            width, height = base_h, base_w
+        else:
+            width, height = base_w, base_h
 
     return width, height, density, is_landscape
 
@@ -658,6 +676,24 @@ class AndroidAdbDriver:
             raise KeyError(f"Android device not connected: {clean}")
         return _parse_screen_size(res.stdout)
 
+    async def _read_display_size(self, serial: str) -> tuple[int, int]:
+        """Read rotation-aware display dimensions via dumpsys window displays / dumpsys input."""
+        clean = validate_serial(serial)
+        size_res, display_res = await asyncio.gather(
+            self._adb(clean, "shell", "wm", "size"),
+            self._adb(clean, "shell", "dumpsys", "window", "displays"),
+        )
+        if size_res.returncode != 0:
+            raise KeyError(f"Android device not connected: {clean}")
+        display_out = display_res.stdout if display_res.returncode == 0 else ""
+        if not display_out.strip():
+            with suppress(OSError, subprocess.SubprocessError):
+                input_res = await self._adb(clean, "shell", "dumpsys", "input", timeout=5.0)
+                if input_res.returncode == 0:
+                    display_out = input_res.stdout
+        width, height, _, _ = parse_display_info(display_out, wm_size_output=size_res.stdout)
+        return width, height
+
     async def _inspect_device(self, dev: Any) -> DeviceInfo:
         serial = validate_serial(dev.serial)
         (
@@ -874,9 +910,11 @@ class AndroidAdbDriver:
         self._invalidate_qa_cache(clean)
         return {"status": "ok", "serial": clean, "x": px, "y": py}
 
-    async def swipe(
+    async def _swipe_with_size(
         self,
         serial: str,
+        width: int,
+        height: int,
         x1_pct: float,
         y1_pct: float,
         x2_pct: float,
@@ -884,7 +922,6 @@ class AndroidAdbDriver:
         duration_ms: int = 250,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
-        width, height = await self._read_screen_size(clean)
         x1 = int(width * (max(0.0, min(100.0, x1_pct)) / 100.0))
         y1 = int(height * (max(0.0, min(100.0, y1_pct)) / 100.0))
         x2 = int(width * (max(0.0, min(100.0, x2_pct)) / 100.0))
@@ -903,6 +940,21 @@ class AndroidAdbDriver:
             "y2": y2,
             "duration_ms": clamped_ms,
         }
+
+    async def swipe(
+        self,
+        serial: str,
+        x1_pct: float,
+        y1_pct: float,
+        x2_pct: float,
+        y2_pct: float,
+        duration_ms: int = 250,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        width, height = await self._read_screen_size(clean)
+        return await self._swipe_with_size(
+            clean, width, height, x1_pct, y1_pct, x2_pct, y2_pct, duration_ms=duration_ms
+        )
 
     async def _read_foreground_package(self, serial: str) -> str | None:
         clean = validate_serial(serial)
@@ -924,15 +976,18 @@ class AndroidAdbDriver:
     async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
         clean = validate_serial(serial)
         clean_code = validate_keycode(keycode)
-        if clean_code in _OVERVIEW_SCROLL_SWIPE_PCT:
-            x1, y1, x2, y2 = _OVERVIEW_SCROLL_SWIPE_PCT[clean_code]
-            swipe_res = await self.swipe(
+        if clean_code in _OVERVIEW_SCROLL_SWIPES:
+            x1, y1, x2, y2, duration_ms = _OVERVIEW_SCROLL_SWIPES[clean_code]
+            width, height = await self._read_display_size(clean)
+            swipe_res = await self._swipe_with_size(
                 clean,
+                width,
+                height,
                 x1,
                 y1,
                 x2,
                 y2,
-                duration_ms=_OVERVIEW_SCROLL_SWIPE_DURATION_MS,
+                duration_ms=duration_ms,
             )
             return {
                 **swipe_res,

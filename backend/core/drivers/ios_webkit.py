@@ -64,6 +64,23 @@ _IOS_OVERVIEW_SCROLL_SWIPE_NORM: dict[str, tuple[float, float, float, float]] = 
         0.72,
     ),
 }
+_IOS_PULL_REFRESH_SWIPE_NORM = (0.5, 0.22, 0.5, 0.78)
+_IOS_PULL_REFRESH_DURATION_SEC = 0.35
+_WDA_CMD_R_ACTIONS: dict[str, Any] = {
+    "actions": [
+        {
+            "type": "key",
+            "id": "keyboard1",
+            "actions": [
+                {"type": "keyDown", "value": "\uE03D"},
+                {"type": "keyDown", "value": "r"},
+                {"type": "pause", "duration": 40},
+                {"type": "keyUp", "value": "r"},
+                {"type": "keyUp", "value": "\uE03D"},
+            ],
+        }
+    ]
+}
 
 DEFAULT_IOS_SCREENSHOT_CONCURRENCY = 2
 MIN_IOS_SCREENSHOT_CONCURRENCY = 1
@@ -607,41 +624,88 @@ class IosWebKitDriver:
         clean = validate_serial(serial)
         clean_code = validate_keycode(keycode)
         if clean_code == "KEYCODE_F5":
+            reload_error: str | None = None
+            ws_url: str | None = None
             try:
                 ws_url = await self._resolve_debugger_ws_url(clean)
             except Exception as exc:
                 logger.warning("iOS iwdp lookup failed for %s: %s", clean, exc)
-                return {
-                    "status": "unsupported_tier2_keyevent",
-                    "reason": f"iwdp_unavailable: {exc}",
-                }
-            if not ws_url:
-                return {
-                    "status": "unsupported_tier2_keyevent",
-                    "reason": "no_webkit_inspector_target",
-                }
+                reload_error = f"iwdp_unavailable: {exc}"
+            if ws_url:
+                try:
+                    replies = await self._send_inspector_commands(
+                        ws_url, [("Page.reload", {"ignoreCache": False})]
+                    )
+                    if any(isinstance(r, dict) and "error" in r for r in (replies or [])):
+                        err = next(
+                            r.get("error")
+                            for r in replies
+                            if isinstance(r, dict) and "error" in r
+                        )
+                        reload_error = f"iwdp_reload_error: {err}"
+                    else:
+                        self._invalidate_qa_cache(clean)
+                        return {
+                            "status": "ok",
+                            "serial": clean,
+                            "keycode": clean_code,
+                            "mode": "iwdp_reload",
+                        }
+                except Exception as exc:
+                    logger.warning("iOS Page.reload failed for %s: %s", clean, exc)
+                    reload_error = f"iwdp_reload_failed: {exc}"
+            elif reload_error is None:
+                reload_error = "no_webkit_inspector_target"
+
+            # 2. Try WDA Cmd+R keyboard action before pull-to-refresh swipe.
+            cmd_r_error: str | None = None
+            wda: Any = None
             try:
-                replies = await self._send_inspector_commands(
-                    ws_url, [("Page.reload", {"ignoreCache": False})]
+                wda = self._get_wda_client(clean)
+                if hasattr(wda, "_request_with_session"):
+                    await wda._request_with_session(
+                        "POST",
+                        "/session/{sid}/actions",
+                        json_body=_WDA_CMD_R_ACTIONS,
+                    )
+                    self._invalidate_qa_cache(clean)
+                    return {
+                        "status": "ok",
+                        "serial": clean,
+                        "keycode": clean_code,
+                        "mode": "wda_cmd_r",
+                        "fallback_reason": reload_error,
+                    }
+                cmd_r_error = "wda_cmd_r_unavailable"
+            except Exception as exc:
+                logger.warning("iOS WDA Cmd+R failed for %s: %s", clean, exc)
+                cmd_r_error = f"wda_cmd_r_failed: {exc}"
+
+            # 3. Fall back to WDA Pull-to-Refresh swipe when iwdp and Cmd+R are unavailable.
+            fx, fy, tx, ty = _IOS_PULL_REFRESH_SWIPE_NORM
+            try:
+                if wda is None:
+                    wda = self._get_wda_client(clean)
+                swipe_res = await wda.swipe(
+                    fx, fy, tx, ty, duration=_IOS_PULL_REFRESH_DURATION_SEC
                 )
             except Exception as exc:
-                logger.warning("iOS Page.reload failed for %s: %s", clean, exc)
+                logger.warning("iOS WDA pull-to-refresh failed for %s: %s", clean, exc)
                 return {
                     "status": "unsupported_tier2_keyevent",
-                    "reason": f"iwdp_reload_failed: {exc}",
-                }
-            if any(isinstance(r, dict) and "error" in r for r in (replies or [])):
-                err = next(r.get("error") for r in replies if isinstance(r, dict) and "error" in r)
-                return {
-                    "status": "unsupported_tier2_keyevent",
-                    "reason": f"iwdp_reload_error: {err}",
+                    "reason": (
+                        f"{reload_error}; {cmd_r_error}; wda_pull_refresh_failed: {exc}"
+                    ),
                 }
             self._invalidate_qa_cache(clean)
+            extra = swipe_res if isinstance(swipe_res, dict) else {}
             return {
+                **extra,
                 "status": "ok",
                 "serial": clean,
                 "keycode": clean_code,
-                "mode": "iwdp_reload",
+                "mode": "wda_pull_refresh",
+                "fallback_reason": f"{reload_error}; {cmd_r_error}",
             }
         if clean_code in _IOS_OVERVIEW_SCROLL_SWIPE_NORM:
             fx, fy, tx, ty = _IOS_OVERVIEW_SCROLL_SWIPE_NORM[clean_code]

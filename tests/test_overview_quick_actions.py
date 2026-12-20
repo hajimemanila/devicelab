@@ -182,15 +182,18 @@ async def test_android_keyevent_unifies_scroll_to_swipe_and_routes_f5(
         res_dn = await driver.keyevent(serial, "KEYCODE_PAGE_DOWN")
         assert res_dn["status"] == "ok"
         assert res_dn["mode"] == "swipe"
-        assert ("shell", "input", "swipe", "600", "1922", "600", "747", "240") in commands
+        assert ("shell", "input", "swipe", "600", "1922", "600", "747", "260") in commands
         assert not any(cmd[:3] == ("shell", "input", "keyevent") for cmd in commands)
-        assert not any(cmd[:2] == ("shell", "dumpsys") for cmd in commands)
+        assert ("shell", "dumpsys", "window") not in commands
+        assert ("shell", "dumpsys", "activity", "activities") not in commands
 
         commands.clear()
         res_up = await driver.keyevent(serial, "KEYCODE_PAGE_UP")
         assert res_up["status"] == "ok"
         assert res_up["mode"] == "swipe"
-        assert ("shell", "input", "swipe", "600", "747", "600", "1922", "240") in commands
+        # PgUp starts at y=45% (1201 on 2670px) to stay below browser toolbars/fixed headers.
+        assert res_up["y1"] >= int(2670 * 0.45)
+        assert ("shell", "input", "swipe", "600", "1201", "600", "2189", "290") in commands
         assert not any(cmd[:3] == ("shell", "input", "keyevent") for cmd in commands)
 
     # 2. F5 checks foreground package: Discord skips, Chrome/unknown send KEYCODE_F5.
@@ -238,9 +241,23 @@ async def test_ios_keyevent_reload_wda_swipe_and_unsupported_keys(
     inspector_calls: list[tuple[str, list[tuple[str, dict[str, Any]]]]] = []
     ws_url_value: str | None = "ws://127.0.0.1:9222/devtools/page/1"
     inspector_replies: list[dict[str, Any]] = [{"id": 1, "result": {}}]
+    cmd_r_calls: list[tuple[str, str, dict[str, Any] | None]] = []
+    should_fail_cmd_r = False
     should_fail_wda = False
 
     class _FakeWda:
+        async def _request_with_session(
+            self,
+            method: str,
+            path_template: str,
+            *,
+            json_body: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            if should_fail_cmd_r:
+                raise RuntimeError("key actions unsupported")
+            cmd_r_calls.append((method, path_template, json_body))
+            return {"value": None}
+
         async def swipe(
             self,
             fx: float,
@@ -269,7 +286,7 @@ async def test_ios_keyevent_reload_wda_swipe_and_unsupported_keys(
     monkeypatch.setattr(driver, "_resolve_debugger_ws_url", _fake_resolve)
     monkeypatch.setattr(driver, "_send_inspector_commands", _fake_send)
 
-    # F5 with active iwdp target -> Page.reload.
+    # 1. F5 with active iwdp target -> Page.reload.
     res_f5 = await driver.keyevent(serial, "KEYCODE_F5")
     assert res_f5["status"] == "ok"
     assert res_f5["mode"] == "iwdp_reload"
@@ -277,13 +294,32 @@ async def test_ios_keyevent_reload_wda_swipe_and_unsupported_keys(
         ("ws://127.0.0.1:9222/devtools/page/1", [("Page.reload", {"ignoreCache": False})])
     ]
 
-    # F5 without iwdp target -> unsupported (triggers HTTP 501 in api_server).
+    # 2. F5 without iwdp target -> WDA Cmd+R action.
     ws_url_value = None
-    res_f5_no_target = await driver.keyevent(serial, "KEYCODE_F5")
-    assert res_f5_no_target["status"] == "unsupported_tier2_keyevent"
-    assert res_f5_no_target["reason"] == "no_webkit_inspector_target"
+    swipe_calls.clear()
+    cmd_r_calls.clear()
+    res_f5_cmd_r = await driver.keyevent(serial, "KEYCODE_F5")
+    assert res_f5_cmd_r["status"] == "ok"
+    assert res_f5_cmd_r["mode"] == "wda_cmd_r"
+    assert res_f5_cmd_r["fallback_reason"] == "no_webkit_inspector_target"
+    assert len(cmd_r_calls) == 1
+    assert cmd_r_calls[0][0] == "POST"
+    assert cmd_r_calls[0][1] == "/session/{sid}/actions"
+    assert cmd_r_calls[0][2]["actions"][0]["type"] == "key"
+    assert swipe_calls == []
+
+    # 3. F5 when both iwdp and Cmd+R fail -> WDA pull-to-refresh (0.5, 0.22 -> 0.78, dur=0.35).
+    should_fail_cmd_r = True
+    swipe_calls.clear()
+    res_f5_fallback = await driver.keyevent(serial, "KEYCODE_F5")
+    assert res_f5_fallback["status"] == "ok"
+    assert res_f5_fallback["mode"] == "wda_pull_refresh"
+    assert "no_webkit_inspector_target" in res_f5_fallback["fallback_reason"]
+    assert "wda_cmd_r_failed" in res_f5_fallback["fallback_reason"]
+    assert swipe_calls == [(0.5, 0.22, 0.5, 0.78, 0.35)]
 
     # PgDn / PgUp -> WDA normalized swipe (0.5, 0.72 <-> 0.28, duration=0.24).
+    swipe_calls.clear()
     res_dn = await driver.keyevent(serial, "KEYCODE_PAGE_DOWN")
     res_up = await driver.keyevent(serial, "KEYCODE_PAGE_UP")
     assert res_dn["status"] == "ok" and res_dn["mode"] == "wda_swipe"
@@ -293,8 +329,14 @@ async def test_ios_keyevent_reload_wda_swipe_and_unsupported_keys(
         (0.5, 0.28, 0.5, 0.72, 0.24),
     ]
 
-    # WDA failure -> explicit unsupported response (no silent success).
+    # 4. All three fail -> explicit unsupported response (no silent ok).
     should_fail_wda = True
+    res_f5_err = await driver.keyevent(serial, "KEYCODE_F5")
+    assert res_f5_err["status"] == "unsupported_tier2_keyevent"
+    assert "no_webkit_inspector_target" in res_f5_err["reason"]
+    assert "wda_cmd_r_failed" in res_f5_err["reason"]
+    assert "wda_pull_refresh_failed" in res_f5_err["reason"]
+
     res_dn_err = await driver.keyevent(serial, "KEYCODE_PAGE_DOWN")
     assert res_dn_err["status"] == "unsupported_tier2_keyevent"
     assert "wda_swipe_failed" in res_dn_err["reason"]
@@ -302,6 +344,57 @@ async def test_ios_keyevent_reload_wda_swipe_and_unsupported_keys(
     # Other keys remain unsupported.
     res_back = await driver.keyevent(serial, "KEYCODE_BACK")
     assert res_back["status"] == "unsupported_tier2_keyevent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rotation_output", ["mRotation=1\n", "SurfaceOrientation: 3\n"])
+async def test_android_landscape_tablet_swipe_uses_rotated_display_size(
+    monkeypatch: pytest.MonkeyPatch,
+    rotation_output: str,
+) -> None:
+    """Landscape tablet (wm size 1880x3008 + rotation 1/3) swaps to 3008x1880 for PgDn/PgUp."""
+    driver = AndroidAdbDriver()
+    serial = "mock-android-tab-01"
+    commands: list[tuple[str, ...]] = []
+
+    async def _fake_adb(
+        target_serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        assert target_serial == serial
+        commands.append(args)
+        if args == ("shell", "wm", "size"):
+            return subprocess.CompletedProcess(
+                args, 0, stdout="Physical size: 1880x3008\n", stderr=""
+            )
+        if args == ("shell", "dumpsys", "window", "displays"):
+            if rotation_output.startswith("SurfaceOrientation"):
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout=rotation_output, stderr="")
+        if args == ("shell", "dumpsys", "input"):
+            return subprocess.CompletedProcess(args, 0, stdout=rotation_output, stderr="")
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(driver, "_adb", _fake_adb)
+
+    res_dn = await driver.keyevent(serial, "KEYCODE_PAGE_DOWN")
+    assert res_dn["status"] == "ok"
+    assert res_dn["mode"] == "swipe"
+    assert res_dn["x1"] == 1504
+    assert res_dn["y1"] == 1353
+    assert res_dn["y1"] < 1880
+    assert res_dn["x2"] == 1504
+    assert res_dn["y2"] == 526
+    assert res_dn["duration_ms"] == 260
+    assert ("shell", "input", "swipe", "1504", "1353", "1504", "526", "260") in commands
+
+    commands.clear()
+    res_up = await driver.keyevent(serial, "KEYCODE_PAGE_UP")
+    assert res_up["status"] == "ok"
+    assert res_up["mode"] == "swipe"
+    assert res_up["y1"] >= int(1880 * 0.45)
+    assert (res_up["x1"], res_up["y1"], res_up["x2"], res_up["y2"]) == (1504, 846, 1504, 1541)
+    assert res_up["duration_ms"] == 290
+    assert ("shell", "input", "swipe", "1504", "846", "1504", "1541", "290") in commands
 
 
 def test_keyevent_unsupported_reason_included_in_http_501_detail(
