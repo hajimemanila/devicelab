@@ -9,7 +9,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <link rel="apple-touch-icon" href="/icons/icon-192.png" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261220-overview-diff-gauge" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261220-overview-image-viewer" />
 </head>
 <body>
   <a href="#mainWorkspace" class="skip-link">メインコンテンツへ移動</a>
@@ -791,8 +791,13 @@
     <div class="toast-stack live-touch-toast-stack" id="liveTouchToastStack" role="status" aria-live="polite" aria-atomic="false"></div>
   </dialog>
 
+  <div id="imageViewer" class="image-viewer" role="dialog" aria-modal="true" aria-label="画像拡大ビューワー" hidden>
+    <button type="button" class="image-viewer__close" id="btnCloseImageViewer" aria-label="拡大ビューワーを閉じる" title="閉じる (Esc)">×</button>
+    <img id="imageViewerImg" class="image-viewer__img" alt="拡大画像プレビュー" draggable="false" />
+  </div>
+
   <div class="toast-stack" id="toastStack" role="status" aria-live="polite" aria-atomic="false"></div>
 
-  <script type="module" src="/static/app.js?v=20261220-overview-diff-gauge"></script>
+  <script type="module" src="/static/app.js?v=20261220-overview-image-viewer"></script>
 </body>
 </html>

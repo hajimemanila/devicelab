@@ -61,6 +61,7 @@ def test_overview_replaces_qa_metrics_with_quick_actions_and_preserves_other_mod
             {"action": "page_up", "label": "PgUp"},
             {"action": "page_down", "label": "PgDn"},
             {"action": "shot", "label": "Shot"},
+            {"action": "tap", "label": "Tap"},
         ]
         assert overview_state["iosF5AriaDisabled"] == "true"
         assert overview_state["iosShotAriaDisabled"] is None

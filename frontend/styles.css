@@ -1428,6 +1428,147 @@ body {
   pointer-events: none;
 }
 
+.card-tap-overlay {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2;
+}
+
+body:not([data-cockpit-mode="overview"]) .card-tap-overlay {
+  display: none;
+}
+
+.card-tap-overlay.is-aiming {
+  pointer-events: auto;
+  cursor: crosshair;
+  background: rgba(244, 63, 94, 0.14);
+  box-shadow: inset 0 0 0 2px rgba(244, 63, 94, 0.78);
+}
+
+.device-card.is-tap-aiming {
+  border-color: rgba(244, 63, 94, 0.85);
+}
+
+.card-tap-marker {
+  position: absolute;
+  width: 15px;
+  height: 15px;
+  transform: translate(0, 0);
+  pointer-events: none;
+  filter: drop-shadow(0 1px 1.5px rgba(15, 23, 42, 0.72));
+}
+
+.card-tap-marker__icon {
+  display: block;
+  width: 15px;
+  height: 15px;
+  overflow: visible;
+}
+
+.card-expand-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 4;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.62);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+  backdrop-filter: blur(4px);
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.card-expand-btn:hover {
+  background: rgba(15, 23, 42, 0.85);
+  border-color: rgba(255, 255, 255, 0.5);
+}
+
+body:not([data-cockpit-mode="overview"]) .card-expand-btn {
+  display: none;
+}
+
+.device-card.is-tap-aiming .card-expand-btn {
+  display: none;
+  pointer-events: none;
+}
+
+.image-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.92);
+  touch-action: none;
+}
+
+.image-viewer[hidden] {
+  display: none !important;
+}
+
+.image-viewer__img {
+  max-width: 100vw;
+  max-height: 100vh;
+  object-fit: contain;
+  transform-origin: center center;
+  will-change: transform;
+  user-select: none;
+  -webkit-user-drag: none;
+  touch-action: none;
+  cursor: zoom-in;
+}
+
+.image-viewer__img.is-zoomed {
+  cursor: grab;
+}
+
+.image-viewer__img.is-panning {
+  cursor: grabbing;
+}
+
+.image-viewer__close {
+  position: fixed;
+  top: max(14px, env(safe-area-inset-top));
+  right: max(14px, env(safe-area-inset-right));
+  z-index: 201;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+  color: #fff;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+  backdrop-filter: blur(6px);
+}
+
+.image-viewer__close:hover {
+  background: rgba(30, 41, 59, 0.92);
+  border-color: rgba(255, 255, 255, 0.55);
+}
+
 body[data-cockpit-mode="overview"] .preview-overlay-layer,
 body[data-cockpit-mode="fleet"] .preview-overlay-layer,
 body:not([data-cockpit-mode="qa"]) .preview-overlay-layer {
@@ -1570,7 +1711,7 @@ body:not([data-cockpit-mode="qa"]) .preview-overlay-layer {
 
 .card-metrics--overview-actions {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 4px;
 }
 
@@ -1579,14 +1720,25 @@ body:not([data-cockpit-mode="qa"]) .preview-overlay-layer {
   min-width: 0;
   height: 20px;
   min-height: 20px;
-  padding: 0 4px;
-  font-size: 10.5px;
+  padding: 0 3px;
+  font-size: 10px;
   font-weight: 600;
   line-height: 1;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   touch-action: manipulation;
+}
+
+.card-quick-btn--tap.has-target {
+  border-color: rgba(244, 63, 94, 0.55);
+  color: #fda4af;
+}
+
+.card-quick-btn--tap.is-aiming {
+  border-color: #fb7185;
+  background: rgba(244, 63, 94, 0.18);
+  color: #fff;
 }
 
 .card-quick-btn.is-unsupported {
@@ -1651,7 +1803,7 @@ body:not([data-cockpit-mode="qa"]) .preview-overlay-layer {
   }
 
   .card-metrics--overview-actions {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
   .metric-pill {
@@ -1758,6 +1910,32 @@ body:not([data-cockpit-mode="qa"]) .preview-overlay-layer {
 
 .card-diff.is-changed .card-diff__meta {
   color: var(--info);
+}
+
+.card-diff__aim-btn {
+  flex: 0 0 auto;
+  height: 16px;
+  min-width: 18px;
+  padding: 0 2px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: rgba(148, 163, 184, 0.08);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.card-diff__aim-btn:hover {
+  color: var(--text);
+  border-color: rgba(244, 63, 94, 0.5);
+}
+
+.card-diff__aim-btn.is-active {
+  color: #fff;
+  border-color: #fb7185;
+  background: rgba(244, 63, 94, 0.35);
 }
 
 .metrics-grid {
@@ -4571,6 +4749,48 @@ dialog.live-touch-modal::backdrop {
     min-height: var(--touch-target-primary);
     width: 100%;
     height: 100%;
+  }
+
+  .card-diff__aim-btn {
+    position: relative;
+    height: 28px;
+    min-width: 28px;
+    font-size: 13px;
+  }
+
+  .card-diff__aim-btn::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    min-width: var(--touch-target-primary);
+    min-height: var(--touch-target-primary);
+    width: 100%;
+    height: 100%;
+  }
+
+  .card-expand-btn {
+    width: 28px;
+    height: 28px;
+    font-size: 15px;
+  }
+
+  .card-expand-btn::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    min-width: var(--touch-target-primary);
+    min-height: var(--touch-target-primary);
+    width: 100%;
+    height: 100%;
+  }
+
+  .image-viewer__close {
+    width: var(--touch-target-primary);
+    height: var(--touch-target-primary);
   }
 
   .inspector-tabs {

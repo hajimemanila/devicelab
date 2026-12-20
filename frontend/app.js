@@ -5,6 +5,7 @@ const GRID_LAYOUT_STORAGE_KEY = 'devicelab.gridLayout';
 const DRAWER_COLLAPSED_STACKED_STORAGE_KEY = 'devicelab.drawerCollapsedStacked';
 const LIVE_MONITOR_INTERVAL_STORAGE_KEY = 'devicelab.liveMonitorIntervalMs';
 const DIFF_ENABLED_STORAGE_KEY = 'devicelab.overview.diffEnabledBySerial';
+const TAP_TARGET_STORAGE_KEY = 'devicelab.overview.tapTargetBySerial';
 const OVERVIEW_DIFF_GRID_SIZE = 32;
 const OVERVIEW_DIFF_TOP_SKIP_ROWS = Math.ceil(OVERVIEW_DIFF_GRID_SIZE * 0.1);
 const OVERVIEW_DIFF_PIXEL_THRESHOLD = 18;
@@ -234,6 +235,47 @@ function isOverviewDiffEnabled(serial) {
   return val !== false;
 }
 
+function normalizeTapTarget(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const xNorm = Number(raw.xNorm);
+  const yNorm = Number(raw.yNorm);
+  if (!Number.isFinite(xNorm) || !Number.isFinite(yNorm)) return null;
+  if (xNorm < 0 || xNorm > 1 || yNorm < 0 || yNorm > 1) return null;
+  return {
+    xNorm: Math.round(xNorm * 1000) / 1000,
+    yNorm: Math.round(yNorm * 1000) / 1000,
+  };
+}
+
+function loadStoredTapTargets() {
+  try {
+    const raw = window.localStorage.getItem(TAP_TARGET_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    const clean = {};
+    for (const [serial, value] of Object.entries(parsed)) {
+      const normalized = normalizeTapTarget(value);
+      if (normalized) {
+        clean[serial] = normalized;
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function saveTapTargets(map) {
+  try {
+    window.localStorage.setItem(TAP_TARGET_STORAGE_KEY, JSON.stringify(map || {}));
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 function computeFitAllGrid(deviceCount) {
   const n = Math.max(0, Number(deviceCount) || 0);
   if (n <= 2) return { cols: 2, rows: 1 };
@@ -297,6 +339,8 @@ const state = {
   previewDiffEnabled: loadStoredDiffEnabledMap(),
   previewDiffFrames: {},
   previewDiffMetrics: {},
+  overviewTapTargets: loadStoredTapTargets(),
+  overviewTapAimSerial: null,
   previewEtags: {},
   previewInFlight: {},
   previewSeq: {},
@@ -422,6 +466,9 @@ const els = {
   liveTouchTextInput: document.getElementById('liveTouchTextInput'),
   liveTouchTextClear: document.getElementById('liveTouchTextClear'),
   liveTouchToastStack: document.getElementById('liveTouchToastStack'),
+  imageViewer: document.getElementById('imageViewer'),
+  imageViewerImg: document.getElementById('imageViewerImg'),
+  btnCloseImageViewer: document.getElementById('btnCloseImageViewer'),
   liveTouchExternalLink: document.getElementById('liveTouchExternalLink'),
   liveTouchHttpsNotice: document.getElementById('liveTouchHttpsNotice'),
   liveTouchHttpsUrl: document.getElementById('liveTouchHttpsUrl'),
@@ -1513,13 +1560,22 @@ function syncPreviewOverlayForFrame(frame) {
   }
 
   const boundsKey = `${offsetX}|${offsetY}|${renderedW}|${renderedH}`;
-  if (overlay.dataset.overlayBounds === boundsKey) return;
-  overlay.dataset.overlayBounds = boundsKey;
+  if (overlay.dataset.overlayBounds !== boundsKey) {
+    overlay.dataset.overlayBounds = boundsKey;
+    overlay.style.left = `${offsetX}px`;
+    overlay.style.top = `${offsetY}px`;
+    overlay.style.width = `${renderedW}px`;
+    overlay.style.height = `${renderedH}px`;
+  }
 
-  overlay.style.left = `${offsetX}px`;
-  overlay.style.top = `${offsetY}px`;
-  overlay.style.width = `${renderedW}px`;
-  overlay.style.height = `${renderedH}px`;
+  const tapOverlay = frame.querySelector('.card-tap-overlay');
+  if (tapOverlay && tapOverlay.dataset.overlayBounds !== boundsKey) {
+    tapOverlay.dataset.overlayBounds = boundsKey;
+    tapOverlay.style.left = `${offsetX}px`;
+    tapOverlay.style.top = `${offsetY}px`;
+    tapOverlay.style.width = `${renderedW}px`;
+    tapOverlay.style.height = `${renderedH}px`;
+  }
 }
 
 function syncPreviewOverlayBounds(root = document) {
@@ -1654,6 +1710,140 @@ function recordPreviewFailure(serial, now = Date.now()) {
     PREVIEW_BACKOFF_BASE_MS * Math.pow(2, failures - 1)
   );
   state.previewBackoffUntil[serial] = now + delayMs;
+}
+
+const IMAGE_VIEWER_MIN_SCALE = 1.0;
+const IMAGE_VIEWER_MAX_SCALE = 6.0;
+const imageViewerState = {
+  open: false,
+  serial: null,
+  url: '',
+  needsRevoke: false,
+  scale: 1.0,
+  tx: 0,
+  ty: 0,
+  pointers: new Map(),
+  panStart: null,
+  pinchStart: null,
+  lastTapAt: 0,
+  triggerEl: null,
+};
+
+function revokePreviewUrlSafely(url) {
+  if (!url) return;
+  if (imageViewerState.open && imageViewerState.url === url) {
+    imageViewerState.needsRevoke = true;
+    return;
+  }
+  URL.revokeObjectURL(url);
+}
+
+function clampImageViewerTransform(scale, tx, ty) {
+  const nextScale = Math.max(IMAGE_VIEWER_MIN_SCALE, Math.min(IMAGE_VIEWER_MAX_SCALE, scale));
+  if (nextScale <= 1.001) {
+    return { scale: 1.0, tx: 0, ty: 0 };
+  }
+  const maxX = Math.max(0, (window.innerWidth || 1280) * (nextScale - 1) * 0.6);
+  const maxY = Math.max(0, (window.innerHeight || 720) * (nextScale - 1) * 0.6);
+  return {
+    scale: nextScale,
+    tx: Math.max(-maxX, Math.min(maxX, tx)),
+    ty: Math.max(-maxY, Math.min(maxY, ty)),
+  };
+}
+
+function applyImageViewerTransform() {
+  const { scale, tx, ty } = imageViewerState;
+  const img = els.imageViewerImg;
+  const viewer = els.imageViewer;
+  if (img) {
+    img.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+    img.classList.toggle('is-zoomed', scale > 1.01);
+  }
+  if (viewer) {
+    viewer.setAttribute('data-scale', scale.toFixed(2));
+    viewer.setAttribute('data-tx', String(Math.round(tx)));
+    viewer.setAttribute('data-ty', String(Math.round(ty)));
+  }
+}
+
+function resetImageViewerTransform() {
+  imageViewerState.scale = 1.0;
+  imageViewerState.tx = 0;
+  imageViewerState.ty = 0;
+  applyImageViewerTransform();
+}
+
+function openImageViewer(serial, triggerEl = null) {
+  if (!serial || !els.imageViewer || !els.imageViewerImg) return;
+  let url = state.previewObjectUrls[serial] || '';
+  if (!url) {
+    const cardImg = els.gridView?.querySelector(
+      `.device-card[data-serial="${CSS.escape(serial)}"] img[data-preview-serial]`
+    );
+    url = cardImg?.currentSrc || cardImg?.getAttribute('src') || '';
+  }
+  if (!url) {
+    showToast('表示中のプレビュー画像がありません', 'warn');
+    return;
+  }
+  if (imageViewerState.open) {
+    closeImageViewer({ restoreFocus: false });
+  }
+  imageViewerState.open = true;
+  imageViewerState.serial = serial;
+  imageViewerState.url = url;
+  imageViewerState.needsRevoke = false;
+  imageViewerState.pointers.clear();
+  imageViewerState.panStart = null;
+  imageViewerState.pinchStart = null;
+  imageViewerState.triggerEl = triggerEl instanceof HTMLElement ? triggerEl : null;
+
+  resetImageViewerTransform();
+  const dev = state.devices.find((d) => d.serial === serial);
+  els.imageViewerImg.alt = `${dev?.name || serial} 拡大プレビュー`;
+  els.imageViewerImg.src = url;
+  els.imageViewer.hidden = false;
+  els.btnCloseImageViewer?.focus();
+}
+
+function closeImageViewer({ restoreFocus = true } = {}) {
+  if (!imageViewerState.open) return;
+  const prevUrl = imageViewerState.url;
+  const prevSerial = imageViewerState.serial;
+  const needsRevoke = imageViewerState.needsRevoke;
+  const prevTrigger = imageViewerState.triggerEl;
+
+  imageViewerState.open = false;
+  imageViewerState.serial = null;
+  imageViewerState.url = '';
+  imageViewerState.needsRevoke = false;
+  imageViewerState.pointers.clear();
+  imageViewerState.panStart = null;
+  imageViewerState.pinchStart = null;
+  imageViewerState.triggerEl = null;
+
+  if (els.imageViewerImg) {
+    els.imageViewerImg.classList.remove('is-zoomed', 'is-panning');
+    els.imageViewerImg.style.transform = '';
+    els.imageViewerImg.removeAttribute('src');
+  }
+  if (els.imageViewer) {
+    els.imageViewer.hidden = true;
+    els.imageViewer.removeAttribute('data-scale');
+    els.imageViewer.removeAttribute('data-tx');
+    els.imageViewer.removeAttribute('data-ty');
+  }
+  if (needsRevoke && prevUrl && prevUrl !== state.previewObjectUrls[prevSerial]) {
+    URL.revokeObjectURL(prevUrl);
+  }
+  if (restoreFocus && prevTrigger && prevTrigger.isConnected) {
+    prevTrigger.focus();
+  }
+}
+
+function revokePreviewObjectUrlLater(prevUrl) {
+  setTimeout(() => revokePreviewUrlSafely(prevUrl), 250);
 }
 
 function resetPreviewBackoff(serial) {
@@ -1942,7 +2132,7 @@ async function executePreviewFrame(
       applyPreviewUrlToDom(serial, nextUrl);
       computeOverviewFrameDiff(serial, probe);
       if (prevUrl && prevUrl !== nextUrl) {
-        setTimeout(() => URL.revokeObjectURL(prevUrl), 250);
+        revokePreviewObjectUrlLater(prevUrl);
       }
       return nextUrl;
     } catch (err) {
@@ -3694,6 +3884,14 @@ function setCockpitMode(nextMode) {
   if (targetBtn) {
     syncToggleGroupButtons('[data-mode]', targetBtn);
   }
+  if (nextMode !== 'overview') {
+    if (state.overviewTapAimSerial) {
+      state.overviewTapAimSerial = null;
+    }
+    if (imageViewerState.open) {
+      closeImageViewer({ restoreFocus: false });
+    }
+  }
   if (nextMode !== 'qa') {
     if (state.view === 'compare') {
       state.view = 'grid';
@@ -3828,6 +4026,7 @@ const OVERVIEW_QUICK_ACTIONS = Object.freeze([
   { action: 'page_up', label: 'PgUp', keycode: 'KEYCODE_PAGE_UP', title: 'Page Up を送信' },
   { action: 'page_down', label: 'PgDn', keycode: 'KEYCODE_PAGE_DOWN', title: 'Page Down を送信' },
   { action: 'shot', label: 'Shot', keycode: null, title: '表示中のプレビュー画像を保存' },
+  { action: 'tap', label: 'Tap', keycode: null, title: '保存済み座標をタップ（右クリック/Shiftで再設定）' },
 ]);
 const overviewQuickActionCooldowns = new Map();
 
@@ -4040,8 +4239,125 @@ function buildCardDiffViewModel(dev) {
   };
 }
 
+function buildCardTapOverlayInnerHtml(serial) {
+  const target = state.overviewTapTargets[serial];
+  if (!target) return '';
+  const leftPct = (target.xNorm * 100).toFixed(2);
+  const topPct = (target.yNorm * 100).toFixed(2);
+  return `<span class="card-tap-marker" style="left: ${leftPct}%; top: ${topPct}%;" aria-hidden="true"><svg class="card-tap-marker__icon" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M0 0L13.2 5.8L7.3 7.3L5.8 13.2L0 0Z" fill="#ff4d4f" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round"/></svg></span>`;
+}
+
+function buildCardExpandBtnHtml(dev) {
+  const serial = dev?.serial || '';
+  return `<button type="button" class="card-expand-btn" data-card-expand="${escapeHtml(serial)}" aria-label="画像を拡大表示" title="画像を拡大表示">⤢</button>`;
+}
+
+function buildCardTapOverlayHtml(dev) {
+  const serial = dev?.serial || '';
+  const isAiming = state.overviewTapAimSerial === serial;
+  return `<div class="card-tap-overlay${isAiming ? ' is-aiming' : ''}" data-card-tap-overlay="${escapeHtml(serial)}">${buildCardTapOverlayInnerHtml(serial)}</div>`;
+}
+
+function syncCardTapOverlayDom(serial) {
+  if (!serial) return;
+  const card = els.gridView?.querySelector(`.device-card[data-serial="${CSS.escape(serial)}"]`);
+  if (!card) return;
+  const isAiming = state.overviewTapAimSerial === serial;
+  card.classList.toggle('is-tap-aiming', isAiming);
+  const overlay = card.querySelector('.card-tap-overlay');
+  if (overlay) {
+    overlay.classList.toggle('is-aiming', isAiming);
+    const nextInner = buildCardTapOverlayInnerHtml(serial);
+    if (overlay.innerHTML !== nextInner) {
+      overlay.innerHTML = nextInner;
+    }
+    const frame = card.querySelector('.preview-frame');
+    if (frame) {
+      syncPreviewOverlayForFrame(frame);
+    }
+  }
+  const tapBtn = card.querySelector('[data-card-quick-action="tap"]');
+  if (tapBtn) {
+    const target = state.overviewTapTargets[serial];
+    tapBtn.classList.toggle('has-target', Boolean(target));
+    tapBtn.classList.toggle('is-aiming', isAiming);
+    tapBtn.setAttribute('data-has-target', target ? '1' : '0');
+    const dev = state.devices.find((d) => d.serial === serial);
+    const devName = dev?.name || serial;
+    const detail = target
+      ? `座標 (${Math.round(target.xNorm * 100)}%, ${Math.round(target.yNorm * 100)}%) をタップ（右クリック/Shiftで再設定）`
+      : '座標未設定（クリックで照準モード）';
+    tapBtn.title = `${devName}: ${detail}`;
+    tapBtn.setAttribute('aria-label', `${devName}: ${detail}`);
+  }
+  const aimBtn = card.querySelector('[data-card-tap-aim]');
+  if (aimBtn) {
+    aimBtn.classList.toggle('is-active', isAiming);
+    aimBtn.setAttribute('aria-pressed', isAiming ? 'true' : 'false');
+  }
+}
+
+function enterOverviewTapAimMode(serial) {
+  if (!serial || state.mode !== 'overview') return;
+  const prev = state.overviewTapAimSerial;
+  state.overviewTapAimSerial = serial;
+  if (prev && prev !== serial) {
+    syncCardTapOverlayDom(prev);
+  }
+  syncCardTapOverlayDom(serial);
+  showToast('狙う場所をクリックして座標を保存してください', 'info');
+}
+
+function exitOverviewTapAimMode({ notify = false } = {}) {
+  const prev = state.overviewTapAimSerial;
+  if (!prev) return;
+  state.overviewTapAimSerial = null;
+  syncCardTapOverlayDom(prev);
+  if (notify) {
+    showToast('照準モードをキャンセルしました', 'info');
+  }
+}
+
+function toggleOverviewTapAimMode(serial) {
+  if (!serial || state.mode !== 'overview') return;
+  if (state.overviewTapAimSerial === serial) {
+    exitOverviewTapAimMode({ notify: true });
+    return;
+  }
+  enterOverviewTapAimMode(serial);
+}
+
+function handleOverviewTapAimPick(overlayEl, event) {
+  const serial = overlayEl.getAttribute('data-card-tap-overlay') || '';
+  if (!serial || state.overviewTapAimSerial !== serial) return;
+  const card = overlayEl.closest('.device-card');
+  const img = card?.querySelector('img[data-preview-serial]');
+  let point = img ? getContainedImagePoint(img, event.clientX, event.clientY, { clamp: true }) : null;
+  if (!point) {
+    const rect = overlayEl.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
+    point = {
+      x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)),
+    };
+  }
+  const normalized = normalizeTapTarget({ xNorm: point.x, yNorm: point.y });
+  if (!normalized) return;
+  state.overviewTapTargets[serial] = normalized;
+  saveTapTargets(state.overviewTapTargets);
+  state.overviewTapAimSerial = null;
+  syncCardTapOverlayDom(serial);
+  const dev = state.devices.find((d) => d.serial === serial);
+  const label = dev?.name || serial;
+  showToast(
+    `${label}: Tap 座標を保存しました (${Math.round(normalized.xNorm * 100)}%, ${Math.round(normalized.yNorm * 100)}%)`,
+    'pass'
+  );
+}
+
 function buildCardDiffHtml(dev) {
   const vm = buildCardDiffViewModel(dev);
+  const isAiming = state.overviewTapAimSerial === dev.serial;
   return `
     <div class="card-diff mono${vm.stateClass}" data-diff-serial="${escapeHtml(dev.serial)}" title="${escapeHtml(vm.title)}">
       <button type="button" class="card-diff__toggle${vm.enabled ? ' is-on' : ' is-off'}" data-card-diff-toggle="${escapeHtml(dev.serial)}" aria-pressed="${vm.enabled ? 'true' : 'false'}" aria-label="${escapeHtml(dev.name)} の画面差分監視を${vm.enabled ? 'OFF' : 'ON'}にする" title="${vm.enabled ? '差分監視 ON（クリックで OFF）' : '差分監視 OFF（クリックで ON）'}">${vm.enabled ? 'Δ' : 'OFF'}</button>
@@ -4049,6 +4365,7 @@ function buildCardDiffHtml(dev) {
         <div class="card-diff__fill" style="width: ${vm.barWidth}%"></div>
       </div>
       <span class="card-diff__meta">${escapeHtml(vm.metaText)}</span>
+      <button type="button" class="card-diff__aim-btn${isAiming ? ' is-active' : ''}" data-card-tap-aim="${escapeHtml(dev.serial)}" aria-pressed="${isAiming ? 'true' : 'false'}" aria-label="${escapeHtml(dev.name)} の Tap 照準を設定" title="Tap 照準を設定 / 解除">⌖</button>
     </div>`;
 }
 
@@ -4161,6 +4478,16 @@ function toggleOverviewDiff(serial) {
 function buildOverviewQuickActionsHtml(dev) {
   const canKeyevent = canSendOverviewKeyevent(dev);
   return OVERVIEW_QUICK_ACTIONS.map((spec) => {
+    if (spec.action === 'tap') {
+      const target = state.overviewTapTargets[dev.serial];
+      const isAiming = state.overviewTapAimSerial === dev.serial;
+      const cls = `btn btn-secondary btn-sm card-quick-btn card-quick-btn--tap${target ? ' has-target' : ''}${isAiming ? ' is-aiming' : ''}`;
+      const detail = target
+        ? `座標 (${Math.round(target.xNorm * 100)}%, ${Math.round(target.yNorm * 100)}%) をタップ（右クリック/Shiftで再設定）`
+        : '座標未設定（クリックで照準モード）';
+      const labelTitle = `${dev.name}: ${detail}`;
+      return `<button type="button" class="${cls}" data-card-quick-action="tap" data-serial="${escapeHtml(dev.serial)}" data-has-target="${target ? '1' : '0'}" aria-label="${escapeHtml(labelTitle)}" title="${escapeHtml(labelTitle)}">${spec.label}</button>`;
+    }
     const isUnsupported = Boolean(spec.keycode) && !canKeyevent;
     const ariaDisabled = isUnsupported ? ' aria-disabled="true"' : '';
     const extraClass = isUnsupported ? ' is-unsupported' : '';
@@ -4171,13 +4498,60 @@ function buildOverviewQuickActionsHtml(dev) {
   }).join('');
 }
 
-async function handleOverviewQuickAction(buttonEl) {
+async function handleOverviewQuickAction(buttonEl, { shiftKey = false } = {}) {
   if (!(buttonEl instanceof HTMLButtonElement)) return;
   const serial = buttonEl.getAttribute('data-serial') || '';
   const action = buttonEl.getAttribute('data-card-quick-action') || '';
   const spec = OVERVIEW_QUICK_ACTIONS.find((item) => item.action === action);
   const dev = state.devices.find((d) => d.serial === serial);
   if (!serial || !spec || !dev) return;
+
+  if (action === 'tap') {
+    if (shiftKey) {
+      toggleOverviewTapAimMode(serial);
+      return;
+    }
+    const target = state.overviewTapTargets[serial];
+    if (!target) {
+      enterOverviewTapAimMode(serial);
+      return;
+    }
+    const cooldownKey = `${serial}\0tap`;
+    const now = Date.now();
+    const until = overviewQuickActionCooldowns.get(cooldownKey) || 0;
+    if (now < until || buttonEl.disabled) {
+      return;
+    }
+    overviewQuickActionCooldowns.set(cooldownKey, now + OVERVIEW_QUICK_ACTION_COOLDOWN_MS);
+
+    buttonEl.disabled = true;
+    buttonEl.setAttribute('aria-busy', 'true');
+    try {
+      const encodedSerial = encodeURIComponent(serial);
+      if (isIosDevice(dev)) {
+        await apiPost(`/api/devices/${encodedSerial}/wda/tap`, {
+          x: target.xNorm,
+          y: target.yNorm,
+        });
+      } else {
+        await apiPost(`/api/devices/${encodedSerial}/touch`, {
+          x_pct: Number((target.xNorm * 100).toFixed(1)),
+          y_pct: Number((target.yNorm * 100).toFixed(1)),
+        });
+      }
+      showToast(
+        `${dev.name}: Tap を送信しました (${Math.round(target.xNorm * 100)}%, ${Math.round(target.yNorm * 100)}%)`,
+        'pass'
+      );
+      await refreshDevicePreview(serial);
+    } catch (err) {
+      showToast(`${dev.name}: Tap 送信失敗: ${err.message}`, 'fail');
+    } finally {
+      buttonEl.disabled = false;
+      buttonEl.removeAttribute('aria-busy');
+    }
+    return;
+  }
 
   if (spec.keycode && !canSendOverviewKeyevent(dev)) {
     const osLabel = dev.platform || dev.os || '非対応OS';
@@ -4357,6 +4731,7 @@ function renderGrid() {
       }
       if (state.mode === 'overview') {
         updateCardDiffDom(dev.serial);
+        syncCardTapOverlayDom(dev.serial);
       } else {
         const logEl = card.querySelector('.card-log');
         if (logEl) {
@@ -4392,6 +4767,10 @@ function renderGrid() {
       nextCardSigs[dev.serial] = vm.cardSig;
       nextBboxSigs[dev.serial] = vm.bboxesHtml;
       const selected = vm.isSelected ? ' is-selected' : '';
+      const aimingCls =
+        state.mode === 'overview' && state.overviewTapAimSerial === dev.serial
+          ? ' is-tap-aiming'
+          : '';
       const metricsClass =
         state.mode === 'fleet'
           ? 'card-metrics card-metrics--fleet mono'
@@ -4400,10 +4779,12 @@ function renderGrid() {
             : 'card-metrics mono';
 
       return `
-        <article class="device-card${selected}" data-serial="${escapeHtml(dev.serial)}" tabindex="0" aria-current="${vm.isSelected ? 'true' : 'false'}" aria-label="${escapeHtml(dev.name)} (${vm.st.label})">
+        <article class="device-card${selected}${aimingCls}" data-serial="${escapeHtml(dev.serial)}" tabindex="0" aria-current="${vm.isSelected ? 'true' : 'false'}" aria-label="${escapeHtml(dev.name)} (${vm.st.label})">
           <div class="preview-frame">
             <img data-preview-serial="${escapeHtml(dev.serial)}" data-device-width="${dev.width || 0}" data-device-height="${dev.height || 0}" ${vm.shotUrl ? `src="${vm.shotUrl}"` : ''} alt="${escapeHtml(dev.name)} live screen" />
             <div class="preview-overlay-layer" data-overlay-serial="${escapeHtml(dev.serial)}">${vm.bboxesHtml}</div>
+            ${buildCardTapOverlayHtml(dev)}
+            ${buildCardExpandBtnHtml(dev)}
           </div>
           <div class="device-card__head">
             <div class="device-card__title-line">
@@ -6910,9 +7291,13 @@ function pruneDisconnectedDeviceState(devices) {
       delete state.previewObjectUrls[serial];
       delete state.previewMimeTypes[serial];
       if (url) {
-        URL.revokeObjectURL(url);
+        revokePreviewUrlSafely(url);
       }
     }
+  }
+
+  if (state.overviewTapAimSerial && !activeSerials.has(state.overviewTapAimSerial)) {
+    state.overviewTapAimSerial = null;
   }
 
   const perSerialMaps = [
@@ -7716,6 +8101,32 @@ function bindEvents() {
       return;
     }
 
+    const expandBtn = target.closest('[data-card-expand]');
+    if (expandBtn && els.gridView.contains(expandBtn)) {
+      e.stopPropagation();
+      openImageViewer(expandBtn.getAttribute('data-card-expand') || '', expandBtn);
+      return;
+    }
+
+    const tapOverlay = target.closest('[data-card-tap-overlay]');
+    if (
+      tapOverlay &&
+      els.gridView.contains(tapOverlay) &&
+      state.overviewTapAimSerial &&
+      tapOverlay.getAttribute('data-card-tap-overlay') === state.overviewTapAimSerial
+    ) {
+      e.stopPropagation();
+      handleOverviewTapAimPick(tapOverlay, e);
+      return;
+    }
+
+    const aimBtn = target.closest('[data-card-tap-aim]');
+    if (aimBtn && els.gridView.contains(aimBtn)) {
+      e.stopPropagation();
+      toggleOverviewTapAimMode(aimBtn.getAttribute('data-card-tap-aim') || '');
+      return;
+    }
+
     const diffToggle = target.closest('[data-card-diff-toggle]');
     if (diffToggle && els.gridView.contains(diffToggle)) {
       e.stopPropagation();
@@ -7726,7 +8137,7 @@ function bindEvents() {
     const quickBtn = target.closest('[data-card-quick-action]');
     if (quickBtn && els.gridView.contains(quickBtn)) {
       e.stopPropagation();
-      void handleOverviewQuickAction(quickBtn);
+      void handleOverviewQuickAction(quickBtn, { shiftKey: Boolean(e.shiftKey) });
       return;
     }
 
@@ -7744,6 +8155,17 @@ function bindEvents() {
     const card = target.closest('.device-card');
     if (card && els.gridView.contains(card)) {
       selectGridDevice(card.getAttribute('data-serial'));
+    }
+  });
+
+  els.gridView?.addEventListener('contextmenu', (e) => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+    const tapBtn = target.closest('[data-card-quick-action="tap"]');
+    if (tapBtn && els.gridView.contains(tapBtn)) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleOverviewTapAimMode(tapBtn.getAttribute('data-serial') || '');
     }
   });
 
@@ -8515,6 +8937,145 @@ function bindEvents() {
     }
   });
 
+  els.btnCloseImageViewer?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeImageViewer();
+  });
+
+  els.imageViewer?.addEventListener('click', (e) => {
+    if (e.target === els.imageViewer) {
+      closeImageViewer();
+    }
+  });
+
+  els.imageViewer?.addEventListener(
+    'wheel',
+    (e) => {
+      if (!imageViewerState.open) return;
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+      const next = clampImageViewerTransform(
+        imageViewerState.scale * factor,
+        imageViewerState.tx,
+        imageViewerState.ty
+      );
+      imageViewerState.scale = next.scale;
+      imageViewerState.tx = next.tx;
+      imageViewerState.ty = next.ty;
+      applyImageViewerTransform();
+    },
+    { passive: false }
+  );
+
+  els.imageViewerImg?.addEventListener('dblclick', (e) => {
+    e.preventDefault();
+    resetImageViewerTransform();
+  });
+
+  els.imageViewerImg?.addEventListener('pointerdown', (e) => {
+    if (!imageViewerState.open) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    try {
+      els.imageViewerImg.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture unsupported
+    }
+    imageViewerState.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (imageViewerState.pointers.size === 2) {
+      const [p1, p2] = Array.from(imageViewerState.pointers.values());
+      const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y) || 1;
+      imageViewerState.pinchStart = {
+        dist,
+        scale: imageViewerState.scale,
+        tx: imageViewerState.tx,
+        ty: imageViewerState.ty,
+        midX: (p1.x + p2.x) / 2,
+        midY: (p1.y + p2.y) / 2,
+      };
+      imageViewerState.panStart = null;
+      return;
+    }
+
+    if (imageViewerState.pointers.size === 1) {
+      if (e.pointerType !== 'mouse') {
+        const now = Date.now();
+        if (now - imageViewerState.lastTapAt < 300) {
+          imageViewerState.lastTapAt = 0;
+          resetImageViewerTransform();
+          return;
+        }
+        imageViewerState.lastTapAt = now;
+      }
+      if (imageViewerState.scale > 1.01) {
+        imageViewerState.panStart = {
+          x: e.clientX,
+          y: e.clientY,
+          tx: imageViewerState.tx,
+          ty: imageViewerState.ty,
+        };
+        els.imageViewerImg.classList.add('is-panning');
+      }
+    }
+  });
+
+  els.imageViewerImg?.addEventListener('pointermove', (e) => {
+    if (!imageViewerState.open || !imageViewerState.pointers.has(e.pointerId)) return;
+    imageViewerState.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (imageViewerState.pointers.size === 2 && imageViewerState.pinchStart) {
+      const [p1, p2] = Array.from(imageViewerState.pointers.values());
+      const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y) || 1;
+      const midX = (p1.x + p2.x) / 2;
+      const midY = (p1.y + p2.y) / 2;
+      const ps = imageViewerState.pinchStart;
+      const next = clampImageViewerTransform(
+        ps.scale * (dist / ps.dist),
+        ps.tx + (midX - ps.midX),
+        ps.ty + (midY - ps.midY)
+      );
+      imageViewerState.scale = next.scale;
+      imageViewerState.tx = next.tx;
+      imageViewerState.ty = next.ty;
+      applyImageViewerTransform();
+      return;
+    }
+
+    if (imageViewerState.pointers.size === 1 && imageViewerState.panStart) {
+      const ps = imageViewerState.panStart;
+      const next = clampImageViewerTransform(
+        imageViewerState.scale,
+        ps.tx + (e.clientX - ps.x),
+        ps.ty + (e.clientY - ps.y)
+      );
+      imageViewerState.tx = next.tx;
+      imageViewerState.ty = next.ty;
+      applyImageViewerTransform();
+    }
+  });
+
+  const endImageViewerPointer = (e) => {
+    imageViewerState.pointers.delete(e.pointerId);
+    if (imageViewerState.pointers.size < 2) {
+      imageViewerState.pinchStart = null;
+    }
+    if (imageViewerState.pointers.size === 0) {
+      imageViewerState.panStart = null;
+      els.imageViewerImg?.classList.remove('is-panning');
+    } else if (imageViewerState.pointers.size === 1 && imageViewerState.scale > 1.01) {
+      const remaining = Array.from(imageViewerState.pointers.values())[0];
+      imageViewerState.panStart = {
+        x: remaining.x,
+        y: remaining.y,
+        tx: imageViewerState.tx,
+        ty: imageViewerState.ty,
+      };
+    }
+  };
+  els.imageViewerImg?.addEventListener('pointerup', endImageViewerPointer);
+  els.imageViewerImg?.addEventListener('pointercancel', endImageViewerPointer);
+
   document.getElementById('btnPwaReload')?.addEventListener('click', () => {
     window.location.reload();
   });
@@ -8603,6 +9164,23 @@ function bindEvents() {
   });
 
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && imageViewerState.open) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeImageViewer();
+      return;
+    }
+    if (
+      e.key === 'Escape' &&
+      state.overviewTapAimSerial &&
+      !els.liveTouchModal?.open &&
+      !els.notifyModal?.open &&
+      !els.auditModal?.open
+    ) {
+      e.preventDefault();
+      exitOverviewTapAimMode({ notify: true });
+      return;
+    }
     if (!els.liveTouchModal?.open) return;
     if (els.notifyModal?.open || els.auditModal?.open) return;
 
