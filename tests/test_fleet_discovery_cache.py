@@ -15,6 +15,7 @@ from backend.api_server import create_app
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import DEFAULT_DISCOVERY_CACHE_TTL_SEC, Fleet
 from backend.core.models import DeviceInfo, DeviceStatus
+from tests.helpers import make_test_device
 
 TOKEN = "test-discovery-cache-token"
 
@@ -48,26 +49,24 @@ class _ControlledDiscoveryDriver(MockFleetDriver):
         return await super().list_devices()
 
 
-def _make_device(serial: str, name: str = "Test Device") -> DeviceInfo:
-    return DeviceInfo(
-        serial=serial,
-        name=name,
-        os="Android 15",
-        browser="Chrome",
-        viewport="390x844",
-        width=390,
-        height=844,
-        capabilities=["screenshot", "ui_tree"],
-    )
-
-
 @pytest.mark.asyncio
 async def test_ttl_cache_hit_and_expiration(monkeypatch: pytest.MonkeyPatch) -> None:
     now = 100.0
     monkeypatch.setattr(fleet_mod.time, "monotonic", lambda: now)
 
     driver = _ControlledDiscoveryDriver()
-    driver.custom_devices = [_make_device("mock-android-01", "Pixel 9")]
+    driver.custom_devices = [
+        make_test_device(
+            serial="mock-android-01",
+            name="Pixel 9",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        )
+    ]
     fleet = Fleet(driver=driver, discovery_cache_ttl_sec=2.0)
 
     first = await fleet.list_devices()
@@ -76,8 +75,26 @@ async def test_ttl_cache_hit_and_expiration(monkeypatch: pytest.MonkeyPatch) -> 
 
     # Within TTL: driver changes are not scanned yet and driver.list_devices is not called
     driver.custom_devices = [
-        _make_device("mock-android-01", "Pixel 9"),
-        _make_device("mock-android-02", "Galaxy S25"),
+        make_test_device(
+            serial="mock-android-01",
+            name="Pixel 9",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        ),
+        make_test_device(
+            serial="mock-android-02",
+            name="Galaxy S25",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        ),
     ]
     now = 101.5
     second = await fleet.list_devices()
@@ -97,7 +114,18 @@ async def test_force_refresh_bypasses_ttl_cache(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(fleet_mod.time, "monotonic", lambda: now)
 
     driver = _ControlledDiscoveryDriver()
-    driver.custom_devices = [_make_device("mock-android-01")]
+    driver.custom_devices = [
+        make_test_device(
+            serial="mock-android-01",
+            name="Test Device",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        )
+    ]
     fleet = Fleet(driver=driver, discovery_cache_ttl_sec=DEFAULT_DISCOVERY_CACHE_TTL_SEC)
 
     initial = await fleet.list_devices()
@@ -105,8 +133,26 @@ async def test_force_refresh_bypasses_ttl_cache(monkeypatch: pytest.MonkeyPatch)
     assert [d.serial for d in initial] == ["mock-android-01"]
 
     driver.custom_devices = [
-        _make_device("mock-android-01"),
-        _make_device("mock-ios-01", "iPhone 16"),
+        make_test_device(
+            serial="mock-android-01",
+            name="Test Device",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        ),
+        make_test_device(
+            serial="mock-ios-01",
+            name="iPhone 16",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        ),
     ]
     now = 50.5
     cached = await fleet.list_devices()
@@ -127,7 +173,18 @@ async def test_force_refresh_bypasses_ttl_cache(monkeypatch: pytest.MonkeyPatch)
 @pytest.mark.asyncio
 async def test_status_overrides_job_titles_and_copy_isolation() -> None:
     driver = _ControlledDiscoveryDriver()
-    driver.custom_devices = [_make_device("mock-android-01")]
+    driver.custom_devices = [
+        make_test_device(
+            serial="mock-android-01",
+            name="Test Device",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        )
+    ]
     fleet = Fleet(driver=driver, discovery_cache_ttl_sec=5.0)
 
     first = await fleet.list_devices()
@@ -167,7 +224,28 @@ async def test_status_overrides_job_titles_and_copy_isolation() -> None:
 @pytest.mark.asyncio
 async def test_single_flight_coalesces_concurrent_callers() -> None:
     driver = _ControlledDiscoveryDriver()
-    driver.custom_devices = [_make_device("mock-android-01"), _make_device("mock-ios-01")]
+    driver.custom_devices = [
+        make_test_device(
+            serial="mock-android-01",
+            name="Test Device",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        ),
+        make_test_device(
+            serial="mock-ios-01",
+            name="Test Device",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        ),
+    ]
     driver.started_event = asyncio.Event()
     driver.release_event = asyncio.Event()
     fleet = Fleet(driver=driver, discovery_cache_ttl_sec=2.0)
@@ -196,7 +274,18 @@ async def test_single_flight_coalesces_concurrent_callers() -> None:
 @pytest.mark.asyncio
 async def test_caller_cancellation_does_not_abort_shared_discovery() -> None:
     driver = _ControlledDiscoveryDriver()
-    driver.custom_devices = [_make_device("mock-android-01")]
+    driver.custom_devices = [
+        make_test_device(
+            serial="mock-android-01",
+            name="Test Device",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        )
+    ]
     driver.started_event = asyncio.Event()
     driver.release_event = asyncio.Event()
     fleet = Fleet(driver=driver, discovery_cache_ttl_sec=2.0)
@@ -227,7 +316,18 @@ async def test_caller_cancellation_does_not_abort_shared_discovery() -> None:
 @pytest.mark.asyncio
 async def test_driver_failure_raises_cleanly_and_leaves_no_poisoned_cache() -> None:
     driver = _ControlledDiscoveryDriver()
-    driver.custom_devices = [_make_device("mock-android-01")]
+    driver.custom_devices = [
+        make_test_device(
+            serial="mock-android-01",
+            name="Test Device",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        )
+    ]
     driver.started_event = asyncio.Event()
     driver.release_event = asyncio.Event()
     driver.fail_next = RuntimeError("adb server unreachable")
@@ -256,7 +356,18 @@ async def test_driver_failure_raises_cleanly_and_leaves_no_poisoned_cache() -> N
 @pytest.mark.asyncio
 async def test_cancelled_sole_caller_on_failed_discovery_recovers_cleanly() -> None:
     driver = _ControlledDiscoveryDriver()
-    driver.custom_devices = [_make_device("mock-android-01")]
+    driver.custom_devices = [
+        make_test_device(
+            serial="mock-android-01",
+            name="Test Device",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        )
+    ]
     driver.started_event = asyncio.Event()
     driver.release_event = asyncio.Event()
     driver.fail_next = RuntimeError("transient usbmux error")
@@ -388,7 +499,28 @@ async def test_ten_sequential_cockpit_focus_calls_reuse_cache_and_reduce_subproc
 @pytest.mark.asyncio
 async def test_broadcast_devices_changed_invalidates_discovery_cache() -> None:
     driver = _ControlledDiscoveryDriver()
-    driver.custom_devices = [_make_device("mock-android-01"), _make_device("mock-ios-01")]
+    driver.custom_devices = [
+        make_test_device(
+            serial="mock-android-01",
+            name="Test Device",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        ),
+        make_test_device(
+            serial="mock-ios-01",
+            name="Test Device",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        ),
+    ]
     fleet = Fleet(driver, discovery_cache_ttl_sec=60.0)
 
     first = await fleet.list_devices()
@@ -402,7 +534,18 @@ async def test_broadcast_devices_changed_invalidates_discovery_cache() -> None:
     assert driver.list_calls == 1
 
     # Mutate backing devices and broadcast devices_changed -> cache invalidated immediately
-    driver.custom_devices = [_make_device("mock-ios-01")]
+    driver.custom_devices = [
+        make_test_device(
+            serial="mock-ios-01",
+            name="Test Device",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        )
+    ]
     await fleet.broadcast("devices_changed", {})
     third = await fleet.list_devices()
     assert [d.serial for d in third] == ["mock-ios-01"]
@@ -421,18 +564,71 @@ async def test_invalidate_discovery_cache_during_inflight_prevents_stale_repopul
                 started.set()
                 await release_first.wait()
                 # Return stale snapshot containing mock-android-01
-                return [_make_device("mock-android-01"), _make_device("mock-ios-01")]
+                return [
+                    make_test_device(
+                        serial="mock-android-01",
+                        name="Test Device",
+                        os="Android 15",
+                        browser="Chrome",
+                        viewport="390x844",
+                        width=390,
+                        height=844,
+                        capabilities=["screenshot", "ui_tree"],
+                    ),
+                    make_test_device(
+                        serial="mock-ios-01",
+                        name="Test Device",
+                        os="Android 15",
+                        browser="Chrome",
+                        viewport="390x844",
+                        width=390,
+                        height=844,
+                        capabilities=["screenshot", "ui_tree"],
+                    ),
+                ]
             return [dev.model_copy(deep=True) for dev in (self.custom_devices or [])]
 
     driver = GatedDriver()
-    driver.custom_devices = [_make_device("mock-android-01"), _make_device("mock-ios-01")]
+    driver.custom_devices = [
+        make_test_device(
+            serial="mock-android-01",
+            name="Test Device",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        ),
+        make_test_device(
+            serial="mock-ios-01",
+            name="Test Device",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        ),
+    ]
     fleet = Fleet(driver, discovery_cache_ttl_sec=60.0)
 
     stale_task = asyncio.create_task(fleet.list_devices())
     await started.wait()
 
     # Disconnect device and broadcast devices_changed while first scan is still in flight
-    driver.custom_devices = [_make_device("mock-ios-01")]
+    driver.custom_devices = [
+        make_test_device(
+            serial="mock-ios-01",
+            name="Test Device",
+            os="Android 15",
+            browser="Chrome",
+            viewport="390x844",
+            width=390,
+            height=844,
+            capabilities=["screenshot", "ui_tree"],
+        )
+    ]
     await fleet.broadcast("devices_changed", {})
 
     # New caller starts a fresh scan immediately and sees the updated device list

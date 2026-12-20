@@ -75,6 +75,8 @@ def make_test_device(
     width: int = 393,
     height: int = 873,
     form_factor: DeviceFormFactor = DeviceFormFactor.PHONE,
+    protocol: str = "CDP",
+    capabilities: list[str] | None = None,
 ) -> DeviceInfo:
     """Create a DeviceInfo instance with sensible defaults for unit tests."""
     return DeviceInfo(
@@ -86,6 +88,8 @@ def make_test_device(
         width=width,
         height=height,
         form_factor=form_factor,
+        protocol=protocol,
+        capabilities=list(capabilities) if capabilities is not None else [],
     )
 
 

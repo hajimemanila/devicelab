@@ -14,21 +14,7 @@ from backend.core.drivers.composite import CompositeDeviceDriver
 from backend.core.fleet import Fleet
 from backend.core.models import DeviceFormFactor, DeviceInfo
 from backend.core.runtime import FleetRuntime, autoconnect_wifi_adb_targets
-from tests.helpers import FakeMonotonicClock
-
-
-def _make_device_info(serial: str) -> DeviceInfo:
-    return DeviceInfo(
-        serial=serial,
-        name=serial,
-        os="Android SDK 37",
-        browser="Chrome",
-        viewport="1080x2400",
-        width=1080,
-        height=2400,
-        form_factor=DeviceFormFactor.PHONE,
-        protocol="Playwright CDP",
-    )
+from tests.helpers import FakeMonotonicClock, make_test_device
 
 
 def test_parse_adb_wifi_targets_validates_and_deduplicates() -> None:
@@ -102,7 +88,17 @@ def test_wifi_autoconnect_connects_missing_and_offline_targets(
         ]
 
     async def _fake_inspect(dev: Any) -> DeviceInfo:
-        return _make_device_info(dev.serial)
+        return make_test_device(
+            serial=dev.serial,
+            name=dev.serial,
+            os="Android SDK 37",
+            browser="Chrome",
+            viewport="1080x2400",
+            width=1080,
+            height=2400,
+            form_factor=DeviceFormFactor.PHONE,
+            protocol="Playwright CDP",
+        )
 
     monkeypatch.setattr(driver, "_run_adb_global", _fake_global)
     monkeypatch.setattr(driver, "_list_adb_devices", _fake_list_adb_devices)
@@ -196,7 +192,17 @@ def test_wifi_autoconnect_timeout_isolated_from_other_targets_and_usb(
         ]
 
     async def _fake_inspect(dev: Any) -> DeviceInfo:
-        return _make_device_info(dev.serial)
+        return make_test_device(
+            serial=dev.serial,
+            name=dev.serial,
+            os="Android SDK 37",
+            browser="Chrome",
+            viewport="1080x2400",
+            width=1080,
+            height=2400,
+            form_factor=DeviceFormFactor.PHONE,
+            protocol="Playwright CDP",
+        )
 
     monkeypatch.setattr(driver, "_run_adb_global", _fake_global)
     monkeypatch.setattr(driver, "_list_adb_devices", _fake_list_adb_devices)
