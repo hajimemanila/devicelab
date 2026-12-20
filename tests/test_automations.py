@@ -114,8 +114,30 @@ def test_find_best_gem_slot_upper_lower_and_ignores_above_065() -> None:
     draw.rectangle([mx - 8, my - 6, mx + 8, my + 6], fill=(245, 248, 250))
     bright_tap, bright_cyan, bright_white = find_best_gem_slot(bright_img)
     assert bright_tap == (0.2, 0.7)
-    assert bright_cyan >= 0.08
+    assert bright_cyan >= 0.04
     assert bright_white >= 0.03
+
+    # Cyan-tinted bright white (215, 245, 255) counts independently toward both cyan and white.
+    tinted_img = Image.new("RGB", (200, 400), (15, 20, 35))
+    tdraw = ImageDraw.Draw(tinted_img)
+    tdraw.rectangle([x1, y1, x2, y2], fill=(215, 245, 255))
+    tinted_tap, tinted_cyan, tinted_white = find_best_gem_slot(tinted_img)
+    assert tinted_tap is not None
+    assert tinted_cyan > 0.8
+    assert tinted_white > 0.8
+
+    # Full-res-like ratios (~5% cyan + ~10% white) are detected cleanly.
+    fullres_img = Image.new("RGB", (200, 400), (15, 20, 35))
+    fdraw = ImageDraw.Draw(fullres_img)
+    roi_h = y2 - y1
+    cyan_h = max(2, int(roi_h * 0.06))
+    white_h = max(4, int(roi_h * 0.12))
+    fdraw.rectangle([x1, y1, x2, y1 + cyan_h], fill=(40, 210, 240))
+    fdraw.rectangle([x1, y1 + cyan_h, x2, y1 + cyan_h + white_h], fill=(245, 245, 245))
+    fullres_tap, fullres_cyan, fullres_white = find_best_gem_slot(fullres_img)
+    assert fullres_tap is not None
+    assert 0.04 <= fullres_cyan < 0.08
+    assert fullres_white >= 0.10
 
 
 @pytest.mark.asyncio

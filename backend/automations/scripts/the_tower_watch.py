@@ -18,7 +18,7 @@ GEM_CANDIDATE_ROIS: tuple[tuple[float, float, float, float], ...] = (
 )
 GEM_TAP_NORM: tuple[float, float] = (0.20, 0.71)
 GEM_COOLDOWN_SEC = 30.0
-GEM_CYAN_RATIO_THRESHOLD = 0.08
+GEM_CYAN_RATIO_THRESHOLD = 0.04
 GEM_WHITE_RATIO_THRESHOLD = 0.03
 
 WAVE_ROI_NORM: tuple[float, float, float, float] = (0.50, 0.86, 0.74, 0.92)
@@ -62,7 +62,7 @@ def _score_gem_roi(
     for r, g, b in pixels:
         if b > 160 and g > 140 and b >= r + 20:
             cyan_count += 1
-        elif r > 210 and g > 210 and b > 210:
+        if r > 210 and g > 210 and b > 210:
             white_count += 1
 
     cyan_ratio = cyan_count / total
