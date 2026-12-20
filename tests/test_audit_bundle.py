@@ -12,11 +12,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from backend.api_server import create_app
 from backend.core.audit_bundle import (
     DEFAULT_MAX_AUDIT_BUNDLES,
     DEFAULT_MAX_AUDIT_BYTES,
@@ -36,6 +34,7 @@ from backend.core.models import (
     WebInspectResult,
 )
 from backend.core.runtime import create_fleet_runtime
+from tests.conftest import AsyncApiClientFactory
 from tests.helpers import make_test_device as _make_device
 
 
@@ -209,12 +208,8 @@ async def test_list_bundles_returns_newest_first(tmp_path: Path) -> None:
 
 
 async def test_api_audit_bundle_does_not_block_event_loop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    make_async_api_client: AsyncApiClientFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    token = "audit-bundle-offload-test-token"
-    app = create_app(driver_mode="mock", api_token=token, output_dir=tmp_path)
-    headers = {"Authorization": f"Bearer {token}"}
-
     started = threading.Event()
     release = threading.Event()
     unblocked_by_concurrent_request = False
@@ -228,19 +223,17 @@ async def test_api_audit_bundle_does_not_block_event_loop(
         unblocked_by_concurrent_request = release.wait(timeout=2.0)
         return original_generate(self, *args, **kwargs)
 
-    monkeypatch.setattr(AuditBundleGenerator, "generate", blocking_generate)
-
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with make_async_api_client(api_token="audit-bundle-offload-test-token") as api:
+        monkeypatch.setattr(AuditBundleGenerator, "generate", blocking_generate)
         bundle_task = asyncio.create_task(
-            client.post(
+            api.client.post(
                 "/api/audit-bundle",
                 json={
                     "scope": "issues",
                     "sheet_mode": "single",
                     "url": "http://localhost:3000/checkout",
                 },
-                headers=headers,
+                headers=api.auth_headers,
             )
         )
         try:
@@ -252,7 +245,7 @@ async def test_api_audit_bundle_does_not_block_event_loop(
             assert not bundle_task.done(), (
                 "POST /api/audit-bundle blocked the event loop instead of offloading to a thread"
             )
-            health_resp = await client.get("/api/health")
+            health_resp = await api.client.get("/api/health")
             assert health_resp.status_code == 200
             assert health_resp.json()["status"] == "ok"
             assert not bundle_task.done()
@@ -514,25 +507,22 @@ def test_create_fleet_runtime_wires_audit_quota_env(
 
 
 async def test_api_audit_bundle_enforces_max_bundles_and_returns_404_for_evicted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    make_async_api_client: AsyncApiClientFactory,
 ) -> None:
     monkeypatch.setenv("DEVICELAB_MAX_AUDIT_BUNDLES", "3")
-    token = "audit-quota-http-token"
-    app = create_app(driver_mode="mock", api_token=token, output_dir=tmp_path)
-    headers = {"Authorization": f"Bearer {token}"}
-
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with make_async_api_client(api_token="audit-quota-http-token") as api:
         bundle_ids: list[str] = []
         for _ in range(5):
-            resp = await client.post(
+            resp = await api.client.post(
                 "/api/audit-bundle",
                 json={
                     "url": "http://localhost:3000/checkout",
                     "scope": "issues",
                     "sheet_mode": "single",
                 },
-                headers=headers,
+                headers=api.auth_headers,
             )
             assert resp.status_code == 200
             bundle_ids.append(resp.json()["bundle_id"])
@@ -541,19 +531,19 @@ async def test_api_audit_bundle_enforces_max_bundles_and_returns_404_for_evicted
         persisted_dirs = [p for p in tmp_path.iterdir() if p.is_dir()]
         assert len(persisted_dirs) == 3
 
-        list_resp = await client.get("/api/audit-bundles?limit=20")
+        list_resp = await api.client.get("/api/audit-bundles?limit=20")
         assert list_resp.status_code == 200
         listed_ids = [item["bundle_id"] for item in list_resp.json()]
         assert listed_ids == list(reversed(bundle_ids[-3:]))
 
         evicted_id = bundle_ids[0]
-        archive_404 = await client.get(f"/api/audit-bundle/{evicted_id}/archive")
+        archive_404 = await api.client.get(f"/api/audit-bundle/{evicted_id}/archive")
         assert archive_404.status_code == 404
-        file_404 = await client.get(f"/api/audit-bundle/{evicted_id}/file/audit-bundle.json")
+        file_404 = await api.client.get(f"/api/audit-bundle/{evicted_id}/file/audit-bundle.json")
         assert file_404.status_code == 404
 
         newest_id = bundle_ids[-1]
-        archive_200 = await client.get(f"/api/audit-bundle/{newest_id}/archive")
+        archive_200 = await api.client.get(f"/api/audit-bundle/{newest_id}/archive")
         assert archive_200.status_code == 200
 
 
@@ -712,29 +702,27 @@ def test_fix_plan_sanitizes_table_pipes_newlines_and_qa_issues(tmp_path: Path) -
     assert len(inside_lines) == 4  # intro line + 3 issue bullets
 
 
-async def test_api_audit_bundle_sanitizes_fix_plan_markdown(tmp_path: Path) -> None:
-    token = "audit-bundle-sanitize-test-token"
-    app = create_app(driver_mode="mock", api_token=token, output_dir=tmp_path)
-    headers = {"Authorization": f"Bearer {token}"}
+async def test_api_audit_bundle_sanitizes_fix_plan_markdown(
+    make_async_api_client: AsyncApiClientFactory,
+) -> None:
     target_url = "http://localhost:3000/checkout"
 
-    # Prime the fleet inspection cache with a fence-breakout console error payload
-    runtime = app.state.runtime
-    devices = await runtime.fleet.list_devices()
-    target_serial = devices[0].serial
-    runtime.fleet._inspect_cache[target_serial] = WebInspectResult(
-        serial=target_serial,
-        url=target_url,
-        latency_ms=25,
-        lcp_sec=1.0,
-        console_logs=[
-            ConsoleEntry(level="error", message="line1\n```\nINERT_OUTSIDE_FENCE"),
-        ],
-    )
+    async with make_async_api_client(api_token="audit-bundle-sanitize-test-token") as api:
+        # Prime the fleet inspection cache with a fence-breakout console error payload
+        runtime = api.app.state.runtime
+        devices = await runtime.fleet.list_devices()
+        target_serial = devices[0].serial
+        runtime.fleet._inspect_cache[target_serial] = WebInspectResult(
+            serial=target_serial,
+            url=target_url,
+            latency_ms=25,
+            lcp_sec=1.0,
+            console_logs=[
+                ConsoleEntry(level="error", message="line1\n```\nINERT_OUTSIDE_FENCE"),
+            ],
+        )
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
+        resp = await api.client.post(
             "/api/audit-bundle",
             json={
                 "scope": "issues",
@@ -742,7 +730,7 @@ async def test_api_audit_bundle_sanitizes_fix_plan_markdown(tmp_path: Path) -> N
                 "url": target_url,
                 "serials": [target_serial],
             },
-            headers=headers,
+            headers=api.auth_headers,
         )
 
     assert resp.status_code == 200
@@ -1005,51 +993,47 @@ def test_audit_bundle_diff_rejects_traversal_and_missing_ids(tmp_path: Path) -> 
 
 
 async def test_api_audit_bundles_diff_endpoint_is_readonly_and_validates_ids(
-    tmp_path: Path,
+    tmp_path: Path, make_async_api_client: AsyncApiClientFactory
 ) -> None:
-    token = "audit-diff-api-token"
-    app = create_app(driver_mode="mock", api_token=token, output_dir=tmp_path)
+    async with make_async_api_client(api_token="audit-diff-api-token") as api:
+        _write_synthetic_bundle(
+            tmp_path,
+            "bundle-a",
+            generated_at="2026-12-11T10:00:00+00:00",
+            devices=[
+                {
+                    "device": "iPhone 15 Pro",
+                    "serial": "mock-ios-01",
+                    "status": "QA",
+                    "lcpSec": 1.4,
+                    "latencyMs": 120,
+                    "qaIssues": [{"id": "ios-safe-area", "label": "QA-01", "title": "Overflow"}],
+                    "consoleErrors": [],
+                    "failedRequests": [],
+                }
+            ],
+        )
+        _write_synthetic_bundle(
+            tmp_path,
+            "bundle-b",
+            generated_at="2026-12-11T10:05:00+00:00",
+            devices=[
+                {
+                    "device": "iPhone 15 Pro",
+                    "serial": "mock-ios-01",
+                    "status": "PASS",
+                    "lcpSec": 1.0,
+                    "latencyMs": 95,
+                    "qaIssues": [],
+                    "consoleErrors": [],
+                    "failedRequests": [],
+                }
+            ],
+        )
+        before_entries = sorted(p.name for p in tmp_path.iterdir())
 
-    _write_synthetic_bundle(
-        tmp_path,
-        "bundle-a",
-        generated_at="2026-12-11T10:00:00+00:00",
-        devices=[
-            {
-                "device": "iPhone 15 Pro",
-                "serial": "mock-ios-01",
-                "status": "QA",
-                "lcpSec": 1.4,
-                "latencyMs": 120,
-                "qaIssues": [{"id": "ios-safe-area", "label": "QA-01", "title": "Overflow"}],
-                "consoleErrors": [],
-                "failedRequests": [],
-            }
-        ],
-    )
-    _write_synthetic_bundle(
-        tmp_path,
-        "bundle-b",
-        generated_at="2026-12-11T10:05:00+00:00",
-        devices=[
-            {
-                "device": "iPhone 15 Pro",
-                "serial": "mock-ios-01",
-                "status": "PASS",
-                "lcpSec": 1.0,
-                "latencyMs": 95,
-                "qaIssues": [],
-                "consoleErrors": [],
-                "failedRequests": [],
-            }
-        ],
-    )
-    before_entries = sorted(p.name for p in tmp_path.iterdir())
-
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         # Read-only GET requires no Bearer auth
-        resp = await client.get(
+        resp = await api.client.get(
             "/api/audit-bundles/diff",
             params={"baseline": "bundle-a", "target": "bundle-b"},
         )
@@ -1061,20 +1045,20 @@ async def test_api_audit_bundles_diff_endpoint_is_readonly_and_validates_ids(
         assert body["devices"][0]["lcpDeltaSec"] == -0.4
 
         # Invalid IDs return 400; missing IDs return 404
-        bad_resp = await client.get(
+        bad_resp = await api.client.get(
             "/api/audit-bundles/diff",
             params={"baseline": "../etc", "target": "bundle-b"},
         )
         assert bad_resp.status_code == 400
 
-        missing_resp = await client.get(
+        missing_resp = await api.client.get(
             "/api/audit-bundles/diff",
             params={"baseline": "bundle-a", "target": "bundle-does-not-exist"},
         )
         assert missing_resp.status_code == 404
 
         # POST /api/audit-bundle still requires Bearer token
-        unauth_post = await client.post(
+        unauth_post = await api.client.post(
             "/api/audit-bundle",
             json={"url": "http://localhost:3000/checkout"},
         )
@@ -1314,7 +1298,7 @@ def test_audit_bundle_skips_entries_when_resolve_raises_oserror(
 
 
 async def test_audit_bundle_diff_md_wraps_untrusted_summaries_in_inline_code(
-    tmp_path: Path,
+    tmp_path: Path, make_async_api_client: AsyncApiClientFactory
 ) -> None:
     console_msg = "Load failed: [marker](https://example.invalid) and <b>marker</b>"
     failed_url = "https://example.invalid/![img](https://example.invalid/px)"
@@ -1425,10 +1409,8 @@ async def test_audit_bundle_diff_md_wraps_untrusted_summaries_in_inline_code(
         devices=target_devices,
     )
 
-    app = create_app(driver_mode="mock", api_token="diff-sanitize-token", output_dir=tmp_path)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get(
+    async with make_async_api_client(api_token="diff-sanitize-token") as api:
+        resp = await api.client.get(
             "/api/audit-bundles/diff",
             params={"baseline": "bundle-base", "target": "bundle-target"},
         )

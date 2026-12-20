@@ -5,16 +5,14 @@ from __future__ import annotations
 import asyncio
 import statistics
 import time
-from pathlib import Path
 
-import httpx
 import pytest
 
 import backend.core.fleet as fleet_mod
-from backend.api_server import create_app
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import DEFAULT_DISCOVERY_CACHE_TTL_SEC, Fleet
 from backend.core.models import DeviceInfo, DeviceStatus
+from tests.conftest import AsyncApiClientFactory
 from tests.helpers import make_test_device
 
 TOKEN = "test-discovery-cache-token"
@@ -404,28 +402,28 @@ def test_invalid_discovery_cache_ttl_rejected() -> None:
 
 
 @pytest.mark.asyncio
-async def test_concurrent_health_and_devices_boot_runs_single_discovery(tmp_path: Path) -> None:
-    app = create_app(driver_mode="mock", output_dir=tmp_path, api_token=TOKEN)
-    fleet = app.state.runtime.fleet
-    original_list_devices = fleet.driver.list_devices
-
+async def test_concurrent_health_and_devices_boot_runs_single_discovery(
+    make_async_api_client: AsyncApiClientFactory,
+) -> None:
     calls = 0
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def gated_list_devices() -> list[DeviceInfo]:
-        nonlocal calls
-        calls += 1
-        started.set()
-        await release.wait()
-        return await original_list_devices()
+    async with make_async_api_client(api_token=TOKEN) as api:
+        fleet = api.app.state.runtime.fleet
+        original_list_devices = fleet.driver.list_devices
 
-    fleet.driver.list_devices = gated_list_devices  # type: ignore[method-assign]
+        async def gated_list_devices() -> list[DeviceInfo]:
+            nonlocal calls
+            calls += 1
+            started.set()
+            await release.wait()
+            return await original_list_devices()
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        health_task = asyncio.create_task(client.get("/api/health"))
-        devices_task = asyncio.create_task(client.get("/api/devices"))
+        fleet.driver.list_devices = gated_list_devices  # type: ignore[method-assign]
+
+        health_task = asyncio.create_task(api.client.get("/api/health"))
+        devices_task = asyncio.create_task(api.client.get("/api/devices"))
 
         await started.wait()
         await asyncio.sleep(0.01)
@@ -445,40 +443,37 @@ async def test_concurrent_health_and_devices_boot_runs_single_discovery(tmp_path
 
 @pytest.mark.asyncio
 async def test_ten_sequential_cockpit_focus_calls_reuse_cache_and_reduce_subprocesses(
-    tmp_path: Path,
+    make_async_api_client: AsyncApiClientFactory,
 ) -> None:
-    app = create_app(driver_mode="mock", output_dir=tmp_path, api_token=TOKEN)
-    fleet = app.state.runtime.fleet
-    original_list_devices = fleet.driver.list_devices
-
     discovery_calls = 0
     simulated_subprocesses = 0
     subprocesses_per_scan = 0
-
-    async def slow_counting_list_devices() -> list[DeviceInfo]:
-        nonlocal discovery_calls, simulated_subprocesses, subprocesses_per_scan
-        discovery_calls += 1
-        await asyncio.sleep(0.04)
-        devices = await original_list_devices()
-        # Model 5 ADB subprocesses per Android device + 1 pymobiledevice3 for iOS
-        android_count = sum(1 for d in devices if "android" in d.os.lower())
-        subprocesses_per_scan = android_count * 5 + 1
-        simulated_subprocesses += subprocesses_per_scan
-        return devices
-
-    fleet.driver.list_devices = slow_counting_list_devices  # type: ignore[method-assign]
-
-    headers = {"Authorization": f"Bearer {TOKEN}"}
     latencies_ms: list[float] = []
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+    async with make_async_api_client(api_token=TOKEN) as api:
+        fleet = api.app.state.runtime.fleet
+        original_list_devices = fleet.driver.list_devices
+
+        async def slow_counting_list_devices() -> list[DeviceInfo]:
+            nonlocal discovery_calls, simulated_subprocesses, subprocesses_per_scan
+            discovery_calls += 1
+            await asyncio.sleep(0.04)
+            devices = await original_list_devices()
+            # Model 5 ADB subprocesses per Android device + 1 pymobiledevice3 for iOS
+            android_count = sum(1 for d in devices if "android" in d.os.lower())
+            subprocesses_per_scan = android_count * 5 + 1
+            simulated_subprocesses += subprocesses_per_scan
+            return devices
+
+        fleet.driver.list_devices = slow_counting_list_devices  # type: ignore[method-assign]
+
         for i in range(10):
             slot = 1 if i % 2 == 0 else 2
             t0 = time.perf_counter()
-            res = await client.post(
+            res = await api.client.post(
                 "/api/cockpit/focus",
                 json={"action": "live_touch", "slot": slot},
-                headers=headers,
+                headers=api.auth_headers,
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             assert res.status_code == 200
