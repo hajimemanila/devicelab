@@ -196,7 +196,7 @@ async def test_android_keyevent_unifies_scroll_to_swipe_and_routes_f5(
         assert ("shell", "input", "swipe", "600", "1201", "600", "2189", "290") in commands
         assert not any(cmd[:3] == ("shell", "input", "keyevent") for cmd in commands)
 
-    # 2. F5 checks foreground package: Discord skips, Chrome/unknown send KEYCODE_F5.
+    # 2. F5 checks foreground package: Discord skips; other apps use KEYCODE_REFRESH.
     current_pkg_output = "mCurrentFocus=Window{2 u0 com.discord/com.discord.main.MainActivity}"
     commands.clear()
     res_f5_discord = await driver.keyevent(serial, "KEYCODE_F5")
@@ -212,7 +212,8 @@ async def test_android_keyevent_unifies_scroll_to_swipe_and_routes_f5(
     assert res_f5_chrome["status"] == "ok"
     assert res_f5_chrome["mode"] == "keyevent"
     assert res_f5_chrome["package"] == "com.android.chrome"
-    assert ("shell", "input", "keyevent", "KEYCODE_F5") in commands
+    assert ("shell", "input", "keyevent", "KEYCODE_REFRESH") in commands
+    assert ("shell", "input", "keyevent", "KEYCODE_F5") not in commands
 
     current_pkg_output = "mCurrentFocus=null\n"
     commands.clear()
@@ -220,9 +221,35 @@ async def test_android_keyevent_unifies_scroll_to_swipe_and_routes_f5(
     assert res_f5_unknown["status"] == "ok"
     assert res_f5_unknown["mode"] == "keyevent"
     assert res_f5_unknown["package"] is None
+    assert ("shell", "input", "keyevent", "KEYCODE_REFRESH") in commands
+
+    # 3. If KEYCODE_REFRESH exits nonzero, fall back to KEYCODE_F5.
+    async def _fake_adb_no_refresh(
+        target_serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        assert target_serial == serial
+        commands.append(args)
+        if args == ("shell", "dumpsys", "window"):
+            return subprocess.CompletedProcess(
+                args,
+                0,
+                stdout="mCurrentFocus=Window{1 u0 org.mozilla.firefox/.App}",
+                stderr="",
+            )
+        if args == ("shell", "input", "keyevent", "KEYCODE_REFRESH"):
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="Unknown keycode")
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(driver, "_adb", _fake_adb_no_refresh)
+    commands.clear()
+    res_f5_fallback = await driver.keyevent(serial, "KEYCODE_F5")
+    assert res_f5_fallback["status"] == "ok"
+    assert res_f5_fallback["mode"] == "keyevent"
+    assert ("shell", "input", "keyevent", "KEYCODE_REFRESH") in commands
     assert ("shell", "input", "keyevent", "KEYCODE_F5") in commands
 
-    # 3. Non-overview key (KEYCODE_ENTER) skips dumpsys window inspection.
+    # Restore fake adb and verify non-overview key skips dumpsys window inspection.
+    monkeypatch.setattr(driver, "_adb", _fake_adb)
     commands.clear()
     res_enter = await driver.keyevent(serial, "KEYCODE_ENTER")
     assert res_enter["status"] == "ok"

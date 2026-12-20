@@ -1007,7 +1007,11 @@ class AndroidAdbDriver:
                     "package": pkg,
                     "reason": "push_update_app",
                 }
-            await self._adb(clean, "shell", "input", "keyevent", clean_code)
+            refresh_res = await self._adb(
+                clean, "shell", "input", "keyevent", "KEYCODE_REFRESH"
+            )
+            if refresh_res.returncode != 0:
+                await self._adb(clean, "shell", "input", "keyevent", clean_code)
             self._invalidate_qa_cache(clean)
             return {
                 "status": "ok",
