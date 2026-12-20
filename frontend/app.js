@@ -93,10 +93,55 @@ function normalizeUrlEntry(raw) {
   return trimmed;
 }
 
-function loadStoredUrlList(storageKey, maxItems = MAX_URL_HISTORY) {
+function readStorageItem(key) {
   try {
-    const raw = window.localStorage.getItem(storageKey);
-    if (!raw) return [];
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorageItem(key, value) {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+function writeStorageJson(key, value) {
+  try {
+    writeStorageItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage serialization errors
+  }
+}
+
+function loadStoredObjectMap(key, normalizeEntry) {
+  const raw = readStorageItem(key);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    const clean = {};
+    for (const [entryKey, value] of Object.entries(parsed)) {
+      const normalized = normalizeEntry(value, entryKey);
+      if (normalized !== null && normalized !== undefined) {
+        clean[entryKey] = normalized;
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function loadStoredUrlList(storageKey, maxItems = MAX_URL_HISTORY) {
+  const raw = readStorageItem(storageKey);
+  if (!raw) return [];
+  try {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     const seen = new Set();
@@ -115,11 +160,7 @@ function loadStoredUrlList(storageKey, maxItems = MAX_URL_HISTORY) {
 }
 
 function saveStoredUrlList(storageKey, items) {
-  try {
-    window.localStorage.setItem(storageKey, JSON.stringify(items));
-  } catch {
-    // Ignore storage access errors
-  }
+  writeStorageJson(storageKey, items);
 }
 
 function formatUrlOptionLabel(url) {
@@ -133,23 +174,15 @@ function formatUrlOptionLabel(url) {
 }
 
 function loadStoredGridLayout() {
-  try {
-    const saved = window.localStorage.getItem(GRID_LAYOUT_STORAGE_KEY);
-    if (saved && VALID_GRID_LAYOUTS.has(saved)) {
-      return saved;
-    }
-  } catch {
-    // Ignore storage access errors
+  const saved = readStorageItem(GRID_LAYOUT_STORAGE_KEY);
+  if (saved && VALID_GRID_LAYOUTS.has(saved)) {
+    return saved;
   }
   return 'fit-all';
 }
 
 function saveGridLayout(mode) {
-  try {
-    window.localStorage.setItem(GRID_LAYOUT_STORAGE_KEY, mode);
-  } catch {
-    // Ignore storage access errors
-  }
+  writeStorageItem(GRID_LAYOUT_STORAGE_KEY, mode);
 }
 
 function isStackedInspectorViewport() {
@@ -160,76 +193,39 @@ function isStackedInspectorViewport() {
 }
 
 function loadStoredStackedDrawerCollapsed() {
-  try {
-    const saved = window.localStorage.getItem(DRAWER_COLLAPSED_STACKED_STORAGE_KEY);
-    if (saved === 'true') return true;
-    if (saved === 'false') return false;
-  } catch {
-    // Ignore storage access errors
-  }
+  const saved = readStorageItem(DRAWER_COLLAPSED_STACKED_STORAGE_KEY);
+  if (saved === 'true') return true;
+  if (saved === 'false') return false;
   return null;
 }
 
 function saveStackedDrawerCollapsed(collapsed) {
-  try {
-    window.localStorage.setItem(
-      DRAWER_COLLAPSED_STACKED_STORAGE_KEY,
-      collapsed ? 'true' : 'false'
-    );
-  } catch {
-    // Ignore storage access errors
-  }
+  writeStorageItem(DRAWER_COLLAPSED_STACKED_STORAGE_KEY, collapsed ? 'true' : 'false');
 }
 
 function loadStoredLiveMonitorInterval() {
-  try {
-    const saved = window.localStorage.getItem(LIVE_MONITOR_INTERVAL_STORAGE_KEY);
-    if (saved !== null) {
-      const parsed = Number(saved);
-      if (VALID_LIVE_MONITOR_INTERVALS.has(parsed)) {
-        return parsed;
-      }
+  const saved = readStorageItem(LIVE_MONITOR_INTERVAL_STORAGE_KEY);
+  if (saved !== null) {
+    const parsed = Number(saved);
+    if (VALID_LIVE_MONITOR_INTERVALS.has(parsed)) {
+      return parsed;
     }
-  } catch {
-    // Ignore storage access errors
   }
   return DEFAULT_LIVE_MONITOR_INTERVAL_MS;
 }
 
 function saveLiveMonitorInterval(ms) {
-  try {
-    window.localStorage.setItem(LIVE_MONITOR_INTERVAL_STORAGE_KEY, String(ms));
-  } catch {
-    // Ignore storage access errors
-  }
+  writeStorageItem(LIVE_MONITOR_INTERVAL_STORAGE_KEY, String(ms));
 }
 
 function loadStoredDiffEnabledMap() {
-  try {
-    const raw = window.localStorage.getItem(DIFF_ENABLED_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return {};
-    }
-    const clean = {};
-    for (const [key, value] of Object.entries(parsed)) {
-      if (typeof value === 'boolean') {
-        clean[key] = value;
-      }
-    }
-    return clean;
-  } catch {
-    return {};
-  }
+  return loadStoredObjectMap(DIFF_ENABLED_STORAGE_KEY, (value) =>
+    typeof value === 'boolean' ? value : null
+  );
 }
 
 function saveDiffEnabledMap(map) {
-  try {
-    window.localStorage.setItem(DIFF_ENABLED_STORAGE_KEY, JSON.stringify(map || {}));
-  } catch {
-    // Ignore storage access errors
-  }
+  writeStorageJson(DIFF_ENABLED_STORAGE_KEY, map || {});
 }
 
 function isOverviewDiffEnabled(serial) {
@@ -251,32 +247,11 @@ function normalizeTapTarget(raw) {
 }
 
 function loadStoredTapTargets() {
-  try {
-    const raw = window.localStorage.getItem(TAP_TARGET_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return {};
-    }
-    const clean = {};
-    for (const [serial, value] of Object.entries(parsed)) {
-      const normalized = normalizeTapTarget(value);
-      if (normalized) {
-        clean[serial] = normalized;
-      }
-    }
-    return clean;
-  } catch {
-    return {};
-  }
+  return loadStoredObjectMap(TAP_TARGET_STORAGE_KEY, normalizeTapTarget);
 }
 
 function saveTapTargets(map) {
-  try {
-    window.localStorage.setItem(TAP_TARGET_STORAGE_KEY, JSON.stringify(map || {}));
-  } catch {
-    // Ignore storage access errors
-  }
+  writeStorageJson(TAP_TARGET_STORAGE_KEY, map || {});
 }
 
 function computeFitAllGrid(deviceCount) {
