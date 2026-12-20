@@ -1,6 +1,6 @@
 # DeviceLab
 
-ローカル実機向けの **俯瞰・即応 HITL コックピット（Core 1：`Overview`）** と **異 OS・多台数 MCP / Fleet 基盤（Core 2）** を両立し、`Web QA` / `Notify` / `Native` / `Vision` / `Hardware` を明示起動モジュールとして備えた検証基盤です（Phase 1–5・Automation 基盤実装済み）。
+ローカル実機向けの **俯瞰・即応 HITL コックピット（Core 1：`Overview`）** と **異 OS・多台数 MCP / Fleet 基盤（Core 2）** を両立し、`Web QA` / `Notify` / `Native` / `Vision` / `Automation` / `Hardware` を明示起動モジュールとして備えた検証基盤です（Phase 1–6・Automation 基盤実装済み）。
 
 ## Quickstart (Mock Mode / No Physical Device Required)
 
@@ -40,29 +40,31 @@ DEVICELAB_DRIVER=mock uvicorn backend.api_server:app --host 127.0.0.1 --port 880
 # stdio mode (Core + QA + Fleet)
 DEVICELAB_DRIVER=mock python -m backend.mcp_server --include-tags qa,fleet
 
-# Explicit Phase 4 / 5 modules (notify / native / vision)
+# Explicit Phase 4 / 5 / 6 modules (notify / native / vision / automation)
 DEVICELAB_DRIVER=mock python -m backend.mcp_server --include-tags notify
 DEVICELAB_DRIVER=mock python -m backend.mcp_server --include-tags native
 DEVICELAB_DRIVER=mock python -m backend.mcp_server --include-tags vision
+DEVICELAB_DRIVER=mock python -m backend.mcp_server --include-tags automation
 
 # Streamable HTTP mode on 127.0.0.1:8802
 DEVICELAB_DRIVER=mock python -m backend.mcp_server --transport streamable-http --host 127.0.0.1 --port 8802
 ```
 
-登録済み MCP ツール（計 22 ツール / 7 タグ / `--include-tags` 対応）:
+登録済み MCP ツール（計 27 ツール / 8 タグ / `--include-tags` 対応）:
 - `core` (1): `list_devices`
 - `fleet` (10): `batch_actions`, `get_screenshot`, `get_ui_tree`, `wait_for_element`, `tap_element`, `input_text_safe`, `list_apps`, `open_app`, `get_notifications`, `dispatch_fleet_jobs`
 - `qa` (3): `web_sync_and_inspect`, `run_visual_qa`, `export_audit_bundle`
 - `hardware` (1): `hardware_vbus_cycle`
 - `notify` (2): `triage_notifications`, `wait_for_notification`
-- `native` (1): `run_native_workflow`
-- `vision` (4): `get_semantic_view`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`
+- `native` (2): `run_native_workflow`, `open_deep_link`
+- `vision` (5): `get_semantic_view`, `get_screen_delta`, `wait_for_screen_settled`, `tap_ocr_text`（`observe_delta` 対応）, `scroll_to_ocr_anchor`（`observe_delta` 対応）
+- `automation` (3): `list_automations`, `set_automation_enabled`, `run_automation_once`
 
 ## Checks
 
 ```bash
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"             # 現行 487 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"             # 現行 513 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2-tier parallel UI smoke tests (ui_core / ui_qa)

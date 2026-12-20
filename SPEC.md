@@ -1,10 +1,10 @@
 # DeviceLab 技術仕様書（v2.1 / 俯瞰・即応 HITL コックピット ＆ 異 OS・多台数 MCP / Fleet 基盤）
 
 - **初版作成日**: 2026-12-10
-- **改訂日**: 2026-12-20（`main` = `fe62cd6`：Automation 基盤 `bb526fa`・Android F5 `KEYCODE_REFRESH` 統一 `0b8d57e`・Phase 5 Vision OCR & Deterministic Agent Assist `fe62cd6` 同期）
-- **ステータス**: Phase 1–5 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **22 ツール / 7 タグ**・非 UI テスト 487 件パス）→ 運用・継続改善フェーズ
+- **改訂日**: 2026-12-21（Phase 6A `63d12aa`・Phase 6B `8666eb4`・`mcp_server.py:main()` パッシブ `AutomationRunner` 配線同期）
+- **ステータス**: Phase 1–6 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **27 ツール / 8 タグ**・非 UI テスト 513 件パス）→ 運用・継続改善フェーズ
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
-- **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 22 ツール・接続設定・トラブルシュート早見表）
+- **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 27 ツール・接続設定・トラブルシュート早見表）
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
 
 ---
@@ -89,8 +89,8 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
   - `Fleet.list_devices()` は `2.0s` TTL キャッシュ（`DEFAULT_DISCOVERY_CACHE_TTL_SEC = 2.0`）を保持し、`devices_changed` ブロードキャストで世代無効化する。
   - `GET /api/devices/{serial}/screenshot` は `PREVIEW_CACHE_TTL_SEC = 0.8s`（`ETag` / `If-None-Match` 304 対応）、`_preview_lock(clean)` による端末別直列化、WebP / JPEG / PNG エンコード前の `get_screenshot_semaphore()` 解放を維持しつつ、キャッシュミス時の存在確認を `Fleet.is_device_in_discovery_cache(serial)` 優先として不要なフル `_inspect_device()` 連打を抑止する。
   - `AndroidAdbDriver.take_screenshot()` は `returncode != 0` / 空バイト / PNG マジックバイト（`b"\x89PNG\r\n\x1a\n"`）不一致で `RuntimeError`、タイムアウト（`15.0s`）で `TimeoutError` を送出し、`DeviceSession.take_screenshot()` は有効な PNG のときのみ `is_black_screen()` を評価して `HITL_REQUIRED` 誤汚染を防止する（REST 応答はタイムアウト `HTTP 504` / 取得失敗・不正 PNG `HTTP 502`）。
-- **エージェントファーストな基礎 MCP ツール群（全 22 ツール・7 タグ実装済み）**:
-  - `core`（1）、`fleet`（10）、`qa`（3）、`hardware`（1）、`notify`（2）、`native`（1）、`vision`（4）の計 **22 ツール**を提供（詳細は §5 および `docs/CURRENT_ARCHITECTURE_AND_MCP.md`）。
+- **エージェントファーストな基礎 MCP ツール群（全 27 ツール・8 タグ実装済み）**:
+  - `core`（1）、`fleet`（10）、`qa`（3）、`hardware`（1）、`notify`（2）、`native`（2）、`vision`（5）、`automation`（3）の計 **27 ツール**を提供（詳細は §5 および `docs/CURRENT_ARCHITECTURE_AND_MCP.md`）。
 - **ドライバ抽象化**:
   - `DeviceDriver` / `PowerDriver` プロトコル、`CompositeDriver`（Android + iOS 混在統合）、`MockFleetDriver` により、コア基盤が OS 固有詳細へ直接依存しない構造を維持する。
 
@@ -177,7 +177,7 @@ devicelab/
 │   │   ├── notifications.py         # OTP 抽出・通知トリアージ純粋関数群
 │   │   └── native_workflow.py       # 宣言的ネイティブ巡回ステップ検証（9 アクション）・OTP 展開
 │   ├── wda_proxy.py                 # 共有 WdaProxyRegistry（複数 UDID 別ポート分離・Fail-Closed 503）
-│   ├── mcp_server.py                # FastMCP サーバー（7 タグ絞込・22 ツール・batch_actions 対応）
+│   ├── mcp_server.py                # FastMCP サーバー（8 タグ絞込・27 ツール・パッシブ AutomationRunner 注入）
 │   └── api_server.py                # FastAPI + WebSocket（ポート 8801 配信・UI ホスト・Wi-Fi API）
 ├── frontend/                        # コア俯瞰/HITL UI ＋ モジュールパネル（QA / Fleet / Hardware / Automation）
 ├── scripts/
@@ -222,7 +222,7 @@ devicelab/
 
 ツールスキーマ肥大化を防ぐため、高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持する。すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 内で実行する。
 
-### 5.1 現行実装ツール（全 22 ツール / Core・Module 分類）
+### 5.1 現行実装ツール（全 27 ツール / Core・Module 分類）
 | ツール名 | レイヤー / タグ | 機能概要 |
 | :--- | :--- | :--- |
 | `list_devices()` | Core (`core`) | 接続端末一覧・OS/ブラウザ・ポート・バッテリー・熱予兆・現在ジョブ状態を取得。 |
@@ -243,13 +243,18 @@ devicelab/
 | `triage_notifications(serial, package=None, query=None, regex=None, otp_only=False, limit=50)` | Module (`notify`) | `package` / `query` / `regex` / `otp_only` で通知を絞り込み、4–8 桁の OTP コードを抽出。 |
 | `wait_for_notification(serial, package=None, query=None, regex=None, otp_only=False, timeout_s=10.0, poll_interval_s=0.5)` | Module (`notify`) | ポーリング間隔中は `Fleet.session` を解放し、`timeout_s` 厳守で一致通知・OTP を待機。 |
 | `run_native_workflow(serial, steps, hitl_on_failure=True, workflow_name=None)` | Module (`native`) | 最大 20 ステップの宣言的ネイティブ操作（9 アクション・`{{otp}}` 展開・OTP リダクション対応）を実行し、失敗・`FLAG_SECURE`・タイムアウト時は `_fail_workflow` から単一回の `cockpit_focus` HITL を発火。 |
-| `get_semantic_view(serial, min_confidence=0.3, settle_first=False, settle_timeout_sec=3.0, include_som_image=False, som_max_edge=960)` | Module (`vision`) | Apple Vision OCR v2 による `0.0..100.0` パーセント座標・`orientation`・中央クロップ 64bit `dhash` を返却（既定 `include_som_image=False`、`True` 時のみ Set-of-Mark Base64 PNG を同梱）。 |
+| `open_deep_link(serial, uri)` | Module (`native`) | `validate_deep_link` で検証した `http(s)` / カスタムスキーム URI を起動（Android `am start -W -a VIEW -d <quoted>` / iOS WDA `POST /session/{sid}/url`）。 |
+| `get_semantic_view(serial, min_confidence=0.3, settle_first=False, settle_timeout_sec=3.0, include_som_image=False, som_max_edge=960)` | Module (`vision`) | Apple Vision OCR v2 による `0.0..100.0` パーセント座標・`orientation`・中央クロップ 64bit `dhash` を返却し、軽量スナップショットを更新（既定 `include_som_image=False`）。 |
+| `get_screen_delta(serial, min_confidence=0.3, settle_first=False, settle_timeout_sec=3.0, update_baseline=True, dhash_threshold=2)` | Module (`vision`) | 軽量スナップショットと現フレームの `dhash` ハミング距離＋OCR `Counter` 多重集合差分（`added` / `removed` / `screen_changed`）を返却。 |
 | `wait_for_screen_settled(serial, timeout_sec=6.0, poll_interval_sec=0.45, diff_threshold=0.012)` | Module (`vision`) | 64×64 グレースケール差分による描画収束待機。スリープ中はロック非保持、タイムアウト時は例外を送出せず `timed_out: True` を返却。 |
-| `tap_ocr_text(serial, pattern, min_confidence=0.3, occurrence=0, settle_first=False, hitl_on_not_found=True)` | Module (`vision`) | 正規表現＋`occurrence`（負インデックス対応）で OCR 要素を検索し、`center_pct` を `Fleet.tap_coordinates` でタップ。 |
-| `scroll_to_ocr_anchor(serial, pattern, direction="down", max_swipes=8, min_confidence=0.3, occurrence=0, tap_on_match=False, hitl_on_not_found=True)` | Module (`vision`) | 縦 `(74→26)` / 横 `(68→32)`・`duration_ms=650` の慣性抑制スワイプ＋`wait_for_screen_settled` で探索。中央クロップ `dhash` ハミング距離 `<= 2` かつ OCR テキスト集合一致で末端即時停止。 |
+| `tap_ocr_text(serial, pattern, min_confidence=0.3, occurrence=0, settle_first=False, hitl_on_not_found=True, observe_delta=False, delta_settle_timeout_sec=2.0)` | Module (`vision`) | 正規表現＋`occurrence`（負インデックス対応）で OCR 要素をタップ。`observe_delta=True` 時はロック外で事後 `get_screen_delta` を同梱。 |
+| `scroll_to_ocr_anchor(serial, pattern, direction="down", max_swipes=8, min_confidence=0.3, occurrence=0, tap_on_match=False, hitl_on_not_found=True, observe_delta=False, delta_settle_timeout_sec=2.0)` | Module (`vision`) | 縦 `(74→26)` / 横 `(68→32)`・`duration_ms=650` の慣性抑制スワイプで探索。`observe_delta=True` 時はロック外で事後 `get_screen_delta` を同梱。 |
+| `list_automations()` | Module (`automation`) | 登録済み Automation プラグインと端末別ランタイム状態スナップショットを返却。 |
+| `set_automation_enabled(serial, script_id, enabled)` | Module (`automation`) | 指定端末の Automation プラグイン ON/OFF を永続更新。 |
+| `run_automation_once(serial, script_id)` | Module (`automation`) | 指定端末の Automation プラグインを即時 1 回実行（`mcp_server.py:main()` では `.start()` しないパッシブ `AutomationRunner` を注入）。 |
 
 ### 5.2 タグ分離と公開衛生
-- `TOOL_TAGS` は単一タグ構成を維持し、`core`（1 ツール：`list_devices`）、`fleet`（10 ツール）、`qa`（3 ツール）、`hardware`（1 ツール）、`notify`（2 ツール：`triage_notifications`, `wait_for_notification`）、`native`（1 ツール：`run_native_workflow`）、`vision`（4 ツール：`get_semantic_view`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`）の計 **22 ツール / 7 タグ**として `--include-tags` で独立分離可能としている。
+- `TOOL_TAGS` は単一タグ構成を維持し、`core`（1）、`fleet`（10）、`qa`（3）、`hardware`（1）、`notify`（2）、`native`（2：`run_native_workflow`, `open_deep_link`）、`vision`（5：`get_semantic_view`, `get_screen_delta`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`）、`automation`（3：`list_automations`, `set_automation_enabled`, `run_automation_once`）の計 **27 ツール / 8 タグ**として `--include-tags` で独立分離可能としている。
 
 ---
 
@@ -333,7 +338,7 @@ AI エージェントへの MCP 直接返却と、チャットアプリへの手
 # バックエンド静的解析・フロントエンド構文チェック・非 UI テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
 node --check frontend/app.js
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 487 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 513 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2 層 UI スモークテスト（3 シャード並列）
@@ -365,3 +370,6 @@ DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
   1. **Vision OCR v2 & 純粋画像解析ヘルパー**: `ocr_vision.py`（`devicelab-vision-ocr-v2`、`--json` 座標付き出力＋プレーンテキスト後方互換＋`mock` 対応）および `vision_assist.py`（`Pillow` + 標準ライブラリのみ）を追加。
   2. **MCP `vision` タグ追加（18 → 22 ツール / 7 タグ）**: `get_semantic_view`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor` を独立タグ `"vision"` で公開（`--include-tags qa,fleet` 非汚染）。
   3. **Native Workflow 9 アクション化 & 単一 HITL 保証**: `wait_for_settled`, `tap_ocr`, `scroll_to_ocr` を追加し、`hitl_on_not_found=False`（`FLAG_SECURE` 経路含む）で `_fail_workflow` の単一 `cockpit_focus` 発火と OTP リダクションを保証。`tests/test_vision_and_workflow.py` 追加（非 UI テスト 487 件パス）。
+- **Phase 6: デルタ知覚・Deep Link・Automation MCP（完了・`63d12aa` / `8666eb4`）**:
+  1. **Phase 6A デルタ知覚（`63d12aa`）**: `compute_semantic_delta`（`Counter` 多重集合差分＋`dhash` 距離）、軽量 `Fleet._vision_snapshots` キャッシュ（`som_image_b64` 非保存）、`get_screen_delta`（`vision` タグ 4 → 5）、および `tap_ocr_text` / `scroll_to_ocr_anchor` の `observe_delta=True` を追加。
+  2. **Phase 6B Deep Link & Automation MCP（`8666eb4`＋パッシブ配線）**: `validate_deep_link`＋全ドライバー／`Fleet`／MCP `open_deep_link`（`native` タグ 1 → 2）、`automation` タグ 3 ツール（`list_automations`, `set_automation_enabled`, `run_automation_once`、計 **27 ツール / 8 タグ**）、および `mcp_server.py:main()` へのパッシブ `AutomationRunner`（`.start()` 呼び出しなし）注入を完了。

@@ -508,3 +508,46 @@ async def test_mcp_automation_tools_with_runner_and_none_fallback(tmp_path: Path
     )
     assert bad_run["ok"] is False
     assert "unknown_script" in bad_run["error"]
+
+
+def test_mcp_main_injects_passive_automation_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import backend.mcp_server as mcp_server_module
+    from backend.core.runtime import create_fleet_runtime
+
+    captured: dict[str, Any] = {}
+
+    def _fake_runtime(driver_mode: str | None = None) -> Any:
+        return create_fleet_runtime(driver_mode="mock", output_dir=tmp_path)
+
+    def _fake_create_mcp_server(
+        fleet: Any,
+        orchestrator: Any,
+        bundle_gen: Any,
+        *,
+        include_tags: set[str] | None = None,
+        host: str = "127.0.0.1",
+        port: int = 8802,
+        automation_runner: Any | None = None,
+    ) -> Any:
+        captured["runner"] = automation_runner
+        captured["host"] = host
+        captured["port"] = port
+
+        class _DummyServer:
+            def run(self, transport: str = "stdio") -> None:
+                captured["transport"] = transport
+
+        return _DummyServer()
+
+    monkeypatch.setattr(mcp_server_module, "create_fleet_runtime", _fake_runtime)
+    monkeypatch.setattr(mcp_server_module, "create_mcp_server", _fake_create_mcp_server)
+
+    mcp_server_module.main(["--driver", "mock", "--transport", "stdio"])
+
+    runner = captured["runner"]
+    assert isinstance(runner, AutomationRunner)
+    assert runner._task is None
+    assert runner._state_path == tmp_path / "automations_state.json"
+    assert captured["transport"] == "stdio"

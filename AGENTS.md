@@ -53,12 +53,14 @@
 
 - **排他ロック**: すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 経由で実行し、「同一 `serial` は直列化、異なる `serial` は非ブロック並列実行」をテストで保証すること。
 - **監査バンドル（`audit_bundle.py`）**: 常に3点セット（① 1枚または複数枚のコンタクトシートPNG、② `devicelab.audit_bundle.v1` 準拠JSON、③ チャットアプリ貼り付け用の圧縮 `fix-plan.md`）を生成可能に保つこと。
-- **ツールスキーマ衛生**: MCP公開ツールは高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持し、無秩序にツール数を増やさないこと（現行 **22 ツール / 7 タグ**：`core`, `fleet`, `qa`, `hardware`, `notify`, `native`, `vision`）。
+- **ツールスキーマ衛生**: MCP公開ツールは高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持し、無秩序にツール数を増やさないこと（現行 **27 ツール / 8 タグ**：`core`, `fleet`, `qa`, `hardware`, `notify`, `native`, `vision`, `automation`）。
 
 ### 4.1 Phase 5（Vision Assist）不変条件・変更境界
 `backend/automations/ocr_vision.py`、`vision_assist.py`、`backend/core/fleet.py`、`backend/mcp_server.py`、`backend/modules/native_workflow.py` を変更する際は、以下の 7 原則を必ず維持すること。
 
-1. **`vision` タグ分離**: 新規 4 ツール（`get_semantic_view`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`）は独立タグ `"vision"` の下に配置し、`--include-tags qa,fleet` など既存タグの公開ツールセットに混入させない。
+1. **`vision` タグ分離**: `vision` 5 ツール（`get_semantic_view`, `get_screen_delta`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`）は独立タグ `"vision"` の下に配置し、`--include-tags qa,fleet` など既存タグの公開ツールセットに混入させない。
+   - **Phase 6A（デルタ知覚）**: `Fleet._vision_snapshots` には軽量メタデータ＋`boxes` のみ保持し、`som_image_b64` や画像バイナリを保存しない。`observe_delta=True` 待機中もロックを保持しない。
+   - **Phase 6B（Deep Link / Automation MCP）**: `open_deep_link`（`native` タグ）は `validate_deep_link` で危険スキーム・シェルメタ文字を拒否する。`mcp_server.py:main()` 内の `AutomationRunner` はパッシブ構成（`.start()` 呼び出し禁止）とし、`api_server.py` との二重監視を防ぐ。
 2. **スリープ中ロック非保持**: `wait_for_screen_settled` および `scroll_to_ocr_anchor` のポーリング待機（`asyncio.sleep`）中に `Fleet.session(serial)` ロックを保持しっぱなしにしない（1 フレーム取得・1 スワイプごとに取得・即解放）。タイムアウト時は例外を送出せず best-effort（`timed_out: True`）で続行可能にする。
 3. **非ブロッキング実行**: `ocr_vision.py` / `vision_assist.py` の同期処理（Pillow・OCR CLI 呼び出し・黒画面判定）は、`Fleet` から常に `asyncio.to_thread` 経由で呼び出す。
 4. **`0.0..100.0` パーセント座標統一**: OCR ボックスの座標表現は左上原点 `0.0..100.0` の `bbox_pct` / `center_pct` に統一し、`include_som_image` は既定 `False`（コンテキスト肥大化防止）を維持する。
@@ -73,7 +75,7 @@
 ```bash
 # バックエンド依存・静的解析・テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 487 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 513 件パス
 pytest -q tests/test_vision_and_workflow.py   # Phase 5 Vision / Workflow 契約検証
 
 # ローカルサーバー起動（ポート 8801、モックモード例）

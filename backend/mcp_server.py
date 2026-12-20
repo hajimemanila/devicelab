@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+from collections import OrderedDict
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -15,6 +17,7 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from backend.automations import AutomationRunner
 from backend.core.audit_bundle import AuditBundleGenerator
 from backend.core.fleet import Fleet
 from backend.core.orchestrator import FleetOrchestrator
@@ -623,6 +626,14 @@ def create_mcp_http_app(
     return BearerAuthMiddleware(base_app, token)
 
 
+def _is_ios_device(dev: Any) -> bool:
+    platform = str(getattr(dev, "platform", "") or "").lower()
+    if platform == "ios":
+        return True
+    os_name = str(getattr(dev, "os", "") or "").lower()
+    return "ios" in os_name or "ipados" in os_name
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="DeviceLab FastMCP Server")
     parser.add_argument(
@@ -642,6 +653,16 @@ def main(argv: list[str] | None = None) -> None:
 
     tags = {t.strip() for t in args.include_tags.split(",") if t.strip()} or None
     runtime = create_fleet_runtime(driver_mode=args.driver)
+    output_root = getattr(runtime.bundle_gen, "output_root", None)
+    state_path = Path(output_root) / "automations_state.json" if output_root else None
+    # Passive runner only: never call .start() here to avoid duplicating api_server's loop.
+    automation_runner = AutomationRunner(
+        runtime=runtime,
+        preview_cache=OrderedDict(),
+        preview_cache_ttl_fn=lambda: 0.0,
+        is_ios_fn=_is_ios_device,
+        state_path=state_path,
+    )
     server = create_mcp_server(
         runtime.fleet,
         runtime.orchestrator,
@@ -649,6 +670,7 @@ def main(argv: list[str] | None = None) -> None:
         include_tags=tags,
         host=args.host,
         port=args.port,
+        automation_runner=automation_runner,
     )
     if args.transport == "stdio":
         server.run(transport="stdio")

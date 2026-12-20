@@ -1,6 +1,6 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（`fe62cd6` 時点）の実装および稼働構成に基づく実運用リファレンスです。  
+> 本ドキュメントは `main`（Phase 6 完了時点：`8666eb4`＋パッシブ `AutomationRunner` 配線）の実装および稼働構成に基づく実運用リファレンスです。  
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
@@ -48,7 +48,7 @@ DeviceLab は、複数の実機（Android / iPhone / iPad）を 1 画面で俯�
 
 ### 2.1 起動方法・認証・タグ絞り込み
 
-`backend/mcp_server.py` は FastMCP ベースで **22 ツール**（7 タグ）を提供します。
+`backend/mcp_server.py` は FastMCP ベースで **27 ツール**（8 タグ）を提供します。
 
 ```bash
 # stdio モード（ローカルエージェント直接接続）
@@ -57,15 +57,16 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server --transport stdio
 # HTTP / SSE モード（既定 127.0.0.1:8802、Bearer 認証必須）
 DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
   --transport streamable-http --host 127.0.0.1 --port 8802 \
-  --include-tags qa,fleet,notify,native,vision
+  --include-tags qa,fleet,notify,native,vision,automation
 ```
 
 - `--include-tags` 指定時も `core` タグ（`list_devices`）は常時公開されます。
-- `vision` タグは完全分離されており、`--include-tags qa,fleet` 指定時には Vision 4 ツールは混入しません。
+- `vision` / `automation` / `native` タグは完全分離されており、`--include-tags qa,fleet` 指定時には混入しません。
+- `mcp_server.py:main()` は `.start()` を呼ばないパッシブな `AutomationRunner` を注入するため、`api_server.py` と二重のバックグラウンド監視ループは発生しません。
 - HTTP / SSE トランスポートは `BearerAuthMiddleware` により定数時間比較の Bearer トークン検証を必須化（未認証・不正トークンは HTTP `401` / WS `1008`）。
 - 破壊的・電源・シェル系操作は `DEVICELAB_ALLOW_WRITE` / `DEVICELAB_ALLOW_SHELL`（既定 `0`）の環境変数ゲートで保護されます。
 
-### 2.2 登録ツール一覧（全 22 ツール / 7 タグ）
+### 2.2 登録ツール一覧（全 27 ツール / 8 タグ）
 
 | タグ | ツール名 | 主な用途 | 注意点 |
 | --- | --- | --- | --- |
@@ -87,10 +88,15 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | `notify` | `triage_notifications` | 通知トリアージ・OTP 抽出 | 純粋関数ベース、誤検知抑制 |
 | `notify` | `wait_for_notification` | 通知待機（OTP 等） | 待機中は端末ロックを解放 |
 | `native` | `run_native_workflow` | 最大 20 ステップのネイティブ巡回（9 アクション） | `{{otp}}` 展開・OTP リダクション、失敗・`FLAG_SECURE`・タイムアウト時は `_fail_workflow` から単一回の `cockpit_focus` HITL 引継 |
-| `vision` | `get_semantic_view` | OCR 意味解析・座標・`dhash` 取得 | `0.0..100.0` パーセント座標・`orientation`・中央クロップ 64bit `dhash`。既定 `include_som_image=False`（`True` 時のみ SoM Base64 PNG 同梱） |
+| `native` | `open_deep_link` | 安全な Deep Link / URI 起動 | `validate_deep_link` で危険スキーム・メタ文字拒否。Android `am start -W -a VIEW -d <quoted>` / iOS WDA `POST /session/{sid}/url` |
+| `vision` | `get_semantic_view` | OCR 意味解析・座標・`dhash` 取得 | `0.0..100.0` パーセント座標・`orientation`・中央クロップ 64bit `dhash`。軽量スナップショット更新、既定 `include_som_image=False` |
+| `vision` | `get_screen_delta` | セマンティック差分取得（Phase 6A） | `dhash` ハミング距離＋OCR `Counter` 多重集合差分（`added` / `removed` / `screen_changed`）。`update_baseline=False` 可 |
 | `vision` | `wait_for_screen_settled` | 64×64 差分による描画収束待機 | スリープ中は `Fleet.session(serial)` ロック非保持、タイムアウト時は例外を投げず best-effort（`timed_out: True`） |
-| `vision` | `tap_ocr_text` | OCR 正規表現マッチ要素タップ | `occurrence` 負インデックス対応、`center_pct` を `Fleet.tap_coordinates` でタップ |
-| `vision` | `scroll_to_ocr_anchor` | OCR アンカー探索スクロール | 縦 `(74→26)` / 横 `(68→32)`・`duration_ms=650` 慣性抑制スワイプ。中央クロップ `dhash` ハミング距離 `<= 2` かつ OCR テキスト集合一致で末端即時停止 |
+| `vision` | `tap_ocr_text` | OCR 正規表現マッチ要素タップ | `occurrence` 負インデックス対応、`observe_delta=True` で事後 `get_screen_delta` 同梱 |
+| `vision` | `scroll_to_ocr_anchor` | OCR アンカー探索スクロール | 縦 `(74→26)` / 横 `(68→32)`・`duration_ms=650` 慣性抑制スワイプ、`observe_delta=True` で事後 `get_screen_delta` 同梱 |
+| `automation` | `list_automations` | Automation プラグイン一覧・状態取得 | パッシブ `AutomationRunner.snapshot()` 返却 |
+| `automation` | `set_automation_enabled` | 端末別 Automation ON/OFF 切替 | `automations_state.json` 永続化 |
+| `automation` | `run_automation_once` | 端末別 Automation 即時 1 回実行 | `KeyError` / `ValueError` / 未設定時は `ok: False, error` 返却 |
 
 ### 2.3 主な環境変数（名前のみ）
 
@@ -229,7 +235,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 487 件パス
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 513 件パス
 DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）

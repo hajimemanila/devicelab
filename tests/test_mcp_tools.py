@@ -171,6 +171,7 @@ def test_mcp_main_include_tags_parsing(
         include_tags: set[str] | None = None,
         host: str = "127.0.0.1",
         port: int = 8802,
+        automation_runner: Any | None = None,
     ) -> mcp_server_module.FastMCP:
         assert fleet is fake_runtime.fleet
         assert orchestrator is fake_runtime.orchestrator
