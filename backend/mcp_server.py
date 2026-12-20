@@ -50,6 +50,7 @@ TOOL_TAGS: dict[str, str] = {
     "wait_for_notification": "notify",
     "run_native_workflow": "native",
     "get_semantic_view": "vision",
+    "get_screen_delta": "vision",
     "wait_for_screen_settled": "vision",
     "tap_ocr_text": "vision",
     "scroll_to_ocr_anchor": "vision",
@@ -369,6 +370,27 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
         )
 
     @_register_tool(
+        "Compare the current screen OCR semantics and central-crop dHash against "
+        "the previous lightweight baseline snapshot for this device."
+    )
+    async def get_screen_delta(
+        serial: str,
+        min_confidence: float = 0.3,
+        settle_first: bool = False,
+        settle_timeout_sec: float = 3.0,
+        update_baseline: bool = True,
+        dhash_threshold: int = 2,
+    ) -> dict[str, Any]:
+        return await fleet.get_screen_delta(
+            serial,
+            min_confidence=min_confidence,
+            settle_first=settle_first,
+            settle_timeout_sec=settle_timeout_sec,
+            update_baseline=update_baseline,
+            dhash_threshold=dhash_threshold,
+        )
+
+    @_register_tool(
         "Poll screenshots without holding device lock until consecutive frame "
         "difference falls below diff_threshold."
     )
@@ -396,6 +418,8 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
         occurrence: int = 0,
         settle_first: bool = False,
         hitl_on_not_found: bool = True,
+        observe_delta: bool = False,
+        delta_settle_timeout_sec: float = 2.0,
     ) -> dict[str, Any]:
         return await fleet.tap_ocr_text(
             serial,
@@ -404,6 +428,8 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
             occurrence=occurrence,
             settle_first=settle_first,
             hitl_on_not_found=hitl_on_not_found,
+            observe_delta=observe_delta,
+            delta_settle_timeout_sec=delta_settle_timeout_sec,
         )
 
     @_register_tool(
@@ -419,6 +445,8 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
         occurrence: int = 0,
         tap_on_match: bool = False,
         hitl_on_not_found: bool = True,
+        observe_delta: bool = False,
+        delta_settle_timeout_sec: float = 2.0,
     ) -> dict[str, Any]:
         return await fleet.scroll_to_ocr_anchor(
             serial,
@@ -429,6 +457,8 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
             occurrence=occurrence,
             tap_on_match=tap_on_match,
             hitl_on_not_found=hitl_on_not_found,
+            observe_delta=observe_delta,
+            delta_settle_timeout_sec=delta_settle_timeout_sec,
         )
 
 

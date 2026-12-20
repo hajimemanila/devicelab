@@ -502,3 +502,194 @@ async def test_run_native_workflow_vision_flag_secure_fires_single_hitl(
     assert focus_events[0]["source"] == "native_workflow"
     assert focus_events[0]["failed_action"] == step["action"]
 
+
+# ---------------------------------------------------------------------------
+# 4. Phase 6A delta perception
+# ---------------------------------------------------------------------------
+
+
+def test_compute_semantic_delta_multiset_order_and_dhash() -> None:
+    curr_boxes = [
+        {"id": 1, "text": "Item", "confidence": 0.9, "bbox_pct": [10, 10, 20, 20]},
+        {"id": 2, "text": "NewA", "confidence": 0.9, "bbox_pct": [10, 30, 20, 40]},
+        {"id": 3, "text": "Item", "confidence": 0.9, "bbox_pct": [10, 50, 20, 60]},
+        {"id": 4, "text": "Item", "confidence": 0.9, "bbox_pct": [10, 70, 20, 80]},
+    ]
+    curr_snap = {"dhash": "0000000000000003", "boxes": curr_boxes}
+
+    # No baseline: everything is added and screen_changed is True.
+    first = vision_assist.compute_semantic_delta(None, curr_snap)
+    assert first["has_baseline"] is False
+    assert first["screen_changed"] is True
+    assert first["dhash_distance"] is None
+    assert first["prev_dhash"] is None
+    assert first["curr_dhash"] == "0000000000000003"
+    assert first["added"] == curr_boxes
+    assert first["removed"] == []
+    assert first["added_count"] == 4
+    assert first["removed_count"] == 0
+
+    # Multiset diff: prev has two "Item" + "OldB" + "OldC"; curr has three "Item" + "NewA".
+    prev_boxes = [
+        {"id": 1, "text": "OldB", "confidence": 0.9, "bbox_pct": [10, 10, 20, 20]},
+        {"id": 2, "text": "Item", "confidence": 0.9, "bbox_pct": [10, 20, 20, 30]},
+        {"id": 3, "text": " OldC ", "confidence": 0.9, "bbox_pct": [10, 30, 20, 40]},
+        {"id": 4, "text": "Item", "confidence": 0.9, "bbox_pct": [10, 40, 20, 50]},
+    ]
+    prev_snap = {"dhash": "0000000000000000", "boxes": prev_boxes}
+    diff = vision_assist.compute_semantic_delta(prev_snap, curr_snap, dhash_threshold=2)
+    assert diff["has_baseline"] is True
+    assert diff["screen_changed"] is True
+    assert diff["dhash_distance"] == 2
+    assert diff["added"] == [curr_boxes[1], curr_boxes[3]]
+    assert diff["removed"] == [prev_boxes[0], prev_boxes[2]]
+    assert diff["added_count"] == 2
+    assert diff["removed_count"] == 2
+
+    # Same text and dhash distance <= threshold => unchanged; > threshold => changed.
+    same_text_snap = {"dhash": "0000000000000003", "boxes": prev_boxes}
+    unchanged = vision_assist.compute_semantic_delta(prev_snap, same_text_snap, dhash_threshold=2)
+    assert unchanged["dhash_distance"] == 2
+    assert unchanged["added"] == []
+    assert unchanged["removed"] == []
+    assert unchanged["screen_changed"] is False
+
+    far_snap = {"dhash": "0000000000000007", "boxes": prev_boxes}
+    changed_by_dhash = vision_assist.compute_semantic_delta(prev_snap, far_snap, dhash_threshold=2)
+    assert changed_by_dhash["dhash_distance"] == 3
+    assert changed_by_dhash["added"] == []
+    assert changed_by_dhash["removed"] == []
+    assert changed_by_dhash["screen_changed"] is True
+
+
+async def test_fleet_get_screen_delta_baseline_lifecycle_and_flag_secure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, fleet, _ = make_mcp_stack(tmp_path)
+    serial = "mock-android-01"
+    events: list[tuple[str, dict[str, Any]]] = []
+    frame_a = _make_striped_frame(center_left=(40, 80, 160), center_right=(210, 220, 230))
+    frame_b = _make_striped_frame(center_left=(230, 220, 210), center_right=(20, 30, 40))
+    current_frame = {"bytes": frame_a}
+
+    async def _fake_screenshot(target: str) -> bytes:
+        assert target == serial
+        return current_frame["bytes"]
+
+    async def _fake_broadcast(event_type: str, payload: dict[str, Any]) -> None:
+        events.append((event_type, payload))
+
+    monkeypatch.setenv("DEVICELAB_DRIVER", "mock")
+    monkeypatch.setattr(fleet, "take_screenshot", _fake_screenshot)
+    monkeypatch.setattr(fleet, "broadcast", _fake_broadcast)
+
+    # get_semantic_view(include_som_image=True) records snapshot WITHOUT som_image_b64.
+    sem = await fleet.get_semantic_view(serial, include_som_image=True)
+    assert "som_image_b64" in sem
+    assert serial in fleet._vision_snapshots
+    assert "som_image_b64" not in fleet._vision_snapshots[serial]
+
+    # _clear_device_state removes the snapshot so next delta has no baseline.
+    fleet._clear_device_state(serial)
+    assert serial not in fleet._vision_snapshots
+
+    first = await fleet.get_screen_delta(serial)
+    assert first["ok"] is True
+    assert first["has_baseline"] is False
+    assert first["screen_changed"] is True
+    base_dhash = first["curr_dhash"]
+    assert serial in fleet._vision_snapshots
+    assert "som_image_b64" not in fleet._vision_snapshots[serial]
+
+    # Second call with same frame => unchanged.
+    second = await fleet.get_screen_delta(serial)
+    assert second["ok"] is True
+    assert second["has_baseline"] is True
+    assert second["screen_changed"] is False
+    assert second["dhash_distance"] == 0
+
+    # Changed frame with update_baseline=False detects change without overwriting snapshot.
+    current_frame["bytes"] = frame_b
+    third = await fleet.get_screen_delta(serial, update_baseline=False)
+    assert third["ok"] is True
+    assert third["screen_changed"] is True
+    assert third["dhash_distance"] is not None and third["dhash_distance"] > 2
+    assert fleet._vision_snapshots[serial]["dhash"] == base_dhash
+
+    # Calling again with update_baseline=True updates stored baseline to frame_b.
+    fourth = await fleet.get_screen_delta(serial, update_baseline=True)
+    assert fourth["ok"] is True
+    assert fourth["screen_changed"] is True
+    assert fleet._vision_snapshots[serial]["dhash"] == fourth["curr_dhash"]
+    assert fleet._vision_snapshots[serial]["dhash"] != base_dhash
+
+    # FLAG_SECURE black screen triggers immediate HITL.
+    current_frame["bytes"] = black_png_bytes(64, 64)
+    sec_res = await fleet.get_screen_delta(serial)
+    assert sec_res["ok"] is False
+    assert sec_res["flag_secure"] is True
+    assert sec_res["hitl_triggered"] is True
+    assert fleet._status_overrides[serial] == DeviceStatus.HITL_REQUIRED
+    focus_events = [payload for etype, payload in events if etype == "cockpit_focus"]
+    assert len(focus_events) == 1
+    assert focus_events[0]["source"] == "get_screen_delta"
+
+
+async def test_tap_and_scroll_ocr_observe_delta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, fleet, _ = make_mcp_stack(tmp_path)
+    serial = "mock-android-01"
+    frame_a = _make_striped_frame(center_left=(40, 80, 160), center_right=(210, 220, 230))
+    frame_b = _make_striped_frame(center_left=(230, 220, 210), center_right=(20, 30, 40))
+    current_frame = {"bytes": frame_a}
+    clock = _FakeClock()
+
+    async def _fake_screenshot(target: str) -> bytes:
+        return current_frame["bytes"]
+
+    async def _fake_tap(target: str, x_pct: float, y_pct: float) -> dict[str, Any]:
+        # Simulate screen transition caused by tap.
+        current_frame["bytes"] = frame_b
+        return {"ok": True, "x_pct": x_pct, "y_pct": y_pct}
+
+    async def _fake_sleep(delay: float) -> None:
+        assert fleet.get_lock_state(serial)["locked"] is False
+        clock.now += max(delay, 0.05)
+
+    monkeypatch.setenv("DEVICELAB_DRIVER", "mock")
+    monkeypatch.setattr(fleet, "take_screenshot", _fake_screenshot)
+    monkeypatch.setattr(fleet, "tap_coordinates", _fake_tap)
+    monkeypatch.setattr(fleet_module.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(fleet_module.asyncio, "sleep", _fake_sleep)
+
+    # Default observe_delta=False omits delta and screen_changed.
+    tap_default = await fleet.tap_ocr_text(serial, "Continue")
+    assert tap_default["ok"] is True
+    assert "delta" not in tap_default
+    assert "screen_changed" not in tap_default
+
+    scroll_default = await fleet.scroll_to_ocr_anchor(serial, "Continue", tap_on_match=True)
+    assert scroll_default["ok"] is True
+    assert "delta" not in scroll_default
+    assert "screen_changed" not in scroll_default
+
+    # observe_delta=True includes delta and screen_changed (with lock-free settle).
+    current_frame["bytes"] = frame_a
+    tap_delta = await fleet.tap_ocr_text(
+        serial, "Continue", observe_delta=True, delta_settle_timeout_sec=1.0
+    )
+    assert tap_delta["ok"] is True
+    assert tap_delta["delta"]["ok"] is True
+    assert tap_delta["delta"]["has_baseline"] is True
+    assert tap_delta["screen_changed"] is True
+
+    current_frame["bytes"] = frame_a
+    scroll_delta = await fleet.scroll_to_ocr_anchor(
+        serial, "Continue", tap_on_match=True, observe_delta=True, delta_settle_timeout_sec=1.0
+    )
+    assert scroll_delta["ok"] is True
+    assert scroll_delta["delta"]["ok"] is True
+    assert scroll_delta["delta"]["has_baseline"] is True
+    assert scroll_delta["screen_changed"] is True
+

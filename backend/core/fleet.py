@@ -19,6 +19,7 @@ from backend.automations.ocr_vision import OcrBox, ocr_boxes_from_image
 from backend.automations.vision_assist import (
     analyze_frame_semantics,
     compute_dhash,
+    compute_semantic_delta,
     decode_png_image,
     frame_diff_ratio,
     hamming_distance,
@@ -509,6 +510,7 @@ class Fleet:
         self._job_titles: dict[str, str | None] = {}
         self._scroll_positions: dict[str, int] = {}
         self._soft_keyboard_states: dict[str, bool] = {}
+        self._vision_snapshots: dict[str, dict[str, Any]] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 
     def _lock_for(self, serial: str) -> asyncio.Lock:
@@ -568,6 +570,7 @@ class Fleet:
         self._job_titles.pop(clean, None)
         self._scroll_positions.pop(clean, None)
         self._soft_keyboard_states.pop(clean, None)
+        self._vision_snapshots.pop(clean, None)
         if self._discovery_cache is not None:
             self._discovery_cache = [
                 dev for dev in self._discovery_cache if dev.serial != clean
@@ -1746,6 +1749,18 @@ class Fleet:
             on_timeout=_on_timeout,
         )
 
+    def _record_vision_snapshot(self, serial: str, analysis: dict[str, Any]) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        snapshot: dict[str, Any] = {
+            "dhash": analysis.get("dhash"),
+            "width": analysis.get("width"),
+            "height": analysis.get("height"),
+            "orientation": analysis.get("orientation"),
+            "boxes": [dict(box) for box in (analysis.get("boxes") or [])],
+        }
+        self._vision_snapshots[clean] = snapshot
+        return snapshot
+
     async def get_semantic_view(
         self,
         serial: str,
@@ -1803,7 +1818,79 @@ class Fleet:
             include_som_image=include_som_image,
             som_max_edge=clean_max_edge,
         )
+        self._record_vision_snapshot(clean, semantics)
         return {"ok": True, "serial": clean, **semantics}
+
+    async def get_screen_delta(
+        self,
+        serial: str,
+        *,
+        min_confidence: float = 0.3,
+        settle_first: bool = False,
+        settle_timeout_sec: float = 3.0,
+        update_baseline: bool = True,
+        dhash_threshold: int = 2,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        clean_conf = validate_bounded_float(
+            "min_confidence", min_confidence, minimum=0.0, maximum=1.0
+        )
+        clean_settle = validate_bounded_float(
+            "settle_timeout_sec", settle_timeout_sec, minimum=0.05, maximum=60.0
+        )
+        clean_dhash_threshold = _validate_bounded_int(
+            "dhash_threshold", dhash_threshold, minimum=0, maximum=64
+        )
+
+        if settle_first:
+            settle_res = await self.wait_for_screen_settled(clean, timeout_sec=clean_settle)
+            if settle_res.get("flag_secure"):
+                err = str(settle_res.get("error") or "FLAG_SECURE or black screen detected")
+                await self._trigger_vision_hitl(clean, source="get_screen_delta", reason=err)
+                return {
+                    "ok": False,
+                    "serial": clean,
+                    "flag_secure": True,
+                    "hitl_triggered": True,
+                    "error": err,
+                }
+
+        png_bytes = await self.take_screenshot(clean)
+        if await asyncio.to_thread(is_black_screen, png_bytes):
+            err = "FLAG_SECURE or black screen detected"
+            await self._trigger_vision_hitl(clean, source="get_screen_delta", reason=err)
+            return {
+                "ok": False,
+                "serial": clean,
+                "flag_secure": True,
+                "hitl_triggered": True,
+                "error": err,
+            }
+
+        semantics = await asyncio.to_thread(
+            analyze_frame_semantics,
+            png_bytes,
+            min_confidence=clean_conf,
+            include_som_image=False,
+        )
+        prev = self._vision_snapshots.get(clean)
+        delta = await asyncio.to_thread(
+            compute_semantic_delta,
+            prev,
+            semantics,
+            dhash_threshold=clean_dhash_threshold,
+        )
+        if update_baseline:
+            self._record_vision_snapshot(clean, semantics)
+        return {
+            "ok": True,
+            "serial": clean,
+            "width": semantics.get("width"),
+            "height": semantics.get("height"),
+            "orientation": semantics.get("orientation"),
+            "element_count": semantics.get("element_count"),
+            **delta,
+        }
 
     async def _capture_ocr_frame(
         self,
@@ -1880,14 +1967,22 @@ class Fleet:
         occurrence: int = 0,
         settle_first: bool = False,
         hitl_on_not_found: bool = True,
+        observe_delta: bool = False,
+        delta_settle_timeout_sec: float = 2.0,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
         compiled = _compile_ocr_regex(pattern)
         clean_conf = validate_bounded_float(
             "min_confidence", min_confidence, minimum=0.0, maximum=1.0
         )
+        clean_delta_timeout = validate_bounded_float(
+            "delta_settle_timeout_sec",
+            delta_settle_timeout_sec,
+            minimum=0.05,
+            maximum=60.0,
+        )
 
-        ok, boxes, _orient, _dhash, err_payload = await self._capture_ocr_frame(
+        ok, boxes, orient, dhash_val, err_payload = await self._capture_ocr_frame(
             clean,
             min_confidence=clean_conf,
             source="tap_ocr_text",
@@ -1914,14 +2009,38 @@ class Fleet:
                 "hitl_triggered": bool(hitl_on_not_found),
             }
 
+        if observe_delta:
+            self._record_vision_snapshot(
+                clean,
+                {
+                    "dhash": f"{dhash_val:016x}",
+                    "width": None,
+                    "height": None,
+                    "orientation": orient,
+                    "boxes": [box.to_dict() for box in boxes],
+                },
+            )
+
         cx, cy = matched.center_pct
         tap_res = await self.tap_coordinates(clean, cx, cy)
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "serial": clean,
             "matched": matched.to_dict(),
             "tap": tap_res,
         }
+        if observe_delta:
+            delta_res = await self.get_screen_delta(
+                clean,
+                min_confidence=clean_conf,
+                settle_first=True,
+                settle_timeout_sec=clean_delta_timeout,
+                update_baseline=True,
+            )
+            result["delta"] = delta_res
+            if delta_res.get("ok"):
+                result["screen_changed"] = bool(delta_res.get("screen_changed"))
+        return result
 
     async def scroll_to_ocr_anchor(
         self,
@@ -1934,6 +2053,8 @@ class Fleet:
         occurrence: int = 0,
         tap_on_match: bool = False,
         hitl_on_not_found: bool = True,
+        observe_delta: bool = False,
+        delta_settle_timeout_sec: float = 2.0,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
         compiled = _compile_ocr_regex(pattern)
@@ -1944,9 +2065,16 @@ class Fleet:
         clean_conf = validate_bounded_float(
             "min_confidence", min_confidence, minimum=0.0, maximum=1.0
         )
+        clean_delta_timeout = validate_bounded_float(
+            "delta_settle_timeout_sec",
+            delta_settle_timeout_sec,
+            minimum=0.05,
+            maximum=60.0,
+        )
 
         prev_dhash: int | None = None
         prev_texts: set[str] | None = None
+        initial_snapshot: dict[str, Any] | None = None
         swipes_done = 0
 
         for step in range(clean_max_swipes + 1):
@@ -1959,6 +2087,15 @@ class Fleet:
             if not ok and err_payload is not None:
                 return err_payload
 
+            if observe_delta and initial_snapshot is None:
+                initial_snapshot = {
+                    "dhash": f"{curr_dhash:016x}",
+                    "width": None,
+                    "height": None,
+                    "orientation": orientation,
+                    "boxes": [box.to_dict() for box in boxes],
+                }
+
             matched = match_ocr_pattern(boxes, compiled, occurrence=occurrence)
             if matched is not None:
                 result: dict[str, Any] = {
@@ -1968,9 +2105,33 @@ class Fleet:
                     "swipes": swipes_done,
                     "matched": matched.to_dict(),
                 }
+                if observe_delta:
+                    baseline = (
+                        {
+                            "dhash": f"{curr_dhash:016x}",
+                            "width": None,
+                            "height": None,
+                            "orientation": orientation,
+                            "boxes": [box.to_dict() for box in boxes],
+                        }
+                        if tap_on_match or initial_snapshot is None
+                        else initial_snapshot
+                    )
+                    self._record_vision_snapshot(clean, baseline)
                 if tap_on_match:
                     cx, cy = matched.center_pct
                     result["tap"] = await self.tap_coordinates(clean, cx, cy)
+                if observe_delta:
+                    delta_res = await self.get_screen_delta(
+                        clean,
+                        min_confidence=clean_conf,
+                        settle_first=True,
+                        settle_timeout_sec=clean_delta_timeout,
+                        update_baseline=True,
+                    )
+                    result["delta"] = delta_res
+                    if delta_res.get("ok"):
+                        result["screen_changed"] = bool(delta_res.get("screen_changed"))
                 return result
 
             curr_texts = {b.text for b in boxes}

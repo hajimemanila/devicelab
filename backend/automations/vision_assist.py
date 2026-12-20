@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import io
 import re
+from collections import Counter
+from typing import Any
 
 from PIL import Image, ImageDraw
 
@@ -146,3 +148,73 @@ def match_ocr_pattern(
     if -len(matches) <= occurrence < len(matches):
         return matches[occurrence]
     return None
+
+
+def compute_semantic_delta(
+    prev_snapshot: dict[str, Any] | None,
+    curr_snapshot: dict[str, Any],
+    *,
+    dhash_threshold: int = 2,
+) -> dict[str, Any]:
+    """Compute perceptual dHash distance and OCR text multiset delta between snapshots."""
+    curr_boxes = list(curr_snapshot.get("boxes") or [])
+    curr_dhash = curr_snapshot.get("dhash")
+    if prev_snapshot is None:
+        return {
+            "has_baseline": False,
+            "screen_changed": True,
+            "dhash_distance": None,
+            "prev_dhash": None,
+            "curr_dhash": curr_dhash,
+            "added": curr_boxes,
+            "removed": [],
+            "added_count": len(curr_boxes),
+            "removed_count": 0,
+        }
+
+    prev_dhash = prev_snapshot.get("dhash")
+    prev_boxes = list(prev_snapshot.get("boxes") or [])
+    dhash_distance: int | None = None
+    if isinstance(prev_dhash, str) and isinstance(curr_dhash, str):
+        try:
+            dhash_distance = hamming_distance(int(prev_dhash, 16), int(curr_dhash, 16))
+        except ValueError:
+            dhash_distance = None
+
+    prev_counts = Counter(str(box.get("text", "")).strip() for box in prev_boxes)
+    curr_counts = Counter(str(box.get("text", "")).strip() for box in curr_boxes)
+
+    rem_prev = Counter(prev_counts)
+    added: list[dict[str, Any]] = []
+    for box in curr_boxes:
+        key = str(box.get("text", "")).strip()
+        if rem_prev[key] > 0:
+            rem_prev[key] -= 1
+        else:
+            added.append(box)
+
+    rem_curr = Counter(curr_counts)
+    removed: list[dict[str, Any]] = []
+    for box in prev_boxes:
+        key = str(box.get("text", "")).strip()
+        if rem_curr[key] > 0:
+            rem_curr[key] -= 1
+        else:
+            removed.append(box)
+
+    screen_changed = (
+        (dhash_distance is not None and dhash_distance > dhash_threshold)
+        or bool(added)
+        or bool(removed)
+    )
+    return {
+        "has_baseline": True,
+        "screen_changed": screen_changed,
+        "dhash_distance": dhash_distance,
+        "prev_dhash": prev_dhash,
+        "curr_dhash": curr_dhash,
+        "added": added,
+        "removed": removed,
+        "added_count": len(added),
+        "removed_count": len(removed),
+    }

@@ -64,6 +64,7 @@ async def test_mcp_tag_filtering(
 async def test_mcp_vision_tag_isolation(tmp_path: Path) -> None:
     vision_tools = {
         "get_semantic_view",
+        "get_screen_delta",
         "wait_for_screen_settled",
         "tap_ocr_text",
         "scroll_to_ocr_anchor",
@@ -530,7 +531,7 @@ async def test_mcp_streamable_http_bearer_auth(tmp_path: Path) -> None:
         assert list_resp.status_code == 200
         list_data = _parse_mcp_http_response(list_resp)
         tool_names = {t["name"] for t in list_data["result"]["tools"]}
-        assert len(tool_names) == 22
+        assert len(tool_names) == 23
         assert "list_devices" in tool_names
 
         call_resp = await client.post("/mcp", json=call_payload, headers=auth_headers)
@@ -628,7 +629,7 @@ async def test_mcp_sse_bearer_auth(tmp_path: Path) -> None:
             ev, data = await asyncio.wait_for(_next_event(), timeout=3.0)
             assert ev == "message"
             list_msg = json.loads(data)
-            assert len(list_msg["result"]["tools"]) == 22
+            assert len(list_msg["result"]["tools"]) == 23
 
             call_post = await client.post(
                 endpoint_path,
@@ -837,9 +838,9 @@ async def test_mcp_streamable_http_rejects_oversized_batch_actions(tmp_path: Pat
 
 async def test_mcp_export_audit_bundle_with_baseline_diff(tmp_path: Path) -> None:
     _, _, mcp = make_mcp_stack(tmp_path)
-    # TOOL_TAGS stays strictly at 22 tools
-    assert len(mcp_server_module.TOOL_TAGS) == 22
-    assert len(await mcp.list_tools()) == 22
+    # TOOL_TAGS stays strictly at 23 tools
+    assert len(mcp_server_module.TOOL_TAGS) == 23
+    assert len(await mcp.list_tools()) == 23
 
     checkout_url = "http://localhost:3000/checkout"
     pricing_url = "http://localhost:3000/pricing"
