@@ -1,6 +1,6 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（`148c48d` 時点）の実装および稼働構成に基づく実運用リファレンスです。  
+> 本ドキュメントは `main`（`fe62cd6` 時点）の実装および稼働構成に基づく実運用リファレンスです。  
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
@@ -48,7 +48,7 @@ DeviceLab は、複数の実機（Android / iPhone / iPad）を 1 画面で俯�
 
 ### 2.1 起動方法・認証・タグ絞り込み
 
-`backend/mcp_server.py` は FastMCP ベースで **18 ツール**（6 タグ）を提供します。
+`backend/mcp_server.py` は FastMCP ベースで **22 ツール**（7 タグ）を提供します。
 
 ```bash
 # stdio モード（ローカルエージェント直接接続）
@@ -57,14 +57,15 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server --transport stdio
 # HTTP / SSE モード（既定 127.0.0.1:8802、Bearer 認証必須）
 DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
   --transport streamable-http --host 127.0.0.1 --port 8802 \
-  --include-tags qa,fleet,notify,native
+  --include-tags qa,fleet,notify,native,vision
 ```
 
 - `--include-tags` 指定時も `core` タグ（`list_devices`）は常時公開されます。
+- `vision` タグは完全分離されており、`--include-tags qa,fleet` 指定時には Vision 4 ツールは混入しません。
 - HTTP / SSE トランスポートは `BearerAuthMiddleware` により定数時間比較の Bearer トークン検証を必須化（未認証・不正トークンは HTTP `401` / WS `1008`）。
 - 破壊的・電源・シェル系操作は `DEVICELAB_ALLOW_WRITE` / `DEVICELAB_ALLOW_SHELL`（既定 `0`）の環境変数ゲートで保護されます。
 
-### 2.2 登録ツール一覧（全 18 ツール）
+### 2.2 登録ツール一覧（全 22 ツール / 7 タグ）
 
 | タグ | ツール名 | 主な用途 | 注意点 |
 | --- | --- | --- | --- |
@@ -85,7 +86,11 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | `hardware` | `hardware_vbus_cycle` | USB ハブ VBUS リセット | 環境変数ゲート必須（破壊的操作） |
 | `notify` | `triage_notifications` | 通知トリアージ・OTP 抽出 | 純粋関数ベース、誤検知抑制 |
 | `notify` | `wait_for_notification` | 通知待機（OTP 等） | 待機中は端末ロックを解放 |
-| `native` | `run_native_workflow` | 最大 20 ステップのネイティブ巡回 | `{{otp}}` 展開、失敗・タイムアウト時は自動 `cockpit_focus` HITL 引継 |
+| `native` | `run_native_workflow` | 最大 20 ステップのネイティブ巡回（9 アクション） | `{{otp}}` 展開・OTP リダクション、失敗・`FLAG_SECURE`・タイムアウト時は `_fail_workflow` から単一回の `cockpit_focus` HITL 引継 |
+| `vision` | `get_semantic_view` | OCR 意味解析・座標・`dhash` 取得 | `0.0..100.0` パーセント座標・`orientation`・中央クロップ 64bit `dhash`。既定 `include_som_image=False`（`True` 時のみ SoM Base64 PNG 同梱） |
+| `vision` | `wait_for_screen_settled` | 64×64 差分による描画収束待機 | スリープ中は `Fleet.session(serial)` ロック非保持、タイムアウト時は例外を投げず best-effort（`timed_out: True`） |
+| `vision` | `tap_ocr_text` | OCR 正規表現マッチ要素タップ | `occurrence` 負インデックス対応、`center_pct` を `Fleet.tap_coordinates` でタップ |
+| `vision` | `scroll_to_ocr_anchor` | OCR アンカー探索スクロール | 縦 `(74→26)` / 横 `(68→32)`・`duration_ms=650` 慣性抑制スワイプ。中央クロップ `dhash` ハミング距離 `<= 2` かつ OCR テキスト集合一致で末端即時停止 |
 
 ### 2.3 主な環境変数（名前のみ）
 
@@ -100,6 +105,23 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | `DEVICELAB_WIFI_STORE_PATH` | Wi-Fi ADB JSON ストアパス（既定 `~/.devicelab/wifi_targets.json`） |
 | `DEVICELAB_ADB_WIFI_TARGETS` | 後方互換用の環境変数ターゲット（カンマ区切り `host:port`） |
 | `DEVICELAB_WDA_ENDPOINTS` / `DEVICELAB_WDA_MAP_FILE` / `DEVICELAB_WDA_URL` / `DEVICELAB_WDA_MJPEG_URL` | iOS WDA ルーティング設定 |
+
+### 2.4 Phase 5 Vision Assist / Automation レイヤー構成・Workflow 契約
+
+- **レイヤー構成（`backend/automations/`）**:
+  - `ocr_vision.py`: キャッシュバイナリ `~/.devicelab/bin/devicelab-vision-ocr-v2`。`--json` 指定時は `["ja-JP", "en-US"]` かつ左上原点 Y 軸反転済み JSON を出力、引数なし呼び出しは従来互換プレーンテキストを維持。`DEVICELAB_DRIVER=mock` では `swiftc` を呼ばず決定論的ダミー `OcrBox` を返却。
+  - `vision_assist.py`: `Pillow` と標準ライブラリのみの純粋同期ヘルパー（`decode_png_image`, `compute_dhash`, `hamming_distance`, `frame_diff_ratio`, `render_som_png_b64`, `analyze_frame_semantics`, `match_ocr_pattern`）。`Fleet` からは常に `asyncio.to_thread` 経由で呼び出し。
+  - `base.py` / `registry.py` / `runner.py` / `scripts/the_tower_watch.py`: プラグイン式 Automation 基盤（Wave ラベル必須 ROI OCR および Gem シアン・白の独立カウント検知）。
+- **`run_native_workflow` 全 9 アクション契約（`backend/modules/native_workflow.py`）**:
+  - 既存 6 種：`open_app`, `wait_for_element`, `tap_element`, `input_text`, `wait_for_notification`, `keyevent`
+  - Phase 5 追加 3 種：`wait_for_settled`（`fail_on_timeout` 既定 `False`）, `tap_ocr`, `scroll_to_ocr`
+  - 入力検証（正規表現コンパイル・`direction`・`max_swipes` 等）はセッションロック取得前に完結。
+- **`FLAG_SECURE` / 単一 HITL 発火フロー**:
+  - 黒画面検知時は OCR をスキップし `DeviceStatus.HITL_REQUIRED` をマーク。
+  - `tap_ocr_text` / `scroll_to_ocr_anchor` の単体 MCP 呼び出しは既定 `hitl_on_not_found=True` で `_trigger_vision_hitl` を発火。
+  - `run_native_workflow` 経由では `hitl_on_not_found=False`（`_capture_ocr_frame(..., trigger_hitl=False)` およびスワイプ後 `FLAG_SECURE` 分岐含む）で呼び出し、失敗時は `_fail_workflow` のみから単一回の `cockpit_focus` をブロードキャスト（`redact_otp_payload` で OTP リダクションを保証）。
+- **Android Overview `F5` リロード統一（`backend/core/drivers/android_adb.py`）**:
+  - `KEYCODE_F5` を Chrome / Firefox 共通の `adb shell input keyevent KEYCODE_REFRESH` へ一本化（非ゼロ終了時のみ `KEYCODE_F5` へフォールバック、`com.discord` の `skipped_push_app` 維持）。
 
 ---
 
@@ -207,7 +229,8 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 487 件パス
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）
 ./scripts/run_ui_smoke.sh core 3

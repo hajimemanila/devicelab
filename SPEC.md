@@ -1,10 +1,10 @@
 # DeviceLab 技術仕様書（v2.1 / 俯瞰・即応 HITL コックピット ＆ 異 OS・多台数 MCP / Fleet 基盤）
 
 - **初版作成日**: 2026-12-10
-- **改訂日**: 2026-12-20（Batch A / B-1 / B-2・`#viewModeSwitcher` Web QA 限定表示・PR #161・`docs/CURRENT_ARCHITECTURE_AND_MCP.md` 同期）
-- **ステータス**: Phase 1–4 ＋ Batch A / B 完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP 18 ツール稼働中）→ 運用・継続改善フェーズ
+- **改訂日**: 2026-12-20（`main` = `fe62cd6`：Automation 基盤 `bb526fa`・Android F5 `KEYCODE_REFRESH` 統一 `0b8d57e`・Phase 5 Vision OCR & Deterministic Agent Assist `fe62cd6` 同期）
+- **ステータス**: Phase 1–5 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **22 ツール / 7 タグ**・非 UI テスト 487 件パス）→ 運用・継続改善フェーズ
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
-- **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 18 ツール・接続設定・トラブルシュート早見表）
+- **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 22 ツール・接続設定・トラブルシュート早見表）
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
 
 ---
@@ -39,7 +39,8 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
 +-----------------------------------------------------------------------+
 |  Modules（専門ツール・MCP セット / コア非汚染・明示的起動）             |
 |  - Web QA / Visual QA モジュール (URL同期, 5-check QA, Compare, Bundle)|
-|  - ネイティブ自動化 / 通知処理モジュール (Phase 4 拡張領域)             |
+|  - ネイティブ自動化 / 通知処理モジュール (Phase 4: notify / native)    |
+|  - Vision Assist / Automation プラグイン (Phase 5: vision / ocr_v2)    |
 |  - ハードウェア / 電源制御モジュール (PPPS USBハブ, VBUS, 80%充電制御)  |
 +-----------------------------------+-----------------------------------+
                                     | 明示的起動・タグ絞込 (--include-tags)
@@ -88,8 +89,8 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
   - `Fleet.list_devices()` は `2.0s` TTL キャッシュ（`DEFAULT_DISCOVERY_CACHE_TTL_SEC = 2.0`）を保持し、`devices_changed` ブロードキャストで世代無効化する。
   - `GET /api/devices/{serial}/screenshot` は `PREVIEW_CACHE_TTL_SEC = 0.8s`（`ETag` / `If-None-Match` 304 対応）、`_preview_lock(clean)` による端末別直列化、WebP / JPEG / PNG エンコード前の `get_screenshot_semaphore()` 解放を維持しつつ、キャッシュミス時の存在確認を `Fleet.is_device_in_discovery_cache(serial)` 優先として不要なフル `_inspect_device()` 連打を抑止する。
   - `AndroidAdbDriver.take_screenshot()` は `returncode != 0` / 空バイト / PNG マジックバイト（`b"\x89PNG\r\n\x1a\n"`）不一致で `RuntimeError`、タイムアウト（`15.0s`）で `TimeoutError` を送出し、`DeviceSession.take_screenshot()` は有効な PNG のときのみ `is_black_screen()` を評価して `HITL_REQUIRED` 誤汚染を防止する（REST 応答はタイムアウト `HTTP 504` / 取得失敗・不正 PNG `HTTP 502`）。
-- **エージェントファーストな基礎 MCP ツール群（全 18 ツール・6 タグ実装済み）**:
-  - `core`（1）、`fleet`（10）、`qa`（3）、`hardware`（1）、`notify`（2）、`native`（1）の計 18 ツールを提供（詳細は §5 および `docs/CURRENT_ARCHITECTURE_AND_MCP.md`）。
+- **エージェントファーストな基礎 MCP ツール群（全 22 ツール・7 タグ実装済み）**:
+  - `core`（1）、`fleet`（10）、`qa`（3）、`hardware`（1）、`notify`（2）、`native`（1）、`vision`（4）の計 **22 ツール**を提供（詳細は §5 および `docs/CURRENT_ARCHITECTURE_AND_MCP.md`）。
 - **ドライバ抽象化**:
   - `DeviceDriver` / `PowerDriver` プロトコル、`CompositeDriver`（Android + iOS 混在統合）、`MockFleetDriver` により、コア基盤が OS 固有詳細へ直接依存しない構造を維持する。
 
@@ -103,10 +104,17 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
    - `backend/modules/notifications.py`（`extract_otp_codes`, `triage_notifications`）および `Fleet.wait_for_notification`（ポーリング間隔中はセッションロック解放＋`timeout_s` 厳守）を提供。
    - HTTP API：`GET /api/devices/{serial}/notifications`、`POST /api/devices/{serial}/notifications/wait`（Bearer 認証必須）。
    - 明示的起動 UI：Core 1 の通常俯瞰画面（`overview`）には常駐させず、Live Touch インスペクタ／ショートカットポップオーバーの `Notifications` ボタンから `#notifyModal` を開いたときのみ取得・表示（`OTP only` フィルタ・検索・OTP クリックコピー対応）。
-3. **ネイティブ巡回ワークフロー＋HITL 自動引き渡しモジュール（タグ: `native` / Phase 4 完了）**:
-   - `backend/modules/native_workflow.py` の宣言的ステップ（最大 20 ステップ：`open_app`, `wait_for_element`, `tap_element`, `input_text`, `wait_for_notification`, `keyevent`）を `Fleet.run_native_workflow` で実行し、`{{otp}}` テンプレート展開に対応。
-   - 失敗・タイムアウト時はすべてのセッションロックを解放した上で `WS /ws/events` へ `cockpit_focus`（`mode: "live_touch"`）を自動発火し人間の HITL 介入へ引き渡す。HTTP API：`POST /api/devices/{serial}/native-workflow`（Bearer 認証必須）。
-4. **ハードウェア / 電源制御モジュール（タグ: `hardware`）**:
+3. **ネイティブ巡回ワークフロー＋HITL 自動引き渡しモジュール（タグ: `native` / Phase 4 完了・Phase 5 拡張済み）**:
+   - `backend/modules/native_workflow.py` の宣言的ステップ（最大 20 ステップ、**計 9 アクション**：`open_app`, `wait_for_element`, `tap_element`, `input_text`, `wait_for_notification`, `keyevent`, `wait_for_settled`, `tap_ocr`, `scroll_to_ocr`）を `Fleet.run_native_workflow` で実行し、`{{otp}}` テンプレート展開・OTP 秘匿リダクションに対応。
+   - `wait_for_settled` の `fail_on_timeout` は既定 `False`（best-effort）。`tap_ocr` / `scroll_to_ocr` は `hitl_on_not_found=False`（`FLAG_SECURE` 経路含む）で呼び出し、失敗・タイムアウト時は `_fail_workflow` へ一元化して `cockpit_focus`（`mode: "live_touch"`）を**単一回のみ**発火し人間の HITL 介入へ引き渡す。HTTP API：`POST /api/devices/{serial}/native-workflow`（Bearer 認証必須）。
+4. **Vision Assist（タグ: `vision` / Phase 5 完了）**:
+   - ローカル Apple Vision OCR v2（`backend/automations/ocr_vision.py`：`~/.devicelab/bin/devicelab-vision-ocr-v2`、`--json` 指定時 `["ja-JP", "en-US"]` かつ左上原点 Y 軸反転済み JSON、引数なしは従来互換プレーンテキスト、`DEVICELAB_DRIVER=mock` では `swiftc` 非呼び出しで決定論的ダミー `OcrBox` 返却）。
+   - 純粋同期ヘルパー `backend/automations/vision_assist.py`（`Pillow` + 標準ライブラリのみ、`Fleet` からは常に `asyncio.to_thread` 経由で呼び出し）。
+   - MCP 4 ツール（`get_semantic_view`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`）を独立タグ `"vision"` で公開し、既存 `--include-tags qa,fleet` の公開セットには一切混入させない。
+   - 座標は左上原点 `0.0..100.0` パーセント座標（`bbox_pct` / `center_pct`）に統一し、`include_som_image` は既定 `False`。`wait_for_screen_settled` のスリープ中はロック非保持、タイムアウト時は例外を送出せず best-effort 続行。`scroll_to_ocr_anchor` は縦持ち `(74→26)` / 横持ち `(68→32)`・`duration_ms=650` の慣性抑制スワイプ＋`wait_for_screen_settled` で探索し、中央クロップ（`(0.15, 0.85)`）`dhash` ハミング距離 `<= 2` かつ OCR テキスト集合一致で末端即時停止。`FLAG_SECURE` 黒画面時は OCR をスキップし即座に `DeviceStatus.HITL_REQUIRED` をマーク。
+5. **Automation プラグイン基盤（`backend/automations/`）**:
+   - `base.py` / `registry.py` / `runner.py` によるプラグイン式実行基盤。同梱スクリプト `scripts/the_tower_watch.py` は `Wave` ラベル必須の ROI OCR および Gem ボタン発光枠（シアン・白の独立カウント、`GEM_CYAN_RATIO_THRESHOLD = 0.04` / `GEM_WHITE_RATIO_THRESHOLD = 0.03`）の縦方向スロット探索を実装。
+6. **ハードウェア / 電源制御モジュール（タグ: `hardware`）**:
    - PPPS 対応 USB ハブによる VBUS 物理電源サイクル（`hardware_vbus_cycle`）、80% 充電カットオフ制御、熱ヘッドルーム監視（`thermalservice headroom`）および Shizuku 状態診断。
 
 ---
@@ -157,16 +165,24 @@ devicelab/
 │   │       ├── android_adb.py       # adbutils + u2 v3.x + Playwright CDP + USB/Wi-Fi 統合 + IME/スクショ保護
 │   │       ├── ios_webkit.py        # pymobiledevice3 + WebKit Inspector / WDA 連携
 │   │       └── uhubctl_power.py     # PPPS ハブ VBUS リセット・80% 充電制御
+│   ├── automations/                 # Automation プラグイン基盤 & Vision OCR v2 ヘルパー
+│   │   ├── base.py                  # Automation 基底・コンテキスト／結果型
+│   │   ├── registry.py              # scripts/ 自動ディスカバリ登録
+│   │   ├── runner.py                # 周期実行ランナー・端末別 ON/OFF 状態管理
+│   │   ├── ocr_vision.py            # Vision OCR v2 (--json 座標付き / プレーンテキスト後方互換 / mock 対応)
+│   │   ├── vision_assist.py         # Pillow 純粋画像解析ヘルパー (dHash, 差分, SoM, regex match)
+│   │   └── scripts/
+│   │       └── the_tower_watch.py   # 同梱監視スクリプト (Wave OCR / Gem 独立カウント判定)
 │   ├── modules/                     # Phase 4 明示的拡張モジュール（notify / native）
 │   │   ├── notifications.py         # OTP 抽出・通知トリアージ純粋関数群
-│   │   └── native_workflow.py       # 宣言的ネイティブ巡回ステップ検証・OTP 展開
+│   │   └── native_workflow.py       # 宣言的ネイティブ巡回ステップ検証（9 アクション）・OTP 展開
 │   ├── wda_proxy.py                 # 共有 WdaProxyRegistry（複数 UDID 別ポート分離・Fail-Closed 503）
-│   ├── mcp_server.py                # FastMCP サーバー（タグ絞込・18ツール・batch_actions 対応）
+│   ├── mcp_server.py                # FastMCP サーバー（7 タグ絞込・22 ツール・batch_actions 対応）
 │   └── api_server.py                # FastAPI + WebSocket（ポート 8801 配信・UI ホスト・Wi-Fi API）
-├── frontend/                        # コア俯瞰/HITL UI ＋ モジュールパネル（QA / Fleet / Hardware）
+├── frontend/                        # コア俯瞰/HITL UI ＋ モジュールパネル（QA / Fleet / Hardware / Automation）
 ├── scripts/
 │   └── run_ui_smoke.sh              # 2 層 UI スモークランナー（core: 83件 / qa: 53件）
-└── tests/                           # MockFleetDriver による全自動テスト群
+└── tests/                           # MockFleetDriver による全自動テスト群（test_vision_and_workflow.py 含む）
 ```
 
 ---
@@ -190,6 +206,7 @@ devicelab/
    - 起動時および `list_devices()` 時の自動再接続は 1 ターゲット `2.0s` タイムアウト・並列実行・失敗時 `20.0s` クールダウンで保護。
    - 認証付き REST API：`POST /api/devices/{serial}/wifi/enable`（Tailscale `100.64.0.0/10` → `wlan*` プライベート → その他プライベート優先で IPv4 自動選択、`tcpip` ＋ `connect` ＋ ストア保存＋`devices_changed`）、`POST /api/devices/{serial}/wifi/disable`（ストア削除＋`adb disconnect`＋USB 接続中の `adb usb` 復帰＋`devices_changed`）。Inspector の Hardware アコーディオンに `Wi-Fi化` / `Wi-Fi解除`（`#btnEnableWifiAdb` / `#btnDisableWifiAdb`）を提供。
 7. **非 root ソフトキーボード制御（Batch A-2）**: `AndroidAdbDriver.set_soft_keyboard()` は `dumpsys input_method` の `mInputShown` を読み取り、表示中のみ `KEYCODE_BACK` で非表示化＋読み戻し検証を行う（非表示からの表示要求は `action="show_requested"` を誠実に返却）。
+8. **Overview `F5` リロードの `KEYCODE_REFRESH` 統一（`0b8d57e`）**: `AndroidAdbDriver.keyevent()` で `KEYCODE_F5` 要求を Chrome / Firefox 共通の `adb shell input keyevent KEYCODE_REFRESH` へ一本化し、非ゼロ終了時のみ `KEYCODE_F5` へフォールバックする（`com.discord` の `skipped_push_app` ガードは維持）。
 
 ### 4.2 Android 17 (SDK 37) Shizuku・権限・UHID・物理電源規約
 - **Shizuku 移行**: 本家 `RikkaApps/Shizuku` は Android 17 (SDK 37) で破損するため、**`ShizukuPlus`** または **`Shizuku-Next`** 互換を前提とする。権限付与（`pm grant` / `cmd appops set`）はサイレント失敗を前提に `cmd appops get` による **Verify-after-Write（読み戻し検証）** を必須とする。
@@ -205,7 +222,7 @@ devicelab/
 
 ツールスキーマ肥大化を防ぐため、高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持する。すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 内で実行する。
 
-### 5.1 現行実装ツール（全 18 ツール / Core・Module 分類）
+### 5.1 現行実装ツール（全 22 ツール / Core・Module 分類）
 | ツール名 | レイヤー / タグ | 機能概要 |
 | :--- | :--- | :--- |
 | `list_devices()` | Core (`core`) | 接続端末一覧・OS/ブラウザ・ポート・バッテリー・熱予兆・現在ジョブ状態を取得。 |
@@ -225,10 +242,14 @@ devicelab/
 | `hardware_vbus_cycle(serial, delay_sec=3)` | Module (`hardware`) | `DEVICELAB_ALLOW_WRITE=1` 時のみ、`uhubctl` で対象ポートの VBUS を物理サイクル。 |
 | `triage_notifications(serial, package=None, query=None, regex=None, otp_only=False, limit=50)` | Module (`notify`) | `package` / `query` / `regex` / `otp_only` で通知を絞り込み、4–8 桁の OTP コードを抽出。 |
 | `wait_for_notification(serial, package=None, query=None, regex=None, otp_only=False, timeout_s=10.0, poll_interval_s=0.5)` | Module (`notify`) | ポーリング間隔中は `Fleet.session` を解放し、`timeout_s` 厳守で一致通知・OTP を待機。 |
-| `run_native_workflow(serial, steps, hitl_on_failure=True, workflow_name=None)` | Module (`native`) | 最大 20 ステップの宣言的ネイティブ操作（`{{otp}}` 展開対応）を実行し、失敗・タイムアウト時は `cockpit_focus` HITL を自動発火。 |
+| `run_native_workflow(serial, steps, hitl_on_failure=True, workflow_name=None)` | Module (`native`) | 最大 20 ステップの宣言的ネイティブ操作（9 アクション・`{{otp}}` 展開・OTP リダクション対応）を実行し、失敗・`FLAG_SECURE`・タイムアウト時は `_fail_workflow` から単一回の `cockpit_focus` HITL を発火。 |
+| `get_semantic_view(serial, min_confidence=0.3, settle_first=False, settle_timeout_sec=3.0, include_som_image=False, som_max_edge=960)` | Module (`vision`) | Apple Vision OCR v2 による `0.0..100.0` パーセント座標・`orientation`・中央クロップ 64bit `dhash` を返却（既定 `include_som_image=False`、`True` 時のみ Set-of-Mark Base64 PNG を同梱）。 |
+| `wait_for_screen_settled(serial, timeout_sec=6.0, poll_interval_sec=0.45, diff_threshold=0.012)` | Module (`vision`) | 64×64 グレースケール差分による描画収束待機。スリープ中はロック非保持、タイムアウト時は例外を送出せず `timed_out: True` を返却。 |
+| `tap_ocr_text(serial, pattern, min_confidence=0.3, occurrence=0, settle_first=False, hitl_on_not_found=True)` | Module (`vision`) | 正規表現＋`occurrence`（負インデックス対応）で OCR 要素を検索し、`center_pct` を `Fleet.tap_coordinates` でタップ。 |
+| `scroll_to_ocr_anchor(serial, pattern, direction="down", max_swipes=8, min_confidence=0.3, occurrence=0, tap_on_match=False, hitl_on_not_found=True)` | Module (`vision`) | 縦 `(74→26)` / 横 `(68→32)`・`duration_ms=650` の慣性抑制スワイプ＋`wait_for_screen_settled` で探索。中央クロップ `dhash` ハミング距離 `<= 2` かつ OCR テキスト集合一致で末端即時停止。 |
 
 ### 5.2 タグ分離と公開衛生
-- `TOOL_TAGS` は単一タグ構成を維持し、`core`（1 ツール：`list_devices`）、`fleet`（10 ツール）、`qa`（3 ツール）、`hardware`（1 ツール）、`notify`（2 ツール：`triage_notifications`, `wait_for_notification`）、`native`（1 ツール：`run_native_workflow`）として `--include-tags` で独立分離可能としている。
+- `TOOL_TAGS` は単一タグ構成を維持し、`core`（1 ツール：`list_devices`）、`fleet`（10 ツール）、`qa`（3 ツール）、`hardware`（1 ツール）、`notify`（2 ツール：`triage_notifications`, `wait_for_notification`）、`native`（1 ツール：`run_native_workflow`）、`vision`（4 ツール：`get_semantic_view`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`）の計 **22 ツール / 7 タグ**として `--include-tags` で独立分離可能としている。
 
 ---
 
@@ -312,7 +333,8 @@ AI エージェントへの MCP 直接返却と、チャットアプリへの手
 # バックエンド静的解析・フロントエンド構文チェック・非 UI テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
 node --check frontend/app.js
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 487 件パス
+DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2 層 UI スモークテスト（3 シャード並列）
 ./scripts/run_ui_smoke.sh core 3   # Core 1 UI (ui_core: 83 tests)
@@ -336,3 +358,10 @@ DEVICELAB_DRIVER=mock pytest -q -m "not ui"
   1. **Batch A（PR #146）**: `DEVICELAB_ADB_WIFI_TARGETS` 自動再接続基盤、Android `set_soft_keyboard()` ＋ Live Touch `Enter` / `Backspace` / `IME 切替`、単一端末オンデマンド `refreshDevicePreview()`、および `previewRequestPool` の `state.auditGenerationInFlight` 停止ガードを追加。
   2. **Batch B-1 / B-2（`740bb31` → `717c3f8`）**: `take_screenshot()` 異常系ガードと `HITL_REQUIRED` 誤汚染防止（`502` / `504`）、`Fleet.is_device_in_discovery_cache()` 利用、`localStorage` ポーリング間隔永続化、`#btnPwaReload`、`~/.devicelab/wifi_targets.json` アトミック永続ストア、`ro.serialno` USB/Wi-Fi 統合、`/wifi/enable`・`/disable` 認証付き API、Hardware アコーディオン切替 UI を実装。
   3. **UI 整理・リファクタ・リファレンス同期（`767785a` / PR #161 / `3980394`）**: `#viewModeSwitcher`（`Grid` / `Compare`）を Web QA モード限定表示化、プレビュー enqueue / stale-request ガード整理、および [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md) を追加。
+- **Automation 基盤・Android リロード統一（完了・`bb526fa` / `0b8d57e`）**:
+  1. **Automation プラグイン基盤（`a390cf6` / `bb526fa`）**: `backend/automations/`（`base.py`, `registry.py`, `runner.py`, `ocr_vision.py`, `scripts/the_tower_watch.py`）と Inspector の `Automation` パネルを追加。`the_tower_watch` の Wave ラベル厳格 OCR およびシアン／白独立カウントによる Gem 検知を実装。
+  2. **Android `F5` リロード統一（`0b8d57e`）**: Overview `F5`（`KEYCODE_F5`）を Chrome / Firefox 共通の `KEYCODE_REFRESH` へ一本化（非ゼロ終了時のみ `KEYCODE_F5` フォールバック、`com.discord` の `skipped_push_app` 維持）。
+- **Phase 5: Vision OCR & Deterministic Agent Assist（完了・`fe62cd6`）**:
+  1. **Vision OCR v2 & 純粋画像解析ヘルパー**: `ocr_vision.py`（`devicelab-vision-ocr-v2`、`--json` 座標付き出力＋プレーンテキスト後方互換＋`mock` 対応）および `vision_assist.py`（`Pillow` + 標準ライブラリのみ）を追加。
+  2. **MCP `vision` タグ追加（18 → 22 ツール / 7 タグ）**: `get_semantic_view`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor` を独立タグ `"vision"` で公開（`--include-tags qa,fleet` 非汚染）。
+  3. **Native Workflow 9 アクション化 & 単一 HITL 保証**: `wait_for_settled`, `tap_ocr`, `scroll_to_ocr` を追加し、`hitl_on_not_found=False`（`FLAG_SECURE` 経路含む）で `_fail_workflow` の単一 `cockpit_focus` 発火と OTP リダクションを保証。`tests/test_vision_and_workflow.py` 追加（非 UI テスト 487 件パス）。

@@ -45,6 +45,7 @@
 - 権限付与（`pm grant` / `cmd appops set`）はサイレント失敗（exit 0 の no-op）を前提とし、必ず `cmd appops get` で読み戻し検証（Verify-after-Write）を行う。
 - Android 17 (SDK 37) では本家 `RikkaApps/Shizuku` が破損するため、`ShizukuPlus` / `Shizuku-Next` 互換の起動・ヘルスチェックを前提とする。
 - スクショ取得後は黒画面（`FLAG_SECURE`）判定を行い、該当時はVLMを呼ばず即座に `hitl_required` へ遷移する。
+- Overview `F5`（`KEYCODE_F5`）リロードは Chrome / Firefox 共通の `KEYCODE_REFRESH` へ一本化し、非ゼロ終了時のみ `KEYCODE_F5` へフォールバックする（`com.discord` の `skipped_push_app` 維持）。
 
 ---
 
@@ -52,7 +53,18 @@
 
 - **排他ロック**: すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 経由で実行し、「同一 `serial` は直列化、異なる `serial` は非ブロック並列実行」をテストで保証すること。
 - **監査バンドル（`audit_bundle.py`）**: 常に3点セット（① 1枚または複数枚のコンタクトシートPNG、② `devicelab.audit_bundle.v1` 準拠JSON、③ チャットアプリ貼り付け用の圧縮 `fix-plan.md`）を生成可能に保つこと。
-- **ツールスキーマ衛生**: MCP公開ツールは高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持し、無秩序にツール数を増やさないこと。
+- **ツールスキーマ衛生**: MCP公開ツールは高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持し、無秩序にツール数を増やさないこと（現行 **22 ツール / 7 タグ**：`core`, `fleet`, `qa`, `hardware`, `notify`, `native`, `vision`）。
+
+### 4.1 Phase 5（Vision Assist）不変条件・変更境界
+`backend/automations/ocr_vision.py`、`vision_assist.py`、`backend/core/fleet.py`、`backend/mcp_server.py`、`backend/modules/native_workflow.py` を変更する際は、以下の 7 原則を必ず維持すること。
+
+1. **`vision` タグ分離**: 新規 4 ツール（`get_semantic_view`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`）は独立タグ `"vision"` の下に配置し、`--include-tags qa,fleet` など既存タグの公開ツールセットに混入させない。
+2. **スリープ中ロック非保持**: `wait_for_screen_settled` および `scroll_to_ocr_anchor` のポーリング待機（`asyncio.sleep`）中に `Fleet.session(serial)` ロックを保持しっぱなしにしない（1 フレーム取得・1 スワイプごとに取得・即解放）。タイムアウト時は例外を送出せず best-effort（`timed_out: True`）で続行可能にする。
+3. **非ブロッキング実行**: `ocr_vision.py` / `vision_assist.py` の同期処理（Pillow・OCR CLI 呼び出し・黒画面判定）は、`Fleet` から常に `asyncio.to_thread` 経由で呼び出す。
+4. **`0.0..100.0` パーセント座標統一**: OCR ボックスの座標表現は左上原点 `0.0..100.0` の `bbox_pct` / `center_pct` に統一し、`include_som_image` は既定 `False`（コンテキスト肥大化防止）を維持する。
+5. **単一 HITL 発火保証**: `run_native_workflow` 経由の `tap_ocr` / `scroll_to_ocr` は `hitl_on_not_found=False`（`_capture_ocr_frame(..., trigger_hitl=False)` およびスワイプ後 `FLAG_SECURE` 分岐含む）で呼び出し、`_fail_workflow` からのみ単一回の `cockpit_focus` 通知・OTP リダクションを実行する。
+6. **`FLAG_SECURE` 即時検知**: 黒画面検知時は OCR をスキップし、`DeviceStatus.HITL_REQUIRED` を即座にマークする。
+7. **Mock 完全対応 ＆ `ocr_vision` 後方互換**: `DEVICELAB_DRIVER=mock` では `swiftc` を呼ばず決定論的ダミー `OcrBox` を返す。`backend/automations/ocr_vision.py` のバイナリキャッシュは `~/.devicelab/bin/devicelab-vision-ocr-v2` を用い、`--json` 指定時のみ `["ja-JP", "en-US"]`・左上原点 Y 軸反転済み JSON を出力し、引数なし呼び出しは従来互換プレーンテキストを維持する。
 
 ---
 
@@ -61,7 +73,8 @@
 ```bash
 # バックエンド依存・静的解析・テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
-pytest -q
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 487 件パス
+pytest -q tests/test_vision_and_workflow.py   # Phase 5 Vision / Workflow 契約検証
 
 # ローカルサーバー起動（ポート 8801、モックモード例）
 DEVICELAB_DRIVER=mock uvicorn backend.api_server:app --host 127.0.0.1 --port 8801

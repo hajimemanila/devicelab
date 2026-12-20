@@ -1,6 +1,6 @@
 # DeviceLab
 
-ローカル実機向けの **俯瞰・即応 HITL コックピット（Core 1：`Overview`）** と **異 OS・多台数 MCP / Fleet 基盤（Core 2）** を両立し、`Web QA` / `Notify` / `Native` / `Hardware` を明示起動モジュールとして備えた検証基盤です（Phase 1–4 実装済み）。
+ローカル実機向けの **俯瞰・即応 HITL コックピット（Core 1：`Overview`）** と **異 OS・多台数 MCP / Fleet 基盤（Core 2）** を両立し、`Web QA` / `Notify` / `Native` / `Vision` / `Hardware` を明示起動モジュールとして備えた検証基盤です（Phase 1–5・Automation 基盤実装済み）。
 
 ## Quickstart (Mock Mode / No Physical Device Required)
 
@@ -26,7 +26,11 @@ DEVICELAB_DRIVER=mock uvicorn backend.api_server:app --host 127.0.0.1 --port 880
 - **Phase 4 通知・ネイティブ巡回 API**:
   - `GET /api/devices/{serial}/notifications`（`package` / `query` / `regex` / `otp_only` / `limit`）
   - `POST /api/devices/{serial}/notifications/wait`（`Authorization: Bearer <token>` 必須）
-  - `POST /api/devices/{serial}/native-workflow`（`Authorization: Bearer <token>` 必須、`{{otp}}` 展開・失敗時 HITL 自動発火）
+  - `POST /api/devices/{serial}/native-workflow`（`Authorization: Bearer <token>` 必須、`{{otp}}` 展開・全 **9 アクション**［`open_app`, `wait_for_element`, `tap_element`, `input_text`, `wait_for_notification`, `keyevent`, `wait_for_settled`, `tap_ocr`, `scroll_to_ocr`］・失敗時単一 HITL 発火）
+- **Phase 5 Vision Assist & Automation プラグイン基盤**:
+  - ローカル Apple Vision OCR v2（`backend/automations/ocr_vision.py`：`~/.devicelab/bin/devicelab-vision-ocr-v2`、`--json` 指定時 `["ja-JP", "en-US"]` 座標付き JSON、`DEVICELAB_DRIVER=mock` では決定論的ダミー `OcrBox`）と、Pillow + 標準ライブラリのみの純粋画像解析ヘルパー（`backend/automations/vision_assist.py`）。
+  - プラグイン式 Automation Runner / Registry（`backend/automations/`、同梱例 `the_tower_watch` の Wave ラベル OCR ＆ Gem 発光枠独立カウント判定）。
+  - Android Overview `F5` リロードは Chrome / Firefox 共通の `KEYCODE_REFRESH` へ一本化（非ゼロ終了時のみ `KEYCODE_F5` フォールバック、`com.discord` の `skipped_push_app` 維持）。
 - **初期 URL ディープリンク**:
   - `/?focus=<serial>&live_touch=1` または `/?slot=<1-9>&live_touch=1` で起動直後に該当端末の Live Touch を 1 回のみ自動オープンします。
 
@@ -36,27 +40,30 @@ DEVICELAB_DRIVER=mock uvicorn backend.api_server:app --host 127.0.0.1 --port 880
 # stdio mode (Core + QA + Fleet)
 DEVICELAB_DRIVER=mock python -m backend.mcp_server --include-tags qa,fleet
 
-# Explicit Phase 4 modules (notify / native)
+# Explicit Phase 4 / 5 modules (notify / native / vision)
 DEVICELAB_DRIVER=mock python -m backend.mcp_server --include-tags notify
 DEVICELAB_DRIVER=mock python -m backend.mcp_server --include-tags native
+DEVICELAB_DRIVER=mock python -m backend.mcp_server --include-tags vision
 
 # Streamable HTTP mode on 127.0.0.1:8802
 DEVICELAB_DRIVER=mock python -m backend.mcp_server --transport streamable-http --host 127.0.0.1 --port 8802
 ```
 
-登録済み MCP ツール（計 18 ツール / `--include-tags` 対応）:
+登録済み MCP ツール（計 22 ツール / 7 タグ / `--include-tags` 対応）:
 - `core` (1): `list_devices`
 - `fleet` (10): `batch_actions`, `get_screenshot`, `get_ui_tree`, `wait_for_element`, `tap_element`, `input_text_safe`, `list_apps`, `open_app`, `get_notifications`, `dispatch_fleet_jobs`
 - `qa` (3): `web_sync_and_inspect`, `run_visual_qa`, `export_audit_bundle`
 - `hardware` (1): `hardware_vbus_cycle`
 - `notify` (2): `triage_notifications`, `wait_for_notification`
 - `native` (1): `run_native_workflow`
+- `vision` (4): `get_semantic_view`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`
 
 ## Checks
 
 ```bash
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"             # 現行 487 件パス
+DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2-tier parallel UI smoke tests (ui_core / ui_qa)
 ./scripts/run_ui_smoke.sh core 3
