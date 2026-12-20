@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from tests.conftest import BrowserPageFactory
-from tests.helpers import pause_live_monitor
+from tests.helpers import make_solid_png, pause_live_monitor
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -109,23 +109,6 @@ def test_overview_image_viewer_open_zoom_pan_reset_and_close_paths(
         assert not viewer.is_visible()
 
 
-def _make_png_bytes(page: object, color: str) -> bytes:
-    raw = page.evaluate(  # type: ignore[attr-defined]
-        """async (c) => {
-            const canvas = document.createElement('canvas');
-            canvas.width = 24;
-            canvas.height = 24;
-            const ctx = canvas.getContext('2d');
-            ctx.fillStyle = c;
-            ctx.fillRect(0, 0, 24, 24);
-            const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
-            return Array.from(new Uint8Array(await blob.arrayBuffer()));
-        }""",
-        color,
-    )
-    return bytes(raw)
-
-
 def test_overview_image_viewer_pins_snapshot_and_warns_without_image(
     live_server_url: str,
     browser_page: BrowserPageFactory,
@@ -133,9 +116,8 @@ def test_overview_image_viewer_pins_snapshot_and_warns_without_image(
     """Viewer keeps opening snapshot across polls and defers blob revoke until close."""
     serial = "mock-android-01"
     with browser_page(1440, 900) as page:
-        page.goto("about:blank")
-        frame_1 = _make_png_bytes(page, "#112233")
-        frame_2 = _make_png_bytes(page, "#44aa88")
+        frame_1 = make_solid_png((0x11, 0x22, 0x33), width=24, height=24)
+        frame_2 = make_solid_png((0x44, 0xAA, 0x88), width=24, height=24)
         frame_state = {"bytes": frame_1, "etag": '"v1"'}
         page.route(
             f"**/api/devices/{serial}/screenshot*",

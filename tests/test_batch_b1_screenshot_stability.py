@@ -3,25 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import subprocess
 
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
 
 from backend.api_server import create_app
 from backend.core.drivers.android_adb import AndroidAdbDriver
 from backend.core.drivers.base import PNG_MAGIC
 from backend.core.fleet import Fleet
 from backend.core.models import DeviceFormFactor, DeviceInfo, DeviceStatus
-
-
-def _make_png(color: tuple[int, int, int]) -> bytes:
-    img = Image.new("RGB", (8, 8), color=color)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
+from tests.helpers import make_solid_png
 
 
 def test_android_take_screenshot_rejects_errors_empty_non_png_and_timeout(
@@ -71,7 +63,7 @@ def test_android_take_screenshot_rejects_errors_empty_non_png_and_timeout(
         asyncio.run(driver.take_screenshot("mock-android-01"))
 
     # Valid PNG passes through
-    valid_png = _make_png((20, 120, 220))
+    valid_png = make_solid_png((20, 120, 220), width=8, height=8)
     assert valid_png.startswith(PNG_MAGIC)
     monkeypatch.setattr(
         subprocess,
@@ -112,8 +104,8 @@ def test_device_session_take_screenshot_never_poisons_hitl_on_failure_or_invalid
             if self.mode == "timeout":
                 raise TimeoutError("screencap timed out")
             if self.mode == "black":
-                return _make_png((0, 0, 0))
-            return _make_png((200, 200, 200))
+                return make_solid_png((0, 0, 0), width=8, height=8)
+            return make_solid_png((200, 200, 200), width=8, height=8)
 
     driver = _StubDriver()
     fleet = Fleet(driver=driver)  # type: ignore[arg-type]
