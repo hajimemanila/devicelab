@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import json
 import time
 from collections import OrderedDict
@@ -29,6 +28,7 @@ from backend.automations.scripts.the_tower_watch import (
     find_best_gem_slot,
     parse_wave_label,
 )
+from tests.helpers import make_solid_png
 
 
 def _make_gem_image_in_roi(roi_norm: tuple[float, float, float, float]) -> Image.Image:
@@ -300,7 +300,7 @@ async def test_runner_reuses_preview_cache_and_honors_interval_and_persistence(
 
         async def take_screenshot(self, serial: str) -> bytes:
             self.screenshot_calls += 1
-            return _png_bytes(32, 32)
+            return make_solid_png((20, 40, 60), width=32, height=32)
 
     class _FakeRuntime:
         def __init__(self) -> None:
@@ -310,7 +310,7 @@ async def test_runner_reuses_preview_cache_and_honors_interval_and_persistence(
     cache: OrderedDict[tuple[str, int, str], tuple[float, bytes, str, str]] = OrderedDict()
     cache[("mock-android-01", 480, "png")] = (
         time.monotonic(),
-        _png_bytes(32, 32),
+        make_solid_png((20, 40, 60), width=32, height=32),
         "image/png",
         "e",
     )
@@ -356,12 +356,6 @@ async def test_runner_reuses_preview_cache_and_honors_interval_and_persistence(
     # Disabling clears metric_text immediately.
     runner.set_enabled("mock-android-01", "dummy", False)
     assert "mock-android-01" not in runner.snapshot()["metric_by_serial"]
-
-
-def _png_bytes(w: int, h: int) -> bytes:
-    buf = io.BytesIO()
-    Image.new("RGB", (w, h), (20, 40, 60)).save(buf, format="PNG")
-    return buf.getvalue()
 
 
 def test_automations_api_auth_validation_and_toggle(tmp_path: Path) -> None:

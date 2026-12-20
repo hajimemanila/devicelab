@@ -175,15 +175,8 @@ async def test_get_ui_tree_offloads_compress_ui_xml_to_worker_thread(
 
 
 def test_is_black_screen_detection() -> None:
-    black = Image.new("RGB", (60, 100), color=(0, 0, 0))
-    b_buf = io.BytesIO()
-    black.save(b_buf, format="PNG")
-    assert is_black_screen(b_buf.getvalue()) is True
-
-    lit = Image.new("RGB", (60, 100), color=(30, 60, 120))
-    l_buf = io.BytesIO()
-    lit.save(l_buf, format="PNG")
-    assert is_black_screen(l_buf.getvalue()) is False
+    assert is_black_screen(_make_solid_png((0, 0, 0), width=60, height=100)) is True
+    assert is_black_screen(_make_solid_png((30, 60, 120), width=60, height=100)) is False
 
 
 def test_input_validation_rejects_injection_and_unsafe_urls() -> None:
@@ -692,10 +685,8 @@ def test_screenshot_preview_resize_and_cache(api_client: MockApiClient) -> None:
     assert len(webp_resp.content) < len(raw_resp.content)
 
     # Large 1200x2670 synthetic PNG shrinks to max edge 480 WebP
-    large = Image.new("RGB", (1200, 2670), color=(24, 48, 96))
-    buf = io.BytesIO()
-    large.save(buf, format="PNG")
-    encoded, mime = encode_preview_image(buf.getvalue(), max_edge=480, fmt="webp", quality=75)
+    large_png = _make_solid_png((24, 48, 96), width=1200, height=2670)
+    encoded, mime = encode_preview_image(large_png, max_edge=480, fmt="webp", quality=75)
     assert mime == "image/webp"
     with Image.open(io.BytesIO(encoded)) as thumb:
         assert max(thumb.width, thumb.height) == 480
@@ -1242,10 +1233,7 @@ async def test_android_driver_visual_qa_evaluates_cdp_and_reuses_recent_inspect(
             ]
 
         async def screenshot(self) -> bytes:
-            img = Image.new("RGB", (60, 100), color=(40, 80, 120))
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            return buf.getvalue()
+            return _make_solid_png((40, 80, 120), width=60, height=100)
 
     @asynccontextmanager
     async def _fake_cdp_session(serial: str, url: str, **kwargs):  # type: ignore[no-untyped-def]

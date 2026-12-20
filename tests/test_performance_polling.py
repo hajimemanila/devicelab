@@ -27,6 +27,7 @@ from tests.conftest import (
 from tests.helpers import (
     AsyncGate,
     flush_animation_frames,
+    make_solid_png,
     pause_live_monitor,
     run_mock_server,
     seed_extra_mock_devices,
@@ -1997,17 +1998,8 @@ def test_clear_preview_etags_invalidates_in_flight_pre_mutation_screenshot(
     monkeypatch: pytest.MonkeyPatch,
     browser_page: BrowserPageFactory,
 ) -> None:
-    import io
-
-    from PIL import Image
-
-    def _solid_png(rgb: tuple[int, int, int]) -> bytes:
-        buf = io.BytesIO()
-        Image.new("RGB", (64, 64), rgb).save(buf, format="PNG")
-        return buf.getvalue()
-
-    red_png = _solid_png((220, 20, 20))
-    green_png = _solid_png((20, 200, 40))
+    red_png = make_solid_png((220, 20, 20), width=64, height=64)
+    green_png = make_solid_png((20, 200, 40), width=64, height=64)
 
     monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 0.0)
     app = create_app(driver_mode="mock", output_dir=tmp_path)
