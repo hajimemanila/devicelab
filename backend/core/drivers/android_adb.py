@@ -53,31 +53,13 @@ from backend.core.wifi_store import (
 
 logger = logging.getLogger(__name__)
 
-_BROWSER_PACKAGES = frozenset({
-    "com.android.chrome",
-    "com.chrome.beta",
-    "com.chrome.dev",
-    "com.chrome.canary",
-    "org.mozilla.firefox",
-    "org.mozilla.firefox_beta",
-    "org.mozilla.fenix",
-    "com.microsoft.emmx",
-    "com.brave.browser",
-    "com.sec.android.app.sbrowser",
-    "com.opera.browser",
-    "com.android.browser",
-    "com.mi.globalbrowser",
-    "com.ucmobile.intl",
-    "com.duckduckgo.mobile.android",
-    "com.vivaldi.browser",
-})
 _PUSH_UPDATE_PACKAGES = frozenset({"com.discord"})
-_OVERVIEW_ROUTED_KEYCODES = frozenset({"KEYCODE_F5", "KEYCODE_PAGE_UP", "KEYCODE_PAGE_DOWN"})
+_OVERVIEW_SCROLL_SWIPE_DURATION_MS = 240
+_OVERVIEW_SCROLL_SWIPE_X_PCT = 50.0
 _OVERVIEW_SCROLL_SWIPE_PCT: dict[str, tuple[float, float, float, float]] = {
-    "KEYCODE_PAGE_DOWN": (50.0, 72.0, 50.0, 28.0),
-    "KEYCODE_PAGE_UP": (50.0, 28.0, 50.0, 72.0),
+    "KEYCODE_PAGE_DOWN": (_OVERVIEW_SCROLL_SWIPE_X_PCT, 72.0, _OVERVIEW_SCROLL_SWIPE_X_PCT, 28.0),
+    "KEYCODE_PAGE_UP": (_OVERVIEW_SCROLL_SWIPE_X_PCT, 28.0, _OVERVIEW_SCROLL_SWIPE_X_PCT, 72.0),
 }
-_OVERVIEW_SCROLL_SWIPE_DURATION_MS = 220
 
 
 def _parse_foreground_package(output: str) -> str | None:
@@ -942,35 +924,33 @@ class AndroidAdbDriver:
     async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
         clean = validate_serial(serial)
         clean_code = validate_keycode(keycode)
-        if clean_code in _OVERVIEW_ROUTED_KEYCODES:
+        if clean_code in _OVERVIEW_SCROLL_SWIPE_PCT:
+            x1, y1, x2, y2 = _OVERVIEW_SCROLL_SWIPE_PCT[clean_code]
+            swipe_res = await self.swipe(
+                clean,
+                x1,
+                y1,
+                x2,
+                y2,
+                duration_ms=_OVERVIEW_SCROLL_SWIPE_DURATION_MS,
+            )
+            return {
+                **swipe_res,
+                "status": "ok",
+                "serial": clean,
+                "keycode": clean_code,
+                "mode": "swipe",
+            }
+        if clean_code == "KEYCODE_F5":
             pkg = await self._read_foreground_package(clean)
             pkg_lower = pkg.lower() if pkg else ""
-            is_browser = pkg_lower in _BROWSER_PACKAGES
-            if pkg_lower in _PUSH_UPDATE_PACKAGES and clean_code == "KEYCODE_F5":
+            if pkg_lower in _PUSH_UPDATE_PACKAGES:
                 return {
                     "status": "skipped_push_app",
                     "serial": clean,
                     "keycode": clean_code,
                     "package": pkg,
                     "reason": "push_update_app",
-                }
-            if not is_browser and clean_code in _OVERVIEW_SCROLL_SWIPE_PCT:
-                x1, y1, x2, y2 = _OVERVIEW_SCROLL_SWIPE_PCT[clean_code]
-                swipe_res = await self.swipe(
-                    clean,
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    duration_ms=_OVERVIEW_SCROLL_SWIPE_DURATION_MS,
-                )
-                return {
-                    **swipe_res,
-                    "status": "ok",
-                    "serial": clean,
-                    "keycode": clean_code,
-                    "package": pkg,
-                    "mode": "swipe",
                 }
             await self._adb(clean, "shell", "input", "keyevent", clean_code)
             self._invalidate_qa_cache(clean)

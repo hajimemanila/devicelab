@@ -1233,9 +1233,10 @@ def create_app(
             res = await runtime.fleet.keyevent(clean, body.keycode)
             status = str(res.get("status") or "") if isinstance(res, dict) else ""
             if status.startswith("unsupported"):
-                raise NotImplementedError(
-                    f"keyevent {body.keycode} is not supported on {clean} ({status})"
-                )
+                reason = str(res.get("reason") or "") if isinstance(res, dict) else ""
+                detail = f"keyevent {body.keycode} is not supported on {clean} ({status}"
+                detail += f": {reason})" if reason else ")"
+                raise NotImplementedError(detail)
             if status != "skipped_push_app":
                 _invalidate_preview_cache(clean)
             return res

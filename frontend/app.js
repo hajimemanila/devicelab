@@ -3788,7 +3788,7 @@ const OVERVIEW_QUICK_ACTIONS = Object.freeze([
 const overviewQuickActionCooldowns = new Map();
 
 function canSendOverviewKeyevent(dev) {
-  if (!dev || isIosDevice(dev)) return false;
+  if (!dev) return false;
   return hasDeviceCapability(dev, 'keyevent');
 }
 
@@ -3970,6 +3970,10 @@ async function handleOverviewQuickAction(buttonEl) {
       const pkg = String(res.package || '');
       const appLabel = pkg.toLowerCase() === 'com.discord' ? 'Discord' : pkg || 'このアプリ';
       showToast(`${appLabel} はプッシュ更新のため ${spec.label} 不要です`, 'info');
+      return;
+    }
+    if (typeof res?.status === 'string' && res.status.startsWith('unsupported')) {
+      showToast(`${dev.name}: ${spec.label} は非対応です (${res.reason || res.status})`, 'warn');
       return;
     }
     showToast(`${dev.name}: ${spec.label} を送信しました`, 'pass');

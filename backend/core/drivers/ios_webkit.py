@@ -48,6 +48,22 @@ _DEFAULT_TABLET_VIEWPORT = (820, 1180)
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 _PACKAGE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
 _QA_CACHE_TTL_SEC = 10.0
+_IOS_OVERVIEW_SCROLL_SWIPE_DURATION_SEC = 0.24
+_IOS_OVERVIEW_SCROLL_SWIPE_X_NORM = 0.5
+_IOS_OVERVIEW_SCROLL_SWIPE_NORM: dict[str, tuple[float, float, float, float]] = {
+    "KEYCODE_PAGE_DOWN": (
+        _IOS_OVERVIEW_SCROLL_SWIPE_X_NORM,
+        0.72,
+        _IOS_OVERVIEW_SCROLL_SWIPE_X_NORM,
+        0.28,
+    ),
+    "KEYCODE_PAGE_UP": (
+        _IOS_OVERVIEW_SCROLL_SWIPE_X_NORM,
+        0.28,
+        _IOS_OVERVIEW_SCROLL_SWIPE_X_NORM,
+        0.72,
+    ),
+}
 
 DEFAULT_IOS_SCREENSHOT_CONCURRENCY = 2
 MIN_IOS_SCREENSHOT_CONCURRENCY = 1
@@ -588,8 +604,67 @@ class IosWebKitDriver:
         return {"status": "unsupported_tier2_swipe"}
 
     async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
-        validate_serial(serial)
-        validate_keycode(keycode)
+        clean = validate_serial(serial)
+        clean_code = validate_keycode(keycode)
+        if clean_code == "KEYCODE_F5":
+            try:
+                ws_url = await self._resolve_debugger_ws_url(clean)
+            except Exception as exc:
+                logger.warning("iOS iwdp lookup failed for %s: %s", clean, exc)
+                return {
+                    "status": "unsupported_tier2_keyevent",
+                    "reason": f"iwdp_unavailable: {exc}",
+                }
+            if not ws_url:
+                return {
+                    "status": "unsupported_tier2_keyevent",
+                    "reason": "no_webkit_inspector_target",
+                }
+            try:
+                replies = await self._send_inspector_commands(
+                    ws_url, [("Page.reload", {"ignoreCache": False})]
+                )
+            except Exception as exc:
+                logger.warning("iOS Page.reload failed for %s: %s", clean, exc)
+                return {
+                    "status": "unsupported_tier2_keyevent",
+                    "reason": f"iwdp_reload_failed: {exc}",
+                }
+            if any(isinstance(r, dict) and "error" in r for r in (replies or [])):
+                err = next(r.get("error") for r in replies if isinstance(r, dict) and "error" in r)
+                return {
+                    "status": "unsupported_tier2_keyevent",
+                    "reason": f"iwdp_reload_error: {err}",
+                }
+            self._invalidate_qa_cache(clean)
+            return {
+                "status": "ok",
+                "serial": clean,
+                "keycode": clean_code,
+                "mode": "iwdp_reload",
+            }
+        if clean_code in _IOS_OVERVIEW_SCROLL_SWIPE_NORM:
+            fx, fy, tx, ty = _IOS_OVERVIEW_SCROLL_SWIPE_NORM[clean_code]
+            try:
+                wda = self._get_wda_client(clean)
+                swipe_res = await wda.swipe(
+                    fx, fy, tx, ty, duration=_IOS_OVERVIEW_SCROLL_SWIPE_DURATION_SEC
+                )
+            except Exception as exc:
+                logger.warning("iOS WDA swipe failed for %s (%s): %s", clean, clean_code, exc)
+                return {
+                    "status": "unsupported_tier2_keyevent",
+                    "reason": f"wda_swipe_failed: {exc}",
+                }
+            self._invalidate_qa_cache(clean)
+            extra = swipe_res if isinstance(swipe_res, dict) else {}
+            return {
+                **extra,
+                "status": "ok",
+                "serial": clean,
+                "keycode": clean_code,
+                "mode": "wda_swipe",
+            }
         return {"status": "unsupported_tier2_keyevent"}
 
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:

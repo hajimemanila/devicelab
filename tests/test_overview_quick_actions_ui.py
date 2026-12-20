@@ -332,17 +332,17 @@ def test_overview_shot_warns_when_no_preview_image(
         assert shots == []
 
 
-def test_overview_ios_guard_blocks_post_even_with_keyevent_cap_and_handles_skipped_push(
+def test_overview_ios_sends_keyevent_and_handles_skipped_unsupported_and_501(
     live_server_url: str,
     browser_page: BrowserPageFactory,
 ) -> None:
-    """Hybrid iOS (platform=null, os=iOS, keyevent cap) blocks POST; skipped_push_app is info."""
+    """Hybrid iOS sends F5/PgUp/PgDn; skipped_push_app, unsupported, and 501 show proper toasts."""
     android = "mock-android-01"
     ios = "mock-ios-01"
-    ios_posts: list[str] = []
+    ios_keys: list[str] = []
 
     with browser_page(1440, 900) as page:
-        # Simulate live hybrid /api/devices response where iOS reports platform=null + keyevent cap.
+        # Simulate live hybrid /api/devices response where iOS reports keyevent capability.
         def _rewrite_devices(route: Any) -> None:
             resp = route.fetch()
             devices = resp.json()
@@ -366,21 +366,47 @@ def test_overview_ios_guard_blocks_post_even_with_keyevent_cap_and_handles_skipp
         page.route("**/api/devices", _rewrite_devices)
         page.on(
             "request",
-            lambda r: ios_posts.append(r.url)
+            lambda r: ios_keys.append(json.loads(r.post_data or "{}").get("keycode", ""))
             if r.method == "POST" and f"/{ios}/keyevent" in r.url
             else None,
+        )
+        page.route(
+            f"**/api/devices/{ios}/keyevent",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "status": "ok",
+                        "serial": ios,
+                        "keycode": json.loads(route.request.post_data or "{}").get("keycode"),
+                        "mode": "wda_swipe",
+                    }
+                ),
+            ),
         )
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(_card_selector(ios), timeout=10_000)
 
         for action in ("f5", "page_up", "page_down"):
-            assert page.get_attribute(_quick_btn_selector(ios, action), "aria-disabled") == "true"
-            page.click(_quick_btn_selector(ios, action), force=True)
+            assert page.get_attribute(_quick_btn_selector(ios, action), "aria-disabled") is None
+            with (
+                page.expect_response(
+                    lambda r: r.request.method == "POST"
+                    and r.url.endswith(f"/api/devices/{ios}/keyevent")
+                ) as ios_resp,
+                page.expect_response(
+                    lambda r: r.request.method == "GET"
+                    and f"/api/devices/{ios}/screenshot" in r.url
+                    and "fresh=1" in r.url
+                ) as ios_shot,
+            ):
+                page.click(_quick_btn_selector(ios, action))
+            assert ios_resp.value.status == 200
+            assert ios_shot.value.status == 200
 
-        warn_toast = page.locator(".toast.is-warn").last
-        warn_toast.wait_for(state="visible", timeout=5_000)
-        assert "非対応" in warn_toast.inner_text()
-        assert ios_posts == []
+        assert ios_keys == ["KEYCODE_F5", "KEYCODE_PAGE_UP", "KEYCODE_PAGE_DOWN"]
+        assert "送信しました" in page.locator(".toast.is-pass").last.inner_text()
 
         # Discord F5 returns skipped_push_app -> info toast (no fail toast, no screenshot refresh).
         shots: list[str] = []

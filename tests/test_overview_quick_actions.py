@@ -145,10 +145,10 @@ def test_parse_foreground_package(output: str, expected: str | None) -> None:
 
 
 @pytest.mark.asyncio
-async def test_android_keyevent_routing_browser_discord_and_fallback(
+async def test_android_keyevent_unifies_scroll_to_swipe_and_routes_f5(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Chrome uses keyevent, Discord skips F5 & swipes PgUp/PgDn, unknown falls back to swipe."""
+    """PgUp/PgDn always swipe on Android; F5 skips com.discord and uses keyevent otherwise."""
     driver = AndroidAdbDriver()
     serial = "mock-android-01"
     commands: list[tuple[str, ...]] = []
@@ -171,51 +171,161 @@ async def test_android_keyevent_routing_browser_discord_and_fallback(
 
     monkeypatch.setattr(driver, "_adb", _fake_adb)
 
-    # 1. Browser (Chrome): keep native keyevent for F5 / PgUp / PgDn.
+    # 1. Chrome, Discord, and unknown apps all use coordinate swipe (duration 240ms) for PgUp/PgDn.
+    for pkg_output in (
+        "mCurrentFocus=Window{1 u0 com.android.chrome/org.chromium.chrome.browser.Main}",
+        "mCurrentFocus=Window{2 u0 com.discord/com.discord.main.MainActivity}",
+        "mCurrentFocus=null\n",
+    ):
+        current_pkg_output = pkg_output
+        commands.clear()
+        res_dn = await driver.keyevent(serial, "KEYCODE_PAGE_DOWN")
+        assert res_dn["status"] == "ok"
+        assert res_dn["mode"] == "swipe"
+        assert ("shell", "input", "swipe", "600", "1922", "600", "747", "240") in commands
+        assert not any(cmd[:3] == ("shell", "input", "keyevent") for cmd in commands)
+        assert not any(cmd[:2] == ("shell", "dumpsys") for cmd in commands)
+
+        commands.clear()
+        res_up = await driver.keyevent(serial, "KEYCODE_PAGE_UP")
+        assert res_up["status"] == "ok"
+        assert res_up["mode"] == "swipe"
+        assert ("shell", "input", "swipe", "600", "747", "600", "1922", "240") in commands
+        assert not any(cmd[:3] == ("shell", "input", "keyevent") for cmd in commands)
+
+    # 2. F5 checks foreground package: Discord skips, Chrome/unknown send KEYCODE_F5.
+    current_pkg_output = "mCurrentFocus=Window{2 u0 com.discord/com.discord.main.MainActivity}"
+    commands.clear()
+    res_f5_discord = await driver.keyevent(serial, "KEYCODE_F5")
+    assert res_f5_discord["status"] == "skipped_push_app"
+    assert res_f5_discord["package"] == "com.discord"
+    assert not any(cmd[:2] == ("shell", "input") for cmd in commands)
+
     current_pkg_output = (
         "mCurrentFocus=Window{1 u0 com.android.chrome/org.chromium.chrome.browser.Main}"
     )
-    for kc in ("KEYCODE_F5", "KEYCODE_PAGE_UP", "KEYCODE_PAGE_DOWN"):
-        commands.clear()
-        res = await driver.keyevent(serial, kc)
-        assert res["status"] == "ok"
-        assert res["mode"] == "keyevent"
-        assert res["package"] == "com.android.chrome"
-        assert ("shell", "input", "keyevent", kc) in commands
-        assert not any(cmd[:3] == ("shell", "input", "swipe") for cmd in commands)
-
-    # 2. Discord: F5 skipped (no input command), PgDn/PgUp swipe with duration 220ms.
-    current_pkg_output = "mCurrentFocus=Window{2 u0 com.discord/com.discord.main.MainActivity}"
     commands.clear()
-    res_f5 = await driver.keyevent(serial, "KEYCODE_F5")
-    assert res_f5["status"] == "skipped_push_app"
-    assert res_f5["package"] == "com.discord"
-    assert not any(cmd[:2] == ("shell", "input") for cmd in commands)
+    res_f5_chrome = await driver.keyevent(serial, "KEYCODE_F5")
+    assert res_f5_chrome["status"] == "ok"
+    assert res_f5_chrome["mode"] == "keyevent"
+    assert res_f5_chrome["package"] == "com.android.chrome"
+    assert ("shell", "input", "keyevent", "KEYCODE_F5") in commands
 
-    commands.clear()
-    res_dn = await driver.keyevent(serial, "KEYCODE_PAGE_DOWN")
-    assert res_dn["status"] == "ok"
-    assert res_dn["mode"] == "swipe"
-    assert res_dn["package"] == "com.discord"
-    assert ("shell", "input", "swipe", "600", "1922", "600", "747", "220") in commands
-
-    commands.clear()
-    res_up = await driver.keyevent(serial, "KEYCODE_PAGE_UP")
-    assert res_up["status"] == "ok"
-    assert res_up["mode"] == "swipe"
-    assert ("shell", "input", "swipe", "600", "747", "600", "1922", "220") in commands
-
-    # 3. Unknown app / dumpsys failure: PgDn/PgUp fall back to swipe.
     current_pkg_output = "mCurrentFocus=null\n"
     commands.clear()
-    res_fallback = await driver.keyevent(serial, "KEYCODE_PAGE_DOWN")
-    assert res_fallback["status"] == "ok"
-    assert res_fallback["mode"] == "swipe"
-    assert res_fallback["package"] is None
-    assert ("shell", "input", "swipe", "600", "1922", "600", "747", "220") in commands
+    res_f5_unknown = await driver.keyevent(serial, "KEYCODE_F5")
+    assert res_f5_unknown["status"] == "ok"
+    assert res_f5_unknown["mode"] == "keyevent"
+    assert res_f5_unknown["package"] is None
+    assert ("shell", "input", "keyevent", "KEYCODE_F5") in commands
 
-    # 4. Non-overview key (KEYCODE_ENTER) skips dumpsys window inspection.
+    # 3. Non-overview key (KEYCODE_ENTER) skips dumpsys window inspection.
     commands.clear()
     res_enter = await driver.keyevent(serial, "KEYCODE_ENTER")
     assert res_enter["status"] == "ok"
     assert commands == [("shell", "input", "keyevent", "KEYCODE_ENTER")]
+
+
+@pytest.mark.asyncio
+async def test_ios_keyevent_reload_wda_swipe_and_unsupported_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """iOS supports F5 (iwdp Page.reload) and PgUp/PgDn (WDA swipe); other keys unsupported."""
+    from backend.core.drivers.ios_webkit import IosWebKitDriver
+
+    serial = "mock-ios-01"
+    swipe_calls: list[tuple[float, float, float, float, float]] = []
+    inspector_calls: list[tuple[str, list[tuple[str, dict[str, Any]]]]] = []
+    ws_url_value: str | None = "ws://127.0.0.1:9222/devtools/page/1"
+    inspector_replies: list[dict[str, Any]] = [{"id": 1, "result": {}}]
+    should_fail_wda = False
+
+    class _FakeWda:
+        async def swipe(
+            self,
+            fx: float,
+            fy: float,
+            tx: float,
+            ty: float,
+            duration: float = 0.25,
+        ) -> dict[str, Any]:
+            if should_fail_wda:
+                raise RuntimeError("WDA offline")
+            swipe_calls.append((fx, fy, tx, ty, duration))
+            return {"status": "ok", "from": [fx, fy], "to": [tx, ty]}
+
+    driver = IosWebKitDriver(wda_client=_FakeWda())
+
+    async def _fake_resolve(target_serial: str, target_url: str | None = None) -> str | None:
+        assert target_serial == serial
+        return ws_url_value
+
+    async def _fake_send(
+        ws_url: str, commands: list[tuple[str, dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        inspector_calls.append((ws_url, commands))
+        return inspector_replies
+
+    monkeypatch.setattr(driver, "_resolve_debugger_ws_url", _fake_resolve)
+    monkeypatch.setattr(driver, "_send_inspector_commands", _fake_send)
+
+    # F5 with active iwdp target -> Page.reload.
+    res_f5 = await driver.keyevent(serial, "KEYCODE_F5")
+    assert res_f5["status"] == "ok"
+    assert res_f5["mode"] == "iwdp_reload"
+    assert inspector_calls == [
+        ("ws://127.0.0.1:9222/devtools/page/1", [("Page.reload", {"ignoreCache": False})])
+    ]
+
+    # F5 without iwdp target -> unsupported (triggers HTTP 501 in api_server).
+    ws_url_value = None
+    res_f5_no_target = await driver.keyevent(serial, "KEYCODE_F5")
+    assert res_f5_no_target["status"] == "unsupported_tier2_keyevent"
+    assert res_f5_no_target["reason"] == "no_webkit_inspector_target"
+
+    # PgDn / PgUp -> WDA normalized swipe (0.5, 0.72 <-> 0.28, duration=0.24).
+    res_dn = await driver.keyevent(serial, "KEYCODE_PAGE_DOWN")
+    res_up = await driver.keyevent(serial, "KEYCODE_PAGE_UP")
+    assert res_dn["status"] == "ok" and res_dn["mode"] == "wda_swipe"
+    assert res_up["status"] == "ok" and res_up["mode"] == "wda_swipe"
+    assert swipe_calls == [
+        (0.5, 0.72, 0.5, 0.28, 0.24),
+        (0.5, 0.28, 0.5, 0.72, 0.24),
+    ]
+
+    # WDA failure -> explicit unsupported response (no silent success).
+    should_fail_wda = True
+    res_dn_err = await driver.keyevent(serial, "KEYCODE_PAGE_DOWN")
+    assert res_dn_err["status"] == "unsupported_tier2_keyevent"
+    assert "wda_swipe_failed" in res_dn_err["reason"]
+
+    # Other keys remain unsupported.
+    res_back = await driver.keyevent(serial, "KEYCODE_BACK")
+    assert res_back["status"] == "unsupported_tier2_keyevent"
+
+
+def test_keyevent_unsupported_reason_included_in_http_501_detail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """API surfaces driver unsupported reason inside HTTP 501 detail."""
+    app = create_app(driver_mode="mock", output_dir=tmp_path)
+    token = app.state.api_token
+    headers = {"Authorization": f"Bearer {token}"}
+    serial = "mock-ios-01"
+
+    async def _fake_keyevent(target_serial: str, keycode: str | int) -> dict[str, Any]:
+        return {
+            "status": "unsupported_tier2_keyevent",
+            "reason": "no_webkit_inspector_target",
+        }
+
+    monkeypatch.setattr(app.state.runtime.fleet, "keyevent", _fake_keyevent)
+    with TestClient(app) as client:
+        resp = client.post(
+            f"/api/devices/{serial}/keyevent",
+            headers=headers,
+            json={"keycode": "KEYCODE_F5"},
+        )
+    assert resp.status_code == 501
+    assert "no_webkit_inspector_target" in resp.json()["detail"]
