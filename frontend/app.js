@@ -4,6 +4,12 @@ const apiToken =
 const GRID_LAYOUT_STORAGE_KEY = 'devicelab.gridLayout';
 const DRAWER_COLLAPSED_STACKED_STORAGE_KEY = 'devicelab.drawerCollapsedStacked';
 const LIVE_MONITOR_INTERVAL_STORAGE_KEY = 'devicelab.liveMonitorIntervalMs';
+const DIFF_ENABLED_STORAGE_KEY = 'devicelab.overview.diffEnabledBySerial';
+const OVERVIEW_DIFF_GRID_SIZE = 32;
+const OVERVIEW_DIFF_TOP_SKIP_ROWS = Math.ceil(OVERVIEW_DIFF_GRID_SIZE * 0.1);
+const OVERVIEW_DIFF_PIXEL_THRESHOLD = 18;
+const OVERVIEW_DIFF_HIGHLIGHT_PCT = 2.0;
+const OVERVIEW_DIFF_RECENT_MS = 10_000;
 const DEFAULT_LIVE_MONITOR_INTERVAL_MS = 1500;
 const VALID_LIVE_MONITOR_INTERVALS = new Set([1000, 1500, 2000, 5000]);
 const URL_HISTORY_STORAGE_KEY = 'devicelab.urlHistory';
@@ -194,6 +200,40 @@ function saveLiveMonitorInterval(ms) {
   }
 }
 
+function loadStoredDiffEnabledMap() {
+  try {
+    const raw = window.localStorage.getItem(DIFF_ENABLED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    const clean = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === 'boolean') {
+        clean[key] = value;
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function saveDiffEnabledMap(map) {
+  try {
+    window.localStorage.setItem(DIFF_ENABLED_STORAGE_KEY, JSON.stringify(map || {}));
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+function isOverviewDiffEnabled(serial) {
+  if (!serial) return true;
+  const val = state.previewDiffEnabled?.[serial];
+  return val !== false;
+}
+
 function computeFitAllGrid(deviceCount) {
   const n = Math.max(0, Number(deviceCount) || 0);
   if (n <= 2) return { cols: 2, rows: 1 };
@@ -254,6 +294,9 @@ const state = {
   lastBundle: null,
   previewObjectUrls: {},
   previewMimeTypes: {},
+  previewDiffEnabled: loadStoredDiffEnabledMap(),
+  previewDiffFrames: {},
+  previewDiffMetrics: {},
   previewEtags: {},
   previewInFlight: {},
   previewSeq: {},
@@ -1897,6 +1940,7 @@ async function executePreviewFrame(
       state.previewObjectUrls[serial] = nextUrl;
       state.previewMimeTypes[serial] = blob.type || '';
       applyPreviewUrlToDom(serial, nextUrl);
+      computeOverviewFrameDiff(serial, probe);
       if (prevUrl && prevUrl !== nextUrl) {
         setTimeout(() => URL.revokeObjectURL(prevUrl), 250);
       }
@@ -3920,6 +3964,200 @@ async function downloadDisplayedCardPreview(dev) {
   showToast(`${dev.name} の表示中画像を PNG で保存しました`, 'pass');
 }
 
+let overviewDiffCanvas = null;
+let overviewDiffCtx = null;
+
+function getOverviewDiffContext() {
+  if (overviewDiffCtx) return overviewDiffCtx;
+  const canvas = document.createElement('canvas');
+  canvas.width = OVERVIEW_DIFF_GRID_SIZE;
+  canvas.height = OVERVIEW_DIFF_GRID_SIZE;
+  overviewDiffCanvas = canvas;
+  overviewDiffCtx = canvas.getContext('2d', { willReadFrequently: true });
+  return overviewDiffCtx;
+}
+
+function formatDiffPct(pct) {
+  const safe = Math.min(100, Math.max(0, Number(pct) || 0));
+  if (safe === 0) return '0%';
+  if (safe < 10) return `${safe.toFixed(1)}%`;
+  return `${Math.round(safe)}%`;
+}
+
+function formatDiffElapsed(tsMs, nowMs = Date.now()) {
+  if (!tsMs) return '';
+  const sec = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
+  if (sec < 3) return 'たった今';
+  if (sec < 60) return `${sec}s前`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m前`;
+  return `${Math.floor(sec / 3600)}h前`;
+}
+
+function buildCardDiffViewModel(dev) {
+  const serial = dev?.serial || '';
+  const name = dev?.name || serial;
+  const enabled = isOverviewDiffEnabled(serial);
+  if (!enabled) {
+    return {
+      enabled: false,
+      pct: 0,
+      barWidth: 0,
+      stateClass: ' is-off',
+      metaText: 'OFF',
+      title: `${name}: 画面差分監視 OFF（クリックで ON）`,
+    };
+  }
+  const metric = state.previewDiffMetrics[serial];
+  if (!metric || !metric.hasBaseline) {
+    return {
+      enabled: true,
+      pct: 0,
+      barWidth: 0,
+      stateClass: ' is-idle',
+      metaText: '待機',
+      title: `${name}: 画面差分監視 ON（初回フレーム待機中）`,
+    };
+  }
+  const pct = Math.min(100, Math.max(0, Number(metric.pct) || 0));
+  const nowMs = Date.now();
+  const isRecent =
+    metric.lastChangedAt > 0 && nowMs - metric.lastChangedAt < OVERVIEW_DIFF_RECENT_MS;
+  const isChanged = pct >= OVERVIEW_DIFF_HIGHLIGHT_PCT || isRecent;
+  const elapsed = formatDiffElapsed(metric.lastChangedAt, nowMs);
+  const pctText = formatDiffPct(pct);
+  const metaText =
+    pct >= OVERVIEW_DIFF_HIGHLIGHT_PCT
+      ? `${pctText} · ${elapsed || 'たった今'}`
+      : elapsed || pctText;
+  const titleDetail = elapsed ? `${pctText}（最終変化: ${elapsed}）` : `${pctText}（変化なし）`;
+  return {
+    enabled: true,
+    pct,
+    barWidth: pct,
+    stateClass: isChanged ? ' is-changed' : '',
+    metaText,
+    title: `${name}: 画面変化 ${titleDetail}`,
+  };
+}
+
+function buildCardDiffHtml(dev) {
+  const vm = buildCardDiffViewModel(dev);
+  return `
+    <div class="card-diff mono${vm.stateClass}" data-diff-serial="${escapeHtml(dev.serial)}" title="${escapeHtml(vm.title)}">
+      <button type="button" class="card-diff__toggle${vm.enabled ? ' is-on' : ' is-off'}" data-card-diff-toggle="${escapeHtml(dev.serial)}" aria-pressed="${vm.enabled ? 'true' : 'false'}" aria-label="${escapeHtml(dev.name)} の画面差分監視を${vm.enabled ? 'OFF' : 'ON'}にする" title="${vm.enabled ? '差分監視 ON（クリックで OFF）' : '差分監視 OFF（クリックで ON）'}">${vm.enabled ? 'Δ' : 'OFF'}</button>
+      <div class="card-diff__bar" role="progressbar" aria-label="${escapeHtml(dev.name)} 画面変化率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(vm.pct)}">
+        <div class="card-diff__fill" style="width: ${vm.barWidth}%"></div>
+      </div>
+      <span class="card-diff__meta">${escapeHtml(vm.metaText)}</span>
+    </div>`;
+}
+
+function updateCardDiffDom(serial) {
+  if (!serial || state.mode !== 'overview') return;
+  const dev = state.devices.find((d) => d.serial === serial);
+  if (!dev) return;
+  const container = els.gridView?.querySelector(
+    `.card-diff[data-diff-serial="${CSS.escape(serial)}"]`
+  );
+  if (!container) return;
+  const vm = buildCardDiffViewModel(dev);
+  container.className = `card-diff mono${vm.stateClass}`;
+  container.title = vm.title;
+  const toggleBtn = container.querySelector('.card-diff__toggle');
+  if (toggleBtn) {
+    toggleBtn.className = `card-diff__toggle${vm.enabled ? ' is-on' : ' is-off'}`;
+    toggleBtn.setAttribute('aria-pressed', vm.enabled ? 'true' : 'false');
+    toggleBtn.setAttribute(
+      'aria-label',
+      `${dev.name} の画面差分監視を${vm.enabled ? 'OFF' : 'ON'}にする`
+    );
+    toggleBtn.title = vm.enabled ? '差分監視 ON（クリックで OFF）' : '差分監視 OFF（クリックで ON）';
+    toggleBtn.textContent = vm.enabled ? 'Δ' : 'OFF';
+  }
+  const barEl = container.querySelector('.card-diff__bar');
+  if (barEl) {
+    barEl.setAttribute('aria-valuenow', String(Math.round(vm.pct)));
+  }
+  const fillEl = container.querySelector('.card-diff__fill');
+  if (fillEl) {
+    fillEl.style.width = `${vm.barWidth}%`;
+  }
+  const metaEl = container.querySelector('.card-diff__meta');
+  if (metaEl && metaEl.textContent !== vm.metaText) {
+    metaEl.textContent = vm.metaText;
+  }
+}
+
+function computeOverviewFrameDiff(serial, imageEl) {
+  if (!serial || state.mode !== 'overview' || !isOverviewDiffEnabled(serial)) {
+    return;
+  }
+  if (!imageEl || !imageEl.naturalWidth || !imageEl.naturalHeight) {
+    return;
+  }
+  const ctx = getOverviewDiffContext();
+  if (!ctx || !overviewDiffCanvas) return;
+
+  const size = OVERVIEW_DIFF_GRID_SIZE;
+  let pixels;
+  try {
+    ctx.drawImage(imageEl, 0, 0, size, size);
+    pixels = ctx.getImageData(0, 0, size, size).data;
+  } catch {
+    return;
+  }
+
+  const curr = new Uint8Array(size * size);
+  for (let i = 0, p = 0; i < curr.length; i += 1, p += 4) {
+    curr[i] = (pixels[p] * 77 + pixels[p + 1] * 150 + pixels[p + 2] * 29) >> 8;
+  }
+
+  const prev = state.previewDiffFrames[serial];
+  state.previewDiffFrames[serial] = curr;
+  if (!prev) {
+    state.previewDiffMetrics[serial] = { pct: 0, hasBaseline: true, lastChangedAt: 0 };
+    updateCardDiffDom(serial);
+    return;
+  }
+
+  const startIdx = OVERVIEW_DIFF_TOP_SKIP_ROWS * size;
+  const total = curr.length - startIdx;
+  let changed = 0;
+  for (let i = startIdx; i < curr.length; i += 1) {
+    if (Math.abs(curr[i] - prev[i]) > OVERVIEW_DIFF_PIXEL_THRESHOLD) {
+      changed += 1;
+    }
+  }
+  const pct = total > 0 ? Math.round((changed / total) * 1000) / 10 : 0;
+  const prevMetric = state.previewDiffMetrics[serial];
+  const lastChangedAt =
+    pct >= OVERVIEW_DIFF_HIGHLIGHT_PCT ? Date.now() : prevMetric?.lastChangedAt || 0;
+  state.previewDiffMetrics[serial] = { pct, hasBaseline: true, lastChangedAt };
+  updateCardDiffDom(serial);
+}
+
+function toggleOverviewDiff(serial) {
+  if (!serial) return;
+  const nextEnabled = !isOverviewDiffEnabled(serial);
+  state.previewDiffEnabled[serial] = nextEnabled;
+  saveDiffEnabledMap(state.previewDiffEnabled);
+
+  if (!nextEnabled) {
+    delete state.previewDiffFrames[serial];
+    delete state.previewDiffMetrics[serial];
+    updateCardDiffDom(serial);
+    return;
+  }
+
+  updateCardDiffDom(serial);
+  const cardImg = els.gridView?.querySelector(
+    `.device-card[data-serial="${CSS.escape(serial)}"] img[data-preview-serial]`
+  );
+  if (cardImg instanceof HTMLImageElement && cardImg.complete && cardImg.naturalWidth > 0) {
+    computeOverviewFrameDiff(serial, cardImg);
+  }
+}
+
 function buildOverviewQuickActionsHtml(dev) {
   const canKeyevent = canSendOverviewKeyevent(dev);
   return OVERVIEW_QUICK_ACTIONS.map((spec) => {
@@ -4117,10 +4355,14 @@ function renderGrid() {
       if (metricsEl && metricsEl.innerHTML !== vm.metricsInnerHtml) {
         metricsEl.innerHTML = vm.metricsInnerHtml;
       }
-      const logEl = card.querySelector('.card-log');
-      if (logEl) {
-        if (logEl.textContent !== vm.footerText) logEl.textContent = vm.footerText;
-        if (logEl.title !== vm.footerText) logEl.title = vm.footerText;
+      if (state.mode === 'overview') {
+        updateCardDiffDom(dev.serial);
+      } else {
+        const logEl = card.querySelector('.card-log');
+        if (logEl) {
+          if (logEl.textContent !== vm.footerText) logEl.textContent = vm.footerText;
+          if (logEl.title !== vm.footerText) logEl.title = vm.footerText;
+        }
       }
       const fsBtn = card.querySelector('.btn-open-fullscreen');
       const nextFsLabel = `${dev.name} を全画面で操作`;
@@ -4172,7 +4414,11 @@ function renderGrid() {
           </div>
           <div class="${metricsClass}">${vm.metricsInnerHtml}</div>
           <div class="device-card__footer">
-            <div class="card-log mono" title="${escapeHtml(vm.footerText)}">${escapeHtml(vm.footerText)}</div>
+            ${
+              state.mode === 'overview'
+                ? buildCardDiffHtml(dev)
+                : `<div class="card-log mono" title="${escapeHtml(vm.footerText)}">${escapeHtml(vm.footerText)}</div>`
+            }
             <button type="button" class="btn btn-info btn-open-fullscreen" data-fullscreen-serial="${escapeHtml(dev.serial)}" aria-label="${escapeHtml(dev.name)} を全画面で操作">全画面で操作</button>
           </div>
         </article>`;
@@ -6670,6 +6916,9 @@ function pruneDisconnectedDeviceState(devices) {
   }
 
   const perSerialMaps = [
+    state.previewMimeTypes,
+    state.previewDiffFrames,
+    state.previewDiffMetrics,
     state.previewEtags,
     state.previewSeq,
     state.previewFailures,
@@ -7464,6 +7713,13 @@ function bindEvents() {
     if (retryBtn && els.gridView.contains(retryBtn)) {
       e.stopPropagation();
       handleRetryDevicesClick(retryBtn);
+      return;
+    }
+
+    const diffToggle = target.closest('[data-card-diff-toggle]');
+    if (diffToggle && els.gridView.contains(diffToggle)) {
+      e.stopPropagation();
+      toggleOverviewDiff(diffToggle.getAttribute('data-card-diff-toggle') || '');
       return;
     }
 
