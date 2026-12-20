@@ -9,13 +9,12 @@ from typing import Any
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
-from backend.api_server import create_app
 from backend.core.drivers.android_adb import AndroidAdbDriver
 from backend.core.drivers.base import Phase2InteractionDriver
 from backend.core.drivers.ios_webkit import IosWebKitDriver
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
-from tests.conftest import ApiClientFactory, MockApiClient
+from tests.conftest import ApiClientFactory, AsyncApiClientFactory, MockApiClient
 
 
 class _MinimalDriverWithoutPhase2:
@@ -395,19 +394,16 @@ def test_real_disconnect_evicts_preview_locks_and_cache_on_404_and_list_devices(
 
 @pytest.mark.asyncio
 async def test_list_devices_preserves_locked_preview_lock_until_released(
-    tmp_path: Path,
+    make_async_api_client: AsyncApiClientFactory,
 ) -> None:
-    import httpx
-
-    app = create_app(driver_mode="mock", api_token="contract-test-token", output_dir=tmp_path)
-    fleet = app.state.runtime.fleet
-    preview_locks = app.state.preview_locks
-    preview_cache = app.state.preview_cache
     serial = "mock-android-01"
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        shot = await client.get(f"/api/devices/{serial}/screenshot")
+    async with make_async_api_client(api_token="contract-test-token") as api:
+        fleet = api.app.state.runtime.fleet
+        preview_locks = api.app.state.preview_locks
+        preview_cache = api.app.state.preview_cache
+
+        shot = await api.client.get(f"/api/devices/{serial}/screenshot")
         assert shot.status_code == 200
         assert serial in preview_locks
         assert any(k[0] == serial for k in preview_cache)
@@ -416,7 +412,7 @@ async def test_list_devices_preserves_locked_preview_lock_until_released(
         lock = preview_locks[serial]
         await lock.acquire()
         try:
-            resp_locked = await client.get("/api/devices")
+            resp_locked = await api.client.get("/api/devices")
             assert resp_locked.status_code == 200
             # Cache is invalidated immediately, but active lock is kept until released
             assert not any(k[0] == serial for k in preview_cache)
@@ -424,7 +420,7 @@ async def test_list_devices_preserves_locked_preview_lock_until_released(
         finally:
             lock.release()
 
-        resp_unlocked = await client.get("/api/devices")
+        resp_unlocked = await api.client.get("/api/devices")
         assert resp_unlocked.status_code == 200
         assert serial not in preview_locks
         await asyncio.sleep(0)

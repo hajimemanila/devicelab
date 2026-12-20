@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import (
+    AbstractAsyncContextManager,
     AbstractContextManager,
     asynccontextmanager,
     contextmanager,
@@ -34,6 +35,18 @@ class MockApiClient(NamedTuple):
 
 
 ApiClientFactory = Callable[..., MockApiClient]
+
+
+class AsyncApiClient(NamedTuple):
+    """Container for a test FastAPI app, async ASGI client, Bearer token, and auth headers."""
+
+    app: Any
+    client: Any
+    token: str
+    auth_headers: dict[str, str]
+
+
+AsyncApiClientFactory = Callable[..., AbstractAsyncContextManager[AsyncApiClient]]
 
 
 def bearer_headers(token: str) -> dict[str, str]:
@@ -313,6 +326,43 @@ def make_api_client(tmp_path: Path) -> Iterator[ApiClientFactory]:
 def api_client(make_api_client: ApiClientFactory) -> MockApiClient:
     """Create a standard mock FastAPI app and TestClient with Bearer auth helpers."""
     return make_api_client()
+
+
+@pytest.fixture()
+def make_async_api_client(tmp_path: Path) -> AsyncApiClientFactory:
+    """Return an async context manager factory for isolated FastAPI apps and ASGI clients."""
+
+    @asynccontextmanager
+    async def _factory(
+        *,
+        driver_mode: str = "mock",
+        api_token: str | None = DEFAULT_API_TEST_TOKEN,
+        output_dir: Path | str | None = None,
+        base_url: str = "http://test",
+        **app_kwargs: Any,
+    ) -> AsyncIterator[AsyncApiClient]:
+        import httpx
+
+        from backend.api_server import create_app
+
+        resolved_output_dir = tmp_path if output_dir is None else output_dir
+        app = create_app(
+            driver_mode=driver_mode,
+            api_token=api_token,
+            output_dir=resolved_output_dir,
+            **app_kwargs,
+        )
+        resolved_token = str(app.state.api_token)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url=base_url) as client:
+            yield AsyncApiClient(
+                app=app,
+                client=client,
+                token=resolved_token,
+                auth_headers=bearer_headers(resolved_token),
+            )
+
+    return _factory
 
 
 @pytest.fixture()

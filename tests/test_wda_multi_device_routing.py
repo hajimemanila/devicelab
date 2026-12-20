@@ -19,7 +19,7 @@ from backend.wda_proxy import (
     WdaProxyRegistry,
     resolve_wda_client,
 )
-from tests.conftest import ApiClientFactory
+from tests.conftest import ApiClientFactory, AsyncApiClientFactory
 
 
 def _make_port_recording_transport(recorded_urls: list[str]) -> httpx.MockTransport:
@@ -311,7 +311,9 @@ def test_create_app_injects_custom_wda_registry_into_api_and_ios_driver(
 
 @pytest.mark.asyncio
 async def test_alternating_ios_driver_open_url_and_api_action_zero_404_invalidations(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    make_async_api_client: AsyncApiClientFactory,
 ) -> None:
     serial = "udid-alt-01"
     endpoints = {
@@ -354,44 +356,38 @@ async def test_alternating_ios_driver_open_url_and_api_action_zero_404_invalidat
         return httpx.Response(200, json={"value": {}})
 
     registry = WdaProxyRegistry(transport=httpx.MockTransport(_single_session_handler))
-    app = create_app(
+    async with make_async_api_client(
         driver_mode="ios",
         api_token="test-token",
-        output_dir=tmp_path,
         wda_registry=registry,
-    )
-    ios_driver = _extract_ios_driver(app, "ios")
+    ) as api:
+        ios_driver = _extract_ios_driver(api.app, "ios")
 
-    async def _fake_list_devices() -> list[DeviceInfo]:
-        return [
-            DeviceInfo(
-                serial=serial,
-                name="iPhone Test",
-                platform="ios",
-                os="iOS 18.0",
-                browser="Safari",
-                protocol="WebKit Inspector",
-                viewport="390x844",
-                width=390,
-                height=844,
-                status="idle",
-            )
-        ]
+        async def _fake_list_devices() -> list[DeviceInfo]:
+            return [
+                DeviceInfo(
+                    serial=serial,
+                    name="iPhone Test",
+                    platform="ios",
+                    os="iOS 18.0",
+                    browser="Safari",
+                    protocol="WebKit Inspector",
+                    viewport="390x844",
+                    width=390,
+                    height=844,
+                    status="idle",
+                )
+            ]
 
-    monkeypatch.setattr(ios_driver, "list_devices", _fake_list_devices)
-    headers = {"Authorization": "Bearer test-token"}
+        monkeypatch.setattr(ios_driver, "list_devices", _fake_list_devices)
 
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
-    ) as api_client:
         try:
             for _ in range(5):
                 await ios_driver._get_wda_client(serial).open_url("https://example.com")
-                resp = await api_client.post(
+                resp = await api.client.post(
                     f"/api/devices/{serial}/action",
                     json={"action": "nav_back"},
-                    headers=headers,
+                    headers=api.auth_headers,
                 )
                 assert resp.status_code == 200
                 assert resp.json()["serial"] == serial

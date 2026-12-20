@@ -18,8 +18,8 @@ import backend.core.fleet as fleet_mod
 from backend.api_server import create_app
 from backend.core.models import DeviceFormFactor, DeviceInfo, DeviceStatus
 from tests.conftest import (
-    DEFAULT_API_TEST_TOKEN,
     ApiClientFactory,
+    AsyncApiClientFactory,
     BrowserPageFactory,
     MockApiClient,
     run_uvicorn_server,
@@ -1280,7 +1280,7 @@ def test_disconnected_device_prunes_blob_urls_state_and_stops_404_polling(
 
 
 async def test_device_screenshot_enforces_cross_device_semaphore_and_bypasses_on_cache_hits(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    make_async_api_client: AsyncApiClientFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Verify default and clamping behavior of DEVICELAB_SCREENSHOT_CONCURRENCY
     monkeypatch.delenv("DEVICELAB_SCREENSHOT_CONCURRENCY", raising=False)
@@ -1294,38 +1294,36 @@ async def test_device_screenshot_enforces_cross_device_semaphore_and_bypasses_on
 
     monkeypatch.setenv("DEVICELAB_SCREENSHOT_CONCURRENCY", "2")
     monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 5.0)
-    app = create_app(driver_mode="mock", api_token=DEFAULT_API_TEST_TOKEN, output_dir=tmp_path)
-    seed_extra_mock_devices(app, 6)
-    fleet = app.state.runtime.fleet
-    real_take_screenshot = fleet.take_screenshot
+    async with make_async_api_client() as api:
+        seed_extra_mock_devices(api.app, 6)
+        fleet = api.app.state.runtime.fleet
+        real_take_screenshot = fleet.take_screenshot
 
-    active = 0
-    max_active = 0
-    release_gate = asyncio.Event()
-    gate_enabled = False
-    two_entered = asyncio.Event()
-    entered_count = 0
+        active = 0
+        max_active = 0
+        release_gate = asyncio.Event()
+        gate_enabled = False
+        two_entered = asyncio.Event()
+        entered_count = 0
 
-    async def tracked_take_screenshot(serial: str, *args: Any, **kwargs: Any) -> bytes:
-        nonlocal active, max_active, entered_count
-        active += 1
-        max_active = max(max_active, active)
-        try:
-            if gate_enabled:
-                entered_count += 1
-                if entered_count >= 2:
-                    two_entered.set()
-                await release_gate.wait()
-            else:
-                await asyncio.sleep(0.08)
-            return await real_take_screenshot(serial, *args, **kwargs)
-        finally:
-            active -= 1
+        async def tracked_take_screenshot(serial: str, *args: Any, **kwargs: Any) -> bytes:
+            nonlocal active, max_active, entered_count
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                if gate_enabled:
+                    entered_count += 1
+                    if entered_count >= 2:
+                        two_entered.set()
+                    await release_gate.wait()
+                else:
+                    await asyncio.sleep(0.08)
+                return await real_take_screenshot(serial, *args, **kwargs)
+            finally:
+                active -= 1
 
-    fleet.take_screenshot = tracked_take_screenshot
+        fleet.take_screenshot = tracked_take_screenshot
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         # 1) 6 concurrent cache-miss captures across distinct serials must cap at 2
         serials = [
             "mock-android-01",
@@ -1337,7 +1335,7 @@ async def test_device_screenshot_enforces_cross_device_semaphore_and_bypasses_on
         ]
         responses = await asyncio.gather(
             *(
-                client.get(f"/api/devices/{s}/screenshot?max_edge=480&format=webp")
+                api.client.get(f"/api/devices/{s}/screenshot?max_edge=480&format=webp")
                 for s in serials
             )
         )
@@ -1353,22 +1351,22 @@ async def test_device_screenshot_enforces_cross_device_semaphore_and_bypasses_on
         release_gate.clear()
 
         blocker1 = asyncio.create_task(
-            client.get("/api/devices/mock-android-05/screenshot?max_edge=480&format=webp&fresh=1")
+            api.client.get("/api/devices/mock-android-05/screenshot?max_edge=480&format=webp&fresh=1")
         )
         blocker2 = asyncio.create_task(
-            client.get("/api/devices/mock-android-06/screenshot?max_edge=480&format=webp&fresh=1")
+            api.client.get("/api/devices/mock-android-06/screenshot?max_edge=480&format=webp&fresh=1")
         )
         await asyncio.wait_for(two_entered.wait(), timeout=2.0)
 
         cache_hit = await asyncio.wait_for(
-            client.get("/api/devices/mock-android-01/screenshot?max_edge=480&format=webp"),
+            api.client.get("/api/devices/mock-android-01/screenshot?max_edge=480&format=webp"),
             timeout=0.5,
         )
         assert cache_hit.status_code == 200
         assert cache_hit.headers["etag"] == cached_etag
 
         cache_304 = await asyncio.wait_for(
-            client.get(
+            api.client.get(
                 "/api/devices/mock-android-01/screenshot?max_edge=480&format=webp",
                 headers={"If-None-Match": cached_etag},
             ),
@@ -1384,50 +1382,48 @@ async def test_device_screenshot_enforces_cross_device_semaphore_and_bypasses_on
 
 
 async def test_device_screenshot_releases_semaphore_before_encoding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    make_async_api_client: AsyncApiClientFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("DEVICELAB_SCREENSHOT_CONCURRENCY", "1")
     monkeypatch.setattr(api_server, "PREVIEW_CACHE_TTL_SEC", 5.0)
-    app = create_app(driver_mode="mock", api_token=DEFAULT_API_TEST_TOKEN, output_dir=tmp_path)
-    fleet = app.state.runtime.fleet
-    real_take_screenshot = fleet.take_screenshot
-    real_encode = api_server._encode_preview_with_etag
+    async with make_async_api_client() as api:
+        fleet = api.app.state.runtime.fleet
+        real_take_screenshot = fleet.take_screenshot
+        real_encode = api_server._encode_preview_with_etag
 
-    loop = asyncio.get_running_loop()
-    first_encode_started = asyncio.Event()
-    second_device_entered = asyncio.Event()
-    release_first_encode = threading.Event()
-    encode_lock = threading.Lock()
-    gated_first = False
-    capture_counts: dict[str, int] = {}
+        loop = asyncio.get_running_loop()
+        first_encode_started = asyncio.Event()
+        second_device_entered = asyncio.Event()
+        release_first_encode = threading.Event()
+        encode_lock = threading.Lock()
+        gated_first = False
+        capture_counts: dict[str, int] = {}
 
-    async def tracked_take_screenshot(serial: str, *args: Any, **kwargs: Any) -> bytes:
-        capture_counts[serial] = capture_counts.get(serial, 0) + 1
-        if serial == "mock-android-02":
-            second_device_entered.set()
-        return await real_take_screenshot(serial, *args, **kwargs)
+        async def tracked_take_screenshot(serial: str, *args: Any, **kwargs: Any) -> bytes:
+            capture_counts[serial] = capture_counts.get(serial, 0) + 1
+            if serial == "mock-android-02":
+                second_device_entered.set()
+            return await real_take_screenshot(serial, *args, **kwargs)
 
-    def gated_encode(*args: Any, **kwargs: Any) -> tuple[bytes, str, str]:
-        nonlocal gated_first
-        should_gate = False
-        with encode_lock:
-            if not gated_first:
-                gated_first = True
-                should_gate = True
-        if should_gate:
-            loop.call_soon_threadsafe(first_encode_started.set)
-            assert release_first_encode.wait(timeout=5.0), (
-                "Timed out waiting to release encode gate"
-            )
-        return real_encode(*args, **kwargs)
+        def gated_encode(*args: Any, **kwargs: Any) -> tuple[bytes, str, str]:
+            nonlocal gated_first
+            should_gate = False
+            with encode_lock:
+                if not gated_first:
+                    gated_first = True
+                    should_gate = True
+            if should_gate:
+                loop.call_soon_threadsafe(first_encode_started.set)
+                assert release_first_encode.wait(timeout=5.0), (
+                    "Timed out waiting to release encode gate"
+                )
+            return real_encode(*args, **kwargs)
 
-    fleet.take_screenshot = tracked_take_screenshot
-    monkeypatch.setattr(api_server, "_encode_preview_with_etag", gated_encode)
+        fleet.take_screenshot = tracked_take_screenshot
+        monkeypatch.setattr(api_server, "_encode_preview_with_etag", gated_encode)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         req1 = asyncio.create_task(
-            client.get("/api/devices/mock-android-01/screenshot?max_edge=480&format=webp")
+            api.client.get("/api/devices/mock-android-01/screenshot?max_edge=480&format=webp")
         )
         req1_dup: asyncio.Task[httpx.Response] | None = None
         req2: asyncio.Task[httpx.Response] | None = None
@@ -1435,10 +1431,10 @@ async def test_device_screenshot_releases_semaphore_before_encoding(
             await asyncio.wait_for(first_encode_started.wait(), timeout=2.0)
 
             req1_dup = asyncio.create_task(
-                client.get("/api/devices/mock-android-01/screenshot?max_edge=480&format=webp")
+                api.client.get("/api/devices/mock-android-01/screenshot?max_edge=480&format=webp")
             )
             req2 = asyncio.create_task(
-                client.get("/api/devices/mock-android-02/screenshot?max_edge=480&format=webp")
+                api.client.get("/api/devices/mock-android-02/screenshot?max_edge=480&format=webp")
             )
 
             # With DEVICELAB_SCREENSHOT_CONCURRENCY=1, mock-android-02 can only enter
