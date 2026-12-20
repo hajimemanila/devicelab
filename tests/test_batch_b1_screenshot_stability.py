@@ -6,13 +6,12 @@ import asyncio
 import subprocess
 
 import pytest
-from fastapi.testclient import TestClient
 
-from backend.api_server import create_app
 from backend.core.drivers.android_adb import AndroidAdbDriver
 from backend.core.drivers.base import PNG_MAGIC
 from backend.core.fleet import Fleet
 from backend.core.models import DeviceFormFactor, DeviceInfo, DeviceStatus
+from tests.conftest import ApiClientFactory
 from tests.helpers import make_solid_png
 
 
@@ -136,52 +135,52 @@ def test_device_session_take_screenshot_never_poisons_hitl_on_failure_or_invalid
 
 
 def test_device_screenshot_error_status_codes_and_uses_list_devices_cache(
+    make_api_client: ApiClientFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    app = create_app(driver_mode="mock", api_token="tok-b1")
+    app, client, _, _ = make_api_client(api_token="tok-b1")
     runtime = app.state.runtime
     driver = runtime.fleet.driver
 
-    with TestClient(app) as client:
-        # Warm 2.0s discovery cache and track pre-check calls to fleet.get_device
-        assert client.get("/api/devices").status_code == 200
-        get_device_calls = 0
-        orig_get_device = runtime.fleet.get_device
+    # Warm 2.0s discovery cache and track pre-check calls to fleet.get_device
+    assert client.get("/api/devices").status_code == 200
+    get_device_calls = 0
+    orig_get_device = runtime.fleet.get_device
 
-        async def _count_get_device(serial: str) -> DeviceInfo:
-            nonlocal get_device_calls
-            get_device_calls += 1
-            return await orig_get_device(serial)
+    async def _count_get_device(serial: str) -> DeviceInfo:
+        nonlocal get_device_calls
+        get_device_calls += 1
+        return await orig_get_device(serial)
 
-        monkeypatch.setattr(runtime.fleet, "get_device", _count_get_device)
+    monkeypatch.setattr(runtime.fleet, "get_device", _count_get_device)
 
-        ok_resp = client.get("/api/devices/mock-android-01/screenshot?fresh=1")
-        assert ok_resp.status_code == 200
-        # device_screenshot resolved device existence from 2.0s list_devices cache
-        # instead of calling runtime.fleet.get_device()
-        assert get_device_calls == 0
+    ok_resp = client.get("/api/devices/mock-android-01/screenshot?fresh=1")
+    assert ok_resp.status_code == 200
+    # device_screenshot resolved device existence from 2.0s list_devices cache
+    # instead of calling runtime.fleet.get_device()
+    assert get_device_calls == 0
 
-        # Invalid/corrupt PNG -> HTTP 502 (not 200 broken image)
-        async def _corrupt(serial: str) -> bytes:
-            return b"not-a-png"
+    # Invalid/corrupt PNG -> HTTP 502 (not 200 broken image)
+    async def _corrupt(serial: str) -> bytes:
+        return b"not-a-png"
 
-        monkeypatch.setattr(driver, "take_screenshot", _corrupt)
-        bad_resp = client.get("/api/devices/mock-android-01/screenshot?fresh=1")
-        assert bad_resp.status_code == 502
+    monkeypatch.setattr(driver, "take_screenshot", _corrupt)
+    bad_resp = client.get("/api/devices/mock-android-01/screenshot?fresh=1")
+    assert bad_resp.status_code == 502
 
-        # RuntimeError -> HTTP 502
-        async def _fail(serial: str) -> bytes:
-            raise RuntimeError("screencap failed")
+    # RuntimeError -> HTTP 502
+    async def _fail(serial: str) -> bytes:
+        raise RuntimeError("screencap failed")
 
-        monkeypatch.setattr(driver, "take_screenshot", _fail)
-        err_resp = client.get("/api/devices/mock-android-01/screenshot?fresh=1")
-        assert err_resp.status_code == 502
+    monkeypatch.setattr(driver, "take_screenshot", _fail)
+    err_resp = client.get("/api/devices/mock-android-01/screenshot?fresh=1")
+    assert err_resp.status_code == 502
 
-        # Timeout -> HTTP 504
-        async def _timeout(serial: str) -> bytes:
-            raise TimeoutError("screencap timed out")
+    # Timeout -> HTTP 504
+    async def _timeout(serial: str) -> bytes:
+        raise TimeoutError("screencap timed out")
 
-        monkeypatch.setattr(driver, "take_screenshot", _timeout)
-        to_resp = client.get("/api/devices/mock-android-01/screenshot?fresh=1")
-        assert to_resp.status_code == 504
-        assert runtime.fleet.get_status_override("mock-android-01") is None
+    monkeypatch.setattr(driver, "take_screenshot", _timeout)
+    to_resp = client.get("/api/devices/mock-android-01/screenshot?fresh=1")
+    assert to_resp.status_code == 504
+    assert runtime.fleet.get_status_override("mock-android-01") is None

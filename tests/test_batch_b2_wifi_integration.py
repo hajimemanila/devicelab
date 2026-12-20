@@ -7,9 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
-from backend.api_server import create_app
 from backend.core.drivers.android_adb import (
     AndroidAdbDriver,
     deduplicate_usb_wifi_devices,
@@ -21,6 +19,7 @@ from backend.core.wifi_store import (
     validate_wifi_host,
     validate_wifi_target,
 )
+from tests.conftest import ApiClientFactory
 from tests.helpers import make_test_device
 
 
@@ -148,7 +147,9 @@ def test_usb_wifi_dedup_prefers_usb_and_falls_back_to_wifi() -> None:
 
 
 def test_wifi_enable_and_disable_api_auth_store_and_adb_commands(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    make_api_client: ApiClientFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     store = WifiTargetStore(path=tmp_path / "wifi_targets.json")
     driver = AndroidAdbDriver(wifi_store=store)
@@ -203,10 +204,9 @@ def test_wifi_enable_and_disable_api_auth_store_and_adb_commands(
     monkeypatch.setattr(driver, "_adb", _fake_adb)
     monkeypatch.setattr(driver, "_run_adb_global", _fake_global)
 
-    app = create_app(driver_mode="mock", api_token="tok-b2")
+    app, client, _, headers = make_api_client(api_token="tok-b2")
     # Inject our AndroidAdbDriver stub for the Wi-Fi routes
     app.state.runtime.fleet.driver = driver
-    headers = {"Authorization": "Bearer tok-b2"}
 
     events: list[dict] = []
     orig_broadcast = app.state.runtime.fleet.broadcast
@@ -217,41 +217,40 @@ def test_wifi_enable_and_disable_api_auth_store_and_adb_commands(
 
     monkeypatch.setattr(app.state.runtime.fleet, "broadcast", _capture_broadcast)
 
-    with TestClient(app) as client:
-        # Both mutating routes must require Bearer auth
-        assert client.post("/api/devices/usb-pad-01/wifi/enable", json={}).status_code == 401
-        assert client.post("/api/devices/usb-pad-01/wifi/disable", json={}).status_code == 401
+    # Both mutating routes must require Bearer auth
+    assert client.post("/api/devices/usb-pad-01/wifi/enable", json={}).status_code == 401
+    assert client.post("/api/devices/usb-pad-01/wifi/disable", json={}).status_code == 401
 
-        r_en = client.post(
-            "/api/devices/usb-pad-01/wifi/enable",
-            json={},
-            headers=headers,
-        )
-        assert r_en.status_code == 200
-        assert r_en.json() == {
-            "status": "ok",
-            "serial": "usb-pad-01",
-            "target": "100.64.55.66:5555",
-            "hardware_serial": "HW-MOCK-PAD",
-        }
-        assert ("usb-pad-01", "tcpip", "5555") in adb_calls
-        assert ("connect", "100.64.55.66:5555") in global_calls
-        assert store.list_targets() == ["100.64.55.66:5555"]
-        assert events[-1]["type"] == "devices_changed"
+    r_en = client.post(
+        "/api/devices/usb-pad-01/wifi/enable",
+        json={},
+        headers=headers,
+    )
+    assert r_en.status_code == 200
+    assert r_en.json() == {
+        "status": "ok",
+        "serial": "usb-pad-01",
+        "target": "100.64.55.66:5555",
+        "hardware_serial": "HW-MOCK-PAD",
+    }
+    assert ("usb-pad-01", "tcpip", "5555") in adb_calls
+    assert ("connect", "100.64.55.66:5555") in global_calls
+    assert store.list_targets() == ["100.64.55.66:5555"]
+    assert events[-1]["type"] == "devices_changed"
 
-        # Disable removes from store, disconnects target, and switches USB back to usb mode
-        r_dis = client.post(
-            "/api/devices/usb-pad-01/wifi/disable",
-            json={},
-            headers=headers,
-        )
-        assert r_dis.status_code == 200
-        assert r_dis.json() == {
-            "status": "ok",
-            "serial": "usb-pad-01",
-            "removed_targets": ["100.64.55.66:5555"],
-        }
-        assert ("disconnect", "100.64.55.66:5555") in global_calls
-        assert ("usb-pad-01", "usb") in adb_calls
-        assert store.list_targets() == []
-        assert events[-1]["type"] == "devices_changed"
+    # Disable removes from store, disconnects target, and switches USB back to usb mode
+    r_dis = client.post(
+        "/api/devices/usb-pad-01/wifi/disable",
+        json={},
+        headers=headers,
+    )
+    assert r_dis.status_code == 200
+    assert r_dis.json() == {
+        "status": "ok",
+        "serial": "usb-pad-01",
+        "removed_targets": ["100.64.55.66:5555"],
+    }
+    assert ("disconnect", "100.64.55.66:5555") in global_calls
+    assert ("usb-pad-01", "usb") in adb_calls
+    assert store.list_targets() == []
+    assert events[-1]["type"] == "devices_changed"
