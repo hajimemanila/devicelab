@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
 import json
 import logging
@@ -213,6 +214,7 @@ class AutomationRunner:
         ]
         for key in stale_w_keys:
             self._watcher_states.pop(key, None)
+        self._emit_ws_update("state_reloaded")
 
     def _save_state(self) -> None:
         try:
@@ -241,6 +243,40 @@ class AutomationRunner:
     def _save_enabled_state(self) -> None:
         self._save_state()
 
+    def _emit_ws_update(
+        self,
+        reason: str,
+        *,
+        serial: str | None = None,
+        source_id: str | None = None,
+        event_type: str | None = None,
+    ) -> None:
+        fleet = getattr(self._runtime, "fleet", None)
+        broadcast = getattr(fleet, "broadcast", None)
+        if not callable(broadcast):
+            return
+        payload: dict[str, Any] = {
+            "reason": reason,
+            "serial": serial,
+            "source_id": source_id,
+            "event_type": event_type,
+            "latest_event_seq": self._event_store.latest_seq(),
+            "active_watcher_count": len(self._watchers),
+        }
+        try:
+            result = broadcast("automation_updated", payload)
+            if inspect.isawaitable(result):
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    if inspect.iscoroutine(result):
+                        result.close()
+                    return
+                task = loop.create_task(result)
+                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        except Exception as exc:
+            logger.debug("Skipping automation WS broadcast (%s): %s", reason, exc)
+
     def is_enabled(self, serial: str, script_id: str) -> bool:
         self._maybe_reload_state()
         return bool(self._enabled.get(serial, {}).get(script_id, False))
@@ -260,6 +296,7 @@ class AutomationRunner:
         else:
             # Allow prompt first execution on next loop tick.
             rt.last_attempt_at = 0.0
+        self._emit_ws_update("enabled_changed", serial=serial, source_id=script_id)
         return rt.to_dict(enabled=bool(enabled))
 
     def arm_watcher(
@@ -304,6 +341,7 @@ class AutomationRunner:
         for serial in spec.serials:
             self._watcher_states.pop((spec.watcher_id, serial), None)
         self._save_state()
+        self._emit_ws_update("watchers_changed", source_id=spec.watcher_id)
         return spec.to_dict()
 
     def disarm_watcher(
@@ -343,6 +381,11 @@ class AutomationRunner:
                     removed.append(wid)
         if removed or detached:
             self._save_state()
+            self._emit_ws_update(
+                "watchers_changed",
+                serial=clean_serial,
+                source_id=clean_wid,
+            )
         return {"removed": removed, "detached": detached, "count": len(removed) + len(detached)}
 
     def list_watchers(
@@ -547,6 +590,7 @@ class AutomationRunner:
                 details={"script_id": script_id},
                 timestamp=ts,
             )
+            self._emit_ws_update("event", serial=serial, source_id=script_id, event_type="error")
             return rt.to_dict(enabled=bool(self._enabled.get(serial, {}).get(script_id, False)))
 
         rt.last_run_at = ts
@@ -560,16 +604,18 @@ class AutomationRunner:
 
         if result.last_action or result.emit_event:
             summary = result.event_summary or result.last_action or f"{script_id} triggered"
+            ev_type = result.event_type or "action_executed"
             await self._event_store.append_async(
                 serial=serial,
                 source_id=script_id,
                 source_kind="plugin",
-                event_type=result.event_type or "action_executed",
+                event_type=ev_type,
                 summary=summary,
                 metric_text=result.metric_text or rt.metric_text,
                 details=result.event_details or {},
                 timestamp=ts,
             )
+            self._emit_ws_update("event", serial=serial, source_id=script_id, event_type=ev_type)
         return rt.to_dict(enabled=bool(self._enabled.get(serial, {}).get(script_id, False)))
 
     async def run_due_once(self, *, now: float | None = None) -> int:
@@ -594,7 +640,11 @@ class AutomationRunner:
                         details={"watcher_id": wid, "name": spec.name},
                         timestamp=ts,
                     )
+                    self._emit_ws_update(
+                        "event", serial=serial, source_id=wid, event_type="expired"
+                    )
             self._save_state()
+            self._emit_ws_update("watchers_changed")
 
         if not self._scripts and not self._watchers:
             return 0
@@ -687,18 +737,31 @@ class AutomationRunner:
                             details={"watcher_id": spec.watcher_id},
                             timestamp=ts,
                         )
+                        self._emit_ws_update(
+                            "event",
+                            serial=serial,
+                            source_id=spec.watcher_id,
+                            event_type="error",
+                        )
                         continue
                     count += 1
                     if eval_res.get("fired"):
+                        ev_type = str(eval_res.get("event_type") or "triggered")
                         await self._event_store.append_async(
                             serial=serial,
                             source_id=spec.watcher_id,
                             source_kind="watcher",
-                            event_type=str(eval_res.get("event_type") or "triggered"),
+                            event_type=ev_type,
                             summary=str(eval_res.get("summary") or f"{spec.name} triggered"),
                             details=eval_res.get("details") or {},
                             timestamp=ts,
                             redact_numeric_codes=(spec.trigger["type"] == "notification"),
+                        )
+                        self._emit_ws_update(
+                            "event",
+                            serial=serial,
+                            source_id=spec.watcher_id,
+                            event_type=ev_type,
                         )
                         if spec.one_shot or w_state.fire_count >= spec.max_fires:
                             current_spec = self._watchers.get(spec.watcher_id)
@@ -718,6 +781,7 @@ class AutomationRunner:
         )
         if state_dirty:
             self._save_state()
+            self._emit_ws_update("watchers_changed")
         executed = 0
         for (serial, _, _), res in zip(eligible, results, strict=True):
             if isinstance(res, Exception):

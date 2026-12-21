@@ -1495,6 +1495,64 @@ def create_app(
             "snapshot": automation_runner.snapshot(),
         }
 
+    @app.get("/api/automations/events")
+    async def get_automation_events(
+        serial: str | None = Query(default=None),
+        source_id: str | None = Query(default=None),
+        since_seq: int = Query(default=0, ge=0),
+        limit: int = Query(default=50),
+        order: str = Query(default="desc"),
+    ) -> dict[str, Any]:
+        if automation_runner is None:
+            raise HTTPException(status_code=503, detail="Automation runner is not configured")
+        clean_serial = _safe_serial(serial) if serial is not None and serial.strip() else None
+        clean_source_id: str | None = None
+        if source_id is not None and source_id.strip():
+            clean_source_id = source_id.strip()
+            if len(clean_source_id) > 80:
+                raise HTTPException(status_code=400, detail="source_id exceeds max length of 80")
+        clean_order = order.strip().lower()
+        if clean_order not in ("asc", "desc"):
+            raise HTTPException(status_code=400, detail=f"Invalid order: {order}")
+        clamped_limit = max(1, min(200, int(limit)))
+        result = await automation_runner.poll_events(
+            serials=[clean_serial] if clean_serial else None,
+            source_id=clean_source_id,
+            since_seq=since_seq,
+            limit=clamped_limit,
+            wait_timeout_sec=0.0,
+        )
+        if clean_order == "desc":
+            result = {**result, "events": list(reversed(result.get("events") or []))}
+        return {"ok": True, **result}
+
+    @app.delete(
+        "/api/automations/watchers/{watcher_id}",
+        dependencies=[Depends(require_auth)],
+    )
+    async def delete_automation_watcher(watcher_id: str) -> dict[str, Any]:
+        if automation_runner is None:
+            raise HTTPException(status_code=503, detail="Automation runner is not configured")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", watcher_id):
+            raise HTTPException(status_code=400, detail=f"Invalid watcher_id: {watcher_id}")
+        result = automation_runner.disarm_watcher(watcher_id=watcher_id)
+        if not result.get("removed"):
+            raise HTTPException(status_code=404, detail="Watcher not found")
+        return {"ok": True, **result, "snapshot": automation_runner.snapshot()}
+
+    @app.delete(
+        "/api/automations/watchers",
+        dependencies=[Depends(require_auth)],
+    )
+    async def delete_automation_watchers_for_serial(
+        serial: str = Query(...),
+    ) -> dict[str, Any]:
+        if automation_runner is None:
+            raise HTTPException(status_code=503, detail="Automation runner is not configured")
+        clean_serial = _safe_serial(serial)
+        result = automation_runner.disarm_watcher(serial=clean_serial)
+        return {"ok": True, **result, "snapshot": automation_runner.snapshot()}
+
     @app.websocket("/ws/events")
     async def ws_events(
         websocket: WebSocket, token_q: str | None = Query(default=None, alias="token")
