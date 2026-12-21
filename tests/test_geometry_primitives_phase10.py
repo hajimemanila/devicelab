@@ -185,3 +185,62 @@ async def test_ios_post_hint_active_app_no_session_and_fallback(
     )
     assert hint_fallback["active_app"] == "時計"
     assert hint_fallback["element_count_delta"] == 0
+
+
+async def test_tap_element_near_text_ios_clock_overlap_prefers_switch_and_forwards_post_hint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, fleet, _ = make_mcp_stack(tmp_path)
+    serial = "mock-ios-01"
+    nodes = [
+        UiNode(ref="r0", cls="XCUIElementTypeApplication", text="時計", bounds="[0,0][390,844]"),
+        UiNode(
+            ref="n17",
+            cls="XCUIElementTypeCell",
+            text="午前8:00, アラーム",
+            desc="value=0",
+            bounds="[0,425][390,528]",
+        ),  # area=40170
+        UiNode(
+            ref="n18",
+            cls="XCUIElementTypeSwitch",
+            text="午前8:00, アラーム",
+            desc="value=0",
+            bounds="[313,457][376,486]",
+        ),  # area=1827 (smallest)
+        UiNode(
+            ref="n19",
+            cls="XCUIElementTypeStaticText",
+            text="午前8:00",
+            bounds="[16,434][297,500]",
+        ),  # area=18546
+    ]
+    taps: list[tuple[float, float]] = []
+
+    async def _fake_tree(target: str, **kwargs: Any) -> list[UiNode]:
+        return nodes
+
+    async def _fake_tap_coords(target: str, x_pct: float, y_pct: float) -> dict[str, Any]:
+        taps.append((round(x_pct, 2), round(y_pct, 2)))
+        return {"ok": True, "status": "ok", "x_pct": x_pct, "y_pct": y_pct}
+
+    monkeypatch.setattr(fleet.driver, "get_ui_tree", _fake_tree)
+    monkeypatch.setattr(fleet, "tap_coordinates", _fake_tap_coords)
+
+    res = await fleet.tap_element(
+        serial,
+        text="アラーム",
+        near_text="午前8:00",
+        include_post_hint=True,
+    )
+    assert res["ok"] is True
+    assert res["matched_ref"] == "n18"
+    assert res["anchor_ref"] == "n18"
+    # n18 center = (344.5, 471.5) on 390x844 -> (88.33%, 55.86%)
+    assert taps == [(88.33, 55.86)]
+    assert res["post_hint"] == {
+        "element_count": 4,
+        "element_count_delta": 0,
+        "active_app": "時計",
+    }

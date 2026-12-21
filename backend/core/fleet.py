@@ -27,7 +27,6 @@ from backend.automations.vision_assist import (
     frame_diff_ratio,
     hamming_distance,
     match_ocr_pattern,
-    rank_boxes_near_anchor,
 )
 from backend.core.action_pulse_store import (
     ActionPulseStore,
@@ -1143,6 +1142,7 @@ class Fleet:
                 resource_id=resource_id,
                 desc=desc,
                 near_text=clean_near,
+                include_post_hint=include_post_hint,
             )
         src_tok = _active_pulse_source.set("tap_element")
         em_tok = _pulse_emitted_in_scope.set(False)
@@ -1180,6 +1180,7 @@ class Fleet:
         resource_id: str | None,
         desc: str | None,
         near_text: str,
+        include_post_hint: bool = False,
     ) -> dict[str, Any]:
         selector: dict[str, str] = {"near_text": near_text}
         if text:
@@ -1253,8 +1254,20 @@ class Fleet:
             anchor_items,
             key=lambda item: (item[1][2] - item[1][0]) * (item[1][3] - item[1][1]),
         )
-        pool = [item for item in cand_items if item[0].ref != anchor_node.ref] or cand_items
-        matched = rank_boxes_near_anchor(anchor_bbox, pool)[0]
+        ax = (anchor_bbox[0] + anchor_bbox[2]) / 2.0
+        ay = (anchor_bbox[1] + anchor_bbox[3]) / 2.0
+
+        def _cand_key(
+            item: tuple[UiNode, tuple[float, float, float, float]],
+        ) -> tuple[bool, float, float]:
+            _, b = item
+            y_ov = max(anchor_bbox[1], b[1]) < min(anchor_bbox[3], b[3])
+            cx = (b[0] + b[2]) / 2.0
+            cy = (b[1] + b[3]) / 2.0
+            area = (b[2] - b[0]) * (b[3] - b[1])
+            return (not y_ov, math.hypot(cx - ax, cy - ay), area)
+
+        matched = min(cand_items, key=_cand_key)[0]
         mb = _parse_bounds(matched.bounds)
         if mb is None or max_x <= 0.0 or max_y <= 0.0:
             return {
@@ -1272,7 +1285,7 @@ class Fleet:
         finally:
             _active_pulse_source.reset(src_tok)
             _pulse_emitted_in_scope.reset(em_tok)
-        return {
+        out: dict[str, Any] = {
             **tap_res,
             "selector": selector,
             "matched_ref": matched.ref,
@@ -1281,6 +1294,54 @@ class Fleet:
             "anchor_ref": anchor_node.ref,
             "anchor_text": anchor_node.text,
         }
+        failed, _ = _is_driver_action_failed(tap_res)
+        if include_post_hint and not failed:
+            post_hint = await self._build_near_text_post_hint(serial, len(nodes))
+            if post_hint:
+                out["post_hint"] = post_hint
+        return out
+
+    async def _build_near_text_post_hint(
+        self,
+        serial: str,
+        pre_element_count: int,
+    ) -> dict[str, Any]:
+        target_driver = self.driver
+        resolver = getattr(target_driver, "_resolve_driver", None)
+        if callable(resolver):
+            try:
+                target_driver = await resolver(serial)
+            except Exception:
+                target_driver = self.driver
+        ios_hint_fn = getattr(target_driver, "_build_ios_tap_post_hint", None)
+        wda_fn = getattr(target_driver, "_resolve_wda_optional", None)
+        if callable(ios_hint_fn) and callable(wda_fn):
+            try:
+                wda = wda_fn(serial)
+                if wda is not None:
+                    return await ios_hint_fn(serial, wda, pre_element_count)
+            except Exception:
+                pass
+        hint: dict[str, Any] = {}
+        try:
+            await asyncio.sleep(0.25)
+            async with self.session(serial, "tap_element") as sess:
+                post_nodes = await sess.get_ui_tree()
+            hint["element_count"] = len(post_nodes)
+            hint["element_count_delta"] = len(post_nodes) - pre_element_count
+            if post_nodes:
+                root_text = str(post_nodes[0].text or "").strip()
+                if root_text and post_nodes[0].cls == "XCUIElementTypeApplication":
+                    hint["active_app"] = root_text
+            for node in post_nodes:
+                if node.cls == "XCUIElementTypeNavigationBar" and node.text:
+                    nav = str(node.text).strip()
+                    if nav:
+                        hint["nav_title"] = nav[:40]
+                        break
+        except Exception:
+            pass
+        return hint
 
     async def input_text_safe(
         self,
