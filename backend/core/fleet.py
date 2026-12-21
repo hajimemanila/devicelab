@@ -381,6 +381,25 @@ class DeviceSession:
     async def open_deep_link(self, uri: str) -> dict[str, Any]:
         return await self.fleet.driver.open_deep_link(self.serial, uri)
 
+    async def set_picker_value(
+        self,
+        target_value: str,
+        *,
+        wheel_index: int = 0,
+        max_steps: int = 15,
+        order: str = "auto",
+    ) -> dict[str, Any]:
+        picker_fn = _require_driver_method(
+            self.fleet.driver, "set_picker_value", "Driver does not support picker controls"
+        )
+        return await picker_fn(
+            self.serial,
+            target_value,
+            wheel_index=wheel_index,
+            max_steps=max_steps,
+            order=order,
+        )
+
     async def get_notifications(self, *, limit: int = 20) -> dict[str, Any]:
         return await self.fleet.driver.get_notifications(self.serial, limit=limit)
 
@@ -478,6 +497,9 @@ class DeviceSession:
         return issues
 
 
+STALL_NO_CHANGE_LIMIT = 3
+
+
 def _is_driver_action_failed(result: Any) -> tuple[bool, str]:
     """Return (failed, reason) when a driver action reports failure or unsupported stub."""
     if not isinstance(result, dict):
@@ -528,6 +550,7 @@ class Fleet:
         self._job_titles: dict[str, str | None] = {}
         self._scroll_positions: dict[str, int] = {}
         self._soft_keyboard_states: dict[str, bool] = {}
+        self._stall_state: dict[str, dict[str, Any]] = {}
         self._vision_snapshots: dict[str, dict[str, Any]] = {}
         self._human_interaction_ts: dict[str, float] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -610,6 +633,7 @@ class Fleet:
         self._status_overrides.pop(clean, None)
         self._job_titles.pop(clean, None)
         self._scroll_positions.pop(clean, None)
+        self._stall_state.pop(clean, None)
         self._soft_keyboard_states.pop(clean, None)
         self._vision_snapshots.pop(clean, None)
         if self._discovery_cache is not None:
@@ -1066,6 +1090,92 @@ class Fleet:
         async with self.session(clean, "list_apps") as sess:
             return await sess.list_apps(include_system=include_system)
 
+    def reset_stall_tracker(self, serial: str) -> None:
+        clean = validate_serial(serial)
+        self._stall_state.pop(clean, None)
+
+    def get_stall_state(self, serial: str) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        cur = self._stall_state.get(clean)
+        if not cur:
+            return {
+                "consecutive_no_change": 0,
+                "last_action_sig": None,
+                "same_action_no_change": 0,
+                "tripped": False,
+                "last_reason": None,
+            }
+        return dict(cur)
+
+    async def record_action_outcome(
+        self,
+        serial: str,
+        *,
+        action_sig: str,
+        screen_changed: bool | None,
+        action_ok: bool = True,
+        escalate_on_stall: bool = False,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        if screen_changed is True:
+            self.reset_stall_tracker(clean)
+            return {
+                "circuit_breaker_tripped": False,
+                "consecutive_no_change": 0,
+                "same_action_no_change": 0,
+                "last_reason": None,
+            }
+
+        cur = self._stall_state.setdefault(
+            clean,
+            {
+                "consecutive_no_change": 0,
+                "last_action_sig": None,
+                "same_action_no_change": 0,
+                "tripped": False,
+                "last_reason": None,
+            },
+        )
+        if screen_changed is False or not action_ok:
+            cur["consecutive_no_change"] = int(cur["consecutive_no_change"]) + 1
+            if cur["last_action_sig"] == action_sig:
+                cur["same_action_no_change"] = int(cur["same_action_no_change"]) + 1
+            else:
+                cur["same_action_no_change"] = 1
+            cur["last_action_sig"] = action_sig
+
+        was_tripped = bool(cur["tripped"])
+        should_trip = (
+            int(cur["consecutive_no_change"]) >= STALL_NO_CHANGE_LIMIT
+            or int(cur["same_action_no_change"]) >= STALL_NO_CHANGE_LIMIT
+        )
+        if should_trip:
+            reason = (
+                f"Stall circuit breaker tripped on {action_sig} "
+                f"(no_change={cur['consecutive_no_change']}, "
+                f"same_action={cur['same_action_no_change']})"
+            )
+            cur["tripped"] = True
+            cur["last_reason"] = reason
+            if escalate_on_stall and not was_tripped:
+                self.mark_status(clean, DeviceStatus.HITL_REQUIRED)
+                await self.broadcast(
+                    "cockpit_focus",
+                    {
+                        "action": "live_touch",
+                        "mode": "live_touch",
+                        "serial": clean,
+                        "source": "circuit_breaker",
+                        "reason": reason,
+                    },
+                )
+        return {
+            "circuit_breaker_tripped": bool(cur["tripped"]),
+            "consecutive_no_change": int(cur["consecutive_no_change"]),
+            "same_action_no_change": int(cur["same_action_no_change"]),
+            "last_reason": cur["last_reason"],
+        }
+
     async def open_app(self, serial: str, package_or_bundle_id: str) -> dict[str, Any]:
         clean = validate_serial(serial)
         clean_pkg = _validate_package_or_bundle_id(package_or_bundle_id)
@@ -1073,6 +1183,7 @@ class Fleet:
             res = await sess.open_app(clean_pkg)
         if res.get("ok"):
             self.clear_visual_qa_state(clean)
+            self.reset_stall_tracker(clean)
         return res
 
     async def open_deep_link(self, serial: str, uri: str) -> dict[str, Any]:
@@ -1082,6 +1193,57 @@ class Fleet:
             res = await sess.open_deep_link(safe_uri)
         if res.get("ok"):
             self.clear_visual_qa_state(clean)
+            self.reset_stall_tracker(clean)
+        return res
+
+    async def set_picker_value(
+        self,
+        serial: str,
+        target_value: str,
+        *,
+        wheel_index: int = 0,
+        max_steps: int = 15,
+        order: str = "auto",
+        observe_delta: bool = False,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        target = str(target_value or "").strip()
+        if not target:
+            raise ValueError("target_value must be a non-empty string")
+        clean_order = str(order or "auto").strip().lower()
+        if clean_order not in {"auto", "next", "previous"}:
+            raise ValueError(f"Invalid order: {order!r} (expected 'auto', 'next', or 'previous')")
+        clean_wheel = _validate_bounded_int("wheel_index", wheel_index, minimum=0, maximum=10)
+        clean_steps = _validate_bounded_int("max_steps", max_steps, minimum=1, maximum=30)
+        async with self.session(clean, "set_picker_value") as sess:
+            res = await sess.set_picker_value(
+                target,
+                wheel_index=clean_wheel,
+                max_steps=clean_steps,
+                order=clean_order,
+            )
+        failed, _ = _is_driver_action_failed(res)
+        if observe_delta:
+            delta_res = await self.get_screen_delta(
+                clean,
+                settle_first=True,
+                settle_timeout_sec=1.5,
+                update_baseline=True,
+            )
+            res = dict(res)
+            res["delta"] = delta_res
+            changed = bool(delta_res.get("screen_changed")) if delta_res.get("ok") else None
+            if changed is not None:
+                res["screen_changed"] = changed
+            stall = await self.record_action_outcome(
+                clean,
+                action_sig=f"set_picker:{clean_wheel}:{target}",
+                screen_changed=changed,
+                action_ok=not failed,
+            )
+            res["stall_state"] = stall
+            if stall.get("circuit_breaker_tripped"):
+                res["circuit_breaker_tripped"] = True
         return res
 
     async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:
@@ -1432,10 +1594,68 @@ class Fleet:
                                 or f"OCR pattern not found after {step['max_swipes']} swipes"
                             )
                         return await _fail_workflow(idx, action, reason)
+                elif action == "set_picker":
+                    res = await self.set_picker_value(
+                        clean,
+                        step["target_value"],
+                        wheel_index=step["wheel_index"],
+                        max_steps=step["max_steps"],
+                        order=step["order"],
+                    )
+                    if not res.get("ok"):
+                        return await _fail_workflow(
+                            idx,
+                            action,
+                            str(res.get("error") or "set_picker failed"),
+                        )
                 else:  # pragma: no cover
                     raise ValueError(f"Unsupported action: {action}")
             except Exception as exc:
                 return await _fail_workflow(idx, action, str(exc))
+
+            step_changed = res.get("screen_changed") if isinstance(res, dict) else None
+            if isinstance(res, dict) and res.get("circuit_breaker_tripped"):
+                stall_state = res.get("stall_state") or self.get_stall_state(clean)
+                return {
+                    "status": "stalled",
+                    "ok": False,
+                    "serial": clean,
+                    "workflow_name": workflow_name,
+                    "completed_steps": completed_steps,
+                    "failed_step_index": idx,
+                    "failed_action": action,
+                    "error": stall_state.get("last_reason") or "Stall circuit breaker tripped",
+                    "circuit_breaker_tripped": True,
+                    "stall_state": stall_state,
+                    "recommended_action": "escalate_hitl_or_change_strategy",
+                    "hitl_triggered": False,
+                    "step_results": redact_otp_payload(step_results, otp_secrets),
+                }
+            if step_changed is False and not (isinstance(res, dict) and "stall_state" in res):
+                stall_state = await self.record_action_outcome(
+                    clean,
+                    action_sig=f"workflow:{action}",
+                    screen_changed=False,
+                    action_ok=True,
+                )
+                if stall_state.get("circuit_breaker_tripped"):
+                    return {
+                        "status": "stalled",
+                        "ok": False,
+                        "serial": clean,
+                        "workflow_name": workflow_name,
+                        "completed_steps": completed_steps,
+                        "failed_step_index": idx,
+                        "failed_action": action,
+                        "error": stall_state.get("last_reason") or "Stall circuit breaker tripped",
+                        "circuit_breaker_tripped": True,
+                        "stall_state": stall_state,
+                        "recommended_action": "escalate_hitl_or_change_strategy",
+                        "hitl_triggered": False,
+                        "step_results": redact_otp_payload(step_results, otp_secrets),
+                    }
+            elif step_changed is True:
+                self.reset_stall_tracker(clean)
 
             completed_steps += 1
             sanitized_res = redact_otp_payload(res, otp_secrets)
@@ -2098,7 +2318,17 @@ class Fleet:
             )
             result["delta"] = delta_res
             if delta_res.get("ok"):
-                result["screen_changed"] = bool(delta_res.get("screen_changed"))
+                changed = bool(delta_res.get("screen_changed"))
+                result["screen_changed"] = changed
+                stall = await self.record_action_outcome(
+                    clean,
+                    action_sig=f"tap_ocr:{pattern}",
+                    screen_changed=changed,
+                    action_ok=True,
+                )
+                result["stall_state"] = stall
+                if stall.get("circuit_breaker_tripped"):
+                    result["circuit_breaker_tripped"] = True
         return result
 
     async def scroll_to_ocr_anchor(

@@ -551,7 +551,7 @@ async def test_mcp_streamable_http_bearer_auth(tmp_path: Path) -> None:
         assert list_resp.status_code == 200
         list_data = _parse_mcp_http_response(list_resp)
         tool_names = {t["name"] for t in list_data["result"]["tools"]}
-        assert len(tool_names) == 30
+        assert len(tool_names) == 31
         assert "list_devices" in tool_names
 
         call_resp = await client.post("/mcp", json=call_payload, headers=auth_headers)
@@ -649,7 +649,7 @@ async def test_mcp_sse_bearer_auth(tmp_path: Path) -> None:
             ev, data = await asyncio.wait_for(_next_event(), timeout=3.0)
             assert ev == "message"
             list_msg = json.loads(data)
-            assert len(list_msg["result"]["tools"]) == 30
+            assert len(list_msg["result"]["tools"]) == 31
 
             call_post = await client.post(
                 endpoint_path,
@@ -858,9 +858,9 @@ async def test_mcp_streamable_http_rejects_oversized_batch_actions(tmp_path: Pat
 
 async def test_mcp_export_audit_bundle_with_baseline_diff(tmp_path: Path) -> None:
     _, _, mcp = make_mcp_stack(tmp_path)
-    # TOOL_TAGS stays strictly at 30 tools
-    assert len(mcp_server_module.TOOL_TAGS) == 30
-    assert len(await mcp.list_tools()) == 30
+    # TOOL_TAGS stays strictly at 31 tools
+    assert len(mcp_server_module.TOOL_TAGS) == 31
+    assert len(await mcp.list_tools()) == 31
 
     checkout_url = "http://localhost:3000/checkout"
     pricing_url = "http://localhost:3000/pricing"

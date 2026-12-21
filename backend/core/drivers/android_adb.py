@@ -1553,3 +1553,119 @@ class AndroidAdbDriver:
             "notifications": notifications,
             "count": len(notifications),
         }
+
+    async def set_picker_value(
+        self,
+        serial: str,
+        target_value: str,
+        *,
+        wheel_index: int = 0,
+        max_steps: int = 15,
+        order: str = "auto",
+    ) -> dict[str, Any]:
+        """Set an Android NumberPicker wheel via direct edit or incremental swipe fallback."""
+        clean = validate_serial(serial)
+        target = str(target_value or "").strip()
+        if not target:
+            raise ValueError("target_value must be a non-empty string")
+        clamped_steps = max(1, min(30, int(max_steps)))
+        nodes = await self.get_ui_tree(clean)
+        pickers = [
+            n
+            for n in nodes
+            if "numberpicker" in n.cls.lower() or "picker" in n.cls.lower()
+        ]
+        if not pickers:
+            return {"ok": False, "error": "No picker wheel found", "wheel_count": 0}
+        if wheel_index < 0 or wheel_index >= len(pickers):
+            return {
+                "ok": False,
+                "error": f"wheel_index {wheel_index} out of range (wheel_count={len(pickers)})",
+                "wheel_count": len(pickers),
+            }
+        node = pickers[wheel_index]
+        initial = node.text
+        if initial.strip().lower() == target.lower():
+            return {
+                "ok": True,
+                "stage": "already_matched",
+                "steps": 0,
+                "before": initial,
+                "after": initial,
+                "wheel_index": wheel_index,
+                "wheel_count": len(pickers),
+            }
+        if node.editable and node.resource_id:
+            await self.input_text_safe(
+                clean, target, resource_id=node.resource_id, clear_first=True
+            )
+            after_nodes = await self.get_ui_tree(clean)
+            after_pickers = [
+                n
+                for n in after_nodes
+                if "numberpicker" in n.cls.lower() or "picker" in n.cls.lower()
+            ]
+            cur = after_pickers[wheel_index].text if wheel_index < len(after_pickers) else None
+            if cur and cur.strip().lower() == target.lower():
+                return {
+                    "ok": True,
+                    "stage": "direct_value",
+                    "steps": 1,
+                    "before": initial,
+                    "after": cur,
+                    "wheel_index": wheel_index,
+                    "wheel_count": len(pickers),
+                }
+        bounds_match = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", node.bounds.strip())
+        if bounds_match is None:
+            return {
+                "ok": False,
+                "stage": "exhausted",
+                "steps": 0,
+                "before": initial,
+                "after": initial,
+                "recommend_hitl": True,
+                "error": "Picker wheel bounds invalid",
+            }
+        x1, y1, x2, y2 = (int(bounds_match.group(i)) for i in range(1, 5))
+        width, height = await self._read_screen_size(clean)
+        cx_pct = ((x1 + x2) / 2.0 / max(1, width)) * 100.0
+        y_top_pct = ((y1 + (y2 - y1) * 0.25) / max(1, height)) * 100.0
+        y_bot_pct = ((y1 + (y2 - y1) * 0.75) / max(1, height)) * 100.0
+        y_start, y_end = (y_top_pct, y_bot_pct) if order == "previous" else (y_bot_pct, y_top_pct)
+        cur = initial
+        no_change = 0
+        steps = 0
+        while steps < clamped_steps and no_change < 3:
+            prev = cur
+            await self.swipe(clean, cx_pct, y_start, cx_pct, y_end, duration_ms=250)
+            steps += 1
+            after_nodes = await self.get_ui_tree(clean)
+            after_pickers = [
+                n
+                for n in after_nodes
+                if "numberpicker" in n.cls.lower() or "picker" in n.cls.lower()
+            ]
+            cur = after_pickers[wheel_index].text if wheel_index < len(after_pickers) else cur
+            if cur.strip().lower() == target.lower():
+                return {
+                    "ok": True,
+                    "stage": "adaptive_step",
+                    "steps": steps,
+                    "before": initial,
+                    "after": cur,
+                    "wheel_index": wheel_index,
+                    "wheel_count": len(pickers),
+                }
+            no_change = no_change + 1 if cur == prev else 0
+        return {
+            "ok": False,
+            "stage": "exhausted",
+            "steps": steps,
+            "before": initial,
+            "after": cur,
+            "wheel_index": wheel_index,
+            "wheel_count": len(pickers),
+            "recommend_hitl": True,
+            "error": f"Failed to set Android picker wheel {wheel_index} to {target!r}",
+        }

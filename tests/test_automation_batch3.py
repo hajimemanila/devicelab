@@ -61,7 +61,7 @@ def _make_pair_stack(
 # 1. Tag separation & tool count contract
 async def test_mcp_tool_tags_and_automation_isolation(tmp_path: Path) -> None:
     tags = mcp_server_module.TOOL_TAGS
-    assert len(tags) == 30
+    assert len(tags) == 31
     assert len(set(tags.values())) == 8
     auto_tag_tools = {name for name, tag in tags.items() if tag == "automation"}
     assert auto_tag_tools == {

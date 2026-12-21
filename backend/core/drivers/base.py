@@ -430,6 +430,16 @@ class DeviceDriver(Protocol):
 
     async def open_deep_link(self, serial: str, uri: str) -> dict[str, Any]: ...
 
+    async def set_picker_value(
+        self,
+        serial: str,
+        target_value: str,
+        *,
+        wheel_index: int = 0,
+        max_steps: int = 15,
+        order: str = "auto",
+    ) -> dict[str, Any]: ...
+
     async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]: ...
 
 

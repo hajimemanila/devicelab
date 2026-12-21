@@ -27,6 +27,7 @@ SUPPORTED_WORKFLOW_ACTIONS: frozenset[str] = frozenset(
         "wait_for_settled",
         "tap_ocr",
         "scroll_to_ocr",
+        "set_picker",
     }
 )
 
@@ -279,6 +280,42 @@ def validate_native_workflow_steps(steps: list[dict[str, Any]]) -> list[dict[str
                     "min_confidence": min_confidence,
                     "occurrence": occurrence,
                     "tap_on_match": tap_on_match,
+                }
+            )
+        elif action == "set_picker":
+            target_value = raw.get("target_value")
+            if not isinstance(target_value, str) or not target_value.strip():
+                raise ValueError(
+                    f"Step {idx} (set_picker): target_value must be a non-empty string"
+                )
+            wheel_index = _validate_int_field(
+                f"steps[{idx}].wheel_index",
+                raw.get("wheel_index", 0),
+                minimum=0,
+                maximum=10,
+            )
+            max_steps = _validate_int_field(
+                f"steps[{idx}].max_steps",
+                raw.get("max_steps", 15),
+                minimum=1,
+                maximum=30,
+            )
+            order = raw.get("order", "auto")
+            if not isinstance(order, str) or order.strip().lower() not in {
+                "auto",
+                "next",
+                "previous",
+            }:
+                raise ValueError(
+                    f"Step {idx} (set_picker): order must be 'auto', 'next', or 'previous'"
+                )
+            normalized.append(
+                {
+                    "action": "set_picker",
+                    "target_value": target_value.strip(),
+                    "wheel_index": wheel_index,
+                    "max_steps": max_steps,
+                    "order": order.strip().lower(),
                 }
             )
 

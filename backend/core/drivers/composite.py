@@ -164,6 +164,24 @@ class CompositeDeviceDriver:
         driver = await self._resolve_driver(serial)
         return await driver.open_deep_link(serial, uri)
 
+    async def set_picker_value(
+        self,
+        serial: str,
+        target_value: str,
+        *,
+        wheel_index: int = 0,
+        max_steps: int = 15,
+        order: str = "auto",
+    ) -> dict[str, Any]:
+        driver = await self._resolve_driver(serial)
+        return await driver.set_picker_value(
+            serial,
+            target_value,
+            wheel_index=wheel_index,
+            max_steps=max_steps,
+            order=order,
+        )
+
     async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:
         driver = await self._resolve_driver(serial)
         return await driver.get_notifications(serial, limit=limit)

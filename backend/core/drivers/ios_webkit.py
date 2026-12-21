@@ -312,6 +312,39 @@ _WDA_WRAPPER_TYPES: frozenset[str] = frozenset(
     }
 )
 _BOUNDS_RECT_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
+_LEADING_INT_RE = re.compile(r"(-?\d+)")
+
+
+def _extract_leading_int(text: str | None) -> int | None:
+    if text is None:
+        return None
+    match = _LEADING_INT_RE.search(str(text))
+    if match is None:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def _picker_value_matches(current: str | None, target: str) -> bool:
+    """Compare picker wheel values supporting localized numeric labels (e.g. '8時' == '08')."""
+    if current is None:
+        return False
+    cur_norm = str(current).strip().lower()
+    tgt_norm = str(target).strip().lower()
+    if not tgt_norm:
+        return False
+    if cur_norm == tgt_norm:
+        return True
+    cur_num = _extract_leading_int(cur_norm)
+    tgt_num = _extract_leading_int(tgt_norm)
+    if cur_num is not None and tgt_num is not None and cur_num == tgt_num:
+        # Ensure any non-numeric suffix/prefix on the target does not contradict current value.
+        tgt_alpha = re.sub(r"[\d\s:.-]+", "", tgt_norm)
+        if not tgt_alpha or tgt_alpha in cur_norm:
+            return True
+    return False
 
 
 def _parse_wda_float(raw: str | None) -> float:
@@ -978,6 +1011,199 @@ class IosWebKitDriver:
             "ok": True,
             "serial": clean,
             "duration_ms": duration_ms,
+        }
+
+    async def set_picker_value(
+        self,
+        serial: str,
+        target_value: str,
+        *,
+        wheel_index: int = 0,
+        max_steps: int = 15,
+        order: str = "auto",
+    ) -> dict[str, Any]:
+        """Set an iOS XCUIElementTypePickerWheel using 3-stage hybrid convergence."""
+        clean = validate_serial(serial)
+        target = str(target_value or "").strip()
+        if not target:
+            raise ValueError("target_value must be a non-empty string")
+        clean_order_arg = str(order or "auto").strip().lower()
+        if clean_order_arg not in {"auto", "next", "previous"}:
+            raise ValueError(f"Invalid order: {order!r} (expected 'auto', 'next', or 'previous')")
+        clamped_steps = max(1, min(30, int(max_steps)))
+        wda = self._resolve_wda_optional(clean)
+        if (
+            wda is None
+            or not callable(getattr(wda, "find_elements", None))
+            or not callable(getattr(wda, "get_element_attribute", None))
+        ):
+            return {
+                "ok": False,
+                "status": "unsupported_tier2_picker",
+                "error": "WDA client is not configured",
+            }
+
+        wheel_ids = await wda.find_elements("class name", "XCUIElementTypePickerWheel")
+        if not wheel_ids:
+            return {
+                "ok": False,
+                "error": "No picker wheel found",
+                "wheel_count": 0,
+                "wheel_index": wheel_index,
+            }
+
+        rect_fn = getattr(wda, "get_element_rect", None)
+        sortable: list[tuple[float, float, int, str]] = []
+        for idx, eid in enumerate(wheel_ids):
+            x_val = float(idx)
+            y_val = 0.0
+            if callable(rect_fn):
+                try:
+                    rect = await rect_fn(eid)
+                    if isinstance(rect, dict):
+                        x_val = float(rect.get("x") or 0.0)
+                        y_val = float(rect.get("y") or 0.0)
+                except Exception:
+                    pass
+            sortable.append((x_val, y_val, idx, eid))
+        sortable.sort(key=lambda item: (item[0], item[1], item[2]))
+        sorted_ids = [item[3] for item in sortable]
+        wheel_count = len(sorted_ids)
+        if wheel_index < 0 or wheel_index >= wheel_count:
+            return {
+                "ok": False,
+                "error": f"wheel_index {wheel_index} out of range (wheel_count={wheel_count})",
+                "wheel_count": wheel_count,
+                "wheel_index": wheel_index,
+            }
+
+        eid = sorted_ids[wheel_index]
+        initial = await wda.get_element_attribute(eid, "value")
+        if _picker_value_matches(initial, target):
+            return {
+                "ok": True,
+                "stage": "already_matched",
+                "steps": 0,
+                "before": initial,
+                "after": initial,
+                "wheel_index": wheel_index,
+                "wheel_count": wheel_count,
+            }
+
+        # Stage 1: Direct value set
+        steps = 0
+        set_fn = getattr(wda, "set_element_value", None)
+        cur = initial
+        if callable(set_fn):
+            try:
+                await set_fn(eid, target)
+                steps += 1
+                cur = await wda.get_element_attribute(eid, "value")
+                if _picker_value_matches(cur, target):
+                    self._invalidate_qa_cache(clean)
+                    return {
+                        "ok": True,
+                        "stage": "direct_value",
+                        "steps": steps,
+                        "before": initial,
+                        "after": cur,
+                        "wheel_index": wheel_index,
+                        "wheel_count": wheel_count,
+                    }
+            except Exception as exc:
+                logger.debug("Direct picker value set failed on %s (%s); falling back", clean, exc)
+
+        # Stage 2: Adaptive offset step convergence with overshoot reversal
+        select_fn = getattr(wda, "select_picker_wheel_value", None)
+        if callable(select_fn):
+            tgt_num = _extract_leading_int(target)
+            cur_num = _extract_leading_int(cur)
+            if clean_order_arg in {"next", "previous"}:
+                cur_order = clean_order_arg
+            elif tgt_num is not None and cur_num is not None:
+                cur_order = "next" if tgt_num > cur_num else "previous"
+            else:
+                cur_order = "next"
+
+            offset = 0.12
+            stall_this_dir = 0
+            directions_exhausted = 0
+            reversed_once = False
+
+            while steps < clamped_steps:
+                prev_val = cur
+                prev_num = _extract_leading_int(prev_val)
+                try:
+                    await select_fn(eid, order=cur_order, offset=offset)
+                except Exception as exc:
+                    logger.debug("Picker step failed (%s, %s): %s", cur_order, offset, exc)
+                    stall_this_dir += 1
+                    steps += 1
+                    if stall_this_dir >= 3:
+                        directions_exhausted += 1
+                        if directions_exhausted >= 2:
+                            break
+                        cur_order = "previous" if cur_order == "next" else "next"
+                        stall_this_dir = 0
+                        reversed_once = True
+                    continue
+
+                steps += 1
+                cur = await wda.get_element_attribute(eid, "value")
+                if _picker_value_matches(cur, target):
+                    self._invalidate_qa_cache(clean)
+                    return {
+                        "ok": True,
+                        "stage": "adaptive_step",
+                        "steps": steps,
+                        "before": initial,
+                        "after": cur,
+                        "wheel_index": wheel_index,
+                        "wheel_count": wheel_count,
+                    }
+
+                new_num = _extract_leading_int(cur)
+                if cur == prev_val:
+                    stall_this_dir += 1
+                    if offset < 0.16:
+                        offset = 0.16
+                    elif offset < 0.20:
+                        offset = 0.20
+                    if stall_this_dir >= 2 and not reversed_once and tgt_num is None:
+                        cur_order = "previous" if cur_order == "next" else "next"
+                        reversed_once = True
+                        stall_this_dir = 0
+                    elif stall_this_dir >= 3:
+                        directions_exhausted += 1
+                        if directions_exhausted >= 2:
+                            break
+                        cur_order = "previous" if cur_order == "next" else "next"
+                        stall_this_dir = 0
+                        reversed_once = True
+                    continue
+
+                # Moved! Reset stall counter and detect numeric overshoot.
+                stall_this_dir = 0
+                directions_exhausted = 0
+                if tgt_num is not None and prev_num is not None and new_num is not None:
+                    crossed_forward = cur_order == "next" and prev_num < tgt_num < new_num
+                    crossed_backward = cur_order == "previous" and prev_num > tgt_num > new_num
+                    if crossed_forward or crossed_backward:
+                        cur_order = "previous" if cur_order == "next" else "next"
+                        offset = max(0.08, round(offset - 0.04, 2))
+                        reversed_once = True
+
+        # Stage 3: Hard exhaustion / recommend HITL
+        return {
+            "ok": False,
+            "stage": "exhausted",
+            "steps": steps,
+            "before": initial,
+            "after": cur,
+            "wheel_index": wheel_index,
+            "wheel_count": wheel_count,
+            "recommend_hitl": True,
+            "error": f"Failed to set picker wheel {wheel_index} to {target!r} (last={cur!r})",
         }
 
     async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:

@@ -330,6 +330,9 @@ class MockFleetDriver:
             serial: False for serial in self._devices
         }
         self._last_deep_links: dict[str, str] = {}
+        self._picker_values: dict[str, list[str]] = {
+            serial: ["7", "30", "AM"] for serial in self._devices
+        }
         self._last_inspect: dict[str, WebInspectResult] = {}
 
     async def _maybe_delay(self) -> None:
@@ -721,6 +724,52 @@ class MockFleetDriver:
             "serial": clean,
             "uri": safe_uri,
             "driver": "mock",
+        }
+
+    async def set_picker_value(
+        self,
+        serial: str,
+        target_value: str,
+        *,
+        wheel_index: int = 0,
+        max_steps: int = 15,
+        order: str = "auto",
+    ) -> dict[str, Any]:
+        del max_steps, order
+        clean = validate_serial(serial)
+        target = str(target_value or "").strip()
+        if not target:
+            raise ValueError("target_value must be a non-empty string")
+        await self._maybe_delay()
+        self._require_device(clean)
+        wheels = self._picker_values.setdefault(clean, ["7", "30", "AM"])
+        if wheel_index < 0 or wheel_index >= len(wheels):
+            return {
+                "ok": False,
+                "error": f"wheel_index {wheel_index} out of range (wheel_count={len(wheels)})",
+                "wheel_count": len(wheels),
+                "wheel_index": wheel_index,
+            }
+        before = wheels[wheel_index]
+        if before.strip().lower() == target.lower():
+            return {
+                "ok": True,
+                "stage": "already_matched",
+                "steps": 0,
+                "before": before,
+                "after": before,
+                "wheel_index": wheel_index,
+                "wheel_count": len(wheels),
+            }
+        wheels[wheel_index] = target
+        return {
+            "ok": True,
+            "stage": "direct_value",
+            "steps": 1,
+            "before": before,
+            "after": target,
+            "wheel_index": wheel_index,
+            "wheel_count": len(wheels),
         }
 
     async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:

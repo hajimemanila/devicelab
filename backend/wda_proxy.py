@@ -400,6 +400,81 @@ class WdaProxyClient:
             raise WdaUnavailableError("WDA /source did not return a string value")
         return value
 
+    async def find_elements(self, using: str, value: str) -> list[str]:
+        """Find elements via WDA and return list of element UUID strings."""
+        payload = await self._request_with_session(
+            "POST",
+            "/session/{sid}/elements",
+            json_body={"using": using, "value": value},
+        )
+        raw_items = payload.get("value") if isinstance(payload, dict) else None
+        if not isinstance(raw_items, list):
+            return []
+        ids: list[str] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            eid = item.get("ELEMENT") or item.get("element-6066-11e4-a52e-4f735466cecf")
+            if isinstance(eid, str) and eid.strip():
+                ids.append(eid.strip())
+        return ids
+
+    async def get_element_attribute(self, element_id: str, name: str) -> str | None:
+        """Read a single element attribute value from WDA."""
+        payload = await self._request_with_session(
+            "GET",
+            f"/session/{{sid}}/element/{element_id}/attribute/{name}",
+        )
+        value = payload.get("value") if isinstance(payload, dict) else None
+        if value is None:
+            return None
+        return str(value)
+
+    async def get_element_rect(self, element_id: str) -> dict[str, float]:
+        """Return element rectangle {x, y, width, height} from WDA."""
+        payload = await self._request_with_session(
+            "GET",
+            f"/session/{{sid}}/element/{element_id}/rect",
+        )
+        val = payload.get("value") if isinstance(payload, dict) else None
+        if not isinstance(val, dict):
+            return {"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0}
+        return {
+            "x": float(val.get("x") or 0.0),
+            "y": float(val.get("y") or 0.0),
+            "width": float(val.get("width") or 0.0),
+            "height": float(val.get("height") or 0.0),
+        }
+
+    async def set_element_value(self, element_id: str, value: str) -> dict[str, Any]:
+        """Attempt direct value assignment on a WDA element."""
+        await self._request_with_session(
+            "POST",
+            f"/session/{{sid}}/element/{element_id}/value",
+            json_body={"value": list(value), "text": value},
+        )
+        return {"status": "ok", "element_id": element_id, "value": value}
+
+    async def select_picker_wheel_value(
+        self, element_id: str, order: str = "next", offset: float = 0.12
+    ) -> dict[str, Any]:
+        """Step an iOS XCUIElementTypePickerWheel via WDA pickerwheel/select."""
+        clean_order = str(order).strip().lower()
+        if clean_order not in {"next", "previous"}:
+            raise ValueError(f"Invalid picker wheel order: {order!r} (must be next or previous)")
+        clamped_offset = max(0.05, min(0.5, float(offset)))
+        await self._request_with_session(
+            "POST",
+            f"/session/{{sid}}/wda/pickerwheel/{element_id}/select",
+            json_body={"order": clean_order, "offset": clamped_offset},
+        )
+        return {
+            "status": "ok",
+            "element_id": element_id,
+            "order": clean_order,
+            "offset": clamped_offset,
+        }
+
     async def home(self) -> dict[str, Any]:
         client = self._get_http_client()
         try:

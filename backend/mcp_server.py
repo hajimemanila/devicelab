@@ -43,6 +43,7 @@ TOOL_TAGS: dict[str, str] = {
     "wait_for_element": "fleet",
     "tap_element": "fleet",
     "input_text_safe": "fleet",
+    "set_picker_value": "fleet",
     "list_apps": "fleet",
     "open_app": "fleet",
     "get_notifications": "fleet",
@@ -210,6 +211,27 @@ def _register_device_tools(register_tool: _ToolRegistrar, fleet: Fleet) -> None:
     ) -> dict[str, Any]:
         return await fleet.input_text_safe(
             serial, text, resource_id=resource_id, clear_first=clear_first
+        )
+
+    @register_tool(
+        "Set a picker wheel (iOS XCUIElementTypePickerWheel / Android NumberPicker) "
+        "to target_value using 3-stage hybrid convergence."
+    )
+    async def set_picker_value(
+        serial: str,
+        target_value: str,
+        wheel_index: int = 0,
+        max_steps: int = 15,
+        order: str = "auto",
+        observe_delta: bool = False,
+    ) -> dict[str, Any]:
+        return await fleet.set_picker_value(
+            serial,
+            target_value,
+            wheel_index=wheel_index,
+            max_steps=max_steps,
+            order=order,
+            observe_delta=observe_delta,
         )
 
 
