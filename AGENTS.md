@@ -72,6 +72,8 @@
    - `run_due_once()` はロック保持中・`HITL_REQUIRED`・人間操作クールダウン中の端末を即スキップし、WDA 人間操作記録は `backend/wda_proxy.py` 非接触のまま `api_server.py` ミドルウェア側で行う。
    - 動的ウォッチャーの正規表現は `validate_safe_regex` を必須通過させ、通知由来イベントは格納前に OTP・トークン・長文サニタイズを強制する。
    - `automations_state.json` はウォッチャー空時に `"watchers"` キーを省略して既存スキーマ互換を保つ。
+   - **Phase 7.5（WS ＆ UI 境界）**: `WS /ws/events` の `automation_updated` ペイロードには最小メタデータのみを含め、OCR 全文・通知本文・OTP 等の生テキストを絶対に含めない。
+   - `#watchersModal` は明示起動原則を守り（閉時は `/api/automations/events` をポーリングしない）、Live Touch アコーディオンの既存 4 ボタン契約を侵食しない。
 
 ### 4.2 iOS / WDA ホットプラグハーネス不変条件（`scripts/start_wda.sh`）
 - macOS 標準 `/bin/bash`（**Bash 3.2 互換**）を維持し、`declare -A` 等の Bash 4+ 構文を使用しない。
@@ -87,7 +89,7 @@
 ```bash
 # バックエンド依存・静的解析・テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 541 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 545 件パス
 pytest -q tests/test_vision_and_workflow.py   # Phase 5 Vision / Workflow 契約検証
 
 # ローカルサーバー起動（ポート 8801、モックモード例）

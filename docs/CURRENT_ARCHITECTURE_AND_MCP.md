@@ -1,6 +1,6 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（Phase 7 完了：動的ウォッチャー・SQLite WAL 共有イベント Inbox・非干渉並列ランナー・MCP 30 ツール、`scripts/start_wda.sh` ホットプラグ監視・DerivedData 分離、および Physical Device Execution Harness 軸の位置づけ）の実装および稼働構成に基づく実運用リファレンスです。  
+> 本ドキュメントは `main`（Phase 7.5 完了：`3a3bfb4` / `b2153fe` Watchers & Events REST API・軽量 WS 通知・コックピット UI 可視化＆緊急 Disarm、Phase 7 動的ウォッチャー・SQLite WAL 共有イベント Inbox・MCP 30 ツール、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。  
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
@@ -140,6 +140,11 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
   - **状態共有とホットリロード**: `api_server.py`（Active 単一オーナー）と `mcp_server.py`（Passive、`.start()` 非呼出）は `DEVICELAB_AUTOMATION_STATE_PATH`（未指定時は `output_root/automations_state.json`）で同一パスを解決し、`os.stat()`（`st_mtime_ns`, `st_size`）変化検知で無再起動ホットリロードします。ウォッチャー空時は `"watchers"` キーを省略して既存スキーマ互換を維持。
   - **クロスプロセスイベント Inbox（`event_store.py`）**: 隣接 SQLite WAL `automations_events.db` により単調増加 `seq`・通知 OTP / 長文サニタイズ・SEP-3415 互換ポーリング（`wait_timeout_sec` 待機対応）をプロセス間共有。
   - **非干渉 3 条件と並列巡回**: `run_due_once()` は `asyncio.Semaphore` で端末単位並列実行しつつ、ロック保持中（`skipped_locked`）・`HITL_REQUIRED`（`skipped_hitl`）・人間操作クールダウン中（`skipped_human_active`）の端末を即スキップ（破壊的アクション直前にも再確認）。WDA 経由の人間操作記録は `backend/wda_proxy.py` 非接触のまま `api_server.py` の `WdaHumanInteractionMiddleware` で記録。
+  - **Phase 7.5 REST API / WS 同期（`api_server.py` / `runner.py`）**:
+    - `GET /api/automations/events`（認証不要、`serial` / `source_id` / `since_seq` / `limit` / `order=desc|asc`、SEP-3415 互換非ブロッキング取得）
+    - `DELETE /api/automations/watchers/{watcher_id}`（Bearer 必須・単体緊急 Disarm、不在時は HTTP `404`）
+    - `DELETE /api/automations/watchers?serial=<serial>`（Bearer 必須・端末単位一括 Disarm）
+    - `WS /ws/events` へ `automation_updated`（最小メタデータ 6 キー：`reason`, `serial`, `source_id`, `event_type`, `latest_event_seq`, `active_watcher_count`、生テキスト非含有）を配信。
 - **Android Overview `F5` リロード統一（`backend/core/drivers/android_adb.py`）**:
   - `KEYCODE_F5` を Chrome / Firefox 共通の `adb shell input keyevent KEYCODE_REFRESH` へ一本化（非ゼロ終了時のみ `KEYCODE_F5` へフォールバック、`com.discord` の `skipped_push_app` 維持）。
 
@@ -203,6 +208,9 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
   - `refreshDevicePreview()` により `clearPreviewEtags([serial])` ＋ `fresh=1&t=<ts>` ＋ 旧 Blob URL 解放（`URL.revokeObjectURL`）を単一端末限定で実行。
 - **Live Touch ソフトキーボード制御**：
   - `#liveTouchTextForm` 内に **Enter (`KEYCODE_ENTER`)** / **Backspace (`KEYCODE_DEL`)** / **IME 切替** を配置（ポップオーバーは閉じず連続操作可能、`Escape` でフォーカス復帰）。Android 側は `dumpsys input_method` の `mInputShown` を確認し、表示中のみ `KEYCODE_BACK` で安全に非表示化。
+- **Watchers & Events モーダル（Phase 7.5 / キャッシュバスト `?v=20261221-watchers`）**：
+  - Inspector の `Automation` アコーディオン内 `#btnOpenWatchersModal` から明示起動する `#watchersModal` を追加（閉時は `GET /api/automations/events` を非ポーリング、`shouldBlockGlobalStreamDeckShortcut` で開放中のショートカット誤爆を抑止）。
+  - Overview タイルにはアクティブ Watcher 存在時または直近スキップ中のみ軽量バッジ（`.watcher-tile-badge` / `.watcher-skip-badge`）を表示。WS `automation_updated` 受信時は 350ms デバウンスでスナップショット（モーダル開放時はイベントも）を自動再取得。
 
 ### 4.1 StreamDeck / グローバルショートカット対応表
 
@@ -249,7 +257,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 541 件パス
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 545 件パス
 DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）

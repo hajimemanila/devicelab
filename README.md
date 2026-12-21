@@ -1,6 +1,6 @@
 # DeviceLab
 
-**モバイル実機向けのハイブリッド Computer-Use ハーネス（Physical Device Execution Harness）** です。LLM / エージェントと物理端末（Android・iOS・iPadOS）の間に位置し、**俯瞰・即応 HITL コックピット（Core 1：`Overview`）** と **異 OS・多台数 Callable MCP / Fleet 基盤（Core 2）** を両立します（`Web QA` / `Notify` / `Native` / `Vision` / `Automation` / `Hardware` は明示起動モジュール、Phase 1–7・USB ホットプラグ基盤実装済み）。
+**モバイル実機向けのハイブリッド Computer-Use ハーネス（Physical Device Execution Harness）** です。LLM / エージェントと物理端末（Android・iOS・iPadOS）の間に位置し、**俯瞰・即応 HITL コックピット（Core 1：`Overview`）** と **異 OS・多台数 Callable MCP / Fleet 基盤（Core 2）** を両立します（`Web QA` / `Notify` / `Native` / `Vision` / `Automation` / `Hardware` は明示起動モジュール、Phase 1–7.5・USB ホットプラグ基盤実装済み）。
 
 > 「AI に毎回スクリーンショットを見せて座標を叩かせる」のではなく、観測の圧縮・決定論的ツール呼び出し・機密隔離・物理層ライフサイクル管理をハーネス側で肩代わりします。
 
@@ -45,6 +45,7 @@ DEVICELAB_DRIVER=mock uvicorn backend.api_server:app --host 127.0.0.1 --port 880
   - dHash + UI 要素差分による軽量状態変化検知（`get_screen_delta`、`update_baseline` 制御対応）と、操作後の差分観測統合（`observe_delta`）。
   - プラグイン式 Automation Runner / Registry（`backend/automations/`、同梱例 `the_tower_watch` の Wave ラベル OCR ＆ Gem 発光枠独立カウント判定）。
   - **Phase 7 動的ウォッチャー＆共有イベント Inbox**: JSON 宣言による 5 トリガー（`ui_element` Accessibility-First ＋ `ocr_match` / `ocr_absent` / `stagnant` / `notification`）・5 アクション・ReDoS 検証（`validate_safe_regex`）・ROI 逆写像・TTL / `one_shot` / `debounce_hits` を備えた `watchers.py`、SQLite WAL 共有イベント Inbox（`event_store.py`、SEP-3415 互換 `poll_automation_events`・OTP スクラブ）、非干渉ガード（`skipped_locked` / `skipped_hitl` / `skipped_human_active`）、シリアル単位の並列実行、および `automations_state.json` の `os.stat()` ホットリロード（Active `api_server.py` / Passive `mcp_server.py` 分離）。
+  - **Phase 7.5 Watchers & Events コックピット UI**: Inspector の `Automation` アコーディオン内 `#btnOpenWatchersModal` から明示起動する `#watchersModal`（閉時は `/api/automations/events` 非ポーリング）、Overview タイル軽量バッジ（`.watcher-tile-badge` / 直近スキップ理由）、単体／端末単位の緊急 Disarm（Bearer 認証必須）、および最小メタデータ WS `automation_updated` によるリアルタイム同期。
   - Android Overview `F5` リロードは Chrome / Firefox 共通の `KEYCODE_REFRESH` へ一本化（非ゼロ終了時のみ `KEYCODE_F5` フォールバック、`com.discord` の `skipped_push_app` 維持）。
 - **初期 URL ディープリンク**:
   - `/?focus=<serial>&live_touch=1` または `/?slot=<1-9>&live_touch=1` で起動直後に該当端末の Live Touch を 1 回のみ自動オープンします。
@@ -88,7 +89,7 @@ DEVICELAB_DRIVER=mock python -m backend.mcp_server --transport streamable-http -
 
 ```bash
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"             # 現行 541 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"             # 現行 545 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2-tier parallel UI smoke tests (ui_core / ui_qa)

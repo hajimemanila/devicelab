@@ -1,8 +1,8 @@
 # DeviceLab 技術仕様書（v2.1 / 俯瞰・即応 HITL コックピット ＆ 異 OS・多台数 MCP / Fleet 基盤）
 
 - **初版作成日**: 2026-12-10
-- **改訂日**: 2026-12-21（Phase 7 完了：動的ウォッチャー・SQLite WAL 共有イベント Inbox・非干渉並列ランナー・MCP 30 ツール、`scripts/start_wda.sh` ホットプラグ／DerivedData 分離、Physical Device Execution Harness 位置づけ同期）
-- **ステータス**: Phase 1–7 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **30 ツール / 8 タグ**・非 UI テスト 541 件パス）→ 運用・継続改善フェーズ
+- **改訂日**: 2026-12-21（Phase 7.5 完了：`3a3bfb4` / `b2153fe` Watchers & Events UI / REST API / 軽量 WS 同期、Phase 7 完了：動的ウォッチャー・SQLite WAL 共有イベント Inbox・MCP 30 ツール）
+- **ステータス**: Phase 1–7.5 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **30 ツール / 8 タグ**・非 UI テスト 545 件パス）→ 運用・継続改善フェーズ
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
 - **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 30 ツール・接続設定・トラブルシュート早見表）
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
@@ -115,6 +115,7 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
 5. **Automation プラグイン＆動的ウォッチャー基盤（`backend/automations/` / Phase 7 完了）**:
    - `base.py` / `registry.py` / `runner.py` によるプラグイン式実行基盤。同梱スクリプト `scripts/the_tower_watch.py` は `Wave` ラベル必須の ROI OCR および Gem ボタン発光枠（シアン・白の独立カウント、`GEM_CYAN_RATIO_THRESHOLD = 0.04` / `GEM_WHITE_RATIO_THRESHOLD = 0.03`）の縦方向スロット探索を実装。
    - **Phase 7 動的ウォッチャー＆イベント Inbox**: `watchers.py`（5 トリガー：`ui_element` / `ocr_match` / `ocr_absent` / `stagnant` / `notification`、5 アクション：`emit_only` / `tap_matched` / `tap_norm` / `keyevent` / `escalate_hitl`、ReDoS 検証 `validate_safe_regex`、ROI 逆写像、TTL / `one_shot` / `debounce_hits`）、`event_store.py`（隣接 SQLite WAL `automations_events.db`、SEP-3415 互換 `poll_automation_events`、通知 OTP サニタイズ）、非干渉 3 条件（`skipped_locked` / `skipped_hitl` / `skipped_human_active`、WDA 人間操作は `api_server.py` ミドルウェア記録）と並列実行、`automations_state.json` の `os.stat()` ホットリロード（ウォッチャー空時は `"watchers"` キー省略）。
+   - **Phase 7.5 UI / API / WS 可視化**: `GET /api/automations/events`（認証不要・SEP-3415 互換非ブロッキング）、`DELETE /api/automations/watchers/{watcher_id}` および `DELETE /api/automations/watchers?serial=<serial>`（いずれも Bearer 必須・緊急 Disarm）、`WS /ws/events` の軽量通知 `automation_updated`（最小メタデータ 6 キー）、および明示起動 `#watchersModal`（閉時非ポーリング・Overview タイル `.watcher-tile-badge`）。
 6. **ハードウェア / 電源制御モジュール（タグ: `hardware`）**:
    - PPPS 対応 USB ハブによる VBUS 物理電源サイクル（`hardware_vbus_cycle`）、80% 充電カットオフ制御、熱ヘッドルーム監視（`thermalservice headroom`）および Shizuku 状態診断。
 
@@ -350,7 +351,7 @@ AI エージェントへの MCP 直接返却と、チャットアプリへの手
 # バックエンド静的解析・フロントエンド構文チェック・非 UI テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
 node --check frontend/app.js
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 541 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 545 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2 層 UI スモークテスト（3 シャード並列）
@@ -392,3 +393,6 @@ DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
   1. **Batch 1（`d469735`）**: `event_store.py`（SQLite WAL 共有イベント Inbox・SEP-3415 互換・OTP / 長文サニタイズ）、端末別人間操作クールダウン（`WdaHumanInteractionMiddleware` で `wda_proxy.py` 非接触）、非干渉 3 条件ガード、シリアル並列実行、および `os.stat()` ホットリロードを追加。
   2. **Batch 2（`a54f085`）**: `watchers.py`（5 トリガー / 5 アクション・ReDoS 検証・ROI 逆写像・TTL / `one_shot` / `debounce_hits`・Accessibility-First）を `AutomationRunner` へ統合（ウォッチャー空時は `"watchers"` キー省略）。
   3. **Batch 3（`0c0da55`）**: `automation` タグへ `arm_watcher` / `disarm_watcher` / `poll_automation_events` を公開（計 **30 ツール / 8 タグ**）、`mcp_server.py:main()` の `DEVICELAB_AUTOMATION_STATE_PATH` 解決統一とパッシブ構成（`.start()` 禁止）を維持した Active/Passive 連携を完了（非 UI テスト **541 件パス**）。
+- **Phase 7.5: Watchers & Events コックピット UI 可視化・緊急 Disarm・WS リアルタイム同期（完了・`3a3bfb4` / `b2153fe`）**:
+  1. **Batch 1 API / WS（`3a3bfb4`）**: `GET /api/automations/events`（認証不要・`order=desc|asc`・非ブロッキング）、`DELETE /api/automations/watchers/{watcher_id}` および `DELETE /api/automations/watchers?serial=<serial>`（Bearer 必須）、ならびに最小メタデータ 6 キーの `automation_updated` WS ブロードキャストを追加。
+  2. **Batch 2 コックピット UI（`b2153fe`）**: 明示起動 `#watchersModal`（`Automation` アコーディオン内 `#btnOpenWatchersModal` 起動、閉時非ポーリング、単体／端末単位緊急 Disarm、ショートカット誤爆防止）、Overview タイル軽量バッジ（`.watcher-tile-badge` / `.watcher-skip-badge`）、および `tests/test_watchers_modal_ui.py` を追加（`ui_core` 126 件・非 UI **545 件パス**）。
