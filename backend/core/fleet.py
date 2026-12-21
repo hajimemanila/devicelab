@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import io
 import logging
 import math
+import os
 import re
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine
@@ -24,6 +26,10 @@ from backend.automations.vision_assist import (
     frame_diff_ratio,
     hamming_distance,
     match_ocr_pattern,
+)
+from backend.core.action_pulse_store import (
+    ActionPulseStore,
+    build_action_pulse_payload,
 )
 from backend.core.drivers.base import PNG_MAGIC, DeviceDriver, PowerDriver, is_black_screen
 from backend.core.models import (
@@ -65,6 +71,17 @@ from backend.modules.notifications import (
 )
 
 logger = logging.getLogger(__name__)
+
+_active_pulse_source: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_active_pulse_source", default=None
+)
+_pulse_emitted_in_scope: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_pulse_emitted_in_scope", default=False
+)
+_ACTION_PULSE_MODES = frozenset({"direct", "ipc", "off"})
+_BOUNDS_RECT_RE = re.compile(
+    r"\[(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\]\[(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\]"
+)
 MAX_BATCH_STEP_WAIT_SEC = 10.0
 DEFAULT_DISCOVERY_CACHE_TTL_SEC = 2.0
 
@@ -554,6 +571,109 @@ class Fleet:
         self._vision_snapshots: dict[str, dict[str, Any]] = {}
         self._human_interaction_ts: dict[str, float] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        env_driver = os.environ.get("DEVICELAB_DRIVER", "mock").strip().lower()
+        env_pulse_db = os.environ.get("DEVICELAB_ACTION_PULSE_DB_PATH", "").strip()
+        self._action_pulse_mode: str = (
+            "off" if (env_driver == "mock" and not env_pulse_db) else "ipc"
+        )
+        self._action_pulse_store: ActionPulseStore | None = None
+
+    def configure_action_pulse(
+        self,
+        *,
+        mode: str = "ipc",
+        store: ActionPulseStore | None = None,
+    ) -> None:
+        clean_mode = str(mode or "").strip().lower()
+        if clean_mode not in _ACTION_PULSE_MODES:
+            raise ValueError(
+                f"Invalid action pulse mode: {mode!r} (expected 'direct', 'ipc', or 'off')"
+            )
+        self._action_pulse_mode = clean_mode
+        if store is not None:
+            self._action_pulse_store = store
+
+    def _get_action_pulse_store(self) -> ActionPulseStore:
+        if self._action_pulse_store is None:
+            self._action_pulse_store = ActionPulseStore()
+        return self._action_pulse_store
+
+    async def _emit_action_pulse(
+        self,
+        serial: str,
+        *,
+        kind: str,
+        source: str,
+        x_pct: float,
+        y_pct: float,
+        x2_pct: float | None = None,
+        y2_pct: float | None = None,
+        duration_ms: int = 0,
+        ok: bool = True,
+    ) -> None:
+        mode = self._action_pulse_mode
+        if mode == "off":
+            return
+        try:
+            payload = build_action_pulse_payload(
+                serial=serial,
+                kind=kind,
+                source=source,
+                x_pct=x_pct,
+                y_pct=y_pct,
+                x2_pct=x2_pct,
+                y2_pct=y2_pct,
+                duration_ms=duration_ms,
+                ok=ok,
+            )
+            if mode == "direct":
+                await self.broadcast("action_pulse", payload)
+            elif mode == "ipc":
+                store = self._get_action_pulse_store()
+                await asyncio.to_thread(store.append, payload)
+        except Exception as exc:
+            logger.debug("Action pulse emission skipped for %s: %s", serial, exc)
+
+    async def _extract_tap_pct(
+        self, serial: str, res: dict[str, Any]
+    ) -> tuple[float, float] | None:
+        if "x_pct" in res and "y_pct" in res:
+            try:
+                return (float(res["x_pct"]), float(res["y_pct"]))
+            except (TypeError, ValueError):
+                pass
+        if "x_norm" in res and "y_norm" in res:
+            try:
+                return (float(res["x_norm"]) * 100.0, float(res["y_norm"]) * 100.0)
+            except (TypeError, ValueError):
+                pass
+        raw_x = res.get("x")
+        raw_y = res.get("y")
+        bounds_str = res.get("matched_bounds") or res.get("bounds")
+        cx: float | None = None
+        cy: float | None = None
+        if raw_x is not None and raw_y is not None:
+            try:
+                cx = float(raw_x)
+                cy = float(raw_y)
+            except (TypeError, ValueError):
+                cx = cy = None
+        elif isinstance(bounds_str, str):
+            m = _BOUNDS_RECT_RE.search(bounds_str)
+            if m is not None:
+                cx = (float(m.group(1)) + float(m.group(3))) / 2.0
+                cy = (float(m.group(2)) + float(m.group(4))) / 2.0
+        if cx is None or cy is None:
+            return None
+        try:
+            dev = await self.get_device(serial)
+            w = float(dev.width or 0)
+            h = float(dev.height or 0)
+            if w > 0 and h > 0:
+                return ((cx / w) * 100.0, (cy / h) * 100.0)
+        except Exception:
+            pass
+        return None
 
     def _lock_for(self, serial: str) -> asyncio.Lock:
         clean = validate_serial(serial)
@@ -969,8 +1089,29 @@ class Fleet:
         resource_id: str | None = None,
         desc: str | None = None,
     ) -> dict[str, Any]:
-        async with self.session(serial, "tap_element") as sess:
-            return await sess.tap_element(text=text, resource_id=resource_id, desc=desc)
+        clean = validate_serial(serial)
+        src_tok = _active_pulse_source.set("tap_element")
+        em_tok = _pulse_emitted_in_scope.set(False)
+        try:
+            async with self.session(clean, "tap_element") as sess:
+                res = await sess.tap_element(text=text, resource_id=resource_id, desc=desc)
+            already_emitted = _pulse_emitted_in_scope.get()
+        finally:
+            _active_pulse_source.reset(src_tok)
+            _pulse_emitted_in_scope.reset(em_tok)
+        if not already_emitted and isinstance(res, dict):
+            coords = await self._extract_tap_pct(clean, res)
+            if coords is not None:
+                failed, _ = _is_driver_action_failed(res)
+                await self._emit_action_pulse(
+                    clean,
+                    kind="tap",
+                    source="tap_element",
+                    x_pct=coords[0],
+                    y_pct=coords[1],
+                    ok=not failed,
+                )
+        return res
 
     async def input_text_safe(
         self,
@@ -992,6 +1133,18 @@ class Fleet:
         async with self.session(clean, "tap_coordinates") as sess:
             res = await sess.tap_coordinates(clean_x, clean_y)
         self.clear_visual_qa_state(clean)
+        failed, _ = _is_driver_action_failed(res)
+        source = _active_pulse_source.get() or "tap_coordinates"
+        _pulse_emitted_in_scope.set(True)
+        await self._emit_action_pulse(
+            clean,
+            kind="tap",
+            source=source,
+            x_pct=clean_x,
+            y_pct=clean_y,
+            duration_ms=0,
+            ok=not failed,
+        )
         return res
 
     async def swipe(
@@ -1015,6 +1168,18 @@ class Fleet:
                 clean_x1, clean_y1, clean_x2, clean_y2, duration_ms=clean_duration
             )
         self.clear_visual_qa_state(clean)
+        failed, _ = _is_driver_action_failed(res)
+        await self._emit_action_pulse(
+            clean,
+            kind="swipe",
+            source="swipe",
+            x_pct=clean_x1,
+            y_pct=clean_y1,
+            x2_pct=clean_x2,
+            y2_pct=clean_y2,
+            duration_ms=clean_duration,
+            ok=not failed,
+        )
         return res
 
     async def set_soft_keyboard(
@@ -1223,6 +1388,16 @@ class Fleet:
                 order=clean_order,
             )
         failed, _ = _is_driver_action_failed(res)
+        if isinstance(res, dict) and "x_pct" in res and "y_pct" in res:
+            with suppress(TypeError, ValueError):
+                await self._emit_action_pulse(
+                    clean,
+                    kind="picker",
+                    source="set_picker_value",
+                    x_pct=float(res["x_pct"]),
+                    y_pct=float(res["y_pct"]),
+                    ok=not failed,
+                )
         if observe_delta:
             delta_res = await self.get_screen_delta(
                 clean,
@@ -2292,8 +2467,24 @@ class Fleet:
             )
 
         cx, cy = matched.center_pct
-        tap_res = await self.tap_coordinates(clean, cx, cy)
+        src_tok = _active_pulse_source.set("tap_ocr_text")
+        em_tok = _pulse_emitted_in_scope.set(False)
+        try:
+            tap_res = await self.tap_coordinates(clean, cx, cy)
+            emitted = _pulse_emitted_in_scope.get()
+        finally:
+            _active_pulse_source.reset(src_tok)
+            _pulse_emitted_in_scope.reset(em_tok)
         failed, reason = _is_driver_action_failed(tap_res)
+        if not emitted:
+            await self._emit_action_pulse(
+                clean,
+                kind="tap",
+                source="tap_ocr_text",
+                x_pct=cx,
+                y_pct=cy,
+                ok=not failed,
+            )
         if failed:
             return {
                 "ok": False,

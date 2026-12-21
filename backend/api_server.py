@@ -37,6 +37,10 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.automations import AutomationRunner
+from backend.core.action_pulse_store import (
+    ActionPulseStore,
+    resolve_action_pulse_db_path,
+)
 from backend.core.drivers.android_adb import AndroidAdbDriver
 from backend.core.drivers.base import PNG_MAGIC
 from backend.core.drivers.composite import CompositeDeviceDriver
@@ -506,15 +510,52 @@ def create_app(
     token = api_token or generate_api_token()
     logger.info("DeviceLab API ready (driver=%s, token=%s)", runtime.driver_mode, token_status)
 
+    runtime.fleet.configure_action_pulse(mode="direct")
+    env_pulse_db = os.environ.get("DEVICELAB_ACTION_PULSE_DB_PATH", "").strip()
+    env_state_path = os.environ.get("DEVICELAB_AUTOMATION_STATE_PATH", "").strip()
+    if env_state_path:
+        automation_state_path = Path(env_state_path)
+    else:
+        output_root = getattr(runtime.bundle_gen, "output_root", output_dir)
+        automation_state_path = Path(output_root) / "automations_state.json"
+
+    action_pulse_store: ActionPulseStore | None = None
+    if env_pulse_db or runtime.driver_mode != "mock":
+        action_pulse_store = ActionPulseStore(
+            resolve_action_pulse_db_path(default_dir=automation_state_path.parent)
+        )
+
+    async def _action_pulse_relay_loop(store: ActionPulseStore) -> None:
+        last_seq = await asyncio.to_thread(store.latest_seq)
+        while True:
+            await asyncio.sleep(0.15)
+            try:
+                pulses, last_seq = await asyncio.to_thread(
+                    store.fetch_since, last_seq, limit=50, max_age_sec=5.0
+                )
+                for ev in pulses:
+                    await runtime.fleet.broadcast("action_pulse", ev)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Action pulse relay iteration skipped: %s", exc)
+
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         wifi_task: asyncio.Task[list[str]] | None = None
+        pulse_task: asyncio.Task[None] | None = None
         if runtime.driver_mode in {"android", "hybrid"}:
             wifi_task = asyncio.create_task(autoconnect_wifi_adb_targets(runtime))
         automation_runner.start()
+        if action_pulse_store is not None:
+            pulse_task = asyncio.create_task(_action_pulse_relay_loop(action_pulse_store))
         try:
             yield
         finally:
+            if pulse_task is not None and not pulse_task.done():
+                pulse_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pulse_task
             await automation_runner.stop()
             if wifi_task is not None and not wifi_task.done():
                 wifi_task.cancel()
@@ -529,6 +570,7 @@ def create_app(
     app.state.api_token = token
     app.state.wda_client = wda_client
     app.state.wda_registry = reg
+    app.state.action_pulse_store = action_pulse_store
     preview_cache: OrderedDict[tuple[str, int, str], tuple[float, bytes, str, str]] = OrderedDict()
     preview_cache_bytes = 0
     preview_locks: dict[str, asyncio.Lock] = {}
@@ -537,12 +579,6 @@ def create_app(
     app.state.preview_cache = preview_cache
     app.state.preview_locks = preview_locks
     app.state.platform_cache = platform_cache
-    env_state_path = os.environ.get("DEVICELAB_AUTOMATION_STATE_PATH", "").strip()
-    if env_state_path:
-        automation_state_path = Path(env_state_path)
-    else:
-        output_root = getattr(runtime.bundle_gen, "output_root", output_dir)
-        automation_state_path = Path(output_root) / "automations_state.json"
     automation_runner = AutomationRunner(
         runtime=runtime,
         preview_cache=preview_cache,

@@ -1149,19 +1149,21 @@ class IosWebKitDriver:
             }
 
         rect_fn = getattr(wda, "get_element_rect", None)
-        sortable: list[tuple[float, float, int, str]] = []
+        sortable: list[tuple[float, float, int, str, dict[str, Any] | None]] = []
         for idx, eid in enumerate(wheel_ids):
             x_val = float(idx)
             y_val = 0.0
+            rect_dict: dict[str, Any] | None = None
             if callable(rect_fn):
                 try:
                     rect = await rect_fn(eid)
                     if isinstance(rect, dict):
+                        rect_dict = rect
                         x_val = float(rect.get("x") or 0.0)
                         y_val = float(rect.get("y") or 0.0)
                 except Exception:
                     pass
-            sortable.append((x_val, y_val, idx, eid))
+            sortable.append((x_val, y_val, idx, eid, rect_dict))
         sortable.sort(key=lambda item: (item[0], item[1], item[2]))
         sorted_ids = [item[3] for item in sortable]
         wheel_count = len(sorted_ids)
@@ -1174,6 +1176,26 @@ class IosWebKitDriver:
             }
 
         eid = sorted_ids[wheel_index]
+        target_rect = sortable[wheel_index][4]
+        wheel_center_pct: dict[str, float] = {}
+        get_win_fn = getattr(wda, "get_window_size", None)
+        if isinstance(target_rect, dict) and callable(get_win_fn):
+            try:
+                win = await get_win_fn()
+                win_w = float(win.get("width") or 0.0) if isinstance(win, dict) else 0.0
+                win_h = float(win.get("height") or 0.0) if isinstance(win, dict) else 0.0
+                rw = float(target_rect.get("width") or 0.0)
+                rh = float(target_rect.get("height") or 0.0)
+                if win_w > 0 and win_h > 0 and rw > 0 and rh > 0:
+                    cx = float(target_rect.get("x") or 0.0) + rw / 2.0
+                    cy = float(target_rect.get("y") or 0.0) + rh / 2.0
+                    wheel_center_pct = {
+                        "x_pct": round(max(0.0, min(100.0, (cx / win_w) * 100.0)), 2),
+                        "y_pct": round(max(0.0, min(100.0, (cy / win_h) * 100.0)), 2),
+                    }
+            except Exception:
+                wheel_center_pct = {}
+
         initial = await wda.get_element_attribute(eid, "value")
         if _picker_value_matches(initial, target):
             return {
@@ -1186,6 +1208,7 @@ class IosWebKitDriver:
                 "format_hint": _format_picker_hint(initial),
                 "wheel_index": wheel_index,
                 "wheel_count": wheel_count,
+                **wheel_center_pct,
             }
 
         # Stage 1: Direct value set with format-normalized candidates (up to 3)
@@ -1211,6 +1234,7 @@ class IosWebKitDriver:
                             "format_hint": _format_picker_hint(cur),
                             "wheel_index": wheel_index,
                             "wheel_count": wheel_count,
+                            **wheel_center_pct,
                         }
                 except Exception as exc:
                     logger.debug(
@@ -1281,6 +1305,7 @@ class IosWebKitDriver:
                         "format_hint": _format_picker_hint(cur),
                         "wheel_index": wheel_index,
                         "wheel_count": wheel_count,
+                        **wheel_center_pct,
                     }
 
                 new_tok = _parse_numeric_token(cur)
@@ -1328,6 +1353,7 @@ class IosWebKitDriver:
             "wheel_count": wheel_count,
             "recommend_hitl": True,
             "error": f"Failed to set picker wheel {wheel_index} to {target!r} (last={cur!r})",
+            **wheel_center_pct,
         }
 
     async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
