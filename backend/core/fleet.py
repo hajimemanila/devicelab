@@ -515,6 +515,7 @@ class Fleet:
         self._scroll_positions: dict[str, int] = {}
         self._soft_keyboard_states: dict[str, bool] = {}
         self._vision_snapshots: dict[str, dict[str, Any]] = {}
+        self._human_interaction_ts: dict[str, float] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 
     def _lock_for(self, serial: str) -> asyncio.Lock:
@@ -539,6 +540,28 @@ class Fleet:
 
     def get_status_override(self, serial: str) -> DeviceStatus | None:
         return self._status_overrides.get(validate_serial(serial))
+
+    def record_human_interaction(self, serial: str, *, now: float | None = None) -> None:
+        clean = validate_serial(serial)
+        self._human_interaction_ts[clean] = time.monotonic() if now is None else float(now)
+
+    def get_last_human_interaction(self, serial: str) -> float | None:
+        return self._human_interaction_ts.get(validate_serial(serial))
+
+    def is_human_active(
+        self,
+        serial: str,
+        *,
+        cooldown_sec: float = 30.0,
+        now: float | None = None,
+    ) -> bool:
+        if cooldown_sec <= 0.0:
+            return False
+        last = self._human_interaction_ts.get(validate_serial(serial))
+        if last is None:
+            return False
+        current = time.monotonic() if now is None else float(now)
+        return (current - last) < cooldown_sec
 
     def set_active_job(self, serial: str, title: str | None) -> None:
         self._job_titles[validate_serial(serial)] = title

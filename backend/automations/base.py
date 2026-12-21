@@ -29,6 +29,10 @@ class AutomationResult:
     metric_text: str | None = None
     last_action: str | None = None
     state: dict[str, Any] = field(default_factory=dict)
+    emit_event: bool = False
+    event_type: str | None = None
+    event_summary: str | None = None
+    event_details: dict[str, Any] | None = None
 
 
 class BaseAutomation(ABC):

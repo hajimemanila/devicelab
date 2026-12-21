@@ -166,6 +166,25 @@ def build_default_csp(scrcpy_embed_base_url: str | None = None) -> str:
     )
 
 
+_WDA_HUMAN_ACTION_RE = re.compile(r"^/api/devices/([^/]+)/wda/(tap|swipe|home|keys)$")
+
+
+class WdaHumanInteractionMiddleware:
+    """Pure ASGI middleware recording human activity on WDA Live Touch routes."""
+
+    def __init__(self, app: ASGIApp, fleet: Any) -> None:
+        self.app = app
+        self._fleet = fleet
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope.get("method") == "POST":
+            match = _WDA_HUMAN_ACTION_RE.match(scope.get("path", ""))
+            if match is not None:
+                with suppress(ValueError):
+                    self._fleet.record_human_interaction(validate_serial(match.group(1)))
+        await self.app(scope, receive, send)
+
+
 class SecurityHeadersMiddleware:
     """Pure ASGI middleware attaching defensive HTTP security headers to all HTTP responses."""
 
@@ -504,6 +523,7 @@ def create_app(
             await reg.aclose()
 
     app = FastAPI(title="DeviceLab API", version="0.1.0", lifespan=_lifespan)
+    app.add_middleware(WdaHumanInteractionMiddleware, fleet=runtime.fleet)
     app.add_middleware(SecurityHeadersMiddleware)
     app.state.runtime = runtime
     app.state.api_token = token
@@ -517,11 +537,12 @@ def create_app(
     app.state.preview_cache = preview_cache
     app.state.preview_locks = preview_locks
     app.state.platform_cache = platform_cache
-    automation_state_path = (
-        Path(output_dir) / "automations_state.json"
-        if runtime.driver_mode == "mock"
-        else None
-    )
+    env_state_path = os.environ.get("DEVICELAB_AUTOMATION_STATE_PATH", "").strip()
+    if env_state_path:
+        automation_state_path = Path(env_state_path)
+    else:
+        output_root = getattr(runtime.bundle_gen, "output_root", output_dir)
+        automation_state_path = Path(output_root) / "automations_state.json"
     automation_runner = AutomationRunner(
         runtime=runtime,
         preview_cache=preview_cache,
@@ -1213,25 +1234,33 @@ def create_app(
 
     @app.post("/api/devices/{serial}/touch", dependencies=[Depends(require_auth)])
     async def touch_device(serial: str, body: TouchRequest) -> dict[str, Any]:
+        def _run(clean: str) -> Any:
+            runtime.fleet.record_human_interaction(clean)
+            return runtime.fleet.tap_coordinates(clean, body.x_pct, body.y_pct)
+
         return await _execute_device_route(
             serial,
-            lambda clean: runtime.fleet.tap_coordinates(clean, body.x_pct, body.y_pct),
+            _run,
             error_status_map={KeyError: 404},
             invalidate_cache=_invalidate_preview_cache,
         )
 
     @app.post("/api/devices/{serial}/swipe", dependencies=[Depends(require_auth)])
     async def swipe_device(serial: str, body: SwipeRequest) -> dict[str, Any]:
-        return await _execute_device_route(
-            serial,
-            lambda clean: runtime.fleet.swipe(
+        def _run(clean: str) -> Any:
+            runtime.fleet.record_human_interaction(clean)
+            return runtime.fleet.swipe(
                 clean,
                 body.x1_pct,
                 body.y1_pct,
                 body.x2_pct,
                 body.y2_pct,
                 duration_ms=body.duration_ms,
-            ),
+            )
+
+        return await _execute_device_route(
+            serial,
+            _run,
             error_status_map={NotImplementedError: 501, KeyError: 404},
             invalidate_cache=_invalidate_preview_cache,
         )
@@ -1241,9 +1270,14 @@ def create_app(
         serial: str, body: SoftKeyboardRequest | None = None
     ) -> dict[str, Any]:
         visible = body.visible if body is not None else None
+
+        def _run(clean: str) -> Any:
+            runtime.fleet.record_human_interaction(clean)
+            return runtime.fleet.set_soft_keyboard(clean, visible=visible)
+
         return await _execute_device_route(
             serial,
-            lambda clean: runtime.fleet.set_soft_keyboard(clean, visible=visible),
+            _run,
             error_status_map={NotImplementedError: 501, KeyError: 404},
             invalidate_cache=_invalidate_preview_cache,
         )
@@ -1252,6 +1286,7 @@ def create_app(
     async def keyevent_device(serial: str, body: KeyeventRequest) -> dict[str, Any]:
         async def _run(clean: str) -> dict[str, Any]:
             validate_keycode(body.keycode)
+            runtime.fleet.record_human_interaction(clean)
             res = await runtime.fleet.keyevent(clean, body.keycode)
             status = str(res.get("status") or "") if isinstance(res, dict) else ""
             if status.startswith("unsupported"):
@@ -1338,15 +1373,19 @@ def create_app(
 
     @app.post("/api/devices/{serial}/action", dependencies=[Depends(require_auth)])
     async def action_device(serial: str, body: DeviceActionRequest) -> dict[str, Any]:
-        return await _execute_device_route(
-            serial,
-            lambda clean: _run_wda_or_fleet(
+        def _run(clean: str) -> Any:
+            runtime.fleet.record_human_interaction(clean)
+            return _run_wda_or_fleet(
                 clean,
                 wda_call=lambda wda: wda.execute_action(body.action, params=body.params),
                 fleet_call=lambda dev_serial: runtime.fleet.perform_action(
                     dev_serial, body.action, params=body.params
                 ),
-            ),
+            )
+
+        return await _execute_device_route(
+            serial,
+            _run,
             error_status_map={
                 ValueError: 400,
                 NotImplementedError: 501,
@@ -1358,9 +1397,9 @@ def create_app(
 
     @app.post("/api/devices/{serial}/input-text", dependencies=[Depends(require_auth)])
     async def input_text_device(serial: str, body: InputTextRequest) -> dict[str, Any]:
-        return await _execute_device_route(
-            serial,
-            lambda clean: _run_wda_or_fleet(
+        def _run(clean: str) -> Any:
+            runtime.fleet.record_human_interaction(clean)
+            return _run_wda_or_fleet(
                 clean,
                 wda_call=lambda wda: wda.execute_input_text(
                     body.text, clear_first=body.clear_first
@@ -1368,7 +1407,11 @@ def create_app(
                 fleet_call=lambda dev_serial: runtime.fleet.input_text_safe(
                     dev_serial, body.text, clear_first=body.clear_first
                 ),
-            ),
+            )
+
+        return await _execute_device_route(
+            serial,
+            _run,
             error_status_map={KeyError: 404, WdaUnavailableError: 503},
             invalidate_cache=_invalidate_preview_cache,
         )
@@ -1411,6 +1454,8 @@ def create_app(
             raise HTTPException(status_code=422, detail="'layout' is required for action='layout'")
 
         resolved_serial = await _resolve_cockpit_focus_serial(body.serial, body.slot)
+        if body.action == "live_touch" and resolved_serial is not None:
+            runtime.fleet.record_human_interaction(resolved_serial)
 
         payload: dict[str, Any] = {
             "action": body.action,
