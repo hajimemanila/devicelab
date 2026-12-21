@@ -173,7 +173,11 @@ async def test_android_adb_driver_app_and_notification_methods(
     ]
 
 
-async def test_ios_webkit_driver_app_and_notification_methods() -> None:
+async def test_ios_webkit_driver_app_and_notification_methods(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DEVICELAB_WDA_ENDPOINTS", "{}")
+    monkeypatch.setenv("DEVICELAB_WDA_MAP_FILE", "/tmp/nonexistent_wda_map_ci_sim.json")
     ios_no_wda = IosWebKitDriver(wda_client=None)
     apps = await ios_no_wda.list_apps("mock-ios-01")
     assert apps == {
