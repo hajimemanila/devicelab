@@ -1,6 +1,6 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（`2877a5d`：`scripts/start_wda.sh` ホットプラグ監視・DerivedData 分離、および `a9d459b`：Physical Device Execution Harness 軸の README 刷新）の実装および稼働構成に基づく実運用リファレンスです。  
+> 本ドキュメントは `main`（Phase 7 完了：動的ウォッチャー・SQLite WAL 共有イベント Inbox・非干渉並列ランナー・MCP 30 ツール、`scripts/start_wda.sh` ホットプラグ監視・DerivedData 分離、および Physical Device Execution Harness 軸の位置づけ）の実装および稼働構成に基づく実運用リファレンスです。  
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
@@ -54,7 +54,7 @@ DeviceLab は、複数の実機（Android / iPhone / iPad）を 1 画面で俯�
 
 ### 2.1 起動方法・認証・タグ絞り込み
 
-`backend/mcp_server.py` は FastMCP ベースで **27 ツール**（8 タグ）を提供します。
+`backend/mcp_server.py` は FastMCP ベースで **30 ツール**（8 タグ）を提供します。
 
 ```bash
 # stdio モード（ローカルエージェント直接接続）
@@ -72,7 +72,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 - HTTP / SSE トランスポートは `BearerAuthMiddleware` により定数時間比較の Bearer トークン検証を必須化（未認証・不正トークンは HTTP `401` / WS `1008`）。
 - 破壊的・電源・シェル系操作は `DEVICELAB_ALLOW_WRITE` / `DEVICELAB_ALLOW_SHELL`（既定 `0`）の環境変数ゲートで保護されます。
 
-### 2.2 登録ツール一覧（全 27 ツール / 8 タグ）
+### 2.2 登録ツール一覧（全 30 ツール / 8 タグ）
 
 | タグ | ツール名 | 主な用途 | 注意点 |
 | --- | --- | --- | --- |
@@ -100,9 +100,12 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | `vision` | `wait_for_screen_settled` | 64×64 差分による描画収束待機 | スリープ中は `Fleet.session(serial)` ロック非保持、タイムアウト時は例外を投げず best-effort（`timed_out: True`） |
 | `vision` | `tap_ocr_text` | OCR 正規表現マッチ要素タップ | `occurrence` 負インデックス対応、`observe_delta=True` で事後 `get_screen_delta` 同梱 |
 | `vision` | `scroll_to_ocr_anchor` | OCR アンカー探索スクロール | 縦 `(74→26)` / 横 `(68→32)`・`duration_ms=650` 慣性抑制スワイプ、`observe_delta=True` で事後 `get_screen_delta` 同梱 |
-| `automation` | `list_automations` | Automation プラグイン一覧・状態取得 | パッシブ `AutomationRunner.snapshot()` 返却 |
+| `automation` | `list_automations` | Automation プラグイン一覧・状態取得 | パッシブ `AutomationRunner.snapshot()` 返却（`watchers` / `active_watcher_count` / `latest_event_seq` / `skip_by_serial` 含む） |
 | `automation` | `set_automation_enabled` | 端末別 Automation ON/OFF 切替 | `automations_state.json` 永続化 |
 | `automation` | `run_automation_once` | 端末別 Automation 即時 1 回実行 | `KeyError` / `ValueError` / 未設定時は `ok: False, error` 返却 |
+| `automation` | `arm_watcher` | 宣言的動的ウォッチャー登録 | 5 トリガー / 5 アクション、ReDoS 検証・上限・TTL / `one_shot` 対応、`automations_state.json` へ永続保存 |
+| `automation` | `disarm_watcher` | 動的ウォッチャー解除・端末切離し | `watcher_id` 指定で削除、`serial` 指定で切離し／単一端末時は削除（`validate_serial` 検証） |
+| `automation` | `poll_automation_events` | 共有イベント Inbox ポーリング | SQLite WAL 経由の SEP-3415 互換返却（`events`, `cursor`, `latest_seq`, `truncated`, `has_more`, `next_poll_ms`, `timed_out`） |
 
 ### 2.3 主な環境変数（名前のみ）
 
@@ -117,6 +120,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | `DEVICELAB_WIFI_STORE_PATH` | Wi-Fi ADB JSON ストアパス（既定 `~/.devicelab/wifi_targets.json`） |
 | `DEVICELAB_ADB_WIFI_TARGETS` | 後方互換用の環境変数ターゲット（カンマ区切り `host:port`） |
 | `DEVICELAB_WDA_ENDPOINTS` / `DEVICELAB_WDA_MAP_FILE` / `DEVICELAB_WDA_URL` / `DEVICELAB_WDA_MJPEG_URL` | iOS WDA ルーティング設定 |
+| `DEVICELAB_AUTOMATION_STATE_PATH` | 任意：`automations_state.json` および隣接 SQLite WAL `automations_events.db` の明示パス指定 |
 
 ### 2.4 Phase 5 Vision Assist / Automation レイヤー構成・Workflow 契約
 
@@ -132,6 +136,10 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
   - 黒画面検知時は OCR をスキップし `DeviceStatus.HITL_REQUIRED` をマーク。
   - `tap_ocr_text` / `scroll_to_ocr_anchor` の単体 MCP 呼び出しは既定 `hitl_on_not_found=True` で `_trigger_vision_hitl` を発火。
   - `run_native_workflow` 経由では `hitl_on_not_found=False`（`_capture_ocr_frame(..., trigger_hitl=False)` およびスワイプ後 `FLAG_SECURE` 分岐含む）で呼び出し、失敗時は `_fail_workflow` のみから単一回の `cockpit_focus` をブロードキャスト（`redact_otp_payload` で OTP リダクションを保証）。
+- **Phase 7 永続・IPC・非干渉契約（`backend/automations/`）**:
+  - **状態共有とホットリロード**: `api_server.py`（Active 単一オーナー）と `mcp_server.py`（Passive、`.start()` 非呼出）は `DEVICELAB_AUTOMATION_STATE_PATH`（未指定時は `output_root/automations_state.json`）で同一パスを解決し、`os.stat()`（`st_mtime_ns`, `st_size`）変化検知で無再起動ホットリロードします。ウォッチャー空時は `"watchers"` キーを省略して既存スキーマ互換を維持。
+  - **クロスプロセスイベント Inbox（`event_store.py`）**: 隣接 SQLite WAL `automations_events.db` により単調増加 `seq`・通知 OTP / 長文サニタイズ・SEP-3415 互換ポーリング（`wait_timeout_sec` 待機対応）をプロセス間共有。
+  - **非干渉 3 条件と並列巡回**: `run_due_once()` は `asyncio.Semaphore` で端末単位並列実行しつつ、ロック保持中（`skipped_locked`）・`HITL_REQUIRED`（`skipped_hitl`）・人間操作クールダウン中（`skipped_human_active`）の端末を即スキップ（破壊的アクション直前にも再確認）。WDA 経由の人間操作記録は `backend/wda_proxy.py` 非接触のまま `api_server.py` の `WdaHumanInteractionMiddleware` で記録。
 - **Android Overview `F5` リロード統一（`backend/core/drivers/android_adb.py`）**:
   - `KEYCODE_F5` を Chrome / Firefox 共通の `adb shell input keyevent KEYCODE_REFRESH` へ一本化（非ゼロ終了時のみ `KEYCODE_F5` へフォールバック、`com.discord` の `skipped_push_app` 維持）。
 
@@ -241,7 +249,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 513 件パス
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 541 件パス
 DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）

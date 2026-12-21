@@ -53,10 +53,10 @@
 
 - **排他ロック**: すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 経由で実行し、「同一 `serial` は直列化、異なる `serial` は非ブロック並列実行」をテストで保証すること。
 - **監査バンドル（`audit_bundle.py`）**: 常に3点セット（① 1枚または複数枚のコンタクトシートPNG、② `devicelab.audit_bundle.v1` 準拠JSON、③ チャットアプリ貼り付け用の圧縮 `fix-plan.md`）を生成可能に保つこと。
-- **ツールスキーマ衛生**: MCP公開ツールは高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持し、無秩序にツール数を増やさないこと（現行 **27 ツール / 8 タグ**：`core`, `fleet`, `qa`, `hardware`, `notify`, `native`, `vision`, `automation`）。
+- **ツールスキーマ衛生**: MCP公開ツールは高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持し、無秩序にツール数を増やさないこと（現行 **30 ツール / 8 タグ**：`core`, `fleet`, `qa`, `hardware`, `notify`, `native`, `vision`, `automation`）。
 
-### 4.1 Phase 5–6（Vision Assist / Delta Perception）不変条件・変更境界
-`backend/automations/ocr_vision.py`、`vision_assist.py`、`backend/core/fleet.py`、`backend/mcp_server.py`、`backend/modules/native_workflow.py` を変更する際は、以下の 7 原則を必ず維持すること。
+### 4.1 Phase 5–7（Vision Assist / Delta Perception / Dynamic Watchers）不変条件・変更境界
+`backend/automations/`、`backend/core/fleet.py`、`backend/mcp_server.py`、`backend/modules/native_workflow.py` を変更する際は、以下の原則を必ず維持すること。
 
 1. **`vision` タグ分離**: `vision` 5 ツール（`get_semantic_view`, `get_screen_delta`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`）は独立タグ `"vision"` の下に配置し、`--include-tags qa,fleet` など既存タグの公開ツールセットに混入させない。
    - **Phase 6A（デルタ知覚）**: `Fleet._vision_snapshots` には軽量メタデータ＋`boxes` のみ保持し、`som_image_b64` や画像バイナリを保存しない。`observe_delta=True` 待機中もロックを保持しない。
@@ -67,6 +67,11 @@
 5. **単一 HITL 発火保証**: `run_native_workflow` 経由の `tap_ocr` / `scroll_to_ocr` は `hitl_on_not_found=False`（`_capture_ocr_frame(..., trigger_hitl=False)` およびスワイプ後 `FLAG_SECURE` 分岐含む）で呼び出し、`_fail_workflow` からのみ単一回の `cockpit_focus` 通知・OTP リダクションを実行する。
 6. **`FLAG_SECURE` 即時検知**: 黒画面検知時は OCR をスキップし、`DeviceStatus.HITL_REQUIRED` を即座にマークする。
 7. **Mock 完全対応 ＆ `ocr_vision` 後方互換**: `DEVICELAB_DRIVER=mock` では `swiftc` を呼ばず決定論的ダミー `OcrBox` を返す。`backend/automations/ocr_vision.py` のバイナリキャッシュは `~/.devicelab/bin/devicelab-vision-ocr-v2` を用い、`--json` 指定時のみ `["ja-JP", "en-US"]`・左上原点 Y 軸反転済み JSON を出力し、引数なし呼び出しは従来互換プレーンテキストを維持する。
+8. **Phase 7（Dynamic Watchers / Shared Event Inbox / Non-Interference）**:
+   - `api_server.py`（Active）単一オーナー＋`mcp_server.py`（Passive、`.start()` 禁止）を維持し、状態は `automations_state.json`（`os.stat()` ホットリロード、`DEVICELAB_AUTOMATION_STATE_PATH` でパス統一）、イベント Inbox は隣接 SQLite WAL `automations_events.db` で共有する。
+   - `run_due_once()` はロック保持中・`HITL_REQUIRED`・人間操作クールダウン中の端末を即スキップし、WDA 人間操作記録は `backend/wda_proxy.py` 非接触のまま `api_server.py` ミドルウェア側で行う。
+   - 動的ウォッチャーの正規表現は `validate_safe_regex` を必須通過させ、通知由来イベントは格納前に OTP・トークン・長文サニタイズを強制する。
+   - `automations_state.json` はウォッチャー空時に `"watchers"` キーを省略して既存スキーマ互換を保つ。
 
 ### 4.2 iOS / WDA ホットプラグハーネス不変条件（`scripts/start_wda.sh`）
 - macOS 標準 `/bin/bash`（**Bash 3.2 互換**）を維持し、`declare -A` 等の Bash 4+ 構文を使用しない。
@@ -82,7 +87,7 @@
 ```bash
 # バックエンド依存・静的解析・テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 513 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 541 件パス
 pytest -q tests/test_vision_and_workflow.py   # Phase 5 Vision / Workflow 契約検証
 
 # ローカルサーバー起動（ポート 8801、モックモード例）

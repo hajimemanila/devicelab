@@ -1,10 +1,10 @@
 # DeviceLab 技術仕様書（v2.1 / 俯瞰・即応 HITL コックピット ＆ 異 OS・多台数 MCP / Fleet 基盤）
 
 - **初版作成日**: 2026-12-10
-- **改訂日**: 2026-12-21（Phase 6A `63d12aa`・Phase 6B `8666eb4`・パッシブ `AutomationRunner` 配線 `9c621fd`・WDA ホットプラグ／DerivedData 分離 `2877a5d`・Physical Device Execution Harness 位置づけ同期 `a9d459b` / `cf8d1e0`）
-- **ステータス**: Phase 1–6 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **27 ツール / 8 タグ**・非 UI テスト 513 件パス）→ 運用・継続改善フェーズ
+- **改訂日**: 2026-12-21（Phase 7 完了：動的ウォッチャー・SQLite WAL 共有イベント Inbox・非干渉並列ランナー・MCP 30 ツール、`scripts/start_wda.sh` ホットプラグ／DerivedData 分離、Physical Device Execution Harness 位置づけ同期）
+- **ステータス**: Phase 1–7 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **30 ツール / 8 タグ**・非 UI テスト 541 件パス）→ 運用・継続改善フェーズ
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
-- **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 27 ツール・接続設定・トラブルシュート早見表）
+- **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 30 ツール・接続設定・トラブルシュート早見表）
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
 
 ---
@@ -89,8 +89,8 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
   - `Fleet.list_devices()` は `2.0s` TTL キャッシュ（`DEFAULT_DISCOVERY_CACHE_TTL_SEC = 2.0`）を保持し、`devices_changed` ブロードキャストで世代無効化する。
   - `GET /api/devices/{serial}/screenshot` は `PREVIEW_CACHE_TTL_SEC = 0.8s`（`ETag` / `If-None-Match` 304 対応）、`_preview_lock(clean)` による端末別直列化、WebP / JPEG / PNG エンコード前の `get_screenshot_semaphore()` 解放を維持しつつ、キャッシュミス時の存在確認を `Fleet.is_device_in_discovery_cache(serial)` 優先として不要なフル `_inspect_device()` 連打を抑止する。
   - `AndroidAdbDriver.take_screenshot()` は `returncode != 0` / 空バイト / PNG マジックバイト（`b"\x89PNG\r\n\x1a\n"`）不一致で `RuntimeError`、タイムアウト（`15.0s`）で `TimeoutError` を送出し、`DeviceSession.take_screenshot()` は有効な PNG のときのみ `is_black_screen()` を評価して `HITL_REQUIRED` 誤汚染を防止する（REST 応答はタイムアウト `HTTP 504` / 取得失敗・不正 PNG `HTTP 502`）。
-- **エージェントファーストな基礎 MCP ツール群（全 27 ツール・8 タグ実装済み）**:
-  - `core`（1）、`fleet`（10）、`qa`（3）、`hardware`（1）、`notify`（2）、`native`（2）、`vision`（5）、`automation`（3）の計 **27 ツール**を提供（詳細は §5 および `docs/CURRENT_ARCHITECTURE_AND_MCP.md`）。
+- **エージェントファーストな基礎 MCP ツール群（全 30 ツール・8 タグ実装済み）**:
+  - `core`（1）、`fleet`（10）、`qa`（3）、`hardware`（1）、`notify`（2）、`native`（2）、`vision`（5）、`automation`（6）の計 **30 ツール**を提供（詳細は §5 および `docs/CURRENT_ARCHITECTURE_AND_MCP.md`）。
 - **ドライバ抽象化**:
   - `DeviceDriver` / `PowerDriver` プロトコル、`CompositeDriver`（Android + iOS 混在統合）、`MockFleetDriver` により、コア基盤が OS 固有詳細へ直接依存しない構造を維持する。
 
@@ -112,8 +112,9 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
    - 純粋同期ヘルパー `backend/automations/vision_assist.py`（`Pillow` + 標準ライブラリのみ、`Fleet` からは常に `asyncio.to_thread` 経由で呼び出し）。
    - MCP 4 ツール（`get_semantic_view`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`）を独立タグ `"vision"` で公開し、既存 `--include-tags qa,fleet` の公開セットには一切混入させない。
    - 座標は左上原点 `0.0..100.0` パーセント座標（`bbox_pct` / `center_pct`）に統一し、`include_som_image` は既定 `False`。`wait_for_screen_settled` のスリープ中はロック非保持、タイムアウト時は例外を送出せず best-effort 続行。`scroll_to_ocr_anchor` は縦持ち `(74→26)` / 横持ち `(68→32)`・`duration_ms=650` の慣性抑制スワイプ＋`wait_for_screen_settled` で探索し、中央クロップ（`(0.15, 0.85)`）`dhash` ハミング距離 `<= 2` かつ OCR テキスト集合一致で末端即時停止。`FLAG_SECURE` 黒画面時は OCR をスキップし即座に `DeviceStatus.HITL_REQUIRED` をマーク。
-5. **Automation プラグイン基盤（`backend/automations/`）**:
+5. **Automation プラグイン＆動的ウォッチャー基盤（`backend/automations/` / Phase 7 完了）**:
    - `base.py` / `registry.py` / `runner.py` によるプラグイン式実行基盤。同梱スクリプト `scripts/the_tower_watch.py` は `Wave` ラベル必須の ROI OCR および Gem ボタン発光枠（シアン・白の独立カウント、`GEM_CYAN_RATIO_THRESHOLD = 0.04` / `GEM_WHITE_RATIO_THRESHOLD = 0.03`）の縦方向スロット探索を実装。
+   - **Phase 7 動的ウォッチャー＆イベント Inbox**: `watchers.py`（5 トリガー：`ui_element` / `ocr_match` / `ocr_absent` / `stagnant` / `notification`、5 アクション：`emit_only` / `tap_matched` / `tap_norm` / `keyevent` / `escalate_hitl`、ReDoS 検証 `validate_safe_regex`、ROI 逆写像、TTL / `one_shot` / `debounce_hits`）、`event_store.py`（隣接 SQLite WAL `automations_events.db`、SEP-3415 互換 `poll_automation_events`、通知 OTP サニタイズ）、非干渉 3 条件（`skipped_locked` / `skipped_hitl` / `skipped_human_active`、WDA 人間操作は `api_server.py` ミドルウェア記録）と並列実行、`automations_state.json` の `os.stat()` ホットリロード（ウォッチャー空時は `"watchers"` キー省略）。
 6. **ハードウェア / 電源制御モジュール（タグ: `hardware`）**:
    - PPPS 対応 USB ハブによる VBUS 物理電源サイクル（`hardware_vbus_cycle`）、80% 充電カットオフ制御、熱ヘッドルーム監視（`thermalservice headroom`）および Shizuku 状態診断。
 
@@ -168,7 +169,9 @@ devicelab/
 │   ├── automations/                 # Automation プラグイン基盤 & Vision OCR v2 ヘルパー
 │   │   ├── base.py                  # Automation 基底・コンテキスト／結果型
 │   │   ├── registry.py              # scripts/ 自動ディスカバリ登録
-│   │   ├── runner.py                # 周期実行ランナー・端末別 ON/OFF 状態管理
+│   │   ├── runner.py                # 並列周期実行ランナー・os.stat() ホットリロード・非干渉ガード
+│   │   ├── event_store.py           # SQLite WAL 共有イベント Inbox・SEP-3415 互換・OTP サニタイズ
+│   │   ├── watchers.py              # 宣言的動的ウォッチャー (5 トリガー / 5 アクション / ReDoS 検証)
 │   │   ├── ocr_vision.py            # Vision OCR v2 (--json 座標付き / プレーンテキスト後方互換 / mock 対応)
 │   │   ├── vision_assist.py         # Pillow 純粋画像解析ヘルパー (dHash, 差分, SoM, regex match)
 │   │   └── scripts/
@@ -177,7 +180,7 @@ devicelab/
 │   │   ├── notifications.py         # OTP 抽出・通知トリアージ純粋関数群
 │   │   └── native_workflow.py       # 宣言的ネイティブ巡回ステップ検証（9 アクション）・OTP 展開
 │   ├── wda_proxy.py                 # 共有 WdaProxyRegistry（複数 UDID 別ポート分離・Fail-Closed 503）
-│   ├── mcp_server.py                # FastMCP サーバー（8 タグ絞込・27 ツール・パッシブ AutomationRunner 注入）
+│   ├── mcp_server.py                # FastMCP サーバー（8 タグ絞込・30 ツール・パッシブ AutomationRunner 注入）
 │   └── api_server.py                # FastAPI + WebSocket（ポート 8801 配信・UI ホスト・Wi-Fi API）
 ├── frontend/                        # コア俯瞰/HITL UI ＋ モジュールパネル（QA / Fleet / Hardware / Automation）
 ├── scripts/
@@ -228,7 +231,7 @@ devicelab/
 
 ツールスキーマ肥大化を防ぐため、高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持する。すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 内で実行する。
 
-### 5.1 現行実装ツール（全 27 ツール / Core・Module 分類）
+### 5.1 現行実装ツール（全 30 ツール / Core・Module 分類）
 | ツール名 | レイヤー / タグ | 機能概要 |
 | :--- | :--- | :--- |
 | `list_devices()` | Core (`core`) | 接続端末一覧・OS/ブラウザ・ポート・バッテリー・熱予兆・現在ジョブ状態を取得。 |
@@ -255,12 +258,15 @@ devicelab/
 | `wait_for_screen_settled(serial, timeout_sec=6.0, poll_interval_sec=0.45, diff_threshold=0.012)` | Module (`vision`) | 64×64 グレースケール差分による描画収束待機。スリープ中はロック非保持、タイムアウト時は例外を送出せず `timed_out: True` を返却。 |
 | `tap_ocr_text(serial, pattern, min_confidence=0.3, occurrence=0, settle_first=False, hitl_on_not_found=True, observe_delta=False, delta_settle_timeout_sec=2.0)` | Module (`vision`) | 正規表現＋`occurrence`（負インデックス対応）で OCR 要素をタップ。`observe_delta=True` 時はロック外で事後 `get_screen_delta` を同梱。 |
 | `scroll_to_ocr_anchor(serial, pattern, direction="down", max_swipes=8, min_confidence=0.3, occurrence=0, tap_on_match=False, hitl_on_not_found=True, observe_delta=False, delta_settle_timeout_sec=2.0)` | Module (`vision`) | 縦 `(74→26)` / 横 `(68→32)`・`duration_ms=650` の慣性抑制スワイプで探索。`observe_delta=True` 時はロック外で事後 `get_screen_delta` を同梱。 |
-| `list_automations()` | Module (`automation`) | 登録済み Automation プラグインと端末別ランタイム状態スナップショットを返却。 |
+| `list_automations()` | Module (`automation`) | 登録済み Automation プラグインと端末別ランタイム状態（`watchers` / `active_watcher_count` / `latest_event_seq` / `skip_by_serial` 含む）を返却。 |
 | `set_automation_enabled(serial, script_id, enabled)` | Module (`automation`) | 指定端末の Automation プラグイン ON/OFF を永続更新。 |
 | `run_automation_once(serial, script_id)` | Module (`automation`) | 指定端末の Automation プラグインを即時 1 回実行（`mcp_server.py:main()` では `.start()` しないパッシブ `AutomationRunner` を注入）。 |
+| `arm_watcher(serials, trigger, action=None, name=None, watcher_id=None, interval_sec=5.0, ttl_sec=1800.0, one_shot=True, max_fires=1, cooldown_sec=10.0)` | Module (`automation`) | 宣言的動的ウォッチャー（5 トリガー / 5 アクション、ReDoS 検証・TTL / `one_shot` 対応）を `automations_state.json` へ永続登録。 |
+| `disarm_watcher(watcher_id=None, serial=None)` | Module (`automation`) | `watcher_id` 指定で削除、または `serial` 指定で端末切離し（残り 0 台時は完全削除）。 |
+| `poll_automation_events(serials=None, source_id=None, since_seq=0, limit=50, wait_timeout_sec=0.0)` | Module (`automation`) | SQLite WAL 共有イベント Inbox から SEP-3415 互換（`events`, `cursor`, `latest_seq`, `truncated`, `has_more`, `next_poll_ms`, `timed_out`）でイベントを取得。 |
 
 ### 5.2 タグ分離と公開衛生
-- `TOOL_TAGS` は単一タグ構成を維持し、`core`（1）、`fleet`（10）、`qa`（3）、`hardware`（1）、`notify`（2）、`native`（2：`run_native_workflow`, `open_deep_link`）、`vision`（5：`get_semantic_view`, `get_screen_delta`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`）、`automation`（3：`list_automations`, `set_automation_enabled`, `run_automation_once`）の計 **27 ツール / 8 タグ**として `--include-tags` で独立分離可能としている。
+- `TOOL_TAGS` は単一タグ構成を維持し、`core`（1）、`fleet`（10）、`qa`（3）、`hardware`（1）、`notify`（2）、`native`（2：`run_native_workflow`, `open_deep_link`）、`vision`（5：`get_semantic_view`, `get_screen_delta`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`）、`automation`（6：`list_automations`, `set_automation_enabled`, `run_automation_once`, `arm_watcher`, `disarm_watcher`, `poll_automation_events`）の計 **30 ツール / 8 タグ**として `--include-tags` で独立分離可能としている。
 
 ---
 
@@ -344,7 +350,7 @@ AI エージェントへの MCP 直接返却と、チャットアプリへの手
 # バックエンド静的解析・フロントエンド構文チェック・非 UI テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
 node --check frontend/app.js
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 513 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 541 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2 層 UI スモークテスト（3 シャード並列）
@@ -382,3 +388,7 @@ DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 - **WDA ホットプラグ自動化・ハーネス文書同期（完了・`2877a5d` / `a9d459b` / `cf8d1e0`）**:
   1. **iOS / WDA ホットプラグ監視・DerivedData 分離（`2877a5d`）**: `scripts/start_wda.sh` を Bash 3.2 互換の `5` 秒間隔ホットプラグ監視・端末別 DerivedData（`/tmp/devicelab-wda-dd/<udid>`）・状態ディレクトリ（`/tmp/devicelab-wda-state/<udid>/`）・最小空きスロット割当・単体自己修復・アトミックマップ更新（`os.stat()` 無再起動ホットリロード）へ改修。
   2. **Physical Device Execution Harness ドキュメント同期（`a9d459b` / `cf8d1e0`）**: `README.md`・`docs/CURRENT_ARCHITECTURE_AND_MCP.md`・`AGENTS.md`・`SPEC.md` を Callable MCP 4 層位置づけと現行 WDA ホットプラグ契約へ同期。
+- **Phase 7: 動的ウォッチャー・SQLite WAL 共有イベント Inbox・非干渉並列巡回・MCP 30 ツール（完了・`d469735` / `a54f085` / `0c0da55`）**:
+  1. **Batch 1（`d469735`）**: `event_store.py`（SQLite WAL 共有イベント Inbox・SEP-3415 互換・OTP / 長文サニタイズ）、端末別人間操作クールダウン（`WdaHumanInteractionMiddleware` で `wda_proxy.py` 非接触）、非干渉 3 条件ガード、シリアル並列実行、および `os.stat()` ホットリロードを追加。
+  2. **Batch 2（`a54f085`）**: `watchers.py`（5 トリガー / 5 アクション・ReDoS 検証・ROI 逆写像・TTL / `one_shot` / `debounce_hits`・Accessibility-First）を `AutomationRunner` へ統合（ウォッチャー空時は `"watchers"` キー省略）。
+  3. **Batch 3（`0c0da55`）**: `automation` タグへ `arm_watcher` / `disarm_watcher` / `poll_automation_events` を公開（計 **30 ツール / 8 タグ**）、`mcp_server.py:main()` の `DEVICELAB_AUTOMATION_STATE_PATH` 解決統一とパッシブ構成（`.start()` 禁止）を維持した Active/Passive 連携を完了（非 UI テスト **541 件パス**）。
