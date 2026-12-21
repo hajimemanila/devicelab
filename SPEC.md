@@ -2,7 +2,7 @@
 
 - **初版作成日**: 2026-12-10
 - **改訂日**: 2026-12-22（Phase 9 Batch 1 完了：`e413212` Self-Attesting Return `all_wheels` / `include_post_hint`、Phase 8.3 `817cead` MCP `list_devices` `WDA_IOS_CAPABILITIES` 共通反映・`set_picker_value` 数値単体候補先頭化、Phase 8.2 `39c0b68` / `af8b187` / `8266e19`、Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`）
-- **ステータス**: Phase 1–9 Batch 13 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **32 ツール / 8 タグ**・非 UI テスト 583 件パス）→ 運用・継続改善フェーズ
+- **ステータス**: Phase 1–10 Batch 2 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **32 ツール / 8 タグ**・非 UI テスト 590 件パス）→ 運用・継続改善フェーズ
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
 - **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 32 ツール・接続設定・トラブルシュート早見表）
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
@@ -353,7 +353,7 @@ AI エージェントへの MCP 直接返却と、チャットアプリへの手
 # バックエンド静的解析・フロントエンド構文チェック・非 UI テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
 node --check frontend/app.js
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 583 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 590 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2 層 UI スモークテスト（3 シャード並列）
@@ -411,3 +411,4 @@ DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 - **Phase 9 Batch 1: Self-Attesting Return（完了・`e413212`）**: `set_picker_value` の戻り値へ全ピッカー列値 `all_wheels` を同梱し、`tap_element` へオプトイン `include_post_hint`（操作後の軽量 `post_hint` 返却）を追加（再実測 `50.32s`・非 UI テスト **575 件パス**）。
 - **Phase 9 Batch 8–10: dHash・キーボード帯・空セレクタ防御（完了・`2e0b945`＋`55002e2`）**: `compute_dhash` 単色クロップ帯のフルフレームフォールバック、`scroll_to_ocr_anchor` の上部スワイプ帯変更、および `Fleet.tap_element` 空セレクタ拒否を実装し、クロスアプリ検証（Safari フォーム送信＋メモアプリ記録）を完走（非 UI テスト **579 件パス**）。
 - **Phase 9 Batch 12–13: キーボード退避・MCP `dismiss_keyboard`（完了）**: `WdaProxyClient.dismiss_keyboard()` と `IosWebKitDriver.set_soft_keyboard` で `Phase2InteractionDriver` 準拠を完結させ、MCP `dismiss_keyboard`（`fleet` タグ・計 **32 ツール / 8 タグ**）と `scroll_to_ocr_anchor` オプトイン `dismiss_keyboard_on_stall` を追加（非 UI テスト **583 件パス**）。
+- **Phase 10 Batch 2: 幾何プリミティブ・`active_app` 修正（完了・`ca49ff9`）**: `tap_element` / `tap_ocr_text` の `near_text` 空間アンカー（Y 重なり優先・最短距離）、`Fleet.swipe` の Safe-Area クランプ（既定有効・`safe_area=False` で解除）、および iOS `_build_ios_tap_post_hint` の `_request_no_session` 経由 `active_app` 取得（`post_nodes[0].text` フォールバック付き）を実装（非 UI テスト **590 件パス**）。
