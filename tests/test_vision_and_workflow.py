@@ -693,3 +693,76 @@ async def test_tap_and_scroll_ocr_observe_delta(
     assert scroll_delta["delta"]["has_baseline"] is True
     assert scroll_delta["screen_changed"] is True
 
+
+def test_compute_dhash_falls_back_to_full_frame_on_uniform_crop_band() -> None:
+    # Simulate sparse page: middle 15%-85% is pure white, top text band sits at ~7% height.
+    sparse_img = Image.new("RGB", (240, 460), (255, 255, 255))
+    draw = ImageDraw.Draw(sparse_img)
+    draw.rectangle([48, 28, 120, 44], fill=(10, 10, 10))  # ~6%-9.5% height
+
+    # Sanity-check the default (0.15, 0.85) band is completely uniform white.
+    center_band = sparse_img.crop(
+        (0, int(round(0.15 * 460)), 240, int(round(0.85 * 460)))
+    ).convert("L")
+    assert center_band.getextrema() == (255, 255)
+
+    dhash_val = vision_assist.compute_dhash(sparse_img)
+    assert dhash_val != 0
+    assert f"{dhash_val:016x}" != "0000000000000000"
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "expected_y_start", "expected_y_end"),
+    [
+        (240, 460, 52.0, 20.0),  # portrait
+        (460, 240, 48.0, 20.0),  # landscape
+    ],
+)
+async def test_scroll_to_ocr_anchor_swipes_above_keyboard_band(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    width: int,
+    height: int,
+    expected_y_start: float,
+    expected_y_end: float,
+) -> None:
+    _, fleet, _ = make_mcp_stack(tmp_path)
+    serial = "mock-android-01"
+    swipes: list[tuple[float, float, float, float]] = []
+    frame = _make_striped_frame(width=width, height=height)
+
+    async def _fake_screenshot(target: str) -> bytes:
+        return frame
+
+    async def _fake_swipe(
+        target: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        duration_ms: int = 300,
+    ) -> dict[str, Any]:
+        swipes.append((x1, y1, x2, y2))
+        return {"ok": True}
+
+    async def _fake_settled(target: str, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True, "settled": True}
+
+    monkeypatch.setenv("DEVICELAB_DRIVER", "mock")
+    monkeypatch.setattr(fleet, "take_screenshot", _fake_screenshot)
+    monkeypatch.setattr(fleet, "swipe", _fake_swipe)
+    monkeypatch.setattr(fleet, "wait_for_screen_settled", _fake_settled)
+
+    res = await fleet.scroll_to_ocr_anchor(
+        serial, r"NeverAppears", max_swipes=3, hitl_on_not_found=False
+    )
+    assert res["ok"] is False
+    assert res["reached_end"] is True
+    assert res["swipes"] == 1
+    assert len(swipes) == 1
+    x1, y1, x2, y2 = swipes[0]
+    assert (x1, y1, x2, y2) == (50.0, expected_y_start, 50.0, expected_y_end)
+    assert y1 < 58.0
+    assert y2 < 58.0
+
+

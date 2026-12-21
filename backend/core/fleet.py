@@ -2684,7 +2684,7 @@ class Fleet:
 
             prev_dhash = curr_dhash
             prev_texts = curr_texts
-            y_start, y_end = (68.0, 32.0) if orientation == "landscape" else (74.0, 26.0)
+            y_start, y_end = (48.0, 20.0) if orientation == "landscape" else (52.0, 20.0)
             if clean_direction == "up":
                 y_start, y_end = y_end, y_start
             swipe_res = await self.swipe(clean, 50.0, y_start, 50.0, y_end, duration_ms=650)

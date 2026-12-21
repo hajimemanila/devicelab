@@ -39,6 +39,8 @@ def compute_dhash(
     y2 = max(y1 + 1, min(h, int(round(bot_frac * h))))
 
     band = image.crop((0, y1, w, y2)).convert("L")
+    if crop_vertical != (0.0, 1.0) and band.getextrema()[0] == band.getextrema()[1]:
+        band = image.convert("L")
     resized = band.resize((hash_size + 1, hash_size), Image.Resampling.BICUBIC)
     pixels = _image_pixels(resized)
 
