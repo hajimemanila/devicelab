@@ -110,14 +110,33 @@ class WebInspectResult(BaseModel):
 
 
 class ActionStep(BaseModel):
-    action: Literal["tap", "input_text", "open_url", "wait", "reload", "scroll"]
+    action: Literal[
+        "tap",
+        "input_text",
+        "open_url",
+        "wait",
+        "reload",
+        "scroll",
+        "dismiss_keyboard",
+        "set_picker",
+        "tap_ocr",
+    ]
     text: str | None = None
     resource_id: str | None = None
     desc: str | None = None
+    near_text: str | None = None
+    include_post_hint: bool = False
     url: str | None = None
     clear_first: bool = True
     seconds: float = 0.2
     percent: int = 0
+    target_value: str | None = None
+    wheel_index: int = 0
+    max_steps: int = 15
+    order: Literal["auto", "next", "previous"] = "auto"
+    pattern: str | None = None
+    min_confidence: float = 0.3
+    occurrence: int = 0
 
 
 class FleetJobState(BaseModel):

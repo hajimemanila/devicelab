@@ -28,6 +28,7 @@ SUPPORTED_WORKFLOW_ACTIONS: frozenset[str] = frozenset(
         "tap_ocr",
         "scroll_to_ocr",
         "set_picker",
+        "dismiss_keyboard",
     }
 )
 
@@ -123,14 +124,18 @@ def validate_native_workflow_steps(steps: list[dict[str, Any]]) -> list[dict[str
             )
         elif action == "tap_element":
             text, resource_id, content_desc = _validate_element_selector(idx, action, raw)
+            near_text = validate_optional_str(f"steps[{idx}].near_text", raw.get("near_text"))
             normalized.append(
                 {
                     "action": "tap_element",
                     "text": text,
                     "resource_id": resource_id,
                     "content_desc": content_desc,
+                    "near_text": near_text,
                 }
             )
+        elif action == "dismiss_keyboard":
+            normalized.append({"action": "dismiss_keyboard"})
         elif action == "input_text":
             raw_text = raw.get("text")
             if not isinstance(raw_text, str) or not raw_text.strip():

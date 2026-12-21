@@ -230,6 +230,23 @@ def _attach_partial_failure_payload(
     return payload
 
 
+_NODE_BOUNDS_RE = re.compile(
+    r"^\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"
+    r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]\s*$"
+)
+
+
+def _parse_node_bounds(bounds_str: str) -> tuple[float, float, float, float] | None:
+    """Parse '[x1,y1][x2,y2]' bounds (int or float) into a validated rectangle tuple."""
+    match = _NODE_BOUNDS_RE.match(bounds_str or "")
+    if not match:
+        return None
+    x1, y1, x2, y2 = (float(match.group(i)) for i in range(1, 5))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2, y2)
+
+
 def _parse_and_validate_batch_steps(
     steps: list[ActionStep | dict[str, Any]],
 ) -> tuple[list[ActionStep], dict[int, str]]:
@@ -245,16 +262,28 @@ def _parse_and_validate_batch_steps(
             raw_action: Any = raw_step.action
             raw_percent: Any = raw_step.percent
             raw_seconds: Any = raw_step.seconds
+            raw_wheel_index: Any = raw_step.wheel_index
+            raw_max_steps: Any = raw_step.max_steps
+            raw_min_conf: Any = raw_step.min_confidence
+            raw_occurrence: Any = raw_step.occurrence
             step: ActionStep | None = raw_step
         elif isinstance(raw_step, dict):
             raw_action = raw_step.get("action")
             raw_percent = raw_step.get("percent", 0)
             raw_seconds = raw_step.get("seconds", 0.2)
+            raw_wheel_index = raw_step.get("wheel_index", 0)
+            raw_max_steps = raw_step.get("max_steps", 15)
+            raw_min_conf = raw_step.get("min_confidence", 0.3)
+            raw_occurrence = raw_step.get("occurrence", 0)
             step = None
         else:
             raw_action = None
             raw_percent = 0
             raw_seconds = 0.2
+            raw_wheel_index = 0
+            raw_max_steps = 15
+            raw_min_conf = 0.3
+            raw_occurrence = 0
             step = None
 
         if raw_action == "scroll" and isinstance(raw_percent, bool):
@@ -267,6 +296,28 @@ def _parse_and_validate_batch_steps(
                 f"Invalid wait duration: {raw_seconds!r} "
                 f"(must be between 0.0 and {MAX_BATCH_STEP_WAIT_SEC:.1f}s)"
             )
+        if raw_action == "set_picker":
+            if isinstance(raw_wheel_index, bool):
+                raise ValueError(
+                    f"Invalid wheel_index: {raw_wheel_index!r} "
+                    "(must be an integer between 0 and 10)"
+                )
+            if isinstance(raw_max_steps, bool):
+                raise ValueError(
+                    f"Invalid max_steps: {raw_max_steps!r} "
+                    "(must be an integer between 1 and 30)"
+                )
+        if raw_action == "tap_ocr":
+            if isinstance(raw_min_conf, bool):
+                raise ValueError(
+                    f"Invalid min_confidence: {raw_min_conf!r} "
+                    "(must be a float between 0.0 and 1.0)"
+                )
+            if isinstance(raw_occurrence, bool):
+                raise ValueError(
+                    f"Invalid occurrence: {raw_occurrence!r} "
+                    "(must be an integer between -100 and 100)"
+                )
 
         if step is None:
             step = ActionStep.model_validate(raw_step)
@@ -289,6 +340,23 @@ def _parse_and_validate_batch_steps(
             validated_urls[idx] = validate_url(step.url)
         elif step.action == "scroll":
             _validate_bounded_int("percent", step.percent, minimum=0, maximum=100)
+        elif step.action == "set_picker":
+            raw_target = step.target_value if step.target_value is not None else step.text
+            if not isinstance(raw_target, str) or not raw_target.strip():
+                raise ValueError("set_picker step requires target_value (or text)")
+            _validate_bounded_int("wheel_index", step.wheel_index, minimum=0, maximum=10)
+            _validate_bounded_int("max_steps", step.max_steps, minimum=1, maximum=30)
+            clean_order = str(step.order or "auto").strip().lower()
+            if clean_order not in {"auto", "next", "previous"}:
+                raise ValueError(
+                    f"Invalid order: {step.order!r} (expected 'auto', 'next', or 'previous')"
+                )
+        elif step.action == "tap_ocr":
+            _compile_ocr_regex(step.pattern or "")
+            validate_bounded_float(
+                "min_confidence", step.min_confidence, minimum=0.0, maximum=1.0
+            )
+            _validate_bounded_int("occurrence", step.occurrence, minimum=-100, maximum=100)
 
     if total_wait_sec > MAX_BATCH_WAIT_SEC:
         raise ValueError(
@@ -1274,35 +1342,78 @@ class Fleet:
                     near_text=clean_near,
                     include_post_hint=include_post_hint,
                 )
-            src_tok = _active_pulse_source.set("tap_element")
-            em_tok = _pulse_emitted_in_scope.set(False)
-            try:
-                async with self.session(clean, "tap_element") as sess:
-                    res = await sess.tap_element(
-                        text=text,
-                        resource_id=resource_id,
-                        desc=desc,
-                        include_post_hint=include_post_hint,
-                    )
-                already_emitted = _pulse_emitted_in_scope.get()
-            finally:
-                _active_pulse_source.reset(src_tok)
-                _pulse_emitted_in_scope.reset(em_tok)
-            if not already_emitted and isinstance(res, dict):
-                coords = await self._extract_tap_pct(clean, res)
-                if coords is not None:
-                    failed, _ = _is_driver_action_failed(res)
-                    await self._emit_action_pulse(
-                        clean,
-                        kind="tap",
-                        source="tap_element",
-                        x_pct=coords[0],
-                        y_pct=coords[1],
-                        ok=not failed,
-                    )
-            return res
+            async with self.session(clean, "tap_element") as sess:
+                return await self.sess_tap_element_resolved(
+                    sess,
+                    text=text,
+                    resource_id=resource_id,
+                    desc=desc,
+                    include_post_hint=include_post_hint,
+                )
 
         return await self._run_with_action_history(clean, "tap_element", details, _exec)
+
+    async def sess_tap_element_resolved(
+        self,
+        sess: DeviceSession,
+        *,
+        text: str | None = None,
+        resource_id: str | None = None,
+        desc: str | None = None,
+        near_text: str | None = None,
+        include_post_hint: bool = False,
+    ) -> dict[str, Any]:
+        """Resolve and tap an element on an already-locked DeviceSession (no lock acquire)."""
+        serial = sess.serial
+        selector = {
+            k: v
+            for k, v in (("text", text), ("resource_id", resource_id), ("desc", desc))
+            if isinstance(v, str) and v.strip()
+        }
+        if not selector:
+            return {
+                "ok": False,
+                "status": "error",
+                "error": "tap_element requires at least one of text, resource_id, or desc",
+            }
+        clean_near = (
+            near_text.strip() if isinstance(near_text, str) and near_text.strip() else None
+        )
+        if clean_near is not None:
+            return await self._tap_element_near_text_with_session(
+                sess,
+                text=text,
+                resource_id=resource_id,
+                desc=desc,
+                near_text=clean_near,
+                include_post_hint=include_post_hint,
+            )
+        src_tok = _active_pulse_source.set("tap_element")
+        em_tok = _pulse_emitted_in_scope.set(False)
+        try:
+            res = await sess.tap_element(
+                text=text,
+                resource_id=resource_id,
+                desc=desc,
+                include_post_hint=include_post_hint,
+            )
+            already_emitted = _pulse_emitted_in_scope.get()
+        finally:
+            _active_pulse_source.reset(src_tok)
+            _pulse_emitted_in_scope.reset(em_tok)
+        if not already_emitted and isinstance(res, dict):
+            coords = await self._extract_tap_pct(serial, res)
+            if coords is not None:
+                failed, _ = _is_driver_action_failed(res)
+                await self._emit_action_pulse(
+                    serial,
+                    kind="tap",
+                    source="tap_element",
+                    x_pct=coords[0],
+                    y_pct=coords[1],
+                    ok=not failed,
+                )
+        return res
 
     async def _tap_element_near_text(
         self,
@@ -1314,6 +1425,46 @@ class Fleet:
         near_text: str,
         include_post_hint: bool = False,
     ) -> dict[str, Any]:
+        async with self.session(serial, "tap_element") as sess:
+            nodes = await sess.get_ui_tree()
+        resolved, err = self._resolve_near_text_target(
+            nodes, text=text, resource_id=resource_id, desc=desc, near_text=near_text
+        )
+        if err is not None or resolved is None:
+            return err or {"ok": False, "status": "not_found", "error": "Element not found"}
+        x_pct, y_pct, selector, matched, anchor_node = resolved
+        src_tok = _active_pulse_source.set("tap_element")
+        em_tok = _pulse_emitted_in_scope.set(False)
+        try:
+            tap_res = await self.tap_coordinates(serial, x_pct, y_pct)
+        finally:
+            _active_pulse_source.reset(src_tok)
+            _pulse_emitted_in_scope.reset(em_tok)
+        out: dict[str, Any] = {
+            **tap_res,
+            "selector": selector,
+            "matched_ref": matched.ref,
+            "matched_text": matched.text,
+            "matched_bounds": matched.bounds,
+            "anchor_ref": anchor_node.ref,
+            "anchor_text": anchor_node.text,
+        }
+        failed, _ = _is_driver_action_failed(tap_res)
+        if include_post_hint and not failed:
+            post_hint = await self._build_near_text_post_hint(serial, len(nodes))
+            if post_hint:
+                out["post_hint"] = post_hint
+        return out
+
+    @staticmethod
+    def _resolve_near_text_target(
+        nodes: list[UiNode],
+        *,
+        text: str | None,
+        resource_id: str | None,
+        desc: str | None,
+        near_text: str,
+    ) -> tuple[tuple[float, float, dict[str, str], UiNode, UiNode] | None, dict[str, Any] | None]:
         selector: dict[str, str] = {"near_text": near_text}
         if text:
             selector["text"] = text
@@ -1321,22 +1472,6 @@ class Fleet:
             selector["resource_id"] = resource_id
         if desc:
             selector["desc"] = desc
-
-        async with self.session(serial, "tap_element") as sess:
-            nodes = await sess.get_ui_tree()
-
-        def _parse_bounds(raw: str) -> tuple[float, float, float, float] | None:
-            m = re.match(
-                r"^\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"
-                r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]\s*$",
-                raw or "",
-            )
-            if not m:
-                return None
-            x1, y1, x2, y2 = (float(m.group(i)) for i in range(1, 5))
-            if x2 <= x1 or y2 <= y1:
-                return None
-            return (x1, y1, x2, y2)
 
         def _matches_anchor(node: UiNode) -> bool:
             needle = near_text.lower()
@@ -1357,7 +1492,7 @@ class Fleet:
         max_x = 0.0
         max_y = 0.0
         for node in nodes:
-            b = _parse_bounds(node.bounds)
+            b = _parse_node_bounds(node.bounds)
             if b is None:
                 continue
             max_x = max(max_x, b[2])
@@ -1368,14 +1503,14 @@ class Fleet:
                 cand_items.append((node, b))
 
         if not anchor_items:
-            return {
+            return None, {
                 "ok": False,
                 "status": "not_found",
                 "error": f"near_text anchor not found: {near_text!r}",
                 "selector": selector,
             }
         if not cand_items:
-            return {
+            return None, {
                 "ok": False,
                 "status": "not_found",
                 "error": "No element matched selector",
@@ -1400,9 +1535,9 @@ class Fleet:
             return (not y_ov, math.hypot(cx - ax, cy - ay), area)
 
         matched = min(cand_items, key=_cand_key)[0]
-        mb = _parse_bounds(matched.bounds)
+        mb = _parse_node_bounds(matched.bounds)
         if mb is None or max_x <= 0.0 or max_y <= 0.0:
-            return {
+            return None, {
                 "ok": False,
                 "status": "not_found",
                 "error": "Matched element has invalid bounds",
@@ -1410,10 +1545,42 @@ class Fleet:
             }
         x_pct = max(0.0, min(100.0, (((mb[0] + mb[2]) / 2.0) / max_x) * 100.0))
         y_pct = max(0.0, min(100.0, (((mb[1] + mb[3]) / 2.0) / max_y) * 100.0))
+        return (x_pct, y_pct, selector, matched, anchor_node), None
+
+    async def _tap_element_near_text_with_session(
+        self,
+        sess: DeviceSession,
+        *,
+        text: str | None,
+        resource_id: str | None,
+        desc: str | None,
+        near_text: str,
+        include_post_hint: bool = False,
+    ) -> dict[str, Any]:
+        serial = sess.serial
+        nodes = await sess.get_ui_tree()
+        resolved, err = self._resolve_near_text_target(
+            nodes, text=text, resource_id=resource_id, desc=desc, near_text=near_text
+        )
+        if err is not None or resolved is None:
+            return err or {"ok": False, "status": "not_found", "error": "Element not found"}
+        x_pct, y_pct, selector, matched, anchor_node = resolved
         src_tok = _active_pulse_source.set("tap_element")
         em_tok = _pulse_emitted_in_scope.set(False)
         try:
-            tap_res = await self.tap_coordinates(serial, x_pct, y_pct)
+            tap_res = await sess.tap_coordinates(x_pct, y_pct)
+            self.clear_visual_qa_state(serial)
+            failed, _ = _is_driver_action_failed(tap_res)
+            _pulse_emitted_in_scope.set(True)
+            await self._emit_action_pulse(
+                serial,
+                kind="tap",
+                source="tap_element",
+                x_pct=x_pct,
+                y_pct=y_pct,
+                duration_ms=0,
+                ok=not failed,
+            )
         finally:
             _active_pulse_source.reset(src_tok)
             _pulse_emitted_in_scope.reset(em_tok)
@@ -1426,9 +1593,8 @@ class Fleet:
             "anchor_ref": anchor_node.ref,
             "anchor_text": anchor_node.text,
         }
-        failed, _ = _is_driver_action_failed(tap_res)
         if include_post_hint and not failed:
-            post_hint = await self._build_near_text_post_hint(serial, len(nodes))
+            post_hint = await self._build_near_text_post_hint_with_session(sess, len(nodes))
             if post_hint:
                 out["post_hint"] = post_hint
         return out
@@ -1438,6 +1604,15 @@ class Fleet:
         serial: str,
         pre_element_count: int,
     ) -> dict[str, Any]:
+        async with self.session(serial, "tap_element") as sess:
+            return await self._build_near_text_post_hint_with_session(sess, pre_element_count)
+
+    async def _build_near_text_post_hint_with_session(
+        self,
+        sess: DeviceSession,
+        pre_element_count: int,
+    ) -> dict[str, Any]:
+        serial = sess.serial
         target_driver = self.driver
         resolver = getattr(target_driver, "_resolve_driver", None)
         if callable(resolver):
@@ -1457,8 +1632,7 @@ class Fleet:
         hint: dict[str, Any] = {}
         try:
             await asyncio.sleep(0.25)
-            async with self.session(serial, "tap_element") as sess:
-                post_nodes = await sess.get_ui_tree()
+            post_nodes = await sess.get_ui_tree()
             hint["element_count"] = len(post_nodes)
             hint["element_count_delta"] = len(post_nodes) - pre_element_count
             if post_nodes:
@@ -1586,6 +1760,22 @@ class Fleet:
             _exec,
         )
 
+    async def sess_dismiss_keyboard(self, sess: DeviceSession) -> dict[str, Any]:
+        """Dismiss the soft keyboard on an already-locked DeviceSession (no broadcast/lock)."""
+        _require_driver_method(
+            self.driver,
+            "set_soft_keyboard",
+            "Driver does not support soft-keyboard toggling",
+        )
+        res = await sess.set_soft_keyboard(visible=False)
+        visible_state = bool(res.get("soft_keyboard_visible", False))
+        self._soft_keyboard_states[sess.serial] = visible_state
+        cached = self.get_cached_inspect(sess.serial)
+        if cached:
+            cached.soft_keyboard_visible = visible_state
+            self._stale_inspect_screenshots.add(sess.serial)
+        return res
+
     async def set_soft_keyboard(
         self, serial: str, visible: bool | None = None
     ) -> dict[str, Any]:
@@ -1598,13 +1788,16 @@ class Fleet:
 
         async def _exec() -> dict[str, Any]:
             async with self.session(clean, "set_soft_keyboard") as sess:
-                res = await sess.set_soft_keyboard(visible=visible)
-                visible_state = bool(res.get("soft_keyboard_visible", False))
-                self._soft_keyboard_states[clean] = visible_state
-                cached = self.get_cached_inspect(clean)
-                if cached:
-                    cached.soft_keyboard_visible = visible_state
-                    self._stale_inspect_screenshots.add(clean)
+                if visible is False:
+                    res = await self.sess_dismiss_keyboard(sess)
+                else:
+                    res = await sess.set_soft_keyboard(visible=visible)
+                    visible_state = bool(res.get("soft_keyboard_visible", False))
+                    self._soft_keyboard_states[clean] = visible_state
+                    cached = self.get_cached_inspect(clean)
+                    if cached:
+                        cached.soft_keyboard_visible = visible_state
+                        self._stale_inspect_screenshots.add(clean)
             await self.broadcast("soft_keyboard_changed", res)
             return res
 
@@ -1786,6 +1979,44 @@ class Fleet:
             clean, "open_deep_link", {"uri": safe_uri}, _exec
         )
 
+    async def sess_set_picker_value(
+        self,
+        sess: DeviceSession,
+        *,
+        target_value: str,
+        wheel_index: int = 0,
+        max_steps: int = 15,
+        order: str = "auto",
+    ) -> dict[str, Any]:
+        """Set a picker wheel value on an already-locked DeviceSession (no lock acquire)."""
+        serial = sess.serial
+        target = str(target_value or "").strip()
+        if not target:
+            raise ValueError("target_value must be a non-empty string")
+        clean_order = str(order or "auto").strip().lower()
+        if clean_order not in {"auto", "next", "previous"}:
+            raise ValueError(f"Invalid order: {order!r} (expected 'auto', 'next', or 'previous')")
+        clean_wheel = _validate_bounded_int("wheel_index", wheel_index, minimum=0, maximum=10)
+        clean_steps = _validate_bounded_int("max_steps", max_steps, minimum=1, maximum=30)
+        res = await sess.set_picker_value(
+            target,
+            wheel_index=clean_wheel,
+            max_steps=clean_steps,
+            order=clean_order,
+        )
+        failed, _ = _is_driver_action_failed(res)
+        if isinstance(res, dict) and "x_pct" in res and "y_pct" in res:
+            with suppress(TypeError, ValueError):
+                await self._emit_action_pulse(
+                    serial,
+                    kind="picker",
+                    source="set_picker_value",
+                    x_pct=float(res["x_pct"]),
+                    y_pct=float(res["y_pct"]),
+                    ok=not failed,
+                )
+        return res
+
     async def set_picker_value(
         self,
         serial: str,
@@ -1808,23 +2039,14 @@ class Fleet:
 
         async def _exec() -> dict[str, Any]:
             async with self.session(clean, "set_picker_value") as sess:
-                res = await sess.set_picker_value(
-                    target,
+                res = await self.sess_set_picker_value(
+                    sess,
+                    target_value=target,
                     wheel_index=clean_wheel,
                     max_steps=clean_steps,
                     order=clean_order,
                 )
             failed, _ = _is_driver_action_failed(res)
-            if isinstance(res, dict) and "x_pct" in res and "y_pct" in res:
-                with suppress(TypeError, ValueError):
-                    await self._emit_action_pulse(
-                        clean,
-                        kind="picker",
-                        source="set_picker_value",
-                        x_pct=float(res["x_pct"]),
-                        y_pct=float(res["y_pct"]),
-                        ok=not failed,
-                    )
             if observe_delta:
                 delta_res = await self.get_screen_delta(
                     clean,
@@ -2105,6 +2327,7 @@ class Fleet:
                         text=step["text"],
                         resource_id=step["resource_id"],
                         desc=step["content_desc"],
+                        near_text=step.get("near_text"),
                     )
                     if res.get("ok") is False or res.get("status") in {
                         "not_found",
@@ -2114,7 +2337,19 @@ class Fleet:
                         return await _fail_workflow(
                             idx,
                             action,
-                            str(res.get("reason") or "tap_element target not found"),
+                            str(
+                                res.get("reason")
+                                or res.get("error")
+                                or "tap_element target not found"
+                            ),
+                        )
+                elif action == "dismiss_keyboard":
+                    res = await self.set_soft_keyboard(clean, visible=False)
+                    if res.get("ok") is False or res.get("status") in {"error", "failed"}:
+                        return await _fail_workflow(
+                            idx,
+                            action,
+                            str(res.get("reason") or res.get("error") or "dismiss_keyboard failed"),
                         )
                 elif action == "input_text":
                     rendered = render_otp_template(step["text"], captured_otp)
@@ -2333,11 +2568,18 @@ class Fleet:
         clean = validate_serial(serial)
         parsed_steps, validated_urls = _parse_and_validate_batch_steps(steps)
         results: list[dict[str, Any]] = []
+        pending_kbd_broadcasts: list[dict[str, Any]] = []
+        failed_step: int | None = None
         async with self.session(clean, "batch_actions") as sess:
             for idx, step in enumerate(parsed_steps):
                 if step.action == "tap":
-                    out = await sess.tap_element(
-                        text=step.text, resource_id=step.resource_id, desc=step.desc
+                    out = await self.sess_tap_element_resolved(
+                        sess,
+                        text=step.text,
+                        resource_id=step.resource_id,
+                        desc=step.desc,
+                        near_text=step.near_text,
+                        include_post_hint=step.include_post_hint,
                     )
                 elif step.action == "input_text":
                     out = await sess.input_text_safe(
@@ -2358,11 +2600,36 @@ class Fleet:
                 elif step.action == "wait":
                     await asyncio.sleep(step.seconds)
                     out = {"status": "ok", "waited_sec": step.seconds}
+                elif step.action == "dismiss_keyboard":
+                    out = await self.sess_dismiss_keyboard(sess)
+                    pending_kbd_broadcasts.append(out)
+                elif step.action == "set_picker":
+                    target_val = (
+                        step.target_value if step.target_value is not None else (step.text or "")
+                    )
+                    out = await self.sess_set_picker_value(
+                        sess,
+                        target_value=target_val,
+                        wheel_index=step.wheel_index,
+                        max_steps=step.max_steps,
+                        order=step.order,
+                    )
+                elif step.action == "tap_ocr":
+                    out = await self.sess_tap_ocr_text(
+                        sess,
+                        pattern=step.pattern or "",
+                        min_confidence=step.min_confidence,
+                        occurrence=step.occurrence,
+                    )
                 else:
                     raise ValueError(f"Unsupported action: {step.action}")
 
                 results.append({"step": idx + 1, "action": step.action, "result": out})
-                if out.get("status") == "not_found":
+                if isinstance(out, dict) and (
+                    out.get("status") in {"not_found", "failed", "error"}
+                    or out.get("ok") is False
+                ):
+                    failed_step = idx + 1
                     break
 
             ui_tree = (
@@ -2370,14 +2637,20 @@ class Fleet:
                 if return_ui_tree
                 else []
             )
+        for kbd_payload in pending_kbd_broadcasts:
+            await self.broadcast("soft_keyboard_changed", kbd_payload)
         self.clear_visual_qa_state(clean)
-        return {
-            "status": "ok",
+        payload: dict[str, Any] = {
+            "status": "ok" if failed_step is None else "failed",
             "serial": clean,
             "executed": len(results),
             "results": results,
             "ui_tree": ui_tree,
         }
+        if failed_step is not None:
+            payload["ok"] = False
+            payload["failed_step"] = failed_step
+        return payload
 
     async def _gather_per_serial[T](
         self,
@@ -2873,6 +3146,98 @@ class Fleet:
 
         boxes, orientation, dhash_val = await asyncio.to_thread(_extract)
         return True, boxes, orientation, dhash_val, None
+
+    async def sess_tap_ocr_text(
+        self,
+        sess: DeviceSession,
+        *,
+        pattern: str,
+        min_confidence: float = 0.3,
+        occurrence: int = 0,
+    ) -> dict[str, Any]:
+        """Match an OCR regex and tap its center on an already-locked DeviceSession."""
+        serial = sess.serial
+        compiled = _compile_ocr_regex(pattern)
+        clean_conf = validate_bounded_float(
+            "min_confidence", min_confidence, minimum=0.0, maximum=1.0
+        )
+        png_bytes = await sess.take_screenshot()
+        if await asyncio.to_thread(is_black_screen, png_bytes):
+            self.mark_status(serial, DeviceStatus.HITL_REQUIRED)
+            return {
+                "ok": False,
+                "status": "error",
+                "serial": serial,
+                "flag_secure": True,
+                "hitl_triggered": False,
+                "error": "FLAG_SECURE or black screen detected",
+            }
+        semantics = await asyncio.to_thread(
+            analyze_frame_semantics,
+            png_bytes,
+            min_confidence=clean_conf,
+            include_som_image=False,
+        )
+        boxes_raw = semantics.get("boxes")
+        boxes = list(boxes_raw) if isinstance(boxes_raw, list) else []
+        matches = [
+            b for b in boxes if isinstance(b, dict) and compiled.search(str(b.get("text", "")))
+        ]
+        matched = matches[occurrence] if -len(matches) <= occurrence < len(matches) else None
+        if matched is None:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "serial": serial,
+                "error": f"OCR pattern not found: {pattern!r} (occurrence={occurrence})",
+                "hitl_triggered": False,
+            }
+        center = matched.get("center_pct")
+        if not isinstance(center, (list, tuple)) or len(center) < 2:
+            return {
+                "ok": False,
+                "status": "error",
+                "serial": serial,
+                "error": "Matched OCR box missing center_pct coordinates",
+                "matched": matched,
+            }
+        cx = max(0.0, min(100.0, float(center[0])))
+        cy = max(0.0, min(100.0, float(center[1])))
+        src_tok = _active_pulse_source.set("tap_ocr_text")
+        em_tok = _pulse_emitted_in_scope.set(False)
+        try:
+            tap_res = await sess.tap_coordinates(cx, cy)
+            self.clear_visual_qa_state(serial)
+            failed, reason = _is_driver_action_failed(tap_res)
+            _pulse_emitted_in_scope.set(True)
+            await self._emit_action_pulse(
+                serial,
+                kind="tap",
+                source="tap_ocr_text",
+                x_pct=cx,
+                y_pct=cy,
+                duration_ms=0,
+                ok=not failed,
+            )
+        finally:
+            _active_pulse_source.reset(src_tok)
+            _pulse_emitted_in_scope.reset(em_tok)
+        if failed:
+            return {
+                "ok": False,
+                "status": "error",
+                "serial": serial,
+                "error": reason,
+                "matched": matched,
+                "tap": tap_res,
+            }
+        return {
+            "ok": True,
+            "status": "ok",
+            "serial": serial,
+            "matched": matched,
+            "tap": tap_res,
+        }
 
     async def tap_ocr_text(
         self,
