@@ -1154,16 +1154,26 @@ class IosWebKitDriver:
             }
         self._invalidate_qa_cache(clean)
         extra = wda_res if isinstance(wda_res, dict) else {}
-        return {
+        ok = bool(extra.get("ok", True))
+        already_hidden = bool(extra.get("already_hidden", False))
+        dismissed = bool(extra.get("dismissed", ok and not already_hidden))
+        kb_visible = bool(extra.get("soft_keyboard_visible", not ok))
+        action = "noop" if already_hidden else ("hide" if dismissed else "hide_failed")
+        result: dict[str, Any] = {
             "serial": clean,
-            "status": "ok",
-            "ok": bool(extra.get("ok", True)),
-            "soft_keyboard_visible": False,
+            "status": "ok" if ok else "error",
+            "ok": ok,
+            "soft_keyboard_visible": kb_visible,
             "requested_visible": False if visible is False else None,
-            "action": "noop" if extra.get("already_hidden") else "hide",
-            "dismissed": bool(extra.get("dismissed", not extra.get("already_hidden", False))),
-            "already_hidden": bool(extra.get("already_hidden", False)),
+            "action": action,
+            "dismissed": dismissed,
+            "already_hidden": already_hidden,
         }
+        if "method" in extra:
+            result["method"] = extra["method"]
+        if "error" in extra:
+            result["error"] = extra["error"]
+        return result
 
     async def set_picker_value(
         self,

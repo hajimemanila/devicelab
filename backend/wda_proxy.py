@@ -615,37 +615,110 @@ class WdaProxyClient:
         )
         return {"status": "ok", "button": name}
 
-    async def dismiss_keyboard(self) -> dict[str, Any]:
-        payload = await self._request_with_session(
-            "POST",
-            "/session/{sid}/wda/keyboard/dismiss",
-            json_body={},
-            allow_error_payload=True,
+    async def _is_keyboard_present(self) -> bool:
+        ids = await self.find_elements("class name", "XCUIElementTypeKeyboard")
+        return bool(ids)
+
+    async def _find_toolbar_dismiss_rect(self) -> dict[str, float] | None:
+        dismiss_tokens = {"完了", "done", "dismiss", "hide keyboard", "hide"}
+        btn_ids = await self.find_elements(
+            "xpath", "//XCUIElementTypeToolbar//XCUIElementTypeButton"
         )
-        http_status = payload.get("_http_status")
-        if isinstance(http_status, int) and http_status >= 400:
-            value = payload.get("value")
-            err_parts = [str(payload.get("error") or ""), str(payload.get("message") or "")]
-            if isinstance(value, dict):
-                err_parts.extend(
-                    [str(value.get("error") or ""), str(value.get("message") or "")]
-                )
-            elif isinstance(value, str):
-                err_parts.append(value)
-            err_text = " ".join(err_parts).lower()
-            if "keyboard" in err_text and any(
-                token in err_text
-                for token in (
-                    "not present",
-                    "no keyboard",
-                    "not visible",
-                    "not shown",
-                    "not active",
-                )
-            ):
-                return {"ok": True, "dismissed": False, "already_hidden": True}
-            raise WdaUnavailableError(f"WDA command failed (HTTP {http_status})")
-        return {"ok": True, "dismissed": True, "already_hidden": False}
+        for bid in btn_ids:
+            try:
+                name = (await self.get_element_attribute(bid, "name") or "").strip().lower()
+                label = (await self.get_element_attribute(bid, "label") or "").strip().lower()
+            except WdaUnavailableError:
+                continue
+            if name not in dismiss_tokens and label not in dismiss_tokens:
+                continue
+            try:
+                rect = await self.get_element_rect(bid)
+            except WdaUnavailableError:
+                continue
+            if rect.get("width", 0.0) > 0.0 and rect.get("height", 0.0) > 0.0:
+                return rect
+        return None
+
+    async def dismiss_keyboard(self) -> dict[str, Any]:
+        async with self.tree_snapshot_scope():
+            if not await self._is_keyboard_present():
+                return {
+                    "ok": True,
+                    "dismissed": False,
+                    "already_hidden": True,
+                    "soft_keyboard_visible": False,
+                }
+
+            payload = await self._request_with_session(
+                "POST",
+                "/session/{sid}/wda/keyboard/dismiss",
+                json_body={},
+                allow_error_payload=True,
+            )
+            http_status = payload.get("_http_status")
+            if isinstance(http_status, int) and http_status >= 400:
+                value = payload.get("value")
+                err_parts = [str(payload.get("error") or ""), str(payload.get("message") or "")]
+                if isinstance(value, dict):
+                    err_parts.extend(
+                        [str(value.get("error") or ""), str(value.get("message") or "")]
+                    )
+                elif isinstance(value, str):
+                    err_parts.append(value)
+                err_text = " ".join(err_parts).lower()
+                if "keyboard" in err_text and any(
+                    token in err_text
+                    for token in (
+                        "not present",
+                        "no keyboard",
+                        "not visible",
+                        "not shown",
+                        "not active",
+                    )
+                ):
+                    return {
+                        "ok": True,
+                        "dismissed": False,
+                        "already_hidden": True,
+                        "soft_keyboard_visible": False,
+                    }
+                raise WdaUnavailableError(f"WDA command failed (HTTP {http_status})")
+
+            await asyncio.sleep(0.2)
+            if not await self._is_keyboard_present():
+                return {
+                    "ok": True,
+                    "dismissed": True,
+                    "already_hidden": False,
+                    "soft_keyboard_visible": False,
+                    "method": "wda_dismiss",
+                }
+
+            # Fallback for iOS Safari where /wda/keyboard/dismiss returns HTTP 200 as a no-op
+            # and toolbar '完了'/'Done' button may report visible='false' with a valid rect.
+            rect = await self._find_toolbar_dismiss_rect()
+            if rect is not None:
+                cx = rect["x"] + rect["width"] / 2.0
+                cy = rect["y"] + rect["height"] / 2.0
+                await self.tap(cx, cy)
+                await asyncio.sleep(0.35)
+                if not await self._is_keyboard_present():
+                    return {
+                        "ok": True,
+                        "dismissed": True,
+                        "already_hidden": False,
+                        "soft_keyboard_visible": False,
+                        "method": "toolbar_tap",
+                    }
+
+            return {
+                "ok": False,
+                "dismissed": False,
+                "already_hidden": False,
+                "soft_keyboard_visible": True,
+                "error": "Keyboard remained visible after dismiss and toolbar fallback",
+            }
 
     async def launch_app(self, bundle_id: str) -> dict[str, Any]:
         await self._request_with_session(

@@ -42,42 +42,163 @@ async def test_wda_proxy_dismiss_keyboard_success_noop_and_error() -> None:
         client._settings_applied = True
         return client
 
+    def _settings_resp() -> httpx.Response:
+        return httpx.Response(200, json={"value": {}, "sessionId": "sess-1"})
+
+    # 1. Keyboard present -> /wda/keyboard/dismiss closes it cleanly.
+    kb_state = {"present": True}
     seen_paths: list[str] = []
 
     def _ok_handler(request: httpx.Request) -> httpx.Response:
-        seen_paths.append(f"{request.method} {request.url.path}")
-        return httpx.Response(200, json={"value": None, "sessionId": "sess-1"})
+        path = f"{request.method} {request.url.path}"
+        seen_paths.append(path)
+        if request.url.path.endswith("/appium/settings"):
+            return _settings_resp()
+        if request.url.path.endswith("/elements"):
+            return httpx.Response(
+                200,
+                json={"value": ([{"ELEMENT": "kb-1"}] if kb_state["present"] else [])},
+            )
+        if request.url.path.endswith("/wda/keyboard/dismiss"):
+            kb_state["present"] = False
+            return httpx.Response(200, json={"value": None, "sessionId": "sess-1"})
+        return httpx.Response(404, json={"value": {"message": "unexpected"}})
 
     c_ok = _make_client(_ok_handler)
     res_ok = await c_ok.dismiss_keyboard()
-    assert res_ok == {"ok": True, "dismissed": True, "already_hidden": False}
-    assert seen_paths == ["POST /session/sess-1/wda/keyboard/dismiss"]
+    assert res_ok == {
+        "ok": True,
+        "dismissed": True,
+        "already_hidden": False,
+        "soft_keyboard_visible": False,
+        "method": "wda_dismiss",
+    }
+    assert "POST /session/sess-1/wda/keyboard/dismiss" in seen_paths
     await c_ok._http_client.aclose()
 
-    def _not_present_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            400,
-            json={
-                "value": {
-                    "error": "unknown error",
-                    "message": "Error Domain=com.facebook.WebDriverAgent Code=1 "
-                    "\"Keyboard is not present\"",
-                }
-            },
-        )
+    # 2. Keyboard already absent -> already_hidden=True, dismissed=False without calling dismiss.
+    seen_hidden: list[str] = []
 
-    c_hidden = _make_client(_not_present_handler)
+    def _already_hidden_handler(request: httpx.Request) -> httpx.Response:
+        seen_hidden.append(f"{request.method} {request.url.path}")
+        if request.url.path.endswith("/appium/settings"):
+            return _settings_resp()
+        if request.url.path.endswith("/elements"):
+            return httpx.Response(200, json={"value": []})
+        return httpx.Response(500, json={"value": {"message": "should not be called"}})
+
+    c_hidden = _make_client(_already_hidden_handler)
     res_hidden = await c_hidden.dismiss_keyboard()
-    assert res_hidden == {"ok": True, "dismissed": False, "already_hidden": True}
+    assert res_hidden == {
+        "ok": True,
+        "dismissed": False,
+        "already_hidden": True,
+        "soft_keyboard_visible": False,
+    }
+    assert not any(p.endswith("/wda/keyboard/dismiss") for p in seen_hidden)
     await c_hidden._http_client.aclose()
 
+    # 3. Real WDA 500 error still raises WdaUnavailableError.
     def _err_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/appium/settings"):
+            return _settings_resp()
+        if request.url.path.endswith("/elements"):
+            return httpx.Response(200, json={"value": [{"ELEMENT": "kb-1"}]})
         return httpx.Response(500, json={"value": {"message": "internal server error"}})
 
     c_err = _make_client(_err_handler)
     with pytest.raises(WdaUnavailableError):
         await c_err.dismiss_keyboard()
     await c_err._http_client.aclose()
+
+
+async def test_wda_proxy_dismiss_keyboard_toolbar_done_fallback() -> None:
+    import json
+
+    transport_state = {"kb_present": True, "tapped_xy": None}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/appium/settings"):
+            return httpx.Response(200, json={"value": {}})
+        if path.endswith("/elements"):
+            body = json.loads(request.content.decode())
+            if body.get("value") == "XCUIElementTypeKeyboard":
+                kb_val = [{"ELEMENT": "kb-1"}] if transport_state["kb_present"] else []
+                return httpx.Response(200, json={"value": kb_val})
+            return httpx.Response(200, json={"value": [{"ELEMENT": "btn-done"}]})
+        if path.endswith("/wda/keyboard/dismiss"):
+            # Simulate iOS 27.2.1 Safari silent no-op HTTP 200
+            return httpx.Response(200, json={"value": None})
+        if path.endswith("/btn-done/attribute/name"):
+            return httpx.Response(200, json={"value": "完了"})
+        if path.endswith("/btn-done/attribute/label"):
+            return httpx.Response(200, json={"value": "完了"})
+        if path.endswith("/btn-done/attribute/visible"):
+            return httpx.Response(200, json={"value": "false"})
+        if path.endswith("/btn-done/rect"):
+            return httpx.Response(
+                200, json={"value": {"x": 320, "y": 490, "width": 50, "height": 38}}
+            )
+        if path.endswith("/actions"):
+            body = json.loads(request.content.decode())
+            move = body["actions"][0]["actions"][0]
+            transport_state["tapped_xy"] = (move["x"], move["y"])
+            transport_state["kb_present"] = False
+            return httpx.Response(200, json={"value": None})
+        return httpx.Response(404, json={"value": {"message": f"unexpected {path}"}})
+
+    client = WdaProxyClient(
+        wda_url="http://127.0.0.1:8100",
+        transport=httpx.MockTransport(_handler),
+    )
+    client._session_id = "sess-1"
+    client._settings_applied = True
+    try:
+        res = await client.dismiss_keyboard()
+    finally:
+        await client._http_client.aclose()
+
+    assert transport_state["tapped_xy"] == (345, 509)
+    assert res == {
+        "ok": True,
+        "dismissed": True,
+        "already_hidden": False,
+        "soft_keyboard_visible": False,
+        "method": "toolbar_tap",
+    }
+
+
+async def test_wda_proxy_dismiss_keyboard_stays_visible_reports_honest_failure() -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/appium/settings"):
+            return httpx.Response(200, json={"value": {}})
+        if path.endswith("/elements"):
+            import json
+
+            body = json.loads(request.content.decode())
+            if body.get("value") == "XCUIElementTypeKeyboard":
+                return httpx.Response(200, json={"value": [{"ELEMENT": "kb-1"}]})
+            return httpx.Response(200, json={"value": []})
+        if path.endswith("/wda/keyboard/dismiss"):
+            return httpx.Response(200, json={"value": None})
+        return httpx.Response(404, json={"value": {"message": f"unexpected {path}"}})
+
+    client = WdaProxyClient(
+        wda_url="http://127.0.0.1:8100",
+        transport=httpx.MockTransport(_handler),
+    )
+    client._session_id = "sess-1"
+    client._settings_applied = True
+    try:
+        res = await client.dismiss_keyboard()
+    finally:
+        await client._http_client.aclose()
+
+    assert res["ok"] is False
+    assert res["dismissed"] is False
+    assert res["soft_keyboard_visible"] is True
 
 
 async def test_ios_driver_set_soft_keyboard() -> None:
@@ -108,7 +229,20 @@ async def test_ios_driver_set_soft_keyboard() -> None:
     assert r_none["action"] == "noop"
     assert r_none["already_hidden"] is True
     assert r_none["dismissed"] is False
-    assert calls == ["dismiss", "dismiss"]
+    next_res = {
+        "ok": False,
+        "dismissed": False,
+        "already_hidden": False,
+        "soft_keyboard_visible": True,
+        "error": "still visible",
+    }
+    r_fail = await drv.set_soft_keyboard("mock-ios-01", visible=False)
+    assert r_fail["ok"] is False
+    assert r_fail["status"] == "error"
+    assert r_fail["soft_keyboard_visible"] is True
+    assert r_fail["dismissed"] is False
+    assert r_fail["action"] == "hide_failed"
+    assert calls == ["dismiss", "dismiss", "dismiss"]
 
 
 async def test_mcp_dismiss_keyboard_forwards_and_tag_count(
