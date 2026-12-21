@@ -37,6 +37,12 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.automations import AutomationRunner
+from backend.core.action_history_store import (
+    ActionHistoryStore,
+    action_caller_scope,
+    resolve_action_history_db_path,
+    should_enable_action_history_disk,
+)
 from backend.core.action_pulse_store import (
     ActionPulseStore,
     resolve_action_pulse_db_path,
@@ -171,6 +177,20 @@ def build_default_csp(scrcpy_embed_base_url: str | None = None) -> str:
 
 
 _WDA_HUMAN_ACTION_RE = re.compile(r"^/api/devices/([^/]+)/wda/(tap|swipe|home|keys)$")
+
+
+class ActionCallerMiddleware:
+    """Pure ASGI middleware tagging REST API requests with caller='api'."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope.get("path", "").startswith("/api/"):
+            with action_caller_scope("api"):
+                await self.app(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
 class WdaHumanInteractionMiddleware:
@@ -524,6 +544,12 @@ def create_app(
         action_pulse_store = ActionPulseStore(
             resolve_action_pulse_db_path(default_dir=automation_state_path.parent)
         )
+    history_enabled = should_enable_action_history_disk(driver_mode=runtime.driver_mode)
+    action_history_store = ActionHistoryStore(
+        resolve_action_history_db_path(default_dir=automation_state_path.parent),
+        enabled=history_enabled,
+    )
+    runtime.fleet.configure_action_history(enabled=history_enabled, store=action_history_store)
 
     async def _action_pulse_relay_loop(store: ActionPulseStore) -> None:
         last_seq = await asyncio.to_thread(store.latest_seq)
@@ -565,12 +591,14 @@ def create_app(
 
     app = FastAPI(title="DeviceLab API", version="0.1.0", lifespan=_lifespan)
     app.add_middleware(WdaHumanInteractionMiddleware, fleet=runtime.fleet)
+    app.add_middleware(ActionCallerMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
     app.state.runtime = runtime
     app.state.api_token = token
     app.state.wda_client = wda_client
     app.state.wda_registry = reg
     app.state.action_pulse_store = action_pulse_store
+    app.state.action_history_store = action_history_store
     preview_cache: OrderedDict[tuple[str, int, str], tuple[float, bytes, str, str]] = OrderedDict()
     preview_cache_bytes = 0
     preview_locks: dict[str, asyncio.Lock] = {}
@@ -1527,6 +1555,33 @@ def create_app(
             **entry,
             "snapshot": automation_runner.snapshot(),
         }
+
+    @app.get("/api/action-history")
+    async def get_action_history(
+        serial: str | None = Query(default=None),
+        caller: str | None = Query(default=None),
+        since_seq: int | None = Query(default=None, ge=0),
+        limit: int = Query(default=50),
+        order: str = Query(default="desc"),
+    ) -> dict[str, Any]:
+        clean_serial = _safe_serial(serial) if serial is not None and serial.strip() else None
+        clean_caller: str | None = None
+        if caller is not None and caller.strip():
+            clean_caller = caller.strip().lower()
+            if clean_caller not in {"api", "mcp", "automation", "cli"}:
+                raise HTTPException(status_code=400, detail=f"Invalid caller: {caller}")
+        clean_order = order.strip().lower()
+        if clean_order not in ("asc", "desc"):
+            raise HTTPException(status_code=400, detail=f"Invalid order: {order}")
+        clamped_limit = max(1, min(200, int(limit)))
+        return await asyncio.to_thread(
+            action_history_store.list_actions,
+            serial=clean_serial,
+            caller=clean_caller,
+            since_seq=since_seq,
+            limit=clamped_limit,
+            order=clean_order,
+        )
 
     @app.get("/api/automations/events")
     async def get_automation_events(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import logging
 import os
 from collections import OrderedDict
@@ -19,6 +20,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from backend.automations import AutomationRunner
+from backend.core.action_history_store import action_caller_scope
 from backend.core.audit_bundle import AuditBundleGenerator
 from backend.core.drivers.composite import CompositeDeviceDriver
 from backend.core.drivers.ios_webkit import IosWebKitDriver
@@ -707,11 +709,17 @@ def create_mcp_server(
         def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
             tool_name = fn.__name__
             if _enabled(tool_name):
+
+                @functools.wraps(fn)
+                async def _tagged_tool(*args: Any, **kwargs: Any) -> Any:
+                    with action_caller_scope("mcp"):
+                        return await fn(*args, **kwargs)
+
                 mcp.tool(
                     name=tool_name,
                     description=description,
                     meta={"tags": [TOOL_TAGS[tool_name]]},
-                )(fn)
+                )(_tagged_tool)
             return fn
 
         return decorator

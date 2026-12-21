@@ -28,6 +28,10 @@ from backend.automations.vision_assist import (
     hamming_distance,
     match_ocr_pattern,
 )
+from backend.core.action_history_store import (
+    ActionHistoryStore,
+    should_enable_action_history_disk,
+)
 from backend.core.action_pulse_store import (
     ActionPulseStore,
     build_action_pulse_payload,
@@ -79,6 +83,9 @@ _active_pulse_source: contextvars.ContextVar[str | None] = contextvars.ContextVa
 )
 _pulse_emitted_in_scope: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_pulse_emitted_in_scope", default=False
+)
+_action_history_active: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_action_history_active", default=False
 )
 _ACTION_PULSE_MODES = frozenset({"direct", "ipc", "off"})
 _BOUNDS_RECT_RE = re.compile(
@@ -611,6 +618,119 @@ class Fleet:
             "off" if (env_driver == "mock" and not env_pulse_db) else "ipc"
         )
         self._action_pulse_store: ActionPulseStore | None = None
+        self._action_history_enabled: bool = should_enable_action_history_disk(
+            driver_mode=env_driver
+        )
+        self._action_history_store: ActionHistoryStore | None = None
+
+    def configure_action_history(
+        self,
+        *,
+        enabled: bool | None = None,
+        store: ActionHistoryStore | None = None,
+    ) -> None:
+        if enabled is not None:
+            self._action_history_enabled = bool(enabled)
+        if store is not None:
+            self._action_history_store = store
+            self._action_history_enabled = store.enabled
+
+    def _get_action_history_store(self) -> ActionHistoryStore | None:
+        if self._action_history_store is not None:
+            return self._action_history_store if self._action_history_enabled else None
+        if not should_enable_action_history_disk():
+            return None
+        if not self._action_history_enabled:
+            return None
+        self._action_history_store = ActionHistoryStore(enabled=True)
+        return self._action_history_store
+
+    async def _run_with_action_history(
+        self,
+        serial: str,
+        action: str,
+        details: dict[str, Any],
+        coro_fn: Callable[[], Coroutine[Any, Any, dict[str, Any]]],
+    ) -> dict[str, Any]:
+        if _action_history_active.get():
+            return await coro_fn()
+        tok = _action_history_active.set(True)
+        t0 = time.monotonic()
+        ok = True
+        merged_details: dict[str, Any] = dict(details)
+        summary = action
+        try:
+            res = await coro_fn()
+            failed, reason = _is_driver_action_failed(res)
+            ok = not failed
+            if isinstance(res, dict):
+                if res.get("matched_ref"):
+                    merged_details["matched_ref"] = res["matched_ref"]
+                if res.get("stage"):
+                    merged_details["stage"] = res["stage"]
+                if "swipes" in res:
+                    merged_details["swipes"] = res["swipes"]
+                if "found" in res:
+                    merged_details["found"] = bool(res["found"])
+                if "reached_end" in res:
+                    merged_details["reached_end"] = bool(res["reached_end"])
+                post_hint = res.get("post_hint")
+                if isinstance(post_hint, dict):
+                    if post_hint.get("active_app"):
+                        merged_details["active_app"] = post_hint["active_app"]
+                    if post_hint.get("nav_title"):
+                        merged_details["nav_title"] = post_hint["nav_title"]
+                if failed and reason:
+                    merged_details["error"] = reason
+            summary = self._build_action_history_summary(action, merged_details, ok=ok)
+            return res
+        except Exception as exc:
+            ok = False
+            merged_details["error"] = str(exc)
+            summary = self._build_action_history_summary(action, merged_details, ok=False)
+            raise
+        finally:
+            elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
+            _action_history_active.reset(tok)
+            store = self._get_action_history_store()
+            if store is not None:
+                await asyncio.to_thread(
+                    store.record,
+                    serial,
+                    action,
+                    ok=ok,
+                    elapsed_ms=elapsed_ms,
+                    summary=summary,
+                    details=merged_details,
+                )
+
+    @staticmethod
+    def _build_action_history_summary(
+        action: str,
+        details: dict[str, Any],
+        *,
+        ok: bool,
+    ) -> str:
+        parts = [action]
+        if details.get("app_id"):
+            parts.append(str(details["app_id"]))
+        elif details.get("selector"):
+            sel = details["selector"]
+            if isinstance(sel, dict):
+                sel_txt = " ".join(f"{k}={v}" for k, v in sel.items() if v)
+                if sel_txt:
+                    parts.append(sel_txt)
+        elif details.get("pattern"):
+            parts.append(f"pattern={details['pattern']}")
+        elif details.get("coords"):
+            parts.append(f"coords={details['coords']}")
+        elif details.get("text_length") is not None:
+            parts.append(f"len={details['text_length']}")
+        if details.get("near_text"):
+            parts.append(f"near={details['near_text']}")
+        if not ok and details.get("error"):
+            parts.append(f"err={details['error']}")
+        return " ".join(parts)
 
     def configure_action_pulse(
         self,
@@ -1126,51 +1246,63 @@ class Fleet:
         near_text: str | None = None,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
-        if not any(isinstance(v, str) and v.strip() for v in (text, resource_id, desc)):
-            return {
-                "ok": False,
-                "status": "error",
-                "error": "tap_element requires at least one of text, resource_id, or desc",
-            }
-        clean_near = (
-            near_text.strip() if isinstance(near_text, str) and near_text.strip() else None
-        )
-        if clean_near is not None:
-            return await self._tap_element_near_text(
-                clean,
-                text=text,
-                resource_id=resource_id,
-                desc=desc,
-                near_text=clean_near,
-                include_post_hint=include_post_hint,
+        selector = {
+            k: v
+            for k, v in (("text", text), ("resource_id", resource_id), ("desc", desc))
+            if isinstance(v, str) and v.strip()
+        }
+        details: dict[str, Any] = {"selector": selector}
+        if isinstance(near_text, str) and near_text.strip():
+            details["near_text"] = near_text.strip()
+
+        async def _exec() -> dict[str, Any]:
+            if not selector:
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "error": "tap_element requires at least one of text, resource_id, or desc",
+                }
+            clean_near = (
+                near_text.strip() if isinstance(near_text, str) and near_text.strip() else None
             )
-        src_tok = _active_pulse_source.set("tap_element")
-        em_tok = _pulse_emitted_in_scope.set(False)
-        try:
-            async with self.session(clean, "tap_element") as sess:
-                res = await sess.tap_element(
+            if clean_near is not None:
+                return await self._tap_element_near_text(
+                    clean,
                     text=text,
                     resource_id=resource_id,
                     desc=desc,
+                    near_text=clean_near,
                     include_post_hint=include_post_hint,
                 )
-            already_emitted = _pulse_emitted_in_scope.get()
-        finally:
-            _active_pulse_source.reset(src_tok)
-            _pulse_emitted_in_scope.reset(em_tok)
-        if not already_emitted and isinstance(res, dict):
-            coords = await self._extract_tap_pct(clean, res)
-            if coords is not None:
-                failed, _ = _is_driver_action_failed(res)
-                await self._emit_action_pulse(
-                    clean,
-                    kind="tap",
-                    source="tap_element",
-                    x_pct=coords[0],
-                    y_pct=coords[1],
-                    ok=not failed,
-                )
-        return res
+            src_tok = _active_pulse_source.set("tap_element")
+            em_tok = _pulse_emitted_in_scope.set(False)
+            try:
+                async with self.session(clean, "tap_element") as sess:
+                    res = await sess.tap_element(
+                        text=text,
+                        resource_id=resource_id,
+                        desc=desc,
+                        include_post_hint=include_post_hint,
+                    )
+                already_emitted = _pulse_emitted_in_scope.get()
+            finally:
+                _active_pulse_source.reset(src_tok)
+                _pulse_emitted_in_scope.reset(em_tok)
+            if not already_emitted and isinstance(res, dict):
+                coords = await self._extract_tap_pct(clean, res)
+                if coords is not None:
+                    failed, _ = _is_driver_action_failed(res)
+                    await self._emit_action_pulse(
+                        clean,
+                        kind="tap",
+                        source="tap_element",
+                        x_pct=coords[0],
+                        y_pct=coords[1],
+                        ok=not failed,
+                    )
+            return res
+
+        return await self._run_with_action_history(clean, "tap_element", details, _exec)
 
     async def _tap_element_near_text(
         self,
@@ -1351,31 +1483,50 @@ class Fleet:
         resource_id: str | None = None,
         clear_first: bool = True,
     ) -> dict[str, Any]:
-        async with self.session(serial, "input_text_safe") as sess:
-            return await sess.input_text_safe(
-                text, resource_id=resource_id, clear_first=clear_first
-            )
+        details: dict[str, Any] = {
+            "text_length": len(text) if isinstance(text, str) else 0,
+            "clear_first": bool(clear_first),
+        }
+        if resource_id:
+            details["selector"] = {"resource_id": resource_id}
+
+        async def _exec() -> dict[str, Any]:
+            async with self.session(serial, "input_text_safe") as sess:
+                return await sess.input_text_safe(
+                    text, resource_id=resource_id, clear_first=clear_first
+                )
+
+        return await self._run_with_action_history(serial, "input_text_safe", details, _exec)
 
     async def tap_coordinates(self, serial: str, x_pct: float, y_pct: float) -> dict[str, Any]:
         clean = validate_serial(serial)
         clean_x = validate_bounded_float("x_pct", x_pct, minimum=0.0, maximum=100.0)
         clean_y = validate_bounded_float("y_pct", y_pct, minimum=0.0, maximum=100.0)
-        async with self.session(clean, "tap_coordinates") as sess:
-            res = await sess.tap_coordinates(clean_x, clean_y)
-        self.clear_visual_qa_state(clean)
-        failed, _ = _is_driver_action_failed(res)
-        source = _active_pulse_source.get() or "tap_coordinates"
-        _pulse_emitted_in_scope.set(True)
-        await self._emit_action_pulse(
+
+        async def _exec() -> dict[str, Any]:
+            async with self.session(clean, "tap_coordinates") as sess:
+                res = await sess.tap_coordinates(clean_x, clean_y)
+            self.clear_visual_qa_state(clean)
+            failed, _ = _is_driver_action_failed(res)
+            source = _active_pulse_source.get() or "tap_coordinates"
+            _pulse_emitted_in_scope.set(True)
+            await self._emit_action_pulse(
+                clean,
+                kind="tap",
+                source=source,
+                x_pct=clean_x,
+                y_pct=clean_y,
+                duration_ms=0,
+                ok=not failed,
+            )
+            return res
+
+        return await self._run_with_action_history(
             clean,
-            kind="tap",
-            source=source,
-            x_pct=clean_x,
-            y_pct=clean_y,
-            duration_ms=0,
-            ok=not failed,
+            "tap_coordinates",
+            {"coords": [round(clean_x, 2), round(clean_y, 2)]},
+            _exec,
         )
-        return res
 
     async def swipe(
         self,
@@ -1400,24 +1551,40 @@ class Fleet:
             clean_y2 = max(8.0, min(92.0, clean_y2))
         clean_duration = _validate_bounded_int("duration_ms", duration_ms, minimum=50, maximum=3000)
         _require_driver_method(self.driver, "swipe", "Driver does not support swipe gestures")
-        async with self.session(clean, "swipe") as sess:
-            res = await sess.swipe(
-                clean_x1, clean_y1, clean_x2, clean_y2, duration_ms=clean_duration
+        async def _exec() -> dict[str, Any]:
+            async with self.session(clean, "swipe") as sess:
+                res = await sess.swipe(
+                    clean_x1, clean_y1, clean_x2, clean_y2, duration_ms=clean_duration
+                )
+            self.clear_visual_qa_state(clean)
+            failed, _ = _is_driver_action_failed(res)
+            await self._emit_action_pulse(
+                clean,
+                kind="swipe",
+                source="swipe",
+                x_pct=clean_x1,
+                y_pct=clean_y1,
+                x2_pct=clean_x2,
+                y2_pct=clean_y2,
+                duration_ms=clean_duration,
+                ok=not failed,
             )
-        self.clear_visual_qa_state(clean)
-        failed, _ = _is_driver_action_failed(res)
-        await self._emit_action_pulse(
+            return res
+
+        return await self._run_with_action_history(
             clean,
-            kind="swipe",
-            source="swipe",
-            x_pct=clean_x1,
-            y_pct=clean_y1,
-            x2_pct=clean_x2,
-            y2_pct=clean_y2,
-            duration_ms=clean_duration,
-            ok=not failed,
+            "swipe",
+            {
+                "coords": [
+                    round(clean_x1, 2),
+                    round(clean_y1, 2),
+                    round(clean_x2, 2),
+                    round(clean_y2, 2),
+                ],
+                "safe_area": bool(safe_area),
+            },
+            _exec,
         )
-        return res
 
     async def set_soft_keyboard(
         self, serial: str, visible: bool | None = None
@@ -1428,16 +1595,25 @@ class Fleet:
             "set_soft_keyboard",
             "Driver does not support soft-keyboard toggling",
         )
-        async with self.session(clean, "set_soft_keyboard") as sess:
-            res = await sess.set_soft_keyboard(visible=visible)
-            visible_state = bool(res.get("soft_keyboard_visible", False))
-            self._soft_keyboard_states[clean] = visible_state
-            cached = self.get_cached_inspect(clean)
-            if cached:
-                cached.soft_keyboard_visible = visible_state
-                self._stale_inspect_screenshots.add(clean)
-        await self.broadcast("soft_keyboard_changed", res)
-        return res
+
+        async def _exec() -> dict[str, Any]:
+            async with self.session(clean, "set_soft_keyboard") as sess:
+                res = await sess.set_soft_keyboard(visible=visible)
+                visible_state = bool(res.get("soft_keyboard_visible", False))
+                self._soft_keyboard_states[clean] = visible_state
+                cached = self.get_cached_inspect(clean)
+                if cached:
+                    cached.soft_keyboard_visible = visible_state
+                    self._stale_inspect_screenshots.add(clean)
+            await self.broadcast("soft_keyboard_changed", res)
+            return res
+
+        return await self._run_with_action_history(
+            clean,
+            "set_soft_keyboard",
+            {"visible": visible},
+            _exec,
+        )
 
     async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
         clean = validate_serial(serial)
@@ -1581,22 +1757,34 @@ class Fleet:
     async def open_app(self, serial: str, package_or_bundle_id: str) -> dict[str, Any]:
         clean = validate_serial(serial)
         clean_pkg = _validate_package_or_bundle_id(package_or_bundle_id)
-        async with self.session(clean, "open_app") as sess:
-            res = await sess.open_app(clean_pkg)
-        if res.get("ok"):
-            self.clear_visual_qa_state(clean)
-            self.reset_stall_tracker(clean)
-        return res
+
+        async def _exec() -> dict[str, Any]:
+            async with self.session(clean, "open_app") as sess:
+                res = await sess.open_app(clean_pkg)
+            if res.get("ok"):
+                self.clear_visual_qa_state(clean)
+                self.reset_stall_tracker(clean)
+            return res
+
+        return await self._run_with_action_history(
+            clean, "open_app", {"app_id": clean_pkg}, _exec
+        )
 
     async def open_deep_link(self, serial: str, uri: str) -> dict[str, Any]:
         clean = validate_serial(serial)
         safe_uri = validate_deep_link(uri)
-        async with self.session(clean, "open_deep_link") as sess:
-            res = await sess.open_deep_link(safe_uri)
-        if res.get("ok"):
-            self.clear_visual_qa_state(clean)
-            self.reset_stall_tracker(clean)
-        return res
+
+        async def _exec() -> dict[str, Any]:
+            async with self.session(clean, "open_deep_link") as sess:
+                res = await sess.open_deep_link(safe_uri)
+            if res.get("ok"):
+                self.clear_visual_qa_state(clean)
+                self.reset_stall_tracker(clean)
+            return res
+
+        return await self._run_with_action_history(
+            clean, "open_deep_link", {"uri": safe_uri}, _exec
+        )
 
     async def set_picker_value(
         self,
@@ -1617,46 +1805,55 @@ class Fleet:
             raise ValueError(f"Invalid order: {order!r} (expected 'auto', 'next', or 'previous')")
         clean_wheel = _validate_bounded_int("wheel_index", wheel_index, minimum=0, maximum=10)
         clean_steps = _validate_bounded_int("max_steps", max_steps, minimum=1, maximum=30)
-        async with self.session(clean, "set_picker_value") as sess:
-            res = await sess.set_picker_value(
-                target,
-                wheel_index=clean_wheel,
-                max_steps=clean_steps,
-                order=clean_order,
-            )
-        failed, _ = _is_driver_action_failed(res)
-        if isinstance(res, dict) and "x_pct" in res and "y_pct" in res:
-            with suppress(TypeError, ValueError):
-                await self._emit_action_pulse(
-                    clean,
-                    kind="picker",
-                    source="set_picker_value",
-                    x_pct=float(res["x_pct"]),
-                    y_pct=float(res["y_pct"]),
-                    ok=not failed,
+
+        async def _exec() -> dict[str, Any]:
+            async with self.session(clean, "set_picker_value") as sess:
+                res = await sess.set_picker_value(
+                    target,
+                    wheel_index=clean_wheel,
+                    max_steps=clean_steps,
+                    order=clean_order,
                 )
-        if observe_delta:
-            delta_res = await self.get_screen_delta(
-                clean,
-                settle_first=True,
-                settle_timeout_sec=1.5,
-                update_baseline=True,
-            )
-            res = dict(res)
-            res["delta"] = delta_res
-            changed = bool(delta_res.get("screen_changed")) if delta_res.get("ok") else None
-            if changed is not None:
-                res["screen_changed"] = changed
-            stall = await self.record_action_outcome(
-                clean,
-                action_sig=f"set_picker:{clean_wheel}:{target}",
-                screen_changed=changed,
-                action_ok=not failed,
-            )
-            res["stall_state"] = stall
-            if stall.get("circuit_breaker_tripped"):
-                res["circuit_breaker_tripped"] = True
-        return res
+            failed, _ = _is_driver_action_failed(res)
+            if isinstance(res, dict) and "x_pct" in res and "y_pct" in res:
+                with suppress(TypeError, ValueError):
+                    await self._emit_action_pulse(
+                        clean,
+                        kind="picker",
+                        source="set_picker_value",
+                        x_pct=float(res["x_pct"]),
+                        y_pct=float(res["y_pct"]),
+                        ok=not failed,
+                    )
+            if observe_delta:
+                delta_res = await self.get_screen_delta(
+                    clean,
+                    settle_first=True,
+                    settle_timeout_sec=1.5,
+                    update_baseline=True,
+                )
+                res = dict(res)
+                res["delta"] = delta_res
+                changed = bool(delta_res.get("screen_changed")) if delta_res.get("ok") else None
+                if changed is not None:
+                    res["screen_changed"] = changed
+                stall = await self.record_action_outcome(
+                    clean,
+                    action_sig=f"set_picker:{clean_wheel}:{target}",
+                    screen_changed=changed,
+                    action_ok=not failed,
+                )
+                res["stall_state"] = stall
+                if stall.get("circuit_breaker_tripped"):
+                    res["circuit_breaker_tripped"] = True
+            return res
+
+        return await self._run_with_action_history(
+            clean,
+            "set_picker_value",
+            {"wheel_index": clean_wheel, "direction": clean_order},
+            _exec,
+        )
 
     async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:
         clean = validate_serial(serial)
@@ -1795,6 +1992,28 @@ class Fleet:
         workflow_name: str | None = None,
     ) -> dict[str, Any]:
         """Run validated native steps sequentially without holding a monolithic lock."""
+        clean = validate_serial(serial)
+        details: dict[str, Any] = {"steps_count": len(steps) if isinstance(steps, list) else 0}
+        return await self._run_with_action_history(
+            clean,
+            "run_native_workflow",
+            details,
+            lambda: self._run_native_workflow_impl(
+                clean,
+                steps,
+                hitl_on_failure=hitl_on_failure,
+                workflow_name=workflow_name,
+            ),
+        )
+
+    async def _run_native_workflow_impl(
+        self,
+        serial: str,
+        steps: list[dict[str, Any]],
+        *,
+        hitl_on_failure: bool = True,
+        workflow_name: str | None = None,
+    ) -> dict[str, Any]:
         clean = validate_serial(serial)
         if not isinstance(hitl_on_failure, bool):
             raise ValueError(
@@ -2096,6 +2315,21 @@ class Fleet:
         return_ui_tree: bool = True,
     ) -> dict[str, Any]:
         """Execute multiple deterministic steps under a single Fleet.session(serial) lock."""
+        clean = validate_serial(serial)
+        details: dict[str, Any] = {"steps_count": len(steps) if isinstance(steps, list) else 0}
+        return await self._run_with_action_history(
+            clean,
+            "batch_actions",
+            details,
+            lambda: self._batch_actions_impl(clean, steps, return_ui_tree=return_ui_tree),
+        )
+
+    async def _batch_actions_impl(
+        self,
+        serial: str,
+        steps: list[ActionStep | dict[str, Any]],
+        return_ui_tree: bool = True,
+    ) -> dict[str, Any]:
         clean = validate_serial(serial)
         parsed_steps, validated_urls = _parse_and_validate_batch_steps(steps)
         results: list[dict[str, Any]] = []
@@ -2655,6 +2889,42 @@ class Fleet:
         near_text: str | None = None,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
+        details: dict[str, Any] = {"pattern": pattern}
+        if isinstance(near_text, str) and near_text.strip():
+            details["near_text"] = near_text.strip()
+        return await self._run_with_action_history(
+            clean,
+            "tap_ocr_text",
+            details,
+            lambda: self._tap_ocr_text_impl(
+                clean,
+                pattern,
+                min_confidence=min_confidence,
+                occurrence=occurrence,
+                settle_first=settle_first,
+                hitl_on_not_found=hitl_on_not_found,
+                observe_delta=observe_delta,
+                delta_settle_timeout_sec=delta_settle_timeout_sec,
+                dismiss_keyboard_on_stall=dismiss_keyboard_on_stall,
+                near_text=near_text,
+            ),
+        )
+
+    async def _tap_ocr_text_impl(
+        self,
+        serial: str,
+        pattern: str,
+        *,
+        min_confidence: float = 0.3,
+        occurrence: int = 0,
+        settle_first: bool = False,
+        hitl_on_not_found: bool = True,
+        observe_delta: bool = False,
+        delta_settle_timeout_sec: float = 2.0,
+        dismiss_keyboard_on_stall: bool = False,
+        near_text: str | None = None,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
         compiled = _compile_ocr_regex(pattern)
         clean_conf = validate_bounded_float(
             "min_confidence", min_confidence, minimum=0.0, maximum=1.0
@@ -2764,6 +3034,41 @@ class Fleet:
         return result
 
     async def scroll_to_ocr_anchor(
+        self,
+        serial: str,
+        pattern: str,
+        *,
+        direction: str = "down",
+        max_swipes: int = 8,
+        min_confidence: float = 0.3,
+        occurrence: int = 0,
+        tap_on_match: bool = False,
+        hitl_on_not_found: bool = True,
+        observe_delta: bool = False,
+        delta_settle_timeout_sec: float = 2.0,
+        dismiss_keyboard_on_stall: bool = False,
+    ) -> dict[str, Any]:
+        clean = validate_serial(serial)
+        return await self._run_with_action_history(
+            clean,
+            "scroll_to_ocr_anchor",
+            {"pattern": pattern, "direction": direction},
+            lambda: self._scroll_to_ocr_anchor_impl(
+                clean,
+                pattern,
+                direction=direction,
+                max_swipes=max_swipes,
+                min_confidence=min_confidence,
+                occurrence=occurrence,
+                tap_on_match=tap_on_match,
+                hitl_on_not_found=hitl_on_not_found,
+                observe_delta=observe_delta,
+                delta_settle_timeout_sec=delta_settle_timeout_sec,
+                dismiss_keyboard_on_stall=dismiss_keyboard_on_stall,
+            ),
+        )
+
+    async def _scroll_to_ocr_anchor_impl(
         self,
         serial: str,
         pattern: str,
