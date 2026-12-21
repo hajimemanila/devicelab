@@ -20,7 +20,9 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from backend.automations import AutomationRunner
 from backend.core.audit_bundle import AuditBundleGenerator
-from backend.core.fleet import Fleet
+from backend.core.drivers.composite import CompositeDeviceDriver
+from backend.core.drivers.ios_webkit import IosWebKitDriver
+from backend.core.fleet import Fleet, enrich_ios_wda_capabilities
 from backend.core.orchestrator import FleetOrchestrator
 from backend.core.runtime import create_fleet_runtime
 from backend.core.security import (
@@ -130,13 +132,21 @@ async def _export_audit_bundle(
     return bundle
 
 
-def _register_device_tools(register_tool: _ToolRegistrar, fleet: Fleet) -> None:
+def _register_device_tools(
+    register_tool: _ToolRegistrar,
+    fleet: Fleet,
+    *,
+    wda_ios_routing: bool = False,
+) -> None:
     @register_tool(
         "List connected devices with OS, browser, viewport, battery, "
         "thermal headroom, and active job."
     )
     async def list_devices() -> list[dict[str, Any]]:
-        return [d.model_dump() for d in await fleet.list_devices()]
+        return [
+            enrich_ios_wda_capabilities(d.model_dump(), enabled=wda_ios_routing)
+            for d in await fleet.list_devices()
+        ]
 
     @register_tool(
         "Execute multiple deterministic steps under a single Fleet.session(serial) lock."
@@ -642,10 +652,21 @@ def create_mcp_server(
     host: str = "127.0.0.1",
     port: int = 8802,
     automation_runner: Any | None = None,
+    wda_ios_routing: bool | None = None,
 ) -> FastMCP:
     """Create a FastMCP instance filtered by `--include-tags`."""
     if port < 8801:
         raise ValueError("DeviceLab MCP port must be >= 8801")
+
+    driver_obj = getattr(fleet, "driver", None)
+    resolved_wda_routing = (
+        wda_ios_routing
+        if wda_ios_routing is not None
+        else (
+            isinstance(driver_obj, (IosWebKitDriver, CompositeDeviceDriver))
+            or os.environ.get("DEVICELAB_DRIVER", "mock").strip().lower() in {"ios", "hybrid"}
+        )
+    )
 
     mcp = FastMCP("devicelab", host=host, port=port)
 
@@ -670,7 +691,11 @@ def create_mcp_server(
 
         return decorator
 
-    _register_device_tools(_register_tool, fleet)
+    _register_device_tools(
+        _register_tool,
+        fleet,
+        wda_ios_routing=resolved_wda_routing,
+    )
     _register_app_and_notification_tools(_register_tool, fleet)
     _register_qa_tools(_register_tool, fleet, bundle_gen)
     _register_fleet_and_workflow_tools(_register_tool, fleet, orchestrator)

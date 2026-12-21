@@ -246,9 +246,11 @@ def test_picker_value_matches_and_numeric_token() -> None:
     assert _picker_value_matches("8時", "8分") is False
     assert _picker_value_matches("5:00", "5") is False
 
-    assert _build_direct_picker_candidates("54分", "0分") == ["00分", "0分", "00"]
-    assert _build_direct_picker_candidates("06分", "0分") == ["00分", "0分", "00"]
-    assert _build_direct_picker_candidates("10時", "8") == ["8時", "8", "08"]
+    assert _build_direct_picker_candidates("54分", "0分") == ["00", "0", "00分"]
+    assert _build_direct_picker_candidates("06分", "0分") == ["00", "0", "00分"]
+    assert _build_direct_picker_candidates("10時", "8") == ["08", "8", "8時"]
+    assert _build_direct_picker_candidates("7時", "8") == ["8", "8時"]
+    assert _build_direct_picker_candidates("午後", "午前") == ["午前"]
     assert _format_picker_hint("40分") == "numeric(width=2, suffix='分', example='40分')"
     assert _format_picker_hint("午前") == "label(example='午前')"
 
@@ -303,7 +305,7 @@ class _StrictFormatPickerWda(_FakePickerWda):
 
 
 async def test_ios_picker_stage1_normalizes_zero_padded_candidate() -> None:
-    wda = _StrictFormatPickerWda(values=["54"], suffix="分", accept_direct={"00分"})
+    wda = _StrictFormatPickerWda(values=["54"], suffix="分", accept_direct={"00"})
     driver = IosWebKitDriver(wda_client=None, wda_registry=_FakeRegistry({"mock-ios-01": wda}))
     res = await driver.set_picker_value("mock-ios-01", "0分", wheel_index=0)
     assert res["ok"] is True
@@ -312,7 +314,7 @@ async def test_ios_picker_stage1_normalizes_zero_padded_candidate() -> None:
     assert res["after"] == "00分"
     assert res["current_value"] == "00分"
     assert res["format_hint"] == "numeric(width=2, suffix='分', example='00分')"
-    assert wda.calls[0] == ("set_element_value", ("wheel-0", "00分"))
+    assert wda.calls[0] == ("set_element_value", ("wheel-0", "00"))
 
 
 async def test_ios_picker_stage2_uses_larger_initial_offset_for_far_target() -> None:

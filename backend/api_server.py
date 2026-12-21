@@ -44,6 +44,7 @@ from backend.core.action_pulse_store import (
 from backend.core.drivers.android_adb import AndroidAdbDriver
 from backend.core.drivers.base import PNG_MAGIC
 from backend.core.drivers.composite import CompositeDeviceDriver
+from backend.core.fleet import enrich_ios_wda_capabilities
 from backend.core.runtime import autoconnect_wifi_adb_targets, create_fleet_runtime
 from backend.core.security import (
     MAX_SERIALS_PER_REQUEST,
@@ -57,7 +58,6 @@ from backend.core.security import (
     verify_bearer_token,
 )
 from backend.wda_proxy import (
-    WDA_IOS_CAPABILITIES,
     WdaProxyClient,
     WdaProxyRegistry,
     WdaUnavailableError,
@@ -871,10 +871,7 @@ def create_app(
             is_ios = _is_ios_device(dev)
             _put_platform_cache(dev.serial, is_ios)
             item = dev.model_dump()
-            if wda_ios_routing and is_ios:
-                item["capabilities"] = list(
-                    dict.fromkeys([*item.get("capabilities", []), *WDA_IOS_CAPABILITIES])
-                )
+            enrich_ios_wda_capabilities(item, enabled=wda_ios_routing and is_ios)
             item["lock_state"] = runtime.fleet.get_lock_state(dev.serial)
             cached = runtime.fleet.get_cached_inspect(dev.serial)
             cached_matches = cached is not None and cached.url == dev.current_url

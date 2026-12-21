@@ -381,15 +381,13 @@ def _build_direct_picker_candidates(current: str | None, target: str) -> list[st
     padded_num = f"{tgt_val:0{padded_width}d}" if padded_width > 0 else str(tgt_val)
     plain_num = str(tgt_val)
 
-    raw_candidates: list[str] = []
+    raw_candidates: list[str] = [padded_num, plain_num]
     if cur_pad_width > 0 or (len(cur_num_str) >= 2 and tgt_val == 0):
         raw_candidates.append(f"{cur_prefix}{padded_num}{cur_suffix}")
     else:
         raw_candidates.append(f"{cur_prefix}{plain_num}{cur_suffix}")
 
     raw_candidates.append(tgt_clean)
-    raw_candidates.append(padded_num)
-    raw_candidates.append(plain_num)
 
     deduped: list[str] = []
     for cand in raw_candidates:

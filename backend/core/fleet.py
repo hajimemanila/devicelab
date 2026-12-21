@@ -69,6 +69,7 @@ from backend.modules.notifications import (
 from backend.modules.notifications import (
     triage_notifications as _triage_notifications,
 )
+from backend.wda_proxy import WDA_IOS_CAPABILITIES
 
 logger = logging.getLogger(__name__)
 
@@ -529,6 +530,23 @@ def _is_driver_action_failed(result: Any) -> tuple[bool, str]:
         reason = str(result.get("reason") or result.get("error") or status)
         return True, reason
     return False, ""
+
+
+def enrich_ios_wda_capabilities(
+    item: dict[str, Any],
+    *,
+    enabled: bool,
+) -> dict[str, Any]:
+    """Merge WDA_IOS_CAPABILITIES into an iOS/iPadOS device dict when WDA routing is enabled."""
+    if not enabled:
+        return item
+    os_name = str(item.get("os") or "").lower()
+    if "ios" not in os_name and "ipados" not in os_name:
+        return item
+    item["capabilities"] = list(
+        dict.fromkeys([*(item.get("capabilities") or []), *WDA_IOS_CAPABILITIES])
+    )
+    return item
 
 
 class Fleet:
