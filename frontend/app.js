@@ -319,9 +319,24 @@ const state = {
   previewDiffMetrics: {},
   overviewTapTargets: loadStoredTapTargets(),
   overviewTapAimSerial: null,
-  automations: { scripts: [], devices: {}, metric_by_serial: {} },
+  automations: {
+    scripts: [],
+    devices: {},
+    metric_by_serial: {},
+    latest_event_seq: 0,
+    skip_by_serial: {},
+    watchers: [],
+    active_watcher_count: 0,
+  },
   automationToggleInFlight: {},
   lastAutomationsFetchAt: 0,
+  watchersModalReturnFocus: null,
+  watchersFilterSerial: '',
+  watchersEvents: [],
+  watchersEventsMeta: null,
+  watchersEventsLoading: false,
+  watchersEventsError: '',
+  watchersDisarmInFlight: {},
   previewEtags: {},
   previewInFlight: {},
   previewSeq: {},
@@ -484,6 +499,16 @@ const els = {
   notifyModalBody: document.getElementById('notifyModalBody'),
   btnCloseNotifyModal: document.getElementById('btnCloseNotifyModal'),
   notifyToastStack: document.getElementById('notifyToastStack'),
+  watchersModal: document.getElementById('watchersModal'),
+  watchersSummaryBadge: document.getElementById('watchersSummaryBadge'),
+  btnCloseWatchersModal: document.getElementById('btnCloseWatchersModal'),
+  watchersSerialFilter: document.getElementById('watchersSerialFilter'),
+  btnWatchersRefresh: document.getElementById('btnWatchersRefresh'),
+  btnWatchersDisarmDevice: document.getElementById('btnWatchersDisarmDevice'),
+  watchersActiveList: document.getElementById('watchersActiveList'),
+  watchersEventsMeta: document.getElementById('watchersEventsMeta'),
+  watchersEventsList: document.getElementById('watchersEventsList'),
+  watchersToastStack: document.getElementById('watchersToastStack'),
   toastStack: document.getElementById('toastStack'),
   syncScrollSlider: document.getElementById('syncScrollSlider'),
   syncScrollValue: document.getElementById('syncScrollValue'),
@@ -515,6 +540,7 @@ function clearModalToastStack(stackEl) {
 
 function getToastStackForModal(dialogEl) {
   if (dialogEl === els.auditModal) return els.auditToastStack;
+  if (dialogEl === els.watchersModal) return els.watchersToastStack;
   if (dialogEl === els.notifyModal) return els.notifyToastStack;
   if (dialogEl === els.liveTouchModal) return els.liveTouchToastStack;
   return null;
@@ -530,6 +556,7 @@ function resolveActiveToastHost() {
     const stack = getToastStackForModal(dialogEl);
     if (stack) return stack;
   }
+  if (els.watchersModal?.open && els.watchersToastStack) return els.watchersToastStack;
   if (els.notifyModal?.open && els.notifyToastStack) return els.notifyToastStack;
   if (els.auditModal?.open && els.auditToastStack) return els.auditToastStack;
   if (els.liveTouchModal?.open && els.liveTouchToastStack) return els.liveTouchToastStack;
@@ -601,6 +628,58 @@ async function apiPost(path, body = {}, { signal, timeoutMs = DEFAULT_API_POST_T
       Authorization: `Bearer ${apiToken}`,
     },
     body: JSON.stringify(body),
+    signal: controller.signal,
+  };
+  try {
+    const res = await fetch(path, init);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(err.detail || `${res.status}`);
+    }
+    return await res.json();
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`Request timed out (${Math.round(effectiveTimeoutMs / 1000)}s)`);
+    }
+    throw err;
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+    if (signal) {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+async function apiDelete(path, { signal, timeoutMs = DEFAULT_API_POST_TIMEOUT_MS } = {}) {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timerId = null;
+  const onExternalAbort = () => {
+    controller.abort(signal?.reason);
+  };
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort(signal.reason);
+    } else {
+      signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const overrideTimeout = Number(window.__DEVICELAB_API_POST_TIMEOUT_MS);
+  const effectiveTimeoutMs =
+    Number.isFinite(overrideTimeout) && overrideTimeout > 0 ? overrideTimeout : timeoutMs;
+  if (Number.isFinite(effectiveTimeoutMs) && effectiveTimeoutMs > 0) {
+    timerId = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error('Request timed out'));
+    }, effectiveTimeoutMs);
+  }
+  const init = {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${apiToken}`,
+    },
     signal: controller.signal,
   };
   try {
@@ -3921,7 +4000,7 @@ function setViewMode(nextView) {
 }
 
 function shouldBlockGlobalStreamDeckShortcut() {
-  if (els.auditModal?.open || els.notifyModal?.open) return true;
+  if (els.auditModal?.open || els.notifyModal?.open || els.watchersModal?.open) return true;
   if (state.liveTouchOpenPopover) return true;
   const activeEl = document.activeElement;
   if (
@@ -4620,6 +4699,7 @@ function buildGridCardViewModel(dev) {
   const bboxesHtml = state.mode === 'qa' ? renderBboxesHtml(qaIssues, dev) : '';
   const subLead = getAutomationMetricText(dev.serial) || dev.browser;
   const subText = `${subLead} · ${dev.viewport}`;
+  const watcherBadgeHtml = buildTileWatcherBadgesHtml(dev.serial);
   const cardSig = [
     state.mode,
     isSelected ? '1' : '0',
@@ -4629,6 +4709,7 @@ function buildGridCardViewModel(dev) {
     dev.height || 0,
     st.cls,
     st.label,
+    watcherBadgeHtml,
     metricsInnerHtml,
     footerText,
     bboxesHtml,
@@ -4639,6 +4720,7 @@ function buildGridCardViewModel(dev) {
     st,
     shotUrl,
     subText,
+    watcherBadgeHtml,
     metricsInnerHtml,
     footerText,
     bboxesHtml,
@@ -4707,6 +4789,24 @@ function renderGrid() {
         subEl.textContent = vm.subText;
       }
       patchStatusDot(card, vm.st, '.status-dot');
+      const existingWatcherBadges = card.querySelector('.watcher-tile-badge-group');
+      if (vm.watcherBadgeHtml) {
+        if (existingWatcherBadges) {
+          if (existingWatcherBadges.innerHTML !== vm.watcherBadgeHtml) {
+            existingWatcherBadges.innerHTML = vm.watcherBadgeHtml;
+          }
+        } else {
+          const statusDot = card.querySelector('.status-dot');
+          if (statusDot && statusDot.parentElement) {
+            const grp = document.createElement('span');
+            grp.className = 'watcher-tile-badge-group';
+            grp.innerHTML = vm.watcherBadgeHtml;
+            statusDot.parentElement.insertBefore(grp, statusDot);
+          }
+        }
+      } else if (existingWatcherBadges) {
+        existingWatcherBadges.remove();
+      }
       const metricsEl = card.querySelector('.card-metrics');
       if (metricsEl && metricsEl.innerHTML !== vm.metricsInnerHtml) {
         metricsEl.innerHTML = vm.metricsInnerHtml;
@@ -4773,6 +4873,7 @@ function renderGrid() {
               <h2 class="device-name">${escapeHtml(dev.name)}</h2>
               <span class="device-sub mono">${escapeHtml(vm.subText)}</span>
             </div>
+            ${vm.watcherBadgeHtml ? `<span class="watcher-tile-badge-group">${vm.watcherBadgeHtml}</span>` : ''}
             <span class="status-dot mono ${vm.st.cls}">${vm.st.label}</span>
           </div>
           <div class="${metricsClass}">${vm.metricsInnerHtml}</div>
@@ -5302,6 +5403,67 @@ function formatAutomationTimestamp(tsSec) {
   return `${Math.floor(elapsedSec / 3600)}h前`;
 }
 
+function applyAutomationSnapshot(data) {
+  if (!data || typeof data !== 'object') return;
+  const watchers = Array.isArray(data.watchers) ? data.watchers : [];
+  state.automations = {
+    scripts: Array.isArray(data.scripts) ? data.scripts : [],
+    devices: data.devices && typeof data.devices === 'object' ? data.devices : {},
+    metric_by_serial:
+      data.metric_by_serial && typeof data.metric_by_serial === 'object'
+        ? data.metric_by_serial
+        : {},
+    latest_event_seq: Number(data.latest_event_seq) || 0,
+    skip_by_serial:
+      data.skip_by_serial && typeof data.skip_by_serial === 'object' ? data.skip_by_serial : {},
+    watchers,
+    active_watcher_count:
+      typeof data.active_watcher_count === 'number' ? data.active_watcher_count : watchers.length,
+  };
+}
+
+function getWatchersForSerial(serial) {
+  if (!serial || !Array.isArray(state.automations?.watchers)) return [];
+  return state.automations.watchers.filter(
+    (w) => w && Array.isArray(w.serials) && w.serials.includes(serial)
+  );
+}
+
+function getRecentSkipForSerial(serial) {
+  const skip = state.automations?.skip_by_serial?.[serial];
+  if (!skip || typeof skip !== 'object' || !skip.reason) return null;
+  const ts = Number(skip.ts) || 0;
+  if (!ts || Date.now() / 1000 - ts > 30) return null;
+  return skip;
+}
+
+function buildTileWatcherBadgesHtml(serial) {
+  const active = getWatchersForSerial(serial);
+  const skip = getRecentSkipForSerial(serial);
+  if (active.length === 0 && !skip) return '';
+  const parts = [];
+  if (active.length > 0) {
+    const names = active.map((w) => w.name || w.watcher_id).join(', ');
+    parts.push(
+      `<span class="watcher-tile-badge mono" title="${escapeHtml(names)}">W:${active.length}</span>`
+    );
+  }
+  if (skip) {
+    const skipLabel =
+      skip.reason === 'skipped_human_active'
+        ? 'HOLD'
+        : skip.reason === 'skipped_locked'
+          ? 'LOCK'
+          : skip.reason === 'skipped_hitl'
+            ? 'HITL'
+            : 'SKIP';
+    parts.push(
+      `<span class="watcher-skip-badge mono" title="${escapeHtml(skip.reason)}">${escapeHtml(skipLabel)}</span>`
+    );
+  }
+  return parts.join('');
+}
+
 async function fetchAutomations({ force = false } = {}) {
   const now = Date.now();
   if (!force && now - state.lastAutomationsFetchAt < 10_000) {
@@ -5311,16 +5473,12 @@ async function fetchAutomations({ force = false } = {}) {
   try {
     const data = await apiGet('/api/automations');
     if (data && typeof data === 'object') {
-      state.automations = {
-        scripts: Array.isArray(data.scripts) ? data.scripts : [],
-        devices: data.devices && typeof data.devices === 'object' ? data.devices : {},
-        metric_by_serial:
-          data.metric_by_serial && typeof data.metric_by_serial === 'object'
-            ? data.metric_by_serial
-            : {},
-      };
+      applyAutomationSnapshot(data);
       renderGrid();
       renderInspector();
+      if (els.watchersModal?.open) {
+        renderWatchersModal();
+      }
     }
   } catch {
     // Keep last known automation snapshot on transient errors.
@@ -5338,20 +5496,13 @@ async function toggleAutomationScript(serial, scriptId, nextEnabled) {
       { enabled: Boolean(nextEnabled) }
     );
     if (res?.snapshot && typeof res.snapshot === 'object') {
-      state.automations = {
-        scripts: Array.isArray(res.snapshot.scripts) ? res.snapshot.scripts : [],
-        devices:
-          res.snapshot.devices && typeof res.snapshot.devices === 'object'
-            ? res.snapshot.devices
-            : {},
-        metric_by_serial:
-          res.snapshot.metric_by_serial && typeof res.snapshot.metric_by_serial === 'object'
-            ? res.snapshot.metric_by_serial
-            : {},
-      };
+      applyAutomationSnapshot(res.snapshot);
     }
     showToast(`Automation ${nextEnabled ? 'ON' : 'OFF'}: ${scriptId}`, nextEnabled ? 'pass' : 'info');
     renderGrid();
+    if (els.watchersModal?.open) {
+      renderWatchersModal();
+    }
   } catch (err) {
     showToast(`Automation 切替失敗: ${err.message}`, 'fail');
   } finally {
@@ -5720,24 +5871,46 @@ function renderInspector() {
     enabledAutomationCount > 0
       ? `<span class="badge-chip is-pass">${enabledAutomationCount} ON</span>`
       : '<span class="badge-chip">OFF</span>';
-  const automationContent = automationScripts.length
-    ? `<div class="automation-list">${automationScripts
-        .map((script) => {
-          const entry = devAutomations[script.id] || {};
-          const enabled = Boolean(entry.enabled);
-          const busy = Boolean(state.automationToggleInFlight[`${dev.serial}\0${script.id}`]);
-          const metaParts = [
-            `${Math.round(Number(script.interval_sec) || 60)}s周期`,
-            `実行: ${formatAutomationTimestamp(entry.last_run_at)}`,
-          ];
-          if (entry.last_action) metaParts.push(entry.last_action);
-          const metricHtml = entry.metric_text
-            ? `<span class="badge-chip is-info mono">${escapeHtml(entry.metric_text)}</span>`
-            : '';
-          const errorHtml = entry.last_error
-            ? `<div class="automation-item__err mono">${escapeHtml(entry.last_error)}</div>`
-            : '';
-          return `
+  const devWatchers = getWatchersForSerial(dev.serial);
+  const devSkip = getRecentSkipForSerial(dev.serial);
+  const totalActiveWatchers =
+    typeof state.automations?.active_watcher_count === 'number'
+      ? state.automations.active_watcher_count
+      : Array.isArray(state.automations?.watchers)
+        ? state.automations.watchers.length
+        : 0;
+  const watcherSummaryParts = [`この端末: ${devWatchers.length}件`];
+  if (devSkip) watcherSummaryParts.push(`スキップ: ${devSkip.reason}`);
+  const watchersBarHtml = `
+    <div class="automation-watchers-bar">
+      <span class="device-sub mono automation-watchers-bar__summary">${escapeHtml(watcherSummaryParts.join(' · '))}</span>
+      <button
+        type="button"
+        class="btn btn-secondary btn-sm"
+        id="btnOpenWatchersModal"
+        aria-haspopup="dialog"
+        aria-controls="watchersModal"
+      >Watchers &amp; Events (${totalActiveWatchers})</button>
+    </div>`;
+  const automationContent = `${watchersBarHtml}${
+    automationScripts.length
+      ? `<div class="automation-list">${automationScripts
+          .map((script) => {
+            const entry = devAutomations[script.id] || {};
+            const enabled = Boolean(entry.enabled);
+            const busy = Boolean(state.automationToggleInFlight[`${dev.serial}\0${script.id}`]);
+            const metaParts = [
+              `${Math.round(Number(script.interval_sec) || 60)}s周期`,
+              `実行: ${formatAutomationTimestamp(entry.last_run_at)}`,
+            ];
+            if (entry.last_action) metaParts.push(entry.last_action);
+            const metricHtml = entry.metric_text
+              ? `<span class="badge-chip is-info mono">${escapeHtml(entry.metric_text)}</span>`
+              : '';
+            const errorHtml = entry.last_error
+              ? `<div class="automation-item__err mono">${escapeHtml(entry.last_error)}</div>`
+              : '';
+            return `
             <div class="automation-item" data-automation-script="${escapeHtml(script.id)}">
               <div class="automation-item__head">
                 <div class="automation-item__title-wrap">
@@ -5757,9 +5930,10 @@ function renderInspector() {
               <div class="device-sub mono automation-item__meta">${escapeHtml(metaParts.join(' · '))}</div>
               ${errorHtml}
             </div>`;
-        })
-        .join('')}</div>`
-    : '<div class="device-sub">登録されている Automation スクリプトはありません。</div>';
+          })
+          .join('')}</div>`
+      : '<div class="device-sub">登録されている Automation スクリプトはありません。</div>'
+  }`;
 
   els.inspectorBody.innerHTML = [
     renderAccordionSection({
@@ -5837,6 +6011,10 @@ function renderInspector() {
       void toggleAutomationScript(serial, scriptId, !currentlyEnabled);
     });
   }
+
+  document.getElementById('btnOpenWatchersModal')?.addEventListener('click', (e) => {
+    void openWatchersModal({ returnFocusEl: e.currentTarget });
+  });
 
   // Visual QA bindings
   document.getElementById('btnReverifyDevice')?.addEventListener('click', () => {
@@ -7137,8 +7315,275 @@ function isLiveModalOpen() {
 
 function isBlockingModalOpen() {
   return Boolean(
-    els.liveTouchModal?.open || els.auditModal?.open || els.notifyModal?.open
+    els.liveTouchModal?.open ||
+      els.auditModal?.open ||
+      els.notifyModal?.open ||
+      els.watchersModal?.open
   );
+}
+
+function formatWatcherTtlRemaining(expiresAtSec) {
+  const rem = Math.max(0, Math.floor(Number(expiresAtSec || 0) - Date.now() / 1000));
+  if (rem <= 0) return '期限切れ';
+  const m = Math.floor(rem / 60);
+  const s = rem % 60;
+  return `${m}m ${s}s`;
+}
+
+function summarizeWatcherTrigger(trigger) {
+  if (!trigger || typeof trigger !== 'object') return '—';
+  const t = String(trigger.type || 'unknown');
+  const details = [];
+  if (Array.isArray(trigger.contains_any) && trigger.contains_any.length > 0) {
+    details.push(`contains: ${trigger.contains_any.join('|')}`);
+  }
+  if (trigger.regex) details.push(`regex: ${trigger.regex}`);
+  if (trigger.stagnant_sec != null) details.push(`stagnant >= ${trigger.stagnant_sec}s`);
+  if (trigger.package) details.push(`pkg: ${trigger.package}`);
+  return details.length > 0 ? `${t} (${details.join(', ')})` : t;
+}
+
+function formatEventClock(tsSec) {
+  const num = Number(tsSec);
+  if (!Number.isFinite(num) || num <= 0) return '--:--:--';
+  return new Date(num * 1000).toLocaleTimeString('ja-JP', { hour12: false });
+}
+
+function syncWatchersSerialFilterOptions() {
+  if (!els.watchersSerialFilter) return;
+  const current = state.watchersFilterSerial || '';
+  const options = ['<option value="">All devices</option>'];
+  const seen = new Set();
+  for (const dev of state.devices) {
+    if (!dev?.serial || seen.has(dev.serial)) continue;
+    seen.add(dev.serial);
+    const label = dev.name ? `${dev.name} (${dev.serial})` : dev.serial;
+    options.push(
+      `<option value="${escapeHtml(dev.serial)}"${dev.serial === current ? ' selected' : ''}>${escapeHtml(label)}</option>`
+    );
+  }
+  if (current && !seen.has(current)) {
+    options.push(
+      `<option value="${escapeHtml(current)}" selected>${escapeHtml(current)}</option>`
+    );
+  }
+  els.watchersSerialFilter.innerHTML = options.join('');
+  els.watchersSerialFilter.value = current;
+  if (els.btnWatchersDisarmDevice) {
+    els.btnWatchersDisarmDevice.disabled = !current;
+  }
+}
+
+function renderWatchersModal() {
+  if (!els.watchersModal) return;
+  syncWatchersSerialFilterOptions();
+  const filterSerial = state.watchersFilterSerial || '';
+  const allWatchers = Array.isArray(state.automations?.watchers)
+    ? state.automations.watchers
+    : [];
+  const filteredWatchers = filterSerial
+    ? allWatchers.filter((w) => Array.isArray(w?.serials) && w.serials.includes(filterSerial))
+    : allWatchers;
+
+  if (els.watchersSummaryBadge) {
+    els.watchersSummaryBadge.textContent = `${allWatchers.length} active`;
+  }
+
+  if (els.watchersActiveList) {
+    if (filteredWatchers.length === 0) {
+      els.watchersActiveList.innerHTML =
+        '<div class="notify-empty mono">アクティブなウォッチャーはありません。</div>';
+    } else {
+      els.watchersActiveList.innerHTML = filteredWatchers
+        .map((w) => {
+          const wid = String(w.watcher_id || '');
+          const name = String(w.name || wid);
+          const serials = Array.isArray(w.serials) ? w.serials.join(', ') : '';
+          const triggerDesc = summarizeWatcherTrigger(w.trigger);
+          const actionType = String(w.action?.type || 'emit_only');
+          const ttlLabel = formatWatcherTtlRemaining(w.expires_at);
+          const busy = Boolean(state.watchersDisarmInFlight[wid]);
+          const oneShotBadge = w.one_shot
+            ? '<span class="event-type-badge is-info mono">one_shot</span>'
+            : '';
+          return `
+            <article class="watcher-card" data-watcher-id="${escapeHtml(wid)}">
+              <div class="watcher-card__head">
+                <div class="watcher-card__title-wrap">
+                  <strong class="watcher-card__name">${escapeHtml(name)}</strong>
+                  <span class="watcher-card__id mono">${escapeHtml(wid)}</span>
+                  ${oneShotBadge}
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-danger btn-sm watcher-disarm-btn"
+                  data-disarm-watcher="${escapeHtml(wid)}"
+                  ${busy ? 'disabled' : ''}
+                >Disarm</button>
+              </div>
+              <div class="watcher-card__meta mono">
+                <span>端末: ${escapeHtml(serials || '—')}</span>
+                <span>残りTTL: ${escapeHtml(ttlLabel)}</span>
+                <span>action: ${escapeHtml(actionType)}</span>
+              </div>
+              <div class="watcher-card__trigger mono">${escapeHtml(triggerDesc)}</div>
+            </article>`;
+        })
+        .join('');
+    }
+  }
+
+  if (els.watchersEventsMeta) {
+    const meta = state.watchersEventsMeta;
+    if (state.watchersEventsError) {
+      els.watchersEventsMeta.textContent = `取得エラー: ${state.watchersEventsError}`;
+    } else if (state.watchersEventsLoading) {
+      els.watchersEventsMeta.textContent = '読み込み中...';
+    } else if (meta) {
+      const parts = [`${state.watchersEvents.length}件`, `seq:${Number(meta.latest_seq) || 0}`];
+      if (meta.truncated) {
+        parts.push('古いイベントはリング上限で切り詰め済み');
+      }
+      els.watchersEventsMeta.textContent = parts.join(' · ');
+    } else {
+      els.watchersEventsMeta.textContent = '';
+    }
+  }
+
+  if (els.watchersEventsList) {
+    if (state.watchersEventsError) {
+      els.watchersEventsList.innerHTML = `<div class="notify-empty is-error">${escapeHtml(state.watchersEventsError)}</div>`;
+    } else if (state.watchersEvents.length === 0) {
+      els.watchersEventsList.innerHTML = state.watchersEventsLoading
+        ? '<div class="notify-empty mono">イベントを読み込み中...</div>'
+        : '<div class="notify-empty mono">イベント履歴はありません。</div>';
+    } else {
+      els.watchersEventsList.innerHTML = state.watchersEvents
+        .map((ev) => {
+          const seq = Number(ev?.seq) || 0;
+          const evType = String(ev?.event_type || 'event');
+          const badgeCls =
+            evType === 'error'
+              ? 'is-error'
+              : evType === 'hitl_escalated'
+                ? 'is-hitl'
+                : evType === 'expired'
+                  ? 'is-expired'
+                  : evType === 'action_executed'
+                    ? 'is-action'
+                    : 'is-triggered';
+          return `
+            <div class="automation-event-row" data-event-seq="${seq}">
+              <span class="automation-event-row__seq mono">#${seq}</span>
+              <span class="automation-event-row__time mono">${escapeHtml(formatEventClock(ev?.timestamp))}</span>
+              <span class="event-type-badge ${badgeCls} mono">${escapeHtml(evType)}</span>
+              <span class="automation-event-row__source mono">${escapeHtml(String(ev?.serial || '—'))} / ${escapeHtml(String(ev?.source_id || '—'))}</span>
+              <span class="automation-event-row__summary">${escapeHtml(String(ev?.summary || ''))}</span>
+            </div>`;
+        })
+        .join('');
+    }
+  }
+}
+
+async function fetchAutomationEvents() {
+  state.watchersEventsLoading = true;
+  state.watchersEventsError = '';
+  setButtonBusy(els.btnWatchersRefresh, true);
+  if (els.watchersModal?.open) {
+    renderWatchersModal();
+  }
+  try {
+    const qs = new URLSearchParams({ order: 'desc', limit: '50' });
+    if (state.watchersFilterSerial) {
+      qs.set('serial', state.watchersFilterSerial);
+    }
+    const data = await apiGet(`/api/automations/events?${qs.toString()}`);
+    state.watchersEvents = Array.isArray(data?.events) ? data.events : [];
+    state.watchersEventsMeta = {
+      latest_seq: Number(data?.latest_seq) || 0,
+      truncated: Boolean(data?.truncated),
+      has_more: Boolean(data?.has_more),
+    };
+  } catch (err) {
+    state.watchersEventsError = err?.message || 'イベント取得に失敗しました';
+  } finally {
+    state.watchersEventsLoading = false;
+    setButtonBusy(els.btnWatchersRefresh, false);
+    if (els.watchersModal?.open) {
+      renderWatchersModal();
+    }
+  }
+}
+
+async function disarmSingleWatcher(watcherId) {
+  if (!watcherId || state.watchersDisarmInFlight[watcherId]) return;
+  state.watchersDisarmInFlight[watcherId] = true;
+  renderWatchersModal();
+  try {
+    const res = await apiDelete(
+      `/api/automations/watchers/${encodeURIComponent(watcherId)}`
+    );
+    if (res?.snapshot) {
+      applyAutomationSnapshot(res.snapshot);
+    }
+    showToast(`Watcher 解除: ${watcherId}`, 'pass');
+    renderGrid();
+    renderInspector();
+    await fetchAutomationEvents();
+  } catch (err) {
+    showToast(`Watcher 解除失敗: ${err.message}`, 'fail');
+  } finally {
+    delete state.watchersDisarmInFlight[watcherId];
+    if (els.watchersModal?.open) {
+      renderWatchersModal();
+    }
+  }
+}
+
+async function disarmWatchersForSelectedSerial() {
+  const serial = state.watchersFilterSerial || '';
+  if (!serial) return;
+  setButtonBusy(els.btnWatchersDisarmDevice, true);
+  try {
+    const res = await apiDelete(
+      `/api/automations/watchers?serial=${encodeURIComponent(serial)}`
+    );
+    if (res?.snapshot) {
+      applyAutomationSnapshot(res.snapshot);
+    }
+    const removedCount = Array.isArray(res?.removed) ? res.removed.length : 0;
+    const detachedCount = Array.isArray(res?.detached) ? res.detached.length : 0;
+    showToast(
+      `${serial}: 解除 ${removedCount} / 切離し ${detachedCount}`,
+      'pass'
+    );
+    renderGrid();
+    renderInspector();
+    await fetchAutomationEvents();
+  } catch (err) {
+    showToast(`一括解除失敗: ${err.message}`, 'fail');
+  } finally {
+    setButtonBusy(els.btnWatchersDisarmDevice, false);
+    if (els.watchersModal?.open) {
+      renderWatchersModal();
+    }
+  }
+}
+
+async function openWatchersModal({ serial = '', returnFocusEl = null } = {}) {
+  if (!els.watchersModal) return;
+  state.watchersFilterSerial = typeof serial === 'string' ? serial.trim() : '';
+  if (!els.watchersModal.open) {
+    state.watchersModalReturnFocus = captureFocusTarget(returnFocusEl ?? document.activeElement);
+    els.watchersModal.showModal();
+    registerOpenModal(els.watchersModal);
+  }
+  renderWatchersModal();
+  await Promise.all([fetchAutomations({ force: true }), fetchAutomationEvents()]);
+  if (els.watchersModal.open) {
+    renderWatchersModal();
+  }
 }
 
 function abortNotificationsFetch() {
@@ -7994,6 +8439,18 @@ function setupWebSocket() {
   window.addEventListener('pagehide', handleUnload);
   window.addEventListener('beforeunload', handleUnload);
 
+  let automationWsRefreshTimer = null;
+  const scheduleAutomationWsRefresh = () => {
+    if (automationWsRefreshTimer !== null) return;
+    automationWsRefreshTimer = window.setTimeout(() => {
+      automationWsRefreshTimer = null;
+      void fetchAutomations({ force: true });
+      if (els.watchersModal?.open) {
+        void fetchAutomationEvents();
+      }
+    }, 350);
+  };
+
   const connect = () => {
     if (isUnloading) return;
     clearReconnectTimer();
@@ -8114,6 +8571,10 @@ function setupWebSocket() {
           }
           return;
         }
+        if (msg.type === 'automation_updated') {
+          scheduleAutomationWsRefresh();
+          return;
+        }
         if (msg.type === 'visual_qa_cleared') {
           const payload = msg.payload && typeof msg.payload === 'object' ? msg.payload : {};
           const scopedSerials = new Set();
@@ -8210,6 +8671,7 @@ function installDialogFallback() {
       });
     };
     bindLightDismiss(els.auditModal, () => els.auditModal.close());
+    bindLightDismiss(els.watchersModal, () => els.watchersModal.close());
     bindLightDismiss(els.notifyModal, () => els.notifyModal.close());
     bindLightDismiss(els.liveTouchModal, () => closeLiveTouchModal());
   }
@@ -8828,6 +9290,43 @@ function bindEvents() {
         : fallbackTrigger;
     closeLiveTouchPopovers({ restoreFocus: true });
     openNotifyModal(state.liveTouchSerial, { returnFocusEl });
+  });
+
+  els.btnCloseWatchersModal?.addEventListener('click', () => {
+    els.watchersModal?.close();
+  });
+
+  els.watchersModal?.addEventListener('close', () => {
+    teardownBlockingModalClose({
+      dialogEl: els.watchersModal,
+      toastStackEl: els.watchersToastStack,
+      returnFocusKey: 'watchersModalReturnFocus',
+      onBeforeFocusRestore: () => {
+        setButtonBusy(els.btnWatchersRefresh, false);
+        setButtonBusy(els.btnWatchersDisarmDevice, false);
+      },
+    });
+  });
+
+  els.watchersSerialFilter?.addEventListener('change', () => {
+    state.watchersFilterSerial = els.watchersSerialFilter.value || '';
+    renderWatchersModal();
+    void fetchAutomationEvents();
+  });
+
+  els.btnWatchersRefresh?.addEventListener('click', () => {
+    void Promise.all([fetchAutomations({ force: true }), fetchAutomationEvents()]);
+  });
+
+  els.btnWatchersDisarmDevice?.addEventListener('click', () => {
+    void disarmWatchersForSelectedSerial();
+  });
+
+  els.watchersActiveList?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-disarm-watcher]');
+    if (!btn || !els.watchersActiveList.contains(btn)) return;
+    const wid = btn.getAttribute('data-disarm-watcher') || '';
+    void disarmSingleWatcher(wid);
   });
 
   els.btnCloseNotifyModal?.addEventListener('click', () => {

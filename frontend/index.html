@@ -9,7 +9,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <link rel="apple-touch-icon" href="/icons/icon-192.png" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261220-automation" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261221-watchers" />
 </head>
 <body>
   <a href="#mainWorkspace" class="skip-link">メインコンテンツへ移動</a>
@@ -373,6 +373,42 @@
     </div>
     <div class="notify-modal__body" id="notifyModalBody"></div>
     <div class="toast-stack modal-toast-stack notify-toast-stack" id="notifyToastStack" role="status" aria-live="polite" aria-atomic="false"></div>
+  </dialog>
+
+  <dialog id="watchersModal" class="notify-modal watchers-modal" closedby="any" role="dialog" aria-modal="true" aria-labelledby="watchersModalTitle">
+    <div class="notify-modal__header">
+      <div class="notify-modal__title-wrap">
+        <h2 id="watchersModalTitle">Watchers &amp; Events</h2>
+        <span class="port-pill mono" id="watchersSummaryBadge">0 active</span>
+      </div>
+      <button type="button" class="btn btn-ghost notify-touch-target" id="btnCloseWatchersModal" aria-label="閉じる">
+        <span aria-hidden="true">✕</span>
+      </button>
+    </div>
+    <div class="notify-modal__controls watchers-toolbar">
+      <div class="watchers-toolbar__row">
+        <label for="watchersSerialFilter" class="visually-hidden">端末フィルタ</label>
+        <select id="watchersSerialFilter" class="control-select watchers-serial-select">
+          <option value="">All devices</option>
+        </select>
+        <button type="button" class="btn btn-info notify-touch-target" id="btnWatchersRefresh">Refresh</button>
+        <button type="button" class="btn btn-danger notify-touch-target" id="btnWatchersDisarmDevice" disabled>Disarm Device</button>
+      </div>
+    </div>
+    <div class="notify-modal__body watchers-modal__body">
+      <section class="watchers-section" aria-labelledby="watchersActiveHeading">
+        <h3 id="watchersActiveHeading" class="watchers-section__title">Active Watchers</h3>
+        <div id="watchersActiveList" class="watchers-active-list"></div>
+      </section>
+      <section class="watchers-section" aria-labelledby="watchersEventsHeading">
+        <div class="watchers-section__head">
+          <h3 id="watchersEventsHeading" class="watchers-section__title">Recent Events</h3>
+          <span id="watchersEventsMeta" class="notify-meta-summary mono" role="status" aria-live="polite"></span>
+        </div>
+        <div id="watchersEventsList" class="watchers-events-list"></div>
+      </section>
+    </div>
+    <div class="toast-stack modal-toast-stack notify-toast-stack" id="watchersToastStack" role="status" aria-live="polite" aria-atomic="false"></div>
   </dialog>
 
   <dialog id="liveTouchModal" class="live-touch-modal" closedby="any" role="dialog" aria-modal="true" aria-labelledby="liveTouchTitle">
@@ -799,6 +835,6 @@
 
   <div class="toast-stack" id="toastStack" role="status" aria-live="polite" aria-atomic="false"></div>
 
-  <script type="module" src="/static/app.js?v=20261220-automation"></script>
+  <script type="module" src="/static/app.js?v=20261221-watchers"></script>
 </body>
 </html>
