@@ -7891,8 +7891,14 @@ function renderActionHistoryPanel() {
 
     const metaEl = document.createElement('span');
     metaEl.className = 'automation-event-row__source mono';
+    const rawSerial = String(item?.serial || '');
+    const matchedDev = rawSerial ? state.devices.find((d) => d.serial === rawSerial) : null;
+    const deviceLabel = String(matchedDev?.name || rawSerial || '—');
     const elapsedMs = Number(item?.elapsed_ms) || 0;
-    metaEl.textContent = `${String(item?.serial || '—')} · ${String(item?.action || '—')} · ${elapsedMs}ms`;
+    metaEl.textContent = `${deviceLabel} · ${String(item?.action || '—')} · ${elapsedMs}ms`;
+    if (rawSerial) {
+      metaEl.title = rawSerial;
+    }
 
     const summaryEl = document.createElement('span');
     summaryEl.className = 'automation-event-row__summary';

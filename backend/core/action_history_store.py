@@ -233,7 +233,11 @@ class ActionHistoryStore:
         if not self._enabled:
             return None
         try:
-            clean_serial = _scrub_blob_text(str(serial or ""), max_len=128)
+            clean_serial = sanitize_event_text(
+                _BASE64_BLOB_RE.sub("[OMITTED_BLOB]", str(serial or "")),
+                max_len=128,
+                redact_numeric_codes=False,
+            )
             clean_action = _scrub_blob_text(str(action or ""), max_len=64)
             clean_caller = _normalize_caller(caller or get_action_caller())
             clean_ok = 1 if ok else 0

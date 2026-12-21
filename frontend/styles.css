@@ -4712,6 +4712,40 @@ dialog.live-touch-modal::backdrop {
 
 .action-history-row {
   grid-template-columns: auto auto auto auto minmax(160px, auto) minmax(0, 1fr);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.action-history-row .event-type-badge,
+.action-history-row .action-caller-badge {
+  flex: 0 0 auto;
+  width: fit-content;
+  max-width: 100%;
+  justify-self: start;
+  align-self: flex-start;
+}
+
+.action-history-row .automation-event-row__source,
+.action-history-row .automation-event-row__summary {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 640px) {
+  .action-history-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+  }
+
+  .action-history-row .automation-event-row__source,
+  .action-history-row .automation-event-row__summary {
+    flex: 1 1 100%;
+  }
 }
 
 .action-caller-badge.is-mcp {

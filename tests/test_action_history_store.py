@@ -197,3 +197,25 @@ def test_api_action_history_endpoint_contract(
     assert bad_order.status_code == 400
     bad_caller = client.get("/api/action-history?caller=unknown")
     assert bad_caller.status_code == 400
+
+
+def test_action_history_preserves_ios_udid_serial_for_filtering(tmp_path: Path) -> None:
+    db_path = tmp_path / "action_history.db"
+    store = ActionHistoryStore(db_path, enabled=True)
+    ios_udid = "00001234-000199990A12345B"
+    store.record(
+        ios_udid,
+        "open_app",
+        ok=True,
+        elapsed_ms=15,
+        caller="api",
+        summary="open_app code 987654",
+    )
+    res = store.list_actions(serial=ios_udid, limit=5, order="desc")
+    assert res["count"] == 1
+    item = res["items"][0]
+    assert item["serial"] == ios_udid
+    assert "[REDACTED_CODE]" not in item["serial"]
+    # summary still masks numeric OTP-like codes
+    assert "987654" not in item["summary"]
+    assert "[REDACTED_CODE]" in item["summary"]
