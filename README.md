@@ -1,6 +1,19 @@
 # DeviceLab
 
-ローカル実機向けの **俯瞰・即応 HITL コックピット（Core 1：`Overview`）** と **異 OS・多台数 MCP / Fleet 基盤（Core 2）** を両立し、`Web QA` / `Notify` / `Native` / `Vision` / `Automation` / `Hardware` を明示起動モジュールとして備えた検証基盤です（Phase 1–6・Automation 基盤実装済み）。
+**モバイル実機向けのハイブリッド Computer-Use ハーネス（Physical Device Execution Harness）** です。LLM / エージェントと物理端末（Android・iOS・iPadOS）の間に位置し、**俯瞰・即応 HITL コックピット（Core 1：`Overview`）** と **異 OS・多台数 Callable MCP / Fleet 基盤（Core 2）** を両立します（`Web QA` / `Notify` / `Native` / `Vision` / `Automation` / `Hardware` は明示起動モジュール、Phase 1–6・USB ホットプラグ基盤実装済み）。
+
+> 「AI に毎回スクリーンショットを見せて座標を叩かせる」のではなく、観測の圧縮・決定論的ツール呼び出し・機密隔離・物理層ライフサイクル管理をハーネス側で肩代わりします。
+
+## Why Callable MCP Harness over Raw Computer-Use
+
+生画像ベースの GUI 推論（Computer-Use）は、多段操作の往復遅延・トークン爆発・描画揺れ・OTP 露出・接続断に弱い構造を持ちます。DeviceLab は以下 4 層でこれらの弱点を解消します。
+
+| 層 | Raw Computer-Use の弱点 | DeviceLab ハーネスのアプローチ |
+| --- | --- | --- |
+| **Observation（観測の正規化）** | 毎ステップ生画像を LLM へ送信しトークン消費・誤認識が増大 | 構造化 UI ツリー・dHash 差分（`get_screen_delta`）・Apple Vision OCR 座標 JSON（`get_semantic_view`）で変化量のみを軽量取得 |
+| **Action（操作の決定論化）** | ホーム復帰→起動→探索→タップの多段スクショ往復と遅延、ソフトキーボード誤タップ | `open_deep_link` / `run_native_workflow`（全 9 アクション）/ `tap_ocr_text`・`scroll_to_ocr_anchor`（`observe_delta` 対応）/ `input_text_safe` により 1 コール化・OS 差異吸収 |
+| **Guardrails（安全境界・機密隔離）** | OTP や破壊的操作・危険入力の境界が曖昧 | `{{otp}}` のローカル展開による AI 非露出、`Authorization: Bearer <token>`、`DEVICELAB_ALLOW_WRITE` / `DEVICELAB_ALLOW_SHELL` ゲート、失敗時の単一 HITL 発火 |
+| **Lifecycle（物理層の隠蔽）** | ケーブル瞬断・WDA 競合・再起動を AI が対処不能 | `scripts/start_wda.sh` の 5 秒 USB ホットプラグ監視、端末別 DerivedData 分離、WDA マップのアトミック更新と無再起動ホットリロード |
 
 ## Quickstart (Mock Mode / No Physical Device Required)
 
@@ -27,8 +40,9 @@ DEVICELAB_DRIVER=mock uvicorn backend.api_server:app --host 127.0.0.1 --port 880
   - `GET /api/devices/{serial}/notifications`（`package` / `query` / `regex` / `otp_only` / `limit`）
   - `POST /api/devices/{serial}/notifications/wait`（`Authorization: Bearer <token>` 必須）
   - `POST /api/devices/{serial}/native-workflow`（`Authorization: Bearer <token>` 必須、`{{otp}}` 展開・全 **9 アクション**［`open_app`, `wait_for_element`, `tap_element`, `input_text`, `wait_for_notification`, `keyevent`, `wait_for_settled`, `tap_ocr`, `scroll_to_ocr`］・失敗時単一 HITL 発火）
-- **Phase 5 Vision Assist & Automation プラグイン基盤**:
+- **Phase 5–6 Vision Assist, Delta Observation & Automation プラグイン基盤**:
   - ローカル Apple Vision OCR v2（`backend/automations/ocr_vision.py`：`~/.devicelab/bin/devicelab-vision-ocr-v2`、`--json` 指定時 `["ja-JP", "en-US"]` 座標付き JSON、`DEVICELAB_DRIVER=mock` では決定論的ダミー `OcrBox`）と、Pillow + 標準ライブラリのみの純粋画像解析ヘルパー（`backend/automations/vision_assist.py`）。
+  - dHash + UI 要素差分による軽量状態変化検知（`get_screen_delta`、`update_baseline` 制御対応）と、操作後の差分観測統合（`observe_delta`）。
   - プラグイン式 Automation Runner / Registry（`backend/automations/`、同梱例 `the_tower_watch` の Wave ラベル OCR ＆ Gem 発光枠独立カウント判定）。
   - Android Overview `F5` リロードは Chrome / Firefox 共通の `KEYCODE_REFRESH` へ一本化（非ゼロ終了時のみ `KEYCODE_F5` フォールバック、`com.discord` の `skipped_push_app` 維持）。
 - **初期 URL ディープリンク**:
@@ -59,6 +73,15 @@ DEVICELAB_DRIVER=mock python -m backend.mcp_server --transport streamable-http -
 - `native` (2): `run_native_workflow`, `open_deep_link`
 - `vision` (5): `get_semantic_view`, `get_screen_delta`, `wait_for_screen_settled`, `tap_ocr_text`（`observe_delta` 対応）, `scroll_to_ocr_anchor`（`observe_delta` 対応）
 - `automation` (3): `list_automations`, `set_automation_enabled`, `run_automation_once`
+
+## iOS / USB Hardware Harness (`scripts/start_wda.sh`)
+
+複数台の iOS / iPadOS 実機を常時接続で運用するため、`scripts/start_wda.sh --foreground` が端末単位のライフサイクル管理を行います（macOS 標準 Bash 3.2 互換）。
+
+- **USB ホットプラグ監視（5 秒間隔）**: `idevice_id -l` を定期監視し、新規接続は自動起動、切断は対象端末のみ停止（接続 0 台時もプロセス終了せず待機）。
+- **端末別 DerivedData 分離**: `xcodebuild` に `-derivedDataPath "/tmp/devicelab-wda-dd/<udid>"` を付与し、複数 iOS 端末同時起動時のロック競合を回避。
+- **端末独立の状態管理・ポート割当**: `/tmp/devicelab-wda-state/<udid>/` で PID とポートスロットを管理し、未使用の最小スロット（`8100+idx` / `9100+idx`）を割当。1 台の子プロセス異常終了時も正常稼働中の他端末を道連れにせず単体再起動。
+- **無再起動ホットリロード**: マップファイル（`/tmp/devicelab_wda_map.json`）をアトミック置換で更新し、`backend/wda_proxy.py` が `os.stat()` で変化を検知して即時リロード（API サーバー再起動不要）。
 
 ## Checks
 
