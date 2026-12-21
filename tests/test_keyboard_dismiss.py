@@ -201,6 +201,68 @@ async def test_wda_proxy_dismiss_keyboard_stays_visible_reports_honest_failure()
     assert res["soft_keyboard_visible"] is True
 
 
+async def test_wda_proxy_dismiss_keyboard_http_400_falls_through_to_toolbar() -> None:
+    import json
+
+    transport_state = {"kb_present": True, "tapped_xy": None}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/appium/settings"):
+            return httpx.Response(200, json={"value": {}})
+        if path.endswith("/elements"):
+            body = json.loads(request.content.decode())
+            if body.get("value") == "XCUIElementTypeKeyboard":
+                kb_val = [{"ELEMENT": "kb-1"}] if transport_state["kb_present"] else []
+                return httpx.Response(200, json={"value": kb_val})
+            return httpx.Response(200, json={"value": [{"ELEMENT": "btn-done"}]})
+        if path.endswith("/wda/keyboard/dismiss"):
+            return httpx.Response(
+                400,
+                json={
+                    "value": {
+                        "error": "invalid element state",
+                        "message": "Did not know how to dismiss the keyboard.",
+                    }
+                },
+            )
+        if path.endswith("/btn-done/attribute/name"):
+            return httpx.Response(200, json={"value": "完了"})
+        if path.endswith("/btn-done/attribute/label"):
+            return httpx.Response(200, json={"value": "完了"})
+        if path.endswith("/btn-done/rect"):
+            return httpx.Response(
+                200, json={"value": {"x": 320, "y": 490, "width": 50, "height": 38}}
+            )
+        if path.endswith("/actions"):
+            body = json.loads(request.content.decode())
+            move = body["actions"][0]["actions"][0]
+            transport_state["tapped_xy"] = (move["x"], move["y"])
+            transport_state["kb_present"] = False
+            return httpx.Response(200, json={"value": None})
+        return httpx.Response(404, json={"value": {"message": f"unexpected {path}"}})
+
+    client = WdaProxyClient(
+        wda_url="http://127.0.0.1:8100",
+        transport=httpx.MockTransport(_handler),
+    )
+    client._session_id = "sess-1"
+    client._settings_applied = True
+    try:
+        res = await client.dismiss_keyboard()
+    finally:
+        await client._http_client.aclose()
+
+    assert transport_state["tapped_xy"] == (345, 509)
+    assert res == {
+        "ok": True,
+        "dismissed": True,
+        "already_hidden": False,
+        "soft_keyboard_visible": False,
+        "method": "toolbar_tap",
+    }
+
+
 async def test_ios_driver_set_soft_keyboard() -> None:
     calls: list[str] = []
     next_res: dict[str, Any] = {"ok": True, "dismissed": True, "already_hidden": False}

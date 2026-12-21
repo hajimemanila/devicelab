@@ -657,6 +657,7 @@ class WdaProxyClient:
                 allow_error_payload=True,
             )
             http_status = payload.get("_http_status")
+            dismiss_rejected = False
             if isinstance(http_status, int) and http_status >= 400:
                 value = payload.get("value")
                 err_parts = [str(payload.get("error") or ""), str(payload.get("message") or "")]
@@ -683,17 +684,24 @@ class WdaProxyClient:
                         "already_hidden": True,
                         "soft_keyboard_visible": False,
                     }
-                raise WdaUnavailableError(f"WDA command failed (HTTP {http_status})")
+                if http_status == 400 and (
+                    "invalid element state" in err_text
+                    or "did not know how to dismiss" in err_text
+                ):
+                    dismiss_rejected = True
+                else:
+                    raise WdaUnavailableError(f"WDA command failed (HTTP {http_status})")
 
-            await asyncio.sleep(0.2)
-            if not await self._is_keyboard_present():
-                return {
-                    "ok": True,
-                    "dismissed": True,
-                    "already_hidden": False,
-                    "soft_keyboard_visible": False,
-                    "method": "wda_dismiss",
-                }
+            if not dismiss_rejected:
+                await asyncio.sleep(0.2)
+                if not await self._is_keyboard_present():
+                    return {
+                        "ok": True,
+                        "dismissed": True,
+                        "already_hidden": False,
+                        "soft_keyboard_visible": False,
+                        "method": "wda_dismiss",
+                    }
 
             # Fallback for iOS Safari where /wda/keyboard/dismiss returns HTTP 200 as a no-op
             # and toolbar '完了'/'Done' button may report visible='false' with a valid rect.
