@@ -478,6 +478,20 @@ class DeviceSession:
         return issues
 
 
+def _is_driver_action_failed(result: Any) -> tuple[bool, str]:
+    """Return (failed, reason) when a driver action reports failure or unsupported stub."""
+    if not isinstance(result, dict):
+        return False, ""
+    if result.get("ok") is False:
+        reason = str(result.get("error") or result.get("reason") or result.get("status") or "")
+        return True, reason or "driver action failed"
+    status = str(result.get("status") or "")
+    if status.startswith("unsupported_") or status in {"error", "failed"}:
+        reason = str(result.get("reason") or result.get("error") or status)
+        return True, reason
+    return False, ""
+
+
 class Fleet:
     """Coordinates device access with per-serial asyncio.Lock serialization."""
 
@@ -2059,6 +2073,15 @@ class Fleet:
 
         cx, cy = matched.center_pct
         tap_res = await self.tap_coordinates(clean, cx, cy)
+        failed, reason = _is_driver_action_failed(tap_res)
+        if failed:
+            return {
+                "ok": False,
+                "serial": clean,
+                "error": reason,
+                "matched": matched.to_dict(),
+                "tap": tap_res,
+            }
         result: dict[str, Any] = {
             "ok": True,
             "serial": clean,
@@ -2203,7 +2226,18 @@ class Fleet:
             y_start, y_end = (68.0, 32.0) if orientation == "landscape" else (74.0, 26.0)
             if clean_direction == "up":
                 y_start, y_end = y_end, y_start
-            await self.swipe(clean, 50.0, y_start, 50.0, y_end, duration_ms=650)
+            swipe_res = await self.swipe(clean, 50.0, y_start, 50.0, y_end, duration_ms=650)
+            failed, reason = _is_driver_action_failed(swipe_res)
+            if failed:
+                return {
+                    "ok": False,
+                    "found": False,
+                    "reached_end": False,
+                    "serial": clean,
+                    "swipes": swipes_done,
+                    "error": reason,
+                    "swipe": swipe_res,
+                }
             swipes_done += 1
 
             settle_res = await self.wait_for_screen_settled(

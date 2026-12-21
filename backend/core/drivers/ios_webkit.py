@@ -15,6 +15,7 @@ import tempfile
 import time
 import urllib.request
 import weakref
+import xml.etree.ElementTree as ET
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -257,6 +258,186 @@ def _clamp_bbox(raw_box: Any) -> BBox:
     )
 
 
+_WDA_ALWAYS_KEEP_TYPES: frozenset[str] = frozenset(
+    {
+        "XCUIElementTypePickerWheel",
+        "XCUIElementTypeSwitch",
+        "XCUIElementTypeSlider",
+        "XCUIElementTypeTextField",
+        "XCUIElementTypeSecureTextField",
+        "XCUIElementTypeSearchField",
+        "XCUIElementTypeButton",
+    }
+)
+_WDA_CLICKABLE_TYPES: frozenset[str] = frozenset(
+    {
+        "XCUIElementTypeButton",
+        "XCUIElementTypeCell",
+        "XCUIElementTypeSwitch",
+        "XCUIElementTypeLink",
+        "XCUIElementTypeTab",
+        "XCUIElementTypeMenuItem",
+        "XCUIElementTypePickerWheel",
+        "XCUIElementTypeTextField",
+        "XCUIElementTypeSecureTextField",
+        "XCUIElementTypeSearchField",
+        "XCUIElementTypeSegmentedControl",
+    }
+)
+_WDA_EDITABLE_TYPES: frozenset[str] = frozenset(
+    {
+        "XCUIElementTypeTextField",
+        "XCUIElementTypeSecureTextField",
+        "XCUIElementTypeTextView",
+        "XCUIElementTypeSearchField",
+        "XCUIElementTypePickerWheel",
+    }
+)
+_WDA_VALUE_BEARING_TYPES: frozenset[str] = frozenset(
+    {
+        "XCUIElementTypePickerWheel",
+        "XCUIElementTypeSwitch",
+        "XCUIElementTypeSlider",
+        "XCUIElementTypeTextField",
+        "XCUIElementTypeSecureTextField",
+        "XCUIElementTypeSearchField",
+        "XCUIElementTypeTextView",
+    }
+)
+_WDA_WRAPPER_TYPES: frozenset[str] = frozenset(
+    {
+        "XCUIElementTypeApplication",
+        "XCUIElementTypeWindow",
+        "XCUIElementTypeOther",
+    }
+)
+_BOUNDS_RECT_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
+
+
+def _parse_wda_float(raw: str | None) -> float:
+    if raw is None:
+        return 0.0
+    try:
+        return float(raw)
+    except ValueError:
+        return 0.0
+
+
+def _parse_bounds_tuple(bounds: str) -> tuple[int, int, int, int] | None:
+    match = _BOUNDS_RECT_RE.fullmatch((bounds or "").strip())
+    if match is None:
+        return None
+    x1, y1, x2, y2 = (int(match.group(i)) for i in range(1, 5))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def _node_matches_simple_xpath(node: UiNode, xpath: str) -> bool:
+    """Safely filter UiNode against simple XPath patterns without crashing."""
+    expr = xpath.strip()
+    if not expr:
+        return True
+    type_match = re.search(r"(XCUIElementType[A-Za-z0-9_]+)", expr)
+    if type_match and node.cls != type_match.group(1):
+        return False
+    attr_matches = re.findall(r"@([A-Za-z0-9_-]+)\s*=\s*['\"]([^'\"]*)['\"]", expr)
+    if attr_matches:
+        for attr, expected in attr_matches:
+            key = attr.lower()
+            if key in {"label", "text"} and node.text != expected:
+                return False
+            if key in {"name", "resource-id", "resource_id"} and node.resource_id != expected:
+                return False
+            if key in {"value", "desc", "content-desc"} and (
+                expected not in node.desc and node.text != expected
+            ):
+                return False
+            if key == "type" and node.cls != expected:
+                return False
+        return True
+    if type_match:
+        return True
+    return expr.lower() in f"{node.cls} {node.text} {node.desc} {node.resource_id}".lower()
+
+
+def parse_wda_source_xml(xml_text: str, *, xpath: str | None = None) -> list[UiNode]:
+    """Convert WDA /source XML hierarchy into compressed UiNode list preserving control values."""
+    if not isinstance(xml_text, str) or not xml_text.strip():
+        return []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+
+    nodes: list[UiNode] = []
+    idx = 0
+    for elem in root.iter():
+        attribs = elem.attrib or {}
+        node_type = (attribs.get("type") or elem.tag or "").strip()
+        if not node_type or node_type == "AppiumAUT":
+            continue
+        if str(attribs.get("visible", "true")).strip().lower() == "false":
+            continue
+        x = _parse_wda_float(attribs.get("x"))
+        y = _parse_wda_float(attribs.get("y"))
+        w = _parse_wda_float(attribs.get("width"))
+        h = _parse_wda_float(attribs.get("height"))
+        if w <= 0 or h <= 0:
+            continue
+
+        label = (attribs.get("label") or "").strip()
+        value = (attribs.get("value") or "").strip()
+        name = (attribs.get("name") or "").strip()
+        enabled = str(attribs.get("enabled", "true")).strip().lower() == "true"
+        accessible = str(attribs.get("accessible", "false")).strip().lower() == "true"
+
+        clickable = node_type in _WDA_CLICKABLE_TYPES or (accessible and enabled)
+        editable = node_type in _WDA_EDITABLE_TYPES
+        always_keep = node_type in _WDA_ALWAYS_KEEP_TYPES
+        has_any_text = bool(label or value or name)
+
+        if node_type in _WDA_WRAPPER_TYPES and not has_any_text and not clickable and not editable:
+            continue
+        if not always_keep and not has_any_text and not clickable and not editable:
+            continue
+
+        text = label or value or name
+        desc_parts: list[str] = []
+        if node_type in _WDA_VALUE_BEARING_TYPES and value and value != text:
+            desc_parts.append(f"value={value}")
+        if name and name != text and name not in desc_parts:
+            desc_parts.append(name)
+        if label and label != text and label not in desc_parts:
+            desc_parts.append(label)
+        if value and value != text and f"value={value}" not in desc_parts:
+            desc_parts.append(f"value={value}")
+        desc = " | ".join(desc_parts)
+
+        x1 = int(round(x))
+        y1 = int(round(y))
+        x2 = int(round(x + w))
+        y2 = int(round(y + h))
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        idx += 1
+        node = UiNode(
+            ref=f"n{idx}",
+            cls=node_type,
+            text=text,
+            desc=desc,
+            resource_id=name,
+            bounds=f"[{x1},{y1}][{x2},{y2}]",
+            clickable=clickable,
+            editable=editable,
+        )
+        if xpath and not _node_matches_simple_xpath(node, xpath):
+            continue
+        nodes.append(node)
+    return nodes
+
+
 class IosWebKitDriver:
     """pymobiledevice3 + ios-webkit-debug-proxy wrapper isolated in drivers/."""
 
@@ -282,6 +463,17 @@ class IosWebKitDriver:
         if serial:
             return self._wda_registry.resolve(serial)
         return WdaProxyClient()
+
+    def _resolve_wda_optional(self, serial: str) -> Any | None:
+        if self._wda_client is not None:
+            return self._wda_client
+        if self._wda_registry is None:
+            return None
+        try:
+            return self._wda_registry.resolve(serial)
+        except Exception as exc:
+            logger.debug("WDA unavailable for %s: %s", serial, exc)
+            return None
 
     async def _ensure_safari_foreground(self, serial: str) -> bool:
         """Best-effort bring Safari to foreground via WDA without resetting tabs."""
@@ -584,8 +776,16 @@ class IosWebKitDriver:
         return responses
 
     async def get_ui_tree(self, serial: str, xpath: str | None = None) -> list[UiNode]:
-        validate_serial(serial)
-        return []
+        clean = validate_serial(serial)
+        wda = self._resolve_wda_optional(clean)
+        if wda is None or not callable(getattr(wda, "get_source", None)):
+            return []
+        try:
+            xml_text = await wda.get_source()
+        except Exception as exc:
+            logger.warning("iOS WDA get_source failed for %s: %s", clean, exc)
+            return []
+        return parse_wda_source_xml(xml_text, xpath=xpath)
 
     async def tap_element(
         self,
@@ -595,8 +795,87 @@ class IosWebKitDriver:
         resource_id: str | None = None,
         desc: str | None = None,
     ) -> dict[str, Any]:
-        validate_serial(serial)
-        return {"status": "unsupported_tier2_native_tap"}
+        clean = validate_serial(serial)
+        wda = self._resolve_wda_optional(clean)
+        if wda is None or not callable(getattr(wda, "tap", None)):
+            return {"status": "unsupported_tier2_native_tap", "ok": False}
+
+        selector: dict[str, str] = {}
+        if text:
+            selector["text"] = text
+        if resource_id:
+            selector["resource_id"] = resource_id
+        if desc:
+            selector["desc"] = desc
+
+        nodes = await self.get_ui_tree(clean)
+        matched: UiNode | None = None
+        for exact in (True, False):
+            for node in nodes:
+                if text:
+                    if exact and node.text != text:
+                        continue
+                    if not exact and text.lower() not in node.text.lower():
+                        continue
+                if resource_id:
+                    if exact and node.resource_id != resource_id:
+                        continue
+                    if not exact and resource_id.lower() not in node.resource_id.lower():
+                        continue
+                if desc:
+                    if exact and node.desc != desc:
+                        continue
+                    if not exact and desc.lower() not in node.desc.lower():
+                        continue
+                matched = node
+                break
+            if matched is not None:
+                break
+
+        if matched is None:
+            return {"status": "not_found", "ok": False, "selector": selector}
+
+        bounds = _parse_bounds_tuple(matched.bounds)
+        if bounds is None:
+            return {
+                "status": "not_found",
+                "ok": False,
+                "reason": "matched element has invalid bounds",
+                "selector": selector,
+            }
+        x1, y1, x2, y2 = bounds
+        cx_pt = (x1 + x2) / 2.0
+        cy_pt = (y1 + y2) / 2.0
+
+        win_w = 0.0
+        win_h = 0.0
+        get_win_fn = getattr(wda, "get_window_size", None)
+        if callable(get_win_fn):
+            try:
+                win = await get_win_fn()
+                if isinstance(win, dict):
+                    win_w = float(win.get("width") or 0.0)
+                    win_h = float(win.get("height") or 0.0)
+            except Exception:
+                pass
+        if win_w <= 0 or win_h <= 0:
+            for item in nodes:
+                b = _parse_bounds_tuple(item.bounds)
+                if b is not None:
+                    win_w = max(win_w, float(b[2]))
+                    win_h = max(win_h, float(b[3]))
+        win_w = max(1.0, win_w)
+        win_h = max(1.0, win_h)
+        x_pct = max(0.0, min(100.0, (cx_pt / win_w) * 100.0))
+        y_pct = max(0.0, min(100.0, (cy_pt / win_h) * 100.0))
+        tap_res = await self.tap_coordinates(clean, x_pct, y_pct)
+        return {
+            **tap_res,
+            "selector": selector,
+            "matched_ref": matched.ref,
+            "matched_text": matched.text,
+            "matched_bounds": matched.bounds,
+        }
 
     async def input_text_safe(
         self,
@@ -606,12 +885,57 @@ class IosWebKitDriver:
         resource_id: str | None = None,
         clear_first: bool = True,
     ) -> dict[str, Any]:
-        validate_serial(serial)
-        return {"status": "unsupported_tier2_native_input"}
+        clean = validate_serial(serial)
+        wda = self._resolve_wda_optional(clean)
+        exec_fn = getattr(wda, "execute_input_text", None) if wda is not None else None
+        keys_fn = getattr(wda, "keys", None) if wda is not None else None
+        if wda is None or (not callable(exec_fn) and not callable(keys_fn)):
+            return {"status": "unsupported_tier2_native_input", "ok": False}
+
+        if resource_id:
+            focus_res = await self.tap_element(clean, resource_id=resource_id)
+            if focus_res.get("ok") is False or focus_res.get("status") == "not_found":
+                return focus_res
+
+        if callable(exec_fn):
+            await exec_fn(text, clear_first=clear_first)
+        else:
+            await keys_fn(text)
+        self._invalidate_qa_cache(clean)
+        return {
+            "status": "ok",
+            "ok": True,
+            "method": "wda_keys",
+            "resource_id": resource_id,
+            "length": len(text),
+        }
 
     async def tap_coordinates(self, serial: str, x_pct: float, y_pct: float) -> dict[str, Any]:
-        validate_serial(serial)
-        return {"status": "unsupported_tier2_touch"}
+        clean = validate_serial(serial)
+        wda = self._resolve_wda_optional(clean)
+        if wda is None or not callable(getattr(wda, "tap", None)):
+            return {"status": "unsupported_tier2_touch", "ok": False}
+        x_norm = max(0.0, min(1.0, float(x_pct) / 100.0))
+        y_norm = max(0.0, min(1.0, float(y_pct) / 100.0))
+        try:
+            wda_res = await wda.tap(x_norm, y_norm)
+        except Exception as exc:
+            logger.warning("iOS WDA tap failed for %s: %s", clean, exc)
+            return {
+                "status": "error",
+                "ok": False,
+                "reason": f"wda_tap_failed: {exc}",
+            }
+        self._invalidate_qa_cache(clean)
+        extra = wda_res if isinstance(wda_res, dict) else {}
+        return {
+            **extra,
+            "status": "ok",
+            "ok": True,
+            "serial": clean,
+            "x_norm": x_norm,
+            "y_norm": y_norm,
+        }
 
     async def swipe(
         self,
@@ -622,8 +946,39 @@ class IosWebKitDriver:
         y2_pct: float,
         duration_ms: int = 250,
     ) -> dict[str, Any]:
-        validate_serial(serial)
-        return {"status": "unsupported_tier2_swipe"}
+        clean = validate_serial(serial)
+        wda = self._resolve_wda_optional(clean)
+        if wda is None or not callable(getattr(wda, "swipe", None)):
+            return {"status": "unsupported_tier2_swipe", "ok": False}
+        x1_norm = max(0.0, min(1.0, float(x1_pct) / 100.0))
+        y1_norm = max(0.0, min(1.0, float(y1_pct) / 100.0))
+        x2_norm = max(0.0, min(1.0, float(x2_pct) / 100.0))
+        y2_norm = max(0.0, min(1.0, float(y2_pct) / 100.0))
+        duration_sec = max(0.05, float(duration_ms) / 1000.0)
+        try:
+            wda_res = await wda.swipe(
+                x1_norm,
+                y1_norm,
+                x2_norm,
+                y2_norm,
+                duration=duration_sec,
+            )
+        except Exception as exc:
+            logger.warning("iOS WDA swipe failed for %s: %s", clean, exc)
+            return {
+                "status": "error",
+                "ok": False,
+                "reason": f"wda_swipe_failed: {exc}",
+            }
+        self._invalidate_qa_cache(clean)
+        extra = wda_res if isinstance(wda_res, dict) else {}
+        return {
+            **extra,
+            "status": "ok",
+            "ok": True,
+            "serial": clean,
+            "duration_ms": duration_ms,
+        }
 
     async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
         clean = validate_serial(serial)
@@ -1000,7 +1355,8 @@ class IosWebKitDriver:
         ):
             raise ValueError(f"Invalid package_or_bundle_id: {package_or_bundle_id!r}")
         self._invalidate_qa_cache(clean)
-        if self._wda_client is None:
+        wda = self._resolve_wda_optional(clean)
+        if wda is None:
             return {
                 "serial": clean,
                 "ok": False,
@@ -1008,8 +1364,8 @@ class IosWebKitDriver:
                 "reason": "WDA client is not configured",
                 "package_or_bundle_id": package_or_bundle_id,
             }
-        launch_fn = getattr(self._wda_client, "launch_app", None)
-        activate_fn = getattr(self._wda_client, "activate_app", None)
+        launch_fn = getattr(wda, "launch_app", None)
+        activate_fn = getattr(wda, "activate_app", None)
         launchers = [fn for fn in (launch_fn, activate_fn) if callable(fn)]
         if not launchers:
             return {

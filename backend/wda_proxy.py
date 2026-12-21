@@ -387,6 +387,19 @@ class WdaProxyClient:
             "duration": duration,
         }
 
+    async def get_source(self, *, format: str = "xml") -> str:
+        """Fetch raw UI hierarchy source from WDA (prefers session-scoped endpoint)."""
+        fmt = (format or "xml").strip().lower()
+        suffix = "" if fmt == "xml" else f"?format={fmt}"
+        try:
+            payload = await self._request_with_session("GET", f"/session/{{sid}}/source{suffix}")
+        except WdaUnavailableError:
+            payload = await self._request_no_session("GET", f"/source{suffix}")
+        value = payload.get("value") if isinstance(payload, dict) else None
+        if not isinstance(value, str):
+            raise WdaUnavailableError("WDA /source did not return a string value")
+        return value
+
     async def home(self) -> dict[str, Any]:
         client = self._get_http_client()
         try:
