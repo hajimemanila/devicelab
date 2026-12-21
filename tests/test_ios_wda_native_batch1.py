@@ -221,3 +221,154 @@ async def test_fleet_ocr_actions_fail_loud_on_unsupported_driver(
     assert scroll_out["reached_end"] is False
     assert scroll_out["swipes"] == 0
     assert "unsupported_tier2_swipe" in scroll_out["error"]
+
+
+# 5. WDA snapshotMaxDepth raised for get_source/find_elements and restored in finally
+async def test_wda_snapshot_max_depth_toggles_and_restores_on_success_and_error() -> None:
+    import json
+
+    import httpx
+
+    from backend.wda_proxy import WDA_TREE_SNAPSHOT_MAX_DEPTH, WdaProxyClient, WdaUnavailableError
+
+    events: list[tuple[str, str, Any]] = []
+    state = {"fail_elements": False}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content.decode()) if request.content else None
+        if path == "/session" and request.method == "POST":
+            return httpx.Response(200, json={"sessionId": "sid-1", "value": {"sessionId": "sid-1"}})
+        if path == "/session/sid-1/appium/settings" and request.method == "POST":
+            depth = (body or {}).get("settings", {}).get("snapshotMaxDepth")
+            events.append(("settings", path, depth))
+            return httpx.Response(200, json={"value": {}})
+        if path == "/session/sid-1/source" and request.method == "GET":
+            events.append(("source", path, None))
+            return httpx.Response(200, json={"value": "<XCUIElementTypeApplication/>"})
+        if path == "/session/sid-1/elements" and request.method == "POST":
+            events.append(("elements", path, None))
+            if state["fail_elements"]:
+                return httpx.Response(500, json={"value": {"error": "unknown error"}})
+            return httpx.Response(200, json={"value": [{"ELEMENT": "el-uuid-1"}]})
+        return httpx.Response(404, json={"value": {"error": "not found"}})
+
+    client = WdaProxyClient(
+        wda_url="http://127.0.0.1:8199",
+        transport=httpx.MockTransport(_handler),
+    )
+
+    xml = await client.get_source()
+    assert xml == "<XCUIElementTypeApplication/>"
+    # Initial low-latency apply (depth 1), raise (50), source, restore (1)
+    assert events[-3:] == [
+        ("settings", "/session/sid-1/appium/settings", WDA_TREE_SNAPSHOT_MAX_DEPTH),
+        ("source", "/session/sid-1/source", None),
+        ("settings", "/session/sid-1/appium/settings", 1),
+    ]
+
+    events.clear()
+    ids = await client.find_elements("class name", "XCUIElementTypePickerWheel")
+    assert ids == ["el-uuid-1"]
+    assert events == [
+        ("settings", "/session/sid-1/appium/settings", WDA_TREE_SNAPSHOT_MAX_DEPTH),
+        ("elements", "/session/sid-1/elements", None),
+        ("settings", "/session/sid-1/appium/settings", 1),
+    ]
+
+    # On exception, snapshotMaxDepth MUST still be restored to 1
+    events.clear()
+    state["fail_elements"] = True
+    with pytest.raises(WdaUnavailableError):
+        await client.find_elements("class name", "XCUIElementTypePickerWheel")
+    assert events == [
+        ("settings", "/session/sid-1/appium/settings", WDA_TREE_SNAPSHOT_MAX_DEPTH),
+        ("elements", "/session/sid-1/elements", None),
+        ("settings", "/session/sid-1/appium/settings", 1),
+    ]
+
+
+# 6. Refined _is_invalid_session (no renew on element 404; renew on invalid session id)
+#    and re-entrant tree_snapshot_scope (single raise & single restore)
+async def test_wda_404_element_error_does_not_renew_session_and_scope_is_reentrant() -> None:
+    import json
+
+    import httpx
+
+    from backend.wda_proxy import WDA_TREE_SNAPSHOT_MAX_DEPTH, WdaProxyClient, WdaUnavailableError
+
+    session_creates = 0
+    depth_changes: list[int] = []
+    current_mode = {"rect_404": "no_such_element"}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal session_creates
+        path = request.url.path
+        body = json.loads(request.content.decode()) if request.content else None
+        if path == "/session" and request.method == "POST":
+            session_creates += 1
+            sid = f"sid-{session_creates}"
+            return httpx.Response(200, json={"sessionId": sid, "value": {"sessionId": sid}})
+        if path.endswith("/appium/settings") and request.method == "POST":
+            depth = (body or {}).get("settings", {}).get("snapshotMaxDepth")
+            if depth is not None:
+                depth_changes.append(depth)
+            return httpx.Response(200, json={"value": {}})
+        if path.endswith("/elements") and request.method == "POST":
+            return httpx.Response(200, json={"value": [{"ELEMENT": "wheel-1"}]})
+        if path.endswith("/element/wheel-1/rect") and request.method == "GET":
+            if current_mode["rect_404"] == "no_such_element":
+                return httpx.Response(
+                    404,
+                    json={
+                        "value": {
+                            "error": "no such element",
+                            "message": "unable to find an element",
+                        }
+                    },
+                )
+            if current_mode["rect_404"] == "invalid_session":
+                return httpx.Response(
+                    404,
+                    json={
+                        "value": {
+                            "error": "invalid session id",
+                            "message": "Session does not exist",
+                        }
+                    },
+                )
+            return httpx.Response(
+                200, json={"value": {"x": 10, "y": 20, "width": 50, "height": 100}}
+            )
+        if path.endswith("/element/wheel-1/attribute/value") and request.method == "GET":
+            return httpx.Response(200, json={"value": "7時"})
+        if path.endswith("/wda/pickerwheel/wheel-1/select") and request.method == "POST":
+            return httpx.Response(200, json={"value": {}})
+        return httpx.Response(404, json={"value": {"error": "unknown command"}})
+
+    client = WdaProxyClient(
+        wda_url="http://127.0.0.1:8199",
+        transport=httpx.MockTransport(_handler),
+    )
+
+    # 1) Element 404 ('no such element') must NOT recreate session
+    with pytest.raises(WdaUnavailableError):
+        await client.get_element_rect("wheel-1")
+    assert session_creates == 1
+
+    # 2) Session 404 ('invalid session id') MUST recreate session
+    current_mode["rect_404"] = "invalid_session"
+    with pytest.raises(WdaUnavailableError):
+        await client.get_element_rect("wheel-1")
+    assert session_creates == 2
+
+    # 3) Re-entrant tree_snapshot_scope raises ONCE (50) and restores ONCE (1)
+    current_mode["rect_404"] = "ok"
+    depth_changes.clear()
+    async with client.tree_snapshot_scope():
+        await client.find_elements("class name", "XCUIElementTypePickerWheel")
+        await client.get_element_rect("wheel-1")
+        val = await client.get_element_attribute("wheel-1", "value")
+        await client.select_picker_wheel_value("wheel-1", order="next", offset=0.12)
+    assert val == "7時"
+    assert depth_changes == [WDA_TREE_SNAPSHOT_MAX_DEPTH, 1]

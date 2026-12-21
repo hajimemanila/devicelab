@@ -7,7 +7,7 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator, Callable
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,7 @@ from backend.core.security import validate_serial, validate_url
 
 logger = logging.getLogger("devicelab.wda")
 
+WDA_TREE_SNAPSHOT_MAX_DEPTH = 50
 WDA_LOW_LATENCY_SETTINGS: dict[str, Any] = {
     "waitForIdleTimeout": 0,
     "animationCoolOffTimeout": 0,
@@ -79,18 +80,33 @@ def _safe_json(resp: httpx.Response) -> dict[str, Any]:
         return {}
 
 
+_NON_SESSION_404_MARKERS: tuple[str, ...] = (
+    "no such element",
+    "stale element reference",
+    "invalid selector",
+    "unknown command",
+    "element not interactable",
+)
+
+
 def _is_invalid_session(resp: httpx.Response, payload: dict[str, Any] | None) -> bool:
-    if resp.status_code == 404:
-        return True
-    if not payload:
-        return False
-    if payload.get("status") == 6:
-        return True
-    value = payload.get("value")
-    if isinstance(value, dict):
-        err = str(value.get("error") or "").lower()
-        if err in {"invalid session id", "no such session"}:
+    err = ""
+    msg = ""
+    if payload:
+        if payload.get("status") == 6:
             return True
+        value = payload.get("value")
+        if isinstance(value, dict):
+            err = str(value.get("error") or "").lower()
+            msg = str(value.get("message") or "").lower()
+    if "invalid session id" in err or "session not created" in err or "no such session" in err:
+        return True
+    if "session does not exist" in msg or "invalid session" in msg:
+        return True
+    if any(marker in err or marker in msg for marker in _NON_SESSION_404_MARKERS):
+        return False
+    if resp.status_code == 404:
+        return not err and not msg
     return False
 
 
@@ -110,6 +126,8 @@ class WdaProxyClient:
         self.timeout = timeout
         self._transport = transport
         self._lock = asyncio.Lock()
+        self._settings_lock = asyncio.Lock()
+        self._tree_depth_refcount: int = 0
         self._session_id: str | None = None
         self._window_size: dict[str, int] | None = None
         self._settings_applied: bool = False
@@ -163,6 +181,58 @@ class WdaProxyClient:
         except (httpx.HTTPError, OSError) as exc:
             self._settings_applied = False
             logger.warning("Failed to apply WDA low-latency settings: %s", exc)
+
+    async def _update_settings(self, sid: str, settings: dict[str, Any]) -> None:
+        client = self._get_http_client()
+        try:
+            resp = await client.post(
+                f"{self.wda_url}/session/{sid}/appium/settings",
+                json={"settings": settings},
+            )
+            if resp.status_code >= 400:
+                logger.warning(
+                    "WDA /appium/settings update returned HTTP %s", resp.status_code
+                )
+        except (httpx.HTTPError, OSError) as exc:
+            logger.warning("Failed to update WDA settings: %s", exc)
+
+    @asynccontextmanager
+    async def tree_snapshot_scope(
+        self, depth: int = WDA_TREE_SNAPSHOT_MAX_DEPTH
+    ) -> AsyncIterator[None]:
+        """Re-entrant scope keeping snapshotMaxDepth elevated until outermost exit."""
+        client = self._get_http_client()
+        sid = await self._ensure_session(client)
+        async with self._settings_lock:
+            self._tree_depth_refcount += 1
+            entered_outer = self._tree_depth_refcount == 1
+            if entered_outer:
+                await self._update_settings(sid, {"snapshotMaxDepth": depth})
+        try:
+            yield
+        finally:
+            async with self._settings_lock:
+                self._tree_depth_refcount = max(0, self._tree_depth_refcount - 1)
+                leaving_outer = self._tree_depth_refcount == 0
+                if leaving_outer:
+                    restore_sid = self._session_id or sid
+                    with suppress(Exception):
+                        await self._update_settings(
+                            restore_sid,
+                            {
+                                "snapshotMaxDepth": int(
+                                    WDA_LOW_LATENCY_SETTINGS["snapshotMaxDepth"]
+                                )
+                            },
+                        )
+
+    @asynccontextmanager
+    async def _with_tree_snapshot_depth(
+        self, sid: str, depth: int = WDA_TREE_SNAPSHOT_MAX_DEPTH
+    ) -> AsyncIterator[None]:
+        del sid
+        async with self.tree_snapshot_scope(depth=depth):
+            yield
 
     async def _create_session(self, client: httpx.AsyncClient) -> str:
         try:
@@ -388,11 +458,14 @@ class WdaProxyClient:
         }
 
     async def get_source(self, *, format: str = "xml") -> str:
-        """Fetch raw UI hierarchy source from WDA (prefers session-scoped endpoint)."""
+        """Fetch raw UI hierarchy source from WDA with temporary expanded snapshotMaxDepth."""
         fmt = (format or "xml").strip().lower()
         suffix = "" if fmt == "xml" else f"?format={fmt}"
         try:
-            payload = await self._request_with_session("GET", f"/session/{{sid}}/source{suffix}")
+            async with self.tree_snapshot_scope():
+                payload = await self._request_with_session(
+                    "GET", f"/session/{{sid}}/source{suffix}"
+                )
         except WdaUnavailableError:
             payload = await self._request_no_session("GET", f"/source{suffix}")
         value = payload.get("value") if isinstance(payload, dict) else None
@@ -401,12 +474,13 @@ class WdaProxyClient:
         return value
 
     async def find_elements(self, using: str, value: str) -> list[str]:
-        """Find elements via WDA and return list of element UUID strings."""
-        payload = await self._request_with_session(
-            "POST",
-            "/session/{sid}/elements",
-            json_body={"using": using, "value": value},
-        )
+        """Find elements via WDA with temporary expanded snapshotMaxDepth."""
+        async with self.tree_snapshot_scope():
+            payload = await self._request_with_session(
+                "POST",
+                "/session/{sid}/elements",
+                json_body={"using": using, "value": value},
+            )
         raw_items = payload.get("value") if isinstance(payload, dict) else None
         if not isinstance(raw_items, list):
             return []
@@ -421,10 +495,11 @@ class WdaProxyClient:
 
     async def get_element_attribute(self, element_id: str, name: str) -> str | None:
         """Read a single element attribute value from WDA."""
-        payload = await self._request_with_session(
-            "GET",
-            f"/session/{{sid}}/element/{element_id}/attribute/{name}",
-        )
+        async with self.tree_snapshot_scope():
+            payload = await self._request_with_session(
+                "GET",
+                f"/session/{{sid}}/element/{element_id}/attribute/{name}",
+            )
         value = payload.get("value") if isinstance(payload, dict) else None
         if value is None:
             return None
@@ -432,10 +507,11 @@ class WdaProxyClient:
 
     async def get_element_rect(self, element_id: str) -> dict[str, float]:
         """Return element rectangle {x, y, width, height} from WDA."""
-        payload = await self._request_with_session(
-            "GET",
-            f"/session/{{sid}}/element/{element_id}/rect",
-        )
+        async with self.tree_snapshot_scope():
+            payload = await self._request_with_session(
+                "GET",
+                f"/session/{{sid}}/element/{element_id}/rect",
+            )
         val = payload.get("value") if isinstance(payload, dict) else None
         if not isinstance(val, dict):
             return {"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0}
@@ -448,11 +524,12 @@ class WdaProxyClient:
 
     async def set_element_value(self, element_id: str, value: str) -> dict[str, Any]:
         """Attempt direct value assignment on a WDA element."""
-        await self._request_with_session(
-            "POST",
-            f"/session/{{sid}}/element/{element_id}/value",
-            json_body={"value": list(value), "text": value},
-        )
+        async with self.tree_snapshot_scope():
+            await self._request_with_session(
+                "POST",
+                f"/session/{{sid}}/element/{element_id}/value",
+                json_body={"value": list(value), "text": value},
+            )
         return {"status": "ok", "element_id": element_id, "value": value}
 
     async def select_picker_wheel_value(
@@ -463,11 +540,12 @@ class WdaProxyClient:
         if clean_order not in {"next", "previous"}:
             raise ValueError(f"Invalid picker wheel order: {order!r} (must be next or previous)")
         clamped_offset = max(0.05, min(0.5, float(offset)))
-        await self._request_with_session(
-            "POST",
-            f"/session/{{sid}}/wda/pickerwheel/{element_id}/select",
-            json_body={"order": clean_order, "offset": clamped_offset},
-        )
+        async with self.tree_snapshot_scope():
+            await self._request_with_session(
+                "POST",
+                f"/session/{{sid}}/wda/pickerwheel/{element_id}/select",
+                json_body={"order": clean_order, "offset": clamped_offset},
+            )
         return {
             "status": "ok",
             "element_id": element_id,

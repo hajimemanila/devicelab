@@ -16,7 +16,7 @@ import time
 import urllib.request
 import weakref
 import xml.etree.ElementTree as ET
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import Any
 
@@ -1043,6 +1043,27 @@ class IosWebKitDriver:
                 "error": "WDA client is not configured",
             }
 
+        scope_fn = getattr(wda, "tree_snapshot_scope", None)
+        async with scope_fn() if callable(scope_fn) else nullcontext():
+            return await self._set_picker_value_in_scope(
+                clean,
+                wda,
+                target,
+                wheel_index=wheel_index,
+                clamped_steps=clamped_steps,
+                clean_order_arg=clean_order_arg,
+            )
+
+    async def _set_picker_value_in_scope(
+        self,
+        clean: str,
+        wda: Any,
+        target: str,
+        *,
+        wheel_index: int,
+        clamped_steps: int,
+        clean_order_arg: str,
+    ) -> dict[str, Any]:
         wheel_ids = await wda.find_elements("class name", "XCUIElementTypePickerWheel")
         if not wheel_ids:
             return {
