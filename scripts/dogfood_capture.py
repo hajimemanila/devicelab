@@ -1,0 +1,730 @@
+#!/usr/bin/env python3
+"""Automated screen recording and action-history bundler for DeviceLab dogfooding.
+
+Uses Python standard library only. Default binary paths target Homebrew on macOS
+and can be overridden via environment variables:
+  - DEVICELAB_FFMPEG_BIN   (default: /opt/homebrew/bin/ffmpeg)
+  - DEVICELAB_FFPROBE_BIN  (default: /opt/homebrew/bin/ffprobe)
+  - DEVICELAB_SCRCPY_BIN   (default: /opt/homebrew/bin/scrcpy)
+  - DEVICELAB_BASE_URL     (default: http://127.0.0.1:8801)
+  - DEVICELAB_DOGFOOD_DIR  (default: <repo>/audit_output/dogfood)
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+DEFAULT_BASE_URL = "http://127.0.0.1:8801"
+DEFAULT_FFMPEG_BIN = "/opt/homebrew/bin/ffmpeg"
+DEFAULT_FFPROBE_BIN = "/opt/homebrew/bin/ffprobe"
+DEFAULT_SCRCPY_BIN = "/opt/homebrew/bin/scrcpy"
+DEFAULT_MAX_SECONDS = 180
+MAX_SECONDS_LIMIT = 600
+ACTIVE_STATE_FILENAME = ".active_capture.json"
+TOKEN_META_RE = re.compile(r'<meta\s+name="devicelab-token"\s+content="([^"]+)"')
+SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def get_base_url() -> str:
+    return os.environ.get("DEVICELAB_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
+
+
+def get_dogfood_root() -> Path:
+    override = os.environ.get("DEVICELAB_DOGFOOD_DIR")
+    if override:
+        return Path(override)
+    return _repo_root() / "audit_output" / "dogfood"
+
+
+def get_active_state_path(output_root: Path | None = None) -> Path:
+    root = output_root if output_root is not None else get_dogfood_root()
+    return root / ACTIVE_STATE_FILENAME
+
+
+def mask_serial(serial: str) -> str:
+    clean = str(serial or "").strip()
+    if len(clean) >= 4:
+        return f"...{clean[-4:]}"
+    return "..."
+
+
+def sanitize_task_slug(task: str) -> str:
+    slug = SLUG_RE.sub("-", str(task or "").strip()).strip("-._")
+    return slug or "dogfood"
+
+
+def validate_max_seconds(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"Invalid max_seconds: {value!r} (must be an integer)")
+    if value < 1 or value > MAX_SECONDS_LIMIT:
+        raise ValueError(
+            f"Invalid max_seconds: {value!r} (must be between 1 and {MAX_SECONDS_LIMIT})"
+        )
+    return value
+
+
+def classify_platform(os_text: str) -> str:
+    low = str(os_text or "").lower()
+    if any(tok in low for tok in ("ios", "ipad", "iphone")):
+        return "ios"
+    return "android"
+
+
+def fetch_ephemeral_token(base_url: str, *, timeout: float = 5.0) -> str | None:
+    env_tok = os.environ.get("DEVICELAB_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    try:
+        with urllib.request.urlopen(f"{base_url}/", timeout=timeout) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+    except (urllib.error.URLError, OSError, TimeoutError):
+        return None
+    match = TOKEN_META_RE.search(html)
+    return match.group(1) if match else None
+
+
+def _http_get_json(
+    url: str,
+    *,
+    token: str | None = None,
+    timeout: float = 10.0,
+) -> Any:
+    headers: dict[str, str] = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_devices(base_url: str, *, token: str | None = None) -> list[dict[str, Any]]:
+    data = _http_get_json(f"{base_url}/api/devices", token=token)
+    if isinstance(data, dict):
+        raw = data.get("devices")
+        if isinstance(raw, list):
+            return [d for d in raw if isinstance(d, dict)]
+    if isinstance(data, list):
+        return [d for d in data if isinstance(d, dict)]
+    raise ValueError("Unexpected /api/devices response shape")
+
+
+def resolve_device(devices: list[dict[str, Any]], query: str) -> dict[str, Any]:
+    """Resolve a device by exact serial, case-insensitive name, or serial suffix."""
+    needle = str(query or "").strip()
+    if not needle:
+        raise ValueError("Device selector (--device) must be non-empty")
+    needle_low = needle.lower()
+
+    exact_serial = [d for d in devices if str(d.get("serial", "")) == needle]
+    if len(exact_serial) == 1:
+        return _normalize_device(exact_serial[0])
+
+    exact_name = [d for d in devices if str(d.get("name", "")).strip().lower() == needle_low]
+    if len(exact_name) == 1:
+        return _normalize_device(exact_name[0])
+    if len(exact_name) > 1:
+        masked = ", ".join(mask_serial(str(d.get("serial", ""))) for d in exact_name)
+        raise ValueError(f"Ambiguous device name {needle!r}; matches: {masked}")
+
+    suffix_matches = [
+        d for d in devices if str(d.get("serial", "")).lower().endswith(needle_low)
+    ]
+    if len(suffix_matches) == 1:
+        return _normalize_device(suffix_matches[0])
+    if len(suffix_matches) > 1:
+        masked = ", ".join(mask_serial(str(d.get("serial", ""))) for d in suffix_matches)
+        raise ValueError(f"Ambiguous device suffix {needle!r}; matches: {masked}")
+
+    raise ValueError(f"Device not found for selector {needle!r}")
+
+
+def _normalize_device(raw: dict[str, Any]) -> dict[str, Any]:
+    serial = str(raw.get("serial") or "").strip()
+    if not serial:
+        raise ValueError("Matched device has empty serial")
+    name = str(raw.get("name") or "").strip() or mask_serial(serial)
+    platform = classify_platform(str(raw.get("os") or ""))
+    return {
+        "serial": serial,
+        "serial_masked": mask_serial(serial),
+        "name": name,
+        "platform": platform,
+    }
+
+
+def build_recording_command(
+    *,
+    platform: str,
+    serial: str,
+    output_mp4: Path,
+    max_seconds: int = DEFAULT_MAX_SECONDS,
+    base_url: str | None = None,
+    ffmpeg_bin: str | None = None,
+    scrcpy_bin: str | None = None,
+) -> list[str]:
+    """Build OS-specific low-bitrate VLM-friendly recording argv (shell=False)."""
+    bounded_sec = validate_max_seconds(max_seconds)
+    root_url = (base_url or get_base_url()).rstrip("/")
+    if platform == "ios":
+        bin_path = ffmpeg_bin or os.environ.get("DEVICELAB_FFMPEG_BIN", DEFAULT_FFMPEG_BIN)
+        quoted_serial = urllib.parse.quote(serial, safe="")
+        stream_url = f"{root_url}/api/devices/{quoted_serial}/wda/mjpeg"
+        return [
+            bin_path,
+            "-y",
+            "-f",
+            "mpjpeg",
+            "-i",
+            stream_url,
+            "-t",
+            str(bounded_sec),
+            "-vf",
+            "fps=4,scale='min(720,iw)':-2",
+            "-c:v",
+            "h264_videotoolbox",
+            "-b:v",
+            "800k",
+            "-movflags",
+            "+faststart",
+            str(output_mp4),
+        ]
+    if platform == "android":
+        bin_path = scrcpy_bin or os.environ.get("DEVICELAB_SCRCPY_BIN", DEFAULT_SCRCPY_BIN)
+        return [
+            bin_path,
+            "-s",
+            serial,
+            "--no-playback",
+            "--no-audio",
+            "--max-size=720",
+            "--max-fps=5",
+            "--video-bit-rate=800K",
+            f"--time-limit={bounded_sec}",
+            f"--record={output_mp4}",
+        ]
+    raise ValueError(f"Unsupported platform: {platform!r}")
+
+
+def fetch_latest_seq(base_url: str, serial: str, *, token: str | None = None) -> int:
+    quoted = urllib.parse.quote(serial, safe="")
+    url = f"{base_url}/api/action-history?serial={quoted}&limit=1&order=desc"
+    try:
+        data = _http_get_json(url, token=token)
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        return 0
+    if isinstance(data, dict):
+        val = data.get("latest_seq")
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return 0
+
+
+def fetch_action_history_since(
+    base_url: str,
+    serial: str,
+    before_seq: int,
+    *,
+    token: str | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    quoted = urllib.parse.quote(serial, safe="")
+    url = (
+        f"{base_url}/api/action-history"
+        f"?serial={quoted}&since_seq={max(0, int(before_seq))}&limit={limit}&order=asc"
+    )
+    masked = mask_serial(serial)
+    items: list[dict[str, Any]] = []
+    after_seq = int(before_seq)
+    try:
+        data = _http_get_json(url, token=token)
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        return {
+            "serial_masked": masked,
+            "before_seq": int(before_seq),
+            "after_seq": after_seq,
+            "count": 0,
+            "failed_count": 0,
+            "max_elapsed_ms": 0,
+            "items": [],
+        }
+
+    raw_items = data.get("items") if isinstance(data, dict) else []
+    if isinstance(data, dict) and isinstance(data.get("latest_seq"), int):
+        after_seq = max(after_seq, int(data["latest_seq"]))
+
+    if isinstance(raw_items, list):
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            seq_val = entry.get("seq")
+            if isinstance(seq_val, int) and seq_val <= before_seq:
+                continue
+            if isinstance(seq_val, int):
+                after_seq = max(after_seq, seq_val)
+            sanitized = dict(entry)
+            if "serial" in sanitized:
+                sanitized["serial"] = masked
+            items.append(sanitized)
+
+    failed_count = sum(1 for it in items if it.get("ok") is False)
+    max_elapsed_ms = 0
+    for it in items:
+        elapsed = it.get("elapsed_ms")
+        if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+            max_elapsed_ms = max(max_elapsed_ms, int(round(elapsed)))
+
+    return {
+        "serial_masked": masked,
+        "before_seq": int(before_seq),
+        "after_seq": after_seq,
+        "count": len(items),
+        "failed_count": failed_count,
+        "max_elapsed_ms": max_elapsed_ms,
+        "items": items,
+    }
+
+
+def probe_video_duration_sec(
+    video_path: Path,
+    *,
+    ffprobe_bin: str | None = None,
+) -> float | None:
+    if not video_path.exists() or video_path.stat().st_size == 0:
+        return None
+    bin_path = ffprobe_bin or os.environ.get("DEVICELAB_FFPROBE_BIN", DEFAULT_FFPROBE_BIN)
+    try:
+        proc = subprocess.run(
+            [
+                bin_path,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        return None
+    try:
+        return round(float(raw), 3)
+    except ValueError:
+        return None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _stop_popen(
+    proc: subprocess.Popen[bytes],
+    *,
+    sigint_timeout: float = 8.0,
+    sigterm_timeout: float = 3.0,
+) -> None:
+    if proc.poll() is not None:
+        return
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.send_signal(signal.SIGINT)
+    try:
+        proc.wait(timeout=sigint_timeout)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=sigterm_timeout)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=2.0)
+
+
+def _stop_pid(
+    pid: int,
+    *,
+    sigint_timeout: float = 8.0,
+    sigterm_timeout: float = 3.0,
+    poll_interval: float = 0.1,
+) -> None:
+    if not _is_pid_alive(pid):
+        return
+    for sig, wait_sec in (
+        (signal.SIGINT, sigint_timeout),
+        (signal.SIGTERM, sigterm_timeout),
+        (signal.SIGKILL, 2.0),
+    ):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            return
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            if not _is_pid_alive(pid):
+                return
+            time.sleep(poll_interval)
+
+
+def _create_output_dir(output_root: Path, task: str) -> Path:
+    stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+    slug = sanitize_task_slug(task)
+    out_dir = output_root / f"{stamp}_{slug}"
+    suffix = 1
+    while out_dir.exists():
+        out_dir = output_root / f"{stamp}_{slug}_{suffix}"
+        suffix += 1
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir
+
+
+def _write_json(path: Path, payload: dict[str, Any], *, private: bool = False) -> None:
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    path.write_text(text, encoding="utf-8")
+    if private:
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+
+
+def _finalize_bundle(
+    *,
+    out_dir: Path,
+    recording_path: Path,
+    task: str,
+    platform: str,
+    device_name: str,
+    serial: str,
+    started_at: str,
+    before_seq: int,
+    base_url: str,
+    token: str | None,
+    command_returncode: int | None = None,
+) -> dict[str, Any]:
+    ended_at = datetime.now(UTC).isoformat()
+    history_payload = fetch_action_history_since(
+        base_url, serial, before_seq, token=token
+    )
+    _write_json(out_dir / "action_history.json", history_payload)
+
+    video_bytes = recording_path.stat().st_size if recording_path.exists() else 0
+    video_duration_sec = probe_video_duration_sec(recording_path)
+
+    meta: dict[str, Any] = {
+        "task": sanitize_task_slug(task),
+        "platform": platform,
+        "device_name": device_name,
+        "serial_masked": mask_serial(serial),
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "before_seq": int(before_seq),
+        "after_seq": int(history_payload["after_seq"]),
+        "video_bytes": video_bytes,
+        "video_duration_sec": video_duration_sec,
+        "action_history_count": int(history_payload["count"]),
+        "action_history_failed_count": int(history_payload["failed_count"]),
+    }
+    if command_returncode is not None:
+        meta["command_returncode"] = int(command_returncode)
+
+    _write_json(out_dir / "meta.json", meta)
+    return {
+        **meta,
+        "output_dir": str(out_dir),
+        "recording_path": str(recording_path),
+        "action_history_path": str(out_dir / "action_history.json"),
+        "meta_path": str(out_dir / "meta.json"),
+    }
+
+
+def _launch_recorder(cmd: list[str], log_path: Path) -> subprocess.Popen[bytes]:
+    with log_path.open("ab") as log_fp:
+        return subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            shell=False,
+        )
+
+
+def cmd_run(
+    *,
+    device_query: str,
+    task: str,
+    max_seconds: int,
+    command: list[str],
+    output_root: Path | None = None,
+    base_url: str | None = None,
+) -> tuple[dict[str, Any], int]:
+    if not command:
+        raise ValueError("run mode requires a command after '--'")
+    bounded_sec = validate_max_seconds(max_seconds)
+    root_url = (base_url or get_base_url()).rstrip("/")
+    out_root = output_root if output_root is not None else get_dogfood_root()
+    token = fetch_ephemeral_token(root_url)
+    dev = resolve_device(fetch_devices(root_url, token=token), device_query)
+
+    before_seq = fetch_latest_seq(root_url, dev["serial"], token=token)
+    out_dir = _create_output_dir(out_root, task)
+    recording_path = out_dir / "recording.mp4"
+    log_path = out_dir / "recorder.log"
+    rec_cmd = build_recording_command(
+        platform=dev["platform"],
+        serial=dev["serial"],
+        output_mp4=recording_path,
+        max_seconds=bounded_sec,
+        base_url=root_url,
+    )
+    started_at = datetime.now(UTC).isoformat()
+    rec_proc = _launch_recorder(rec_cmd, log_path)
+    cmd_rc = 1
+    try:
+        completed = subprocess.run(command, check=False, shell=False)
+        cmd_rc = int(completed.returncode)
+    except Exception as exc:
+        cmd_rc = 1
+        print(f"Wrapped command failed: {exc}", file=sys.stderr)
+    finally:
+        _stop_popen(rec_proc)
+        summary = _finalize_bundle(
+            out_dir=out_dir,
+            recording_path=recording_path,
+            task=task,
+            platform=dev["platform"],
+            device_name=dev["name"],
+            serial=dev["serial"],
+            started_at=started_at,
+            before_seq=before_seq,
+            base_url=root_url,
+            token=token,
+            command_returncode=cmd_rc,
+        )
+    return summary, cmd_rc
+
+
+def cmd_start(
+    *,
+    device_query: str,
+    task: str,
+    max_seconds: int,
+    output_root: Path | None = None,
+    base_url: str | None = None,
+) -> dict[str, Any]:
+    bounded_sec = validate_max_seconds(max_seconds)
+    root_url = (base_url or get_base_url()).rstrip("/")
+    out_root = output_root if output_root is not None else get_dogfood_root()
+    state_path = get_active_state_path(out_root)
+
+    if state_path.exists():
+        try:
+            existing = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = {}
+        existing_pid = int(existing.get("pid") or 0)
+        if _is_pid_alive(existing_pid):
+            raise RuntimeError(
+                f"Capture already active (pid={existing_pid}, "
+                f"device={existing.get('serial_masked', '...')})"
+            )
+        with contextlib.suppress(OSError):
+            state_path.unlink()
+
+    token = fetch_ephemeral_token(root_url)
+    dev = resolve_device(fetch_devices(root_url, token=token), device_query)
+    before_seq = fetch_latest_seq(root_url, dev["serial"], token=token)
+    out_dir = _create_output_dir(out_root, task)
+    recording_path = out_dir / "recording.mp4"
+    log_path = out_dir / "recorder.log"
+    rec_cmd = build_recording_command(
+        platform=dev["platform"],
+        serial=dev["serial"],
+        output_mp4=recording_path,
+        max_seconds=bounded_sec,
+        base_url=root_url,
+    )
+    started_at = datetime.now(UTC).isoformat()
+    rec_proc = _launch_recorder(rec_cmd, log_path)
+
+    state_payload: dict[str, Any] = {
+        "pid": int(rec_proc.pid),
+        "task": sanitize_task_slug(task),
+        "platform": dev["platform"],
+        "device_name": dev["name"],
+        "serial": dev["serial"],
+        "serial_masked": dev["serial_masked"],
+        "started_at": started_at,
+        "max_seconds": bounded_sec,
+        "before_seq": int(before_seq),
+        "output_dir": str(out_dir),
+        "recording_path": str(recording_path),
+        "base_url": root_url,
+    }
+    _write_json(state_path, state_payload, private=True)
+
+    return {
+        "status": "recording",
+        "pid": int(rec_proc.pid),
+        "task": state_payload["task"],
+        "platform": state_payload["platform"],
+        "device_name": state_payload["device_name"],
+        "serial_masked": state_payload["serial_masked"],
+        "started_at": started_at,
+        "max_seconds": bounded_sec,
+        "before_seq": int(before_seq),
+        "output_dir": str(out_dir),
+        "recording_path": str(recording_path),
+    }
+
+
+def cmd_stop(
+    *,
+    output_root: Path | None = None,
+    base_url: str | None = None,
+) -> dict[str, Any]:
+    out_root = output_root if output_root is not None else get_dogfood_root()
+    state_path = get_active_state_path(out_root)
+    if not state_path.exists():
+        raise RuntimeError("No active capture found (.active_capture.json missing)")
+
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    pid = int(state.get("pid") or 0)
+    root_url = (base_url or str(state.get("base_url") or get_base_url())).rstrip("/")
+    token = fetch_ephemeral_token(root_url)
+    out_dir = Path(str(state["output_dir"]))
+    recording_path = Path(str(state["recording_path"]))
+    try:
+        _stop_pid(pid)
+        return _finalize_bundle(
+            out_dir=out_dir,
+            recording_path=recording_path,
+            task=str(state.get("task") or "dogfood"),
+            platform=str(state.get("platform") or "android"),
+            device_name=str(state.get("device_name") or ""),
+            serial=str(state.get("serial") or ""),
+            started_at=str(state.get("started_at") or datetime.now(UTC).isoformat()),
+            before_seq=int(state.get("before_seq") or 0),
+            base_url=root_url,
+            token=token,
+        )
+    finally:
+        with contextlib.suppress(OSError):
+            state_path.unlink()
+
+
+def _parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
+    if "--" in argv:
+        split_idx = argv.index("--")
+        head, tail = argv[:split_idx], argv[split_idx + 1 :]
+    else:
+        head, tail = argv, []
+
+    parser = argparse.ArgumentParser(
+        description="Record iOS/Android screen video and pair it with DeviceLab action_history."
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    run_p = sub.add_parser("run", help="Start recording, run a command, and stop safely.")
+    run_p.add_argument("--device", required=True, help="Device name, full serial, or suffix.")
+    run_p.add_argument("--task", required=True, help="Task slug for output bundle directory.")
+    run_p.add_argument(
+        "--max-seconds",
+        type=int,
+        default=DEFAULT_MAX_SECONDS,
+        help=(
+            f"Hard recording duration limit (1..{MAX_SECONDS_LIMIT}, "
+            f"default {DEFAULT_MAX_SECONDS})."
+        ),
+    )
+
+    start_p = sub.add_parser("start", help="Start background recording.")
+    start_p.add_argument("--device", required=True, help="Device name, full serial, or suffix.")
+    start_p.add_argument("--task", required=True, help="Task slug for output bundle directory.")
+    start_p.add_argument(
+        "--max-seconds",
+        type=int,
+        default=DEFAULT_MAX_SECONDS,
+        help=(
+            f"Hard recording duration limit (1..{MAX_SECONDS_LIMIT}, "
+            f"default {DEFAULT_MAX_SECONDS})."
+        ),
+    )
+
+    sub.add_parser("stop", help="Stop active background recording and bundle action_history.")
+    args = parser.parse_args(head)
+    return args, tail
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        args, cmd_tail = _parse_args(raw_argv)
+        if args.subcommand == "run":
+            summary, rc = cmd_run(
+                device_query=args.device,
+                task=args.task,
+                max_seconds=args.max_seconds,
+                command=cmd_tail,
+            )
+            print(json.dumps(summary, ensure_ascii=False))
+            return rc
+        if args.subcommand == "start":
+            summary = cmd_start(
+                device_query=args.device,
+                task=args.task,
+                max_seconds=args.max_seconds,
+            )
+            print(json.dumps(summary, ensure_ascii=False))
+            return 0
+        if args.subcommand == "stop":
+            summary = cmd_stop()
+            print(json.dumps(summary, ensure_ascii=False))
+            return 0
+        raise ValueError(f"Unsupported subcommand: {args.subcommand}")
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
