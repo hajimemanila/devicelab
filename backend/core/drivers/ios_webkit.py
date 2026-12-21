@@ -313,6 +313,7 @@ _WDA_WRAPPER_TYPES: frozenset[str] = frozenset(
 )
 _BOUNDS_RECT_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 _LEADING_INT_RE = re.compile(r"(-?\d+)")
+_NUMERIC_TOKEN_RE = re.compile(r"^([^\d]*?)(\d+)([^\d]*)$")
 
 
 def _extract_leading_int(text: str | None) -> int | None:
@@ -327,22 +328,96 @@ def _extract_leading_int(text: str | None) -> int | None:
         return None
 
 
+def _parse_numeric_token(text: str | None) -> tuple[str, str, int, str, int] | None:
+    """Extract (prefix, num_str, num_val, suffix, zero_padded_width) for single-number labels."""
+    if text is None:
+        return None
+    raw = str(text).strip()
+    if not raw:
+        return None
+    match = _NUMERIC_TOKEN_RE.match(raw)
+    if match is None:
+        return None
+    prefix, num_str, suffix = match.group(1), match.group(2), match.group(3)
+    try:
+        num_val = int(num_str)
+    except ValueError:
+        return None
+    pad_width = len(num_str) if len(num_str) > 1 and num_str.startswith("0") else 0
+    return (prefix, num_str, num_val, suffix, pad_width)
+
+
+def _format_picker_hint(current: str | None) -> str:
+    """Return a concise, locale-agnostic format hint derived from the current picker value."""
+    raw = "" if current is None else str(current).strip()
+    tok = _parse_numeric_token(raw)
+    if tok is None:
+        return f"label(example={raw!r})"
+    prefix, num_str, _num_val, suffix, pad_width = tok
+    width = pad_width if pad_width > 0 else len(num_str)
+    parts = [f"width={width}"]
+    if prefix:
+        parts.append(f"prefix={prefix!r}")
+    if suffix:
+        parts.append(f"suffix={suffix!r}")
+    parts.append(f"example={raw!r}")
+    return f"numeric({', '.join(parts)})"
+
+
+def _build_direct_picker_candidates(current: str | None, target: str) -> list[str]:
+    """Build up to 3 deduplicated direct-value candidates formatted like the current wheel."""
+    tgt_clean = str(target or "").strip()
+    if not tgt_clean:
+        return []
+    cur_tok = _parse_numeric_token(current)
+    tgt_tok = _parse_numeric_token(tgt_clean)
+    if cur_tok is None or tgt_tok is None:
+        return [tgt_clean]
+
+    cur_prefix, cur_num_str, _cur_val, cur_suffix, cur_pad_width = cur_tok
+    _tgt_prefix, _tgt_num_str, tgt_val, _tgt_suffix, tgt_pad_width = tgt_tok
+
+    padded_width = cur_pad_width or (len(cur_num_str) if len(cur_num_str) >= 2 else tgt_pad_width)
+    padded_num = f"{tgt_val:0{padded_width}d}" if padded_width > 0 else str(tgt_val)
+    plain_num = str(tgt_val)
+
+    raw_candidates: list[str] = []
+    if cur_pad_width > 0 or (len(cur_num_str) >= 2 and tgt_val == 0):
+        raw_candidates.append(f"{cur_prefix}{padded_num}{cur_suffix}")
+    else:
+        raw_candidates.append(f"{cur_prefix}{plain_num}{cur_suffix}")
+
+    raw_candidates.append(tgt_clean)
+    raw_candidates.append(padded_num)
+    raw_candidates.append(plain_num)
+
+    deduped: list[str] = []
+    for cand in raw_candidates:
+        if cand and cand not in deduped:
+            deduped.append(cand)
+            if len(deduped) >= 3:
+                break
+    return deduped
+
+
 def _picker_value_matches(current: str | None, target: str) -> bool:
-    """Compare picker wheel values supporting localized numeric labels (e.g. '8時' == '08')."""
+    """Compare picker wheel values supporting zero-padded numeric labels and optional affixes."""
     if current is None:
         return False
-    cur_norm = str(current).strip().lower()
-    tgt_norm = str(target).strip().lower()
+    cur_norm = str(current).strip().casefold()
+    tgt_norm = str(target).strip().casefold()
     if not tgt_norm:
         return False
     if cur_norm == tgt_norm:
         return True
-    cur_num = _extract_leading_int(cur_norm)
-    tgt_num = _extract_leading_int(tgt_norm)
-    if cur_num is not None and tgt_num is not None and cur_num == tgt_num:
-        # Ensure any non-numeric suffix/prefix on the target does not contradict current value.
-        tgt_alpha = re.sub(r"[\d\s:.-]+", "", tgt_norm)
-        if not tgt_alpha or tgt_alpha in cur_norm:
+    cur_tok = _parse_numeric_token(cur_norm)
+    tgt_tok = _parse_numeric_token(tgt_norm)
+    if cur_tok is not None and tgt_tok is not None and cur_tok[2] == tgt_tok[2]:
+        cur_prefix, cur_suffix = cur_tok[0].strip(), cur_tok[3].strip()
+        tgt_prefix, tgt_suffix = tgt_tok[0].strip(), tgt_tok[3].strip()
+        prefix_ok = not tgt_prefix or (cur_prefix == tgt_prefix)
+        suffix_ok = not tgt_suffix or (cur_suffix == tgt_suffix)
+        if prefix_ok and suffix_ok:
             return True
     return False
 
@@ -1107,38 +1182,51 @@ class IosWebKitDriver:
                 "steps": 0,
                 "before": initial,
                 "after": initial,
+                "current_value": initial,
+                "format_hint": _format_picker_hint(initial),
                 "wheel_index": wheel_index,
                 "wheel_count": wheel_count,
             }
 
-        # Stage 1: Direct value set
+        # Stage 1: Direct value set with format-normalized candidates (up to 3)
         steps = 0
         set_fn = getattr(wda, "set_element_value", None)
         cur = initial
         if callable(set_fn):
-            try:
-                await set_fn(eid, target)
-                steps += 1
-                cur = await wda.get_element_attribute(eid, "value")
-                if _picker_value_matches(cur, target):
-                    self._invalidate_qa_cache(clean)
-                    return {
-                        "ok": True,
-                        "stage": "direct_value",
-                        "steps": steps,
-                        "before": initial,
-                        "after": cur,
-                        "wheel_index": wheel_index,
-                        "wheel_count": wheel_count,
-                    }
-            except Exception as exc:
-                logger.debug("Direct picker value set failed on %s (%s); falling back", clean, exc)
+            candidates = _build_direct_picker_candidates(initial, target)
+            for cand in candidates:
+                try:
+                    await set_fn(eid, cand)
+                    steps += 1
+                    cur = await wda.get_element_attribute(eid, "value")
+                    if _picker_value_matches(cur, target):
+                        self._invalidate_qa_cache(clean)
+                        return {
+                            "ok": True,
+                            "stage": "direct_value",
+                            "steps": steps,
+                            "before": initial,
+                            "after": cur,
+                            "current_value": cur,
+                            "format_hint": _format_picker_hint(cur),
+                            "wheel_index": wheel_index,
+                            "wheel_count": wheel_count,
+                        }
+                except Exception as exc:
+                    logger.debug(
+                        "Direct picker value set failed on %s with %r (%s); trying next",
+                        clean,
+                        cand,
+                        exc,
+                    )
 
         # Stage 2: Adaptive offset step convergence with overshoot reversal
         select_fn = getattr(wda, "select_picker_wheel_value", None)
         if callable(select_fn):
-            tgt_num = _extract_leading_int(target)
-            cur_num = _extract_leading_int(cur)
+            tgt_tok = _parse_numeric_token(target)
+            cur_tok = _parse_numeric_token(cur)
+            tgt_num = tgt_tok[2] if tgt_tok is not None else None
+            cur_num = cur_tok[2] if cur_tok is not None else None
             if clean_order_arg in {"next", "previous"}:
                 cur_order = clean_order_arg
             elif tgt_num is not None and cur_num is not None:
@@ -1146,14 +1234,24 @@ class IosWebKitDriver:
             else:
                 cur_order = "next"
 
-            offset = 0.12
+            if tgt_num is not None and cur_num is not None:
+                diff = abs(tgt_num - cur_num)
+                if diff >= 4:
+                    offset = 0.18
+                elif diff >= 2:
+                    offset = 0.14
+                else:
+                    offset = 0.12
+            else:
+                offset = 0.12
             stall_this_dir = 0
             directions_exhausted = 0
             reversed_once = False
 
             while steps < clamped_steps:
                 prev_val = cur
-                prev_num = _extract_leading_int(prev_val)
+                prev_tok = _parse_numeric_token(prev_val)
+                prev_num = prev_tok[2] if prev_tok is not None else None
                 try:
                     await select_fn(eid, order=cur_order, offset=offset)
                 except Exception as exc:
@@ -1179,11 +1277,14 @@ class IosWebKitDriver:
                         "steps": steps,
                         "before": initial,
                         "after": cur,
+                        "current_value": cur,
+                        "format_hint": _format_picker_hint(cur),
                         "wheel_index": wheel_index,
                         "wheel_count": wheel_count,
                     }
 
-                new_num = _extract_leading_int(cur)
+                new_tok = _parse_numeric_token(cur)
+                new_num = new_tok[2] if new_tok is not None else None
                 if cur == prev_val:
                     stall_this_dir += 1
                     if offset < 0.16:
@@ -1221,6 +1322,8 @@ class IosWebKitDriver:
             "steps": steps,
             "before": initial,
             "after": cur,
+            "current_value": cur,
+            "format_hint": _format_picker_hint(cur),
             "wheel_index": wheel_index,
             "wheel_count": wheel_count,
             "recommend_hitl": True,

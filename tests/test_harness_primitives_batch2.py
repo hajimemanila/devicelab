@@ -8,7 +8,13 @@ import pytest
 
 import backend.mcp_server as mcp_server_module
 from backend.core.audit_bundle import AuditBundleGenerator
-from backend.core.drivers.ios_webkit import IosWebKitDriver
+from backend.core.drivers.ios_webkit import (
+    IosWebKitDriver,
+    _build_direct_picker_candidates,
+    _format_picker_hint,
+    _parse_numeric_token,
+    _picker_value_matches,
+)
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import STALL_NO_CHANGE_LIMIT, Fleet
 from backend.core.models import DeviceStatus
@@ -224,3 +230,116 @@ async def test_workflow_aborts_remaining_steps_when_circuit_breaker_trips(
     assert wf["circuit_breaker_tripped"] is True
     assert wf["recommended_action"] == "escalate_hitl_or_change_strategy"
     assert calls == ["A", "B", "C"]  # D was never executed!
+
+
+# 4. Phase 8.1: Generic picker format normalization, adaptive offset, and format_hint
+def test_picker_value_matches_and_numeric_token() -> None:
+    assert _parse_numeric_token("00分") == ("", "00", 0, "分", 2)
+    assert _parse_numeric_token("8時") == ("", "8", 8, "時", 0)
+    assert _parse_numeric_token("08") == ("", "08", 8, "", 2)
+    assert _parse_numeric_token("5:00") is None
+    assert _parse_numeric_token("午前") is None
+
+    assert _picker_value_matches("00分", "0分") is True
+    assert _picker_value_matches("00分", "0") is True
+    assert _picker_value_matches("08", "8") is True
+    assert _picker_value_matches("8時", "8分") is False
+    assert _picker_value_matches("5:00", "5") is False
+
+    assert _build_direct_picker_candidates("54分", "0分") == ["00分", "0分", "00"]
+    assert _build_direct_picker_candidates("06分", "0分") == ["00分", "0分", "00"]
+    assert _build_direct_picker_candidates("10時", "8") == ["8時", "8", "08"]
+    assert _format_picker_hint("40分") == "numeric(width=2, suffix='分', example='40分')"
+    assert _format_picker_hint("午前") == "label(example='午前')"
+
+
+class _StrictFormatPickerWda(_FakePickerWda):
+    """Fake WDA that only accepts exact zero-padded '00分' on direct set."""
+
+    def __init__(
+        self,
+        *,
+        values: list[str],
+        suffix: str = "分",
+        accept_direct: set[str] | None = None,
+        step_delta_by_offset: dict[float, int] | None = None,
+        frozen: bool = False,
+    ) -> None:
+        super().__init__(
+            values=values,
+            direct_works=False,
+            step_delta_by_offset=step_delta_by_offset,
+            frozen=frozen,
+        )
+        self.suffix = suffix
+        self.accept_direct = accept_direct or set()
+
+    async def get_element_attribute(self, element_id: str, name: str) -> str | None:
+        idx = self.wheel_ids.index(element_id)
+        val = self.wheel_values[idx]
+        if val.isdigit():
+            return f"{int(val):02d}{self.suffix}"
+        return val
+
+    async def set_element_value(self, element_id: str, value: str) -> dict[str, Any]:
+        self.calls.append(("set_element_value", (element_id, value)))
+        if value in self.accept_direct:
+            idx = self.wheel_ids.index(element_id)
+            self.wheel_values[idx] = value
+        return {"status": "ok"}
+
+    async def select_picker_wheel_value(
+        self, element_id: str, order: str = "next", offset: float = 0.12
+    ) -> dict[str, Any]:
+        self.calls.append(("select_picker_wheel_value", (element_id, order, round(offset, 2))))
+        if self.frozen:
+            return {"status": "ok"}
+        idx = self.wheel_ids.index(element_id)
+        cur = int(self.wheel_values[idx].rstrip(self.suffix))
+        delta = self.step_delta_by_offset.get(round(offset, 2), 1)
+        new_val = max(0, cur + delta if order == "next" else cur - delta)
+        self.wheel_values[idx] = str(new_val)
+        return {"status": "ok"}
+
+
+async def test_ios_picker_stage1_normalizes_zero_padded_candidate() -> None:
+    wda = _StrictFormatPickerWda(values=["54"], suffix="分", accept_direct={"00分"})
+    driver = IosWebKitDriver(wda_client=None, wda_registry=_FakeRegistry({"mock-ios-01": wda}))
+    res = await driver.set_picker_value("mock-ios-01", "0分", wheel_index=0)
+    assert res["ok"] is True
+    assert res["stage"] == "direct_value"
+    assert res["steps"] == 1
+    assert res["after"] == "00分"
+    assert res["current_value"] == "00分"
+    assert res["format_hint"] == "numeric(width=2, suffix='分', example='00分')"
+    assert wda.calls[0] == ("set_element_value", ("wheel-0", "00分"))
+
+
+async def test_ios_picker_stage2_uses_larger_initial_offset_for_far_target() -> None:
+    # From 54 -> 00 (diff=54): initial offset 0.18 jumps by 10/step, overshoots on 0?, shrinks
+    wda = _StrictFormatPickerWda(
+        values=["54"],
+        suffix="分",
+        accept_direct=set(),
+        step_delta_by_offset={0.18: 20, 0.14: 5, 0.12: 2, 0.08: 1},
+    )
+    driver = IosWebKitDriver(wda_client=None, wda_registry=_FakeRegistry({"mock-ios-01": wda}))
+    res = await driver.set_picker_value("mock-ios-01", "00分", wheel_index=0, max_steps=15)
+    assert res["ok"] is True
+    assert res["stage"] == "adaptive_step"
+    assert res["after"] == "00分"
+    step_calls = [c[1] for c in wda.calls if c[0] == "select_picker_wheel_value"]
+    assert step_calls[0] == ("wheel-0", "previous", 0.18)
+    # 54 -> 34 -> 14 -> 0 (max clamped to 0) in only 3 adaptive steps!
+    assert len(step_calls) <= 4
+    assert res["format_hint"] == "numeric(width=2, suffix='分', example='00分')"
+
+
+async def test_ios_picker_stage3_exhausted_includes_format_hint() -> None:
+    wda = _StrictFormatPickerWda(values=["40"], suffix="分", frozen=True)
+    driver = IosWebKitDriver(wda_client=None, wda_registry=_FakeRegistry({"mock-ios-01": wda}))
+    res = await driver.set_picker_value("mock-ios-01", "0分", wheel_index=0, max_steps=10)
+    assert res["ok"] is False
+    assert res["stage"] == "exhausted"
+    assert res["current_value"] == "40分"
+    assert res["format_hint"] == "numeric(width=2, suffix='分', example='40分')"
