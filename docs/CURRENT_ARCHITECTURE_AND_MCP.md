@@ -1,6 +1,6 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（Phase 11 完了：`de12df8` クロスプロセス Action History SQLite WAL ストア・`GET /api/action-history`・`#watchersModal` `Action History` サブタブ、Phase 10 完了：`ca49ff9` / `55088a9` `near_text` 空間アンカー・自己一致許容・最小面積優先・`post_hint` 透過・Safe-Area スワイプクランプ・iOS `post_hint.active_app` 修正、Phase 9 Batch 1–17：`e413212` Self-Attesting Return `all_wheels` / `include_post_hint`、`2e0b945` `compute_dhash` 疎ページフォールバック・`scroll_to_ocr_anchor` 上部スワイプ帯、`55002e2` `tap_element` 空セレクタ拒否、iOS `set_soft_keyboard` 結線・MCP `dismiss_keyboard` 公開 `32` ツール・`b8827da` / `5481713` ツールバー退避フォールバック、Phase 8.3 `817cead` MCP `list_devices` `WDA_IOS_CAPABILITIES` 共通反映・`set_picker_value` 数値単体候補先頭化、Phase 8.2 `39c0b68` / `af8b187` / `8266e19`、Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`、Phase 7.5 Watchers & Events UI / API / WS、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。  
+> 本ドキュメントは `main`（Phase 12 完了：`e3bad50` セッションスコープ共通化・`batch_actions` v2 拡張、`22a691b` アンカー基準 `swipe_row`、`94b1fc3` iOS Zero-RTT `post_hint.system_alert` ＆ WDA/ADB `handle_alert`［`batch_actions` 11 アクション / `run_native_workflow` 13 アクション・MCP `32` ツール不変］、Phase 11 完了：`de12df8` クロスプロセス Action History SQLite WAL ストア・`GET /api/action-history`・`#watchersModal` `Action History` サブタブ、Phase 10 完了：`ca49ff9` / `55088a9` `near_text` 空間アンカー・自己一致許容・最小面積優先・`post_hint` 透過・Safe-Area スワイプクランプ・iOS `post_hint.active_app` 修正、Phase 9 Batch 1–17：`e413212` Self-Attesting Return `all_wheels` / `include_post_hint`、`2e0b945` `compute_dhash` 疎ページフォールバック・`scroll_to_ocr_anchor` 上部スワイプ帯、`55002e2` `tap_element` 空セレクタ拒否、iOS `set_soft_keyboard` 結線・MCP `dismiss_keyboard` 公開 `32` ツール・`b8827da` / `5481713` ツールバー退避フォールバック、Phase 8.3 `817cead` MCP `list_devices` `WDA_IOS_CAPABILITIES` 共通反映・`set_picker_value` 数値単体候補先頭化、Phase 8.2 `39c0b68` / `af8b187` / `8266e19`、Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`、Phase 7.5 Watchers & Events UI / API / WS、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。  
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
@@ -77,7 +77,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | タグ | ツール名 | 主な用途 | 注意点 |
 | --- | --- | --- | --- |
 | `core` | `list_devices` | 接続中端末一覧・状態取得 | 2.0s TTL キャッシュ利用、`--include-tags` に関わらず常時有効 |
-| `fleet` | `batch_actions` | 複数操作のバッチ実行 | 排他ロックは `Fleet.session(serial)` 経由 |
+| `fleet` | `batch_actions` | 複数操作のバッチ実行（11 アクション） | 排他ロックは `Fleet.session(serial)` 経由。`tap`（`near_text`/`include_post_hint`）・`dismiss_keyboard`・`set_picker`・`tap_ocr`・`swipe_row`・`handle_alert` を含み、失敗時は `failed_step` で中断 |
 | `fleet` | `get_screenshot` | スクショ取得（Base64 任意） | 黒画面時は `flag_secure_suspected: true` |
 | `fleet` | `get_ui_tree` | 圧縮 UI ツリー取得 | 空 `EditText` / `Switch` / `RadioButton` を保持 |
 | `fleet` | `wait_for_element` | 要素出現待機 | ポーリング間隔でロック解放 |
@@ -95,7 +95,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | `hardware` | `hardware_vbus_cycle` | USB ハブ VBUS リセット | 環境変数ゲート必須（破壊的操作） |
 | `notify` | `triage_notifications` | 通知トリアージ・OTP 抽出 | 純粋関数ベース、誤検知抑制 |
 | `notify` | `wait_for_notification` | 通知待機（OTP 等） | 待機中は端末ロックを解放 |
-| `native` | `run_native_workflow` | 最大 20 ステップのネイティブ巡回（10 アクション） | `{{otp}}` 展開・OTP リダクション、`set_picker` 対応、Stall Circuit Breaker 即打ち切り、失敗時は `_fail_workflow` から単一回の `cockpit_focus` HITL 引継 |
+| `native` | `run_native_workflow` | 最大 20 ステップのネイティブ巡回（13 アクション） | `{{otp}}` 展開・OTP リダクション、`set_picker`・`dismiss_keyboard`・`swipe_row`・`handle_alert`・`tap_element` の `near_text` 対応、Stall Circuit Breaker 即打ち切り、失敗時は `_fail_workflow` から単一回の `cockpit_focus` HITL 引継 |
 | `native` | `open_deep_link` | 安全な Deep Link / URI 起動 | `validate_deep_link` で危険スキーム・メタ文字拒否。Android `am start -W -a VIEW -d <quoted>` / iOS WDA `POST /session/{sid}/url` |
 | `vision` | `get_semantic_view` | OCR 意味解析・座標・`dhash` 取得 | `0.0..100.0` パーセント座標・`orientation`・中央クロップ 64bit `dhash`。軽量スナップショット更新、既定 `include_som_image=False` |
 | `vision` | `get_screen_delta` | セマンティック差分取得（Phase 6A） | `dhash` ハミング距離＋OCR `Counter` 多重集合差分（`added` / `removed` / `screen_changed`）。`update_baseline=False` 可 |
@@ -130,10 +130,11 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
   - `ocr_vision.py`: キャッシュバイナリ `~/.devicelab/bin/devicelab-vision-ocr-v2`。`--json` 指定時は `["ja-JP", "en-US"]` かつ左上原点 Y 軸反転済み JSON を出力、引数なし呼び出しは従来互換プレーンテキストを維持。`DEVICELAB_DRIVER=mock` では `swiftc` を呼ばず決定論的ダミー `OcrBox` を返却。
   - `vision_assist.py`: `Pillow` と標準ライブラリのみの純粋同期ヘルパー（`decode_png_image`, `compute_dhash`, `hamming_distance`, `frame_diff_ratio`, `render_som_png_b64`, `analyze_frame_semantics`, `match_ocr_pattern`）。`Fleet` からは常に `asyncio.to_thread` 経由で呼び出し。
   - `base.py` / `registry.py` / `runner.py` / `scripts/the_tower_watch.py`: プラグイン式 Automation 基盤（Wave ラベル必須 ROI OCR および Gem シアン・白の独立カウント検知）。
-- **`run_native_workflow` 全 10 アクション契約（`backend/modules/native_workflow.py`）**:
-  - 既存 6 種：`open_app`, `wait_for_element`, `tap_element`, `input_text`, `wait_for_notification`, `keyevent`
+- **`run_native_workflow` 全 13 アクション契約（`backend/modules/native_workflow.py`）**:
+  - 既存 6 種：`open_app`, `wait_for_element`, `tap_element`（Phase 12 でオプション `near_text` 追加）, `input_text`, `wait_for_notification`, `keyevent`
   - Phase 5 追加 3 種：`wait_for_settled`（`fail_on_timeout` 既定 `False`）, `tap_ocr`, `scroll_to_ocr`
   - Phase 8 追加 1 種：`set_picker`（`target_value`, `wheel_index`, `max_steps`, `order`）
+  - Phase 12 追加 3 種：`dismiss_keyboard`, `swipe_row`（`anchor_text`, `direction`, `duration_ms`）, `handle_alert`（`alert_action`, `optional`）
   - 入力検証（正規表現コンパイル・`direction`・`max_swipes` 等）はセッションロック取得前に完結。
 - **`FLAG_SECURE` / 単一 HITL 発火フロー**:
   - 黒画面検知時は OCR をスキップし `DeviceStatus.HITL_REQUIRED` をマーク。
@@ -269,7 +270,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 597 件パス
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 611 件パス
 DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）

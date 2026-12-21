@@ -11,7 +11,7 @@
 | 層 | Raw Computer-Use の弱点 | DeviceLab ハーネスのアプローチ |
 | --- | --- | --- |
 | **Observation（観測の正規化）** | 毎ステップ生画像を LLM へ送信しトークン消費・誤認識が増大 | 構造化 UI ツリー・dHash 差分（`get_screen_delta`）・Apple Vision OCR 座標 JSON（`get_semantic_view`）で変化量のみを軽量取得 |
-| **Action（操作の決定論化）** | ホーム復帰→起動→探索→タップの多段スクショ往復と遅延、ソフトキーボード誤タップ | `open_deep_link` / `run_native_workflow`（全 9 アクション）/ `tap_ocr_text`・`scroll_to_ocr_anchor`（`observe_delta` 対応）/ `input_text_safe` により 1 コール化・OS 差異吸収 |
+| **Action（操作の決定論化）** | ホーム復帰→起動→探索→タップの多段スクショ往復と遅延、ソフトキーボード誤タップ | `open_deep_link` / `batch_actions`（全 11 アクション）/ `run_native_workflow`（全 13 アクション）/ `tap_ocr_text`・`scroll_to_ocr_anchor`（`observe_delta` 対応）/ `input_text_safe` により 1 コール化・OS 差異吸収 |
 | **Guardrails（安全境界・機密隔離）** | OTP や破壊的操作・危険入力の境界が曖昧 | `{{otp}}` のローカル展開による AI 非露出、`Authorization: Bearer <token>`、`DEVICELAB_ALLOW_WRITE` / `DEVICELAB_ALLOW_SHELL` ゲート、失敗時の単一 HITL 発火 |
 | **Lifecycle（物理層の隠蔽）** | ケーブル瞬断・WDA 競合・再起動を AI が対処不能 | `scripts/start_wda.sh` の 5 秒 USB ホットプラグ監視、端末別 DerivedData 分離、WDA マップのアトミック更新と無再起動ホットリロード |
 
@@ -92,7 +92,7 @@ DEVICELAB_DRIVER=mock python -m backend.mcp_server --transport streamable-http -
 
 ```bash
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"             # 現行 597 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"             # 現行 611 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2-tier parallel UI smoke tests (ui_core / ui_qa)

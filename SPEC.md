@@ -2,7 +2,7 @@
 
 - **初版作成日**: 2026-12-10
 - **改訂日**: 2026-12-22（Phase 9 Batch 1 完了：`e413212` Self-Attesting Return `all_wheels` / `include_post_hint`、Phase 8.3 `817cead` MCP `list_devices` `WDA_IOS_CAPABILITIES` 共通反映・`set_picker_value` 数値単体候補先頭化、Phase 8.2 `39c0b68` / `af8b187` / `8266e19`、Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`）
-- **ステータス**: Phase 1–11 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **32 ツール / 8 タグ**・非 UI テスト 597 件パス）→ 運用・継続改善フェーズ
+- **ステータス**: Phase 1–12 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **32 ツール / 8 タグ**・非 UI テスト 611 件パス）→ 運用・継続改善フェーズ
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
 - **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 32 ツール・接続設定・トラブルシュート早見表）
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
@@ -105,7 +105,7 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
    - HTTP API：`GET /api/devices/{serial}/notifications`、`POST /api/devices/{serial}/notifications/wait`（Bearer 認証必須）。
    - 明示的起動 UI：Core 1 の通常俯瞰画面（`overview`）には常駐させず、Live Touch インスペクタ／ショートカットポップオーバーの `Notifications` ボタンから `#notifyModal` を開いたときのみ取得・表示（`OTP only` フィルタ・検索・OTP クリックコピー対応）。
 3. **ネイティブ巡回ワークフロー＋HITL 自動引き渡しモジュール（タグ: `native` / Phase 4 完了・Phase 5 拡張済み）**:
-   - `backend/modules/native_workflow.py` の宣言的ステップ（最大 20 ステップ、**計 9 アクション**：`open_app`, `wait_for_element`, `tap_element`, `input_text`, `wait_for_notification`, `keyevent`, `wait_for_settled`, `tap_ocr`, `scroll_to_ocr`）を `Fleet.run_native_workflow` で実行し、`{{otp}}` テンプレート展開・OTP 秘匿リダクションに対応。
+   - `backend/modules/native_workflow.py` の宣言的ステップ（最大 20 ステップ、**計 13 アクション**：`open_app`, `wait_for_element`, `tap_element`［オプション `near_text`］, `input_text`, `wait_for_notification`, `keyevent`, `wait_for_settled`, `tap_ocr`, `scroll_to_ocr`, `set_picker`, `dismiss_keyboard`, `swipe_row`, `handle_alert`）を `Fleet.run_native_workflow` で実行し、`{{otp}}` テンプレート展開・OTP 秘匿リダクションに対応。
    - `wait_for_settled` の `fail_on_timeout` は既定 `False`（best-effort）。`tap_ocr` / `scroll_to_ocr` は `hitl_on_not_found=False`（`FLAG_SECURE` 経路含む）で呼び出し、失敗・タイムアウト時は `_fail_workflow` へ一元化して `cockpit_focus`（`mode: "live_touch"`）を**単一回のみ**発火し人間の HITL 介入へ引き渡す。HTTP API：`POST /api/devices/{serial}/native-workflow`（Bearer 認証必須）。
 4. **Vision Assist（タグ: `vision` / Phase 5 完了）**:
    - ローカル Apple Vision OCR v2（`backend/automations/ocr_vision.py`：`~/.devicelab/bin/devicelab-vision-ocr-v2`、`--json` 指定時 `["ja-JP", "en-US"]` かつ左上原点 Y 軸反転済み JSON、引数なしは従来互換プレーンテキスト、`DEVICELAB_DRIVER=mock` では `swiftc` 非呼び出しで決定論的ダミー `OcrBox` 返却）。
@@ -236,7 +236,7 @@ devicelab/
 | ツール名 | レイヤー / タグ | 機能概要 |
 | :--- | :--- | :--- |
 | `list_devices()` | Core (`core`) | 接続端末一覧・OS/ブラウザ・ポート・バッテリー・熱予兆・現在ジョブ状態を取得。 |
-| `batch_actions(serial, steps, return_ui_tree=True)` | Core (`fleet`) | 1 回のロック取得内で複数の決定論操作（タップ・安全入力・待機・遷移）を直列実行し LLM 往復を削減。 |
+| `batch_actions(serial, steps, return_ui_tree=True)` | Core (`fleet`) | 1 回のロック取得内で複数の決定論操作（全 11 アクション：`tap`［`near_text`/`include_post_hint` 対応］, `input_text`, `open_url`, `wait`, `reload`, `scroll`, `dismiss_keyboard`, `set_picker`, `tap_ocr`, `swipe_row`, `handle_alert`）を直列実行し LLM 往復を削減。失敗時は `failed_step` で中断。 |
 | `get_screenshot(serial, include_base64=True)` | Core (`fleet`) | PNG スクリーンショット・解像度・バイト長・`FLAG_SECURE` 黒画面検知フラグを取得（PR #95）。 |
 | `get_ui_tree(serial, xpath=None)` | Core (`fleet`) | 圧縮フラット JSON 形式で UI ツリーを取得（空 `EditText` / `Switch` / `RadioButton` 保持）。 |
 | `wait_for_element(serial, text=None, resource_id=None, desc=None, xpath=None, timeout_sec=10.0, poll_interval_sec=0.5)` | Core (`fleet`) | ポーリング間隔中は `Fleet.session` ロックを解放したまま `timeout_sec` 上限内で指定要素を待機（PR #95・#97）。 |
@@ -254,7 +254,7 @@ devicelab/
 | `hardware_vbus_cycle(serial, delay_sec=3)` | Module (`hardware`) | `DEVICELAB_ALLOW_WRITE=1` 時のみ、`uhubctl` で対象ポートの VBUS を物理サイクル。 |
 | `triage_notifications(serial, package=None, query=None, regex=None, otp_only=False, limit=50)` | Module (`notify`) | `package` / `query` / `regex` / `otp_only` で通知を絞り込み、4–8 桁の OTP コードを抽出。 |
 | `wait_for_notification(serial, package=None, query=None, regex=None, otp_only=False, timeout_s=10.0, poll_interval_s=0.5)` | Module (`notify`) | ポーリング間隔中は `Fleet.session` を解放し、`timeout_s` 厳守で一致通知・OTP を待機。 |
-| `run_native_workflow(serial, steps, hitl_on_failure=True, workflow_name=None)` | Module (`native`) | 最大 20 ステップの宣言的ネイティブ操作（10 アクション［`set_picker` 含む］・`{{otp}}` 展開・Stall Circuit Breaker 即打ち切り）を実行し、失敗・タイムアウト時は `_fail_workflow` から単一回の `cockpit_focus` HITL を発火。 |
+| `run_native_workflow(serial, steps, hitl_on_failure=True, workflow_name=None)` | Module (`native`) | 最大 20 ステップの宣言的ネイティブ操作（13 アクション［`set_picker`, `dismiss_keyboard`, `swipe_row`, `handle_alert` 含む・`tap_element` の `near_text` 対応］・`{{otp}}` 展開・Stall Circuit Breaker 即打ち切り）を実行し、失敗・タイムアウト時は `_fail_workflow` から単一回の `cockpit_focus` HITL を発火。 |
 | `open_deep_link(serial, uri)` | Module (`native`) | `validate_deep_link` で検証した `http(s)` / カスタムスキーム URI を起動（Android `am start -W -a VIEW -d <quoted>` / iOS WDA `POST /session/{sid}/url`）。 |
 | `get_semantic_view(serial, min_confidence=0.3, settle_first=False, settle_timeout_sec=3.0, include_som_image=False, som_max_edge=960)` | Module (`vision`) | Apple Vision OCR v2 による `0.0..100.0` パーセント座標・`orientation`・中央クロップ 64bit `dhash` を返却し、軽量スナップショットを更新（既定 `include_som_image=False`）。 |
 | `get_screen_delta(serial, min_confidence=0.3, settle_first=False, settle_timeout_sec=3.0, update_baseline=True, dhash_threshold=2)` | Module (`vision`) | 軽量スナップショットと現フレームの `dhash` ハミング距離＋OCR `Counter` 多重集合差分（`added` / `removed` / `screen_changed`）を返却。 |
@@ -353,7 +353,7 @@ AI エージェントへの MCP 直接返却と、チャットアプリへの手
 # バックエンド静的解析・フロントエンド構文チェック・非 UI テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
 node --check frontend/app.js
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 597 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 611 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2 層 UI スモークテスト（3 シャード並列）
@@ -413,3 +413,4 @@ DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 - **Phase 9 Batch 12–13: キーボード退避・MCP `dismiss_keyboard`（完了）**: `WdaProxyClient.dismiss_keyboard()` と `IosWebKitDriver.set_soft_keyboard` で `Phase2InteractionDriver` 準拠を完結させ、MCP `dismiss_keyboard`（`fleet` タグ・計 **32 ツール / 8 タグ**）と `scroll_to_ocr_anchor` オプトイン `dismiss_keyboard_on_stall` を追加（非 UI テスト **583 件パス**）。
 - **Phase 10: 幾何プリミティブ・`active_app` 修正（完了・`ca49ff9` / `55088a9`）**: `tap_element` / `tap_ocr_text` の `near_text` 空間アンカー（Y 重なり優先・最短距離・自己一致許容・最小面積優先・`post_hint` 透過）、`Fleet.swipe` の Safe-Area クランプ（既定有効・`safe_area=False` で解除）、および iOS `_build_ios_tap_post_hint` の `_request_no_session` 経由 `active_app` 取得（`post_nodes[0].text` フォールバック付き）を実装・実機検証完了（非 UI テスト **591 件パス**）。
 - **Phase 11: クロスプロセス Action History ＆ UI タブ（完了・`de12df8` / `ed84d7c` / `73dd5dd`）**: SQLite WAL リングバッファ（`action_history.db`・機密／base64／入力平文除外）、`Fleet` 共通フック（`ContextVar` 再入防止＋caller 識別）、`GET /api/action-history`、`#watchersModal` 内 `Action History` サブタブ（既定閉・ゼロポーリング）、および `73dd5dd`（`serial` 非破壊・モバイル折り返し修正）を実装（非 UI テスト **597 件パス**）。
+- **Phase 12: Zero-Tool-Bloat Batch v2・`swipe_row`・Zero-RTT System Alert ＆ `handle_alert`（完了・`e3bad50` / `22a691b` / `94b1fc3`）**: ロック非取得 `DeviceSession` ヘルパー共通化により MCP **32 ツール**不変のまま `batch_actions`（11 アクション：`dismiss_keyboard` / `set_picker` / `tap_ocr` / `swipe_row` / `handle_alert` 追加＋`tap` の `near_text`・`include_post_hint`）および `run_native_workflow`（13 アクション：`dismiss_keyboard` / `swipe_row` / `handle_alert` 追加＋`tap_element` の `near_text`）を拡張。さらに iOS `post_hint.system_alert`（`XCUIElementTypeAlert`/`Sheet` の Zero-RTT 露出）と WDA `/alert/*`・Android `permissioncontroller` 対応 `handle_alert` を実装（非 UI テスト **611 件パス**）。
