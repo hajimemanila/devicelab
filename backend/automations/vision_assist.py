@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import math
 import re
 from collections import Counter
 from typing import Any
@@ -137,16 +138,62 @@ def analyze_frame_semantics(
     return result
 
 
+def _bbox_y_overlap(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> bool:
+    return max(a[1], b[1]) < min(a[3], b[3])
+
+
+def _bbox_center(box: tuple[float, float, float, float]) -> tuple[float, float]:
+    return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+
+
+def _match_anchor_text(text: str, near_text: str) -> bool:
+    needle = near_text.strip()
+    if not needle:
+        return False
+    if needle.lower() in text.lower():
+        return True
+    try:
+        return re.search(needle, text, re.IGNORECASE) is not None
+    except re.error:
+        return False
+
+
+def rank_boxes_near_anchor(
+    anchor_bbox: tuple[float, float, float, float],
+    candidates: list[tuple[Any, tuple[float, float, float, float]]],
+) -> list[Any]:
+    """Sort candidates by (vertical overlap preferred, Euclidean center distance ascending)."""
+    ax, ay = _bbox_center(anchor_bbox)
+
+    def _key(item: tuple[Any, tuple[float, float, float, float]]) -> tuple[bool, float]:
+        _, bbox = item
+        cx, cy = _bbox_center(bbox)
+        return (not _bbox_y_overlap(anchor_bbox, bbox), math.hypot(cx - ax, cy - ay))
+
+    return [obj for obj, _ in sorted(candidates, key=_key)]
+
+
 def match_ocr_pattern(
     boxes: list[OcrBox],
     pattern: re.Pattern[str],
     *,
     occurrence: int = 0,
+    near_text: str | None = None,
 ) -> OcrBox | None:
-    """Return the Nth OCR box whose text matches pattern (negative indices supported)."""
+    """Return the Nth OCR box matching pattern, optionally ranked closest to near_text."""
     matches = [box for box in boxes if pattern.search(box.text)]
     if not matches:
         return None
+    if isinstance(near_text, str) and near_text.strip():
+        anchor = next((b for b in boxes if _match_anchor_text(b.text, near_text)), None)
+        if anchor is not None:
+            pool = [b for b in matches if b.id != anchor.id] or matches
+            matches = rank_boxes_near_anchor(
+                anchor.bbox_norm, [(b, b.bbox_norm) for b in pool]
+            )
     if -len(matches) <= occurrence < len(matches):
         return matches[occurrence]
     return None

@@ -212,6 +212,7 @@ def _register_device_tools(
         resource_id: str | None = None,
         desc: str | None = None,
         include_post_hint: bool = False,
+        near_text: str | None = None,
     ) -> dict[str, Any]:
         return await fleet.tap_element(
             serial,
@@ -219,6 +220,7 @@ def _register_device_tools(
             resource_id=resource_id,
             desc=desc,
             include_post_hint=include_post_hint,
+            near_text=near_text,
         )
 
     @register_tool(
@@ -489,6 +491,7 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
         hitl_on_not_found: bool = True,
         observe_delta: bool = False,
         delta_settle_timeout_sec: float = 2.0,
+        near_text: str | None = None,
     ) -> dict[str, Any]:
         return await fleet.tap_ocr_text(
             serial,
@@ -499,6 +502,7 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
             hitl_on_not_found=hitl_on_not_found,
             observe_delta=observe_delta,
             delta_settle_timeout_sec=delta_settle_timeout_sec,
+            near_text=near_text,
         )
 
     @_register_tool(

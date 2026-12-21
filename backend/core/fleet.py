@@ -27,6 +27,7 @@ from backend.automations.vision_assist import (
     frame_diff_ratio,
     hamming_distance,
     match_ocr_pattern,
+    rank_boxes_near_anchor,
 )
 from backend.core.action_pulse_store import (
     ActionPulseStore,
@@ -1123,6 +1124,7 @@ class Fleet:
         resource_id: str | None = None,
         desc: str | None = None,
         include_post_hint: bool = False,
+        near_text: str | None = None,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
         if not any(isinstance(v, str) and v.strip() for v in (text, resource_id, desc)):
@@ -1131,6 +1133,17 @@ class Fleet:
                 "status": "error",
                 "error": "tap_element requires at least one of text, resource_id, or desc",
             }
+        clean_near = (
+            near_text.strip() if isinstance(near_text, str) and near_text.strip() else None
+        )
+        if clean_near is not None:
+            return await self._tap_element_near_text(
+                clean,
+                text=text,
+                resource_id=resource_id,
+                desc=desc,
+                near_text=clean_near,
+            )
         src_tok = _active_pulse_source.set("tap_element")
         em_tok = _pulse_emitted_in_scope.set(False)
         try:
@@ -1158,6 +1171,116 @@ class Fleet:
                     ok=not failed,
                 )
         return res
+
+    async def _tap_element_near_text(
+        self,
+        serial: str,
+        *,
+        text: str | None,
+        resource_id: str | None,
+        desc: str | None,
+        near_text: str,
+    ) -> dict[str, Any]:
+        selector: dict[str, str] = {"near_text": near_text}
+        if text:
+            selector["text"] = text
+        if resource_id:
+            selector["resource_id"] = resource_id
+        if desc:
+            selector["desc"] = desc
+
+        async with self.session(serial, "tap_element") as sess:
+            nodes = await sess.get_ui_tree()
+
+        def _parse_bounds(raw: str) -> tuple[float, float, float, float] | None:
+            m = re.match(
+                r"^\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"
+                r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]\s*$",
+                raw or "",
+            )
+            if not m:
+                return None
+            x1, y1, x2, y2 = (float(m.group(i)) for i in range(1, 5))
+            if x2 <= x1 or y2 <= y1:
+                return None
+            return (x1, y1, x2, y2)
+
+        def _matches_anchor(node: UiNode) -> bool:
+            needle = near_text.lower()
+            hay = " ".join(
+                str(v or "") for v in (node.text, node.desc, node.resource_id)
+            ).lower()
+            return needle in hay
+
+        def _matches_selector(node: UiNode) -> bool:
+            if text and text.lower() not in (node.text or "").lower():
+                return False
+            if resource_id and resource_id.lower() not in (node.resource_id or "").lower():
+                return False
+            return not (desc and desc.lower() not in (node.desc or "").lower())
+
+        anchor_items: list[tuple[UiNode, tuple[float, float, float, float]]] = []
+        cand_items: list[tuple[UiNode, tuple[float, float, float, float]]] = []
+        max_x = 0.0
+        max_y = 0.0
+        for node in nodes:
+            b = _parse_bounds(node.bounds)
+            if b is None:
+                continue
+            max_x = max(max_x, b[2])
+            max_y = max(max_y, b[3])
+            if _matches_anchor(node):
+                anchor_items.append((node, b))
+            if _matches_selector(node):
+                cand_items.append((node, b))
+
+        if not anchor_items:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "error": f"near_text anchor not found: {near_text!r}",
+                "selector": selector,
+            }
+        if not cand_items:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "error": "No element matched selector",
+                "selector": selector,
+            }
+
+        anchor_node, anchor_bbox = min(
+            anchor_items,
+            key=lambda item: (item[1][2] - item[1][0]) * (item[1][3] - item[1][1]),
+        )
+        pool = [item for item in cand_items if item[0].ref != anchor_node.ref] or cand_items
+        matched = rank_boxes_near_anchor(anchor_bbox, pool)[0]
+        mb = _parse_bounds(matched.bounds)
+        if mb is None or max_x <= 0.0 or max_y <= 0.0:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "error": "Matched element has invalid bounds",
+                "selector": selector,
+            }
+        x_pct = max(0.0, min(100.0, (((mb[0] + mb[2]) / 2.0) / max_x) * 100.0))
+        y_pct = max(0.0, min(100.0, (((mb[1] + mb[3]) / 2.0) / max_y) * 100.0))
+        src_tok = _active_pulse_source.set("tap_element")
+        em_tok = _pulse_emitted_in_scope.set(False)
+        try:
+            tap_res = await self.tap_coordinates(serial, x_pct, y_pct)
+        finally:
+            _active_pulse_source.reset(src_tok)
+            _pulse_emitted_in_scope.reset(em_tok)
+        return {
+            **tap_res,
+            "selector": selector,
+            "matched_ref": matched.ref,
+            "matched_text": matched.text,
+            "matched_bounds": matched.bounds,
+            "anchor_ref": anchor_node.ref,
+            "anchor_text": anchor_node.text,
+        }
 
     async def input_text_safe(
         self,
@@ -1201,12 +1324,19 @@ class Fleet:
         x2_pct: float,
         y2_pct: float,
         duration_ms: int = 250,
+        *,
+        safe_area: bool = True,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
         clean_x1 = validate_bounded_float("x1_pct", x1_pct, minimum=0.0, maximum=100.0)
         clean_y1 = validate_bounded_float("y1_pct", y1_pct, minimum=0.0, maximum=100.0)
         clean_x2 = validate_bounded_float("x2_pct", x2_pct, minimum=0.0, maximum=100.0)
         clean_y2 = validate_bounded_float("y2_pct", y2_pct, minimum=0.0, maximum=100.0)
+        if safe_area:
+            clean_x1 = max(8.0, min(92.0, clean_x1))
+            clean_y1 = max(8.0, min(92.0, clean_y1))
+            clean_x2 = max(8.0, min(92.0, clean_x2))
+            clean_y2 = max(8.0, min(92.0, clean_y2))
         clean_duration = _validate_bounded_int("duration_ms", duration_ms, minimum=50, maximum=3000)
         _require_driver_method(self.driver, "swipe", "Driver does not support swipe gestures")
         async with self.session(clean, "swipe") as sess:
@@ -2461,6 +2591,7 @@ class Fleet:
         observe_delta: bool = False,
         delta_settle_timeout_sec: float = 2.0,
         dismiss_keyboard_on_stall: bool = False,
+        near_text: str | None = None,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
         compiled = _compile_ocr_regex(pattern)
@@ -2484,7 +2615,9 @@ class Fleet:
         if not ok and err_payload is not None:
             return err_payload
 
-        matched = match_ocr_pattern(boxes, compiled, occurrence=occurrence)
+        matched = match_ocr_pattern(
+            boxes, compiled, occurrence=occurrence, near_text=near_text
+        )
         if matched is None:
             err = f"OCR pattern not found: {pattern!r} (occurrence={occurrence})"
             if hitl_on_not_found:

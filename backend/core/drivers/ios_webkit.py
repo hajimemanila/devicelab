@@ -997,10 +997,14 @@ class IosWebKitDriver:
     ) -> dict[str, Any]:
         hint: dict[str, Any] = {}
         await asyncio.sleep(0.35)
+        req_no_session_fn = getattr(wda, "_request_no_session", None)
         req_fn = getattr(wda, "_request", None)
-        if callable(req_fn):
+        if callable(req_no_session_fn) or callable(req_fn):
             try:
-                app_info = await req_fn("GET", "/wda/activeAppInfo", session_scoped=False)
+                if callable(req_no_session_fn):
+                    app_info = await req_no_session_fn("GET", "/wda/activeAppInfo")
+                else:
+                    app_info = await req_fn("GET", "/wda/activeAppInfo", session_scoped=False)
                 if isinstance(app_info, dict):
                     val = app_info.get("value")
                     bundle_id = val.get("bundleId") if isinstance(val, dict) else None
@@ -1012,6 +1016,10 @@ class IosWebKitDriver:
             post_nodes = await self.get_ui_tree(serial)
             hint["element_count"] = len(post_nodes)
             hint["element_count_delta"] = len(post_nodes) - pre_element_count
+            if "active_app" not in hint and post_nodes:
+                root_text = str(post_nodes[0].text or "").strip()
+                if post_nodes[0].cls == "XCUIElementTypeApplication" and root_text:
+                    hint["active_app"] = root_text
             for node in post_nodes:
                 if node.cls == "XCUIElementTypeNavigationBar" and node.text:
                     nav = str(node.text).strip()
