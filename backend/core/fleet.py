@@ -1125,6 +1125,12 @@ class Fleet:
         include_post_hint: bool = False,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
+        if not any(isinstance(v, str) and v.strip() for v in (text, resource_id, desc)):
+            return {
+                "ok": False,
+                "status": "error",
+                "error": "tap_element requires at least one of text, resource_id, or desc",
+            }
         src_tok = _active_pulse_source.set("tap_element")
         em_tok = _pulse_emitted_in_scope.set(False)
         try:

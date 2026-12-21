@@ -303,3 +303,33 @@ async def test_fleet_and_mcp_forward_include_post_hint_via_composite_without_dou
     }
     assert len(pulses) == 1
     assert pulses[0]["source"] == "tap_element"
+
+
+async def test_fleet_tap_element_rejects_empty_selector(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wda = _FakeTapWda()
+    ios_drv = IosWebKitDriver(wda_client=None, wda_registry=_FakeRegistry({"mock-ios-01": wda}))
+    fleet = Fleet(ios_drv)
+    called = {"tap": 0}
+
+    async def _fail_if_called(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        called["tap"] += 1
+        return {"ok": True}
+
+    monkeypatch.setattr(ios_drv, "tap_element", _fail_if_called)
+
+    for kwargs in (
+        {},
+        {"text": ""},
+        {"text": "   ", "resource_id": None, "desc": ""},
+    ):
+        res = await fleet.tap_element("mock-ios-01", **kwargs)
+        assert res == {
+            "ok": False,
+            "status": "error",
+            "error": "tap_element requires at least one of text, resource_id, or desc",
+        }
+    assert called["tap"] == 0
+

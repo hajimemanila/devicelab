@@ -1,6 +1,6 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（Phase 9 Batch 1 完了：`e413212` Self-Attesting Return `all_wheels` / `include_post_hint`、Phase 8.3 `817cead` MCP `list_devices` `WDA_IOS_CAPABILITIES` 共通反映・`set_picker_value` 数値単体候補先頭化、Phase 8.2 `39c0b68` / `af8b187` / `8266e19`、Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`、Phase 7.5 Watchers & Events UI / API / WS、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。  
+> 本ドキュメントは `main`（Phase 9 Batch 1–10：`e413212` Self-Attesting Return `all_wheels` / `include_post_hint`、`2e0b945` `compute_dhash` 疎ページフォールバック・`scroll_to_ocr_anchor` 上部スワイプ帯、`tap_element` 空セレクタ拒否、Phase 8.3 `817cead` MCP `list_devices` `WDA_IOS_CAPABILITIES` 共通反映・`set_picker_value` 数値単体候補先頭化、Phase 8.2 `39c0b68` / `af8b187` / `8266e19`、Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`、Phase 7.5 Watchers & Events UI / API / WS、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。  
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
@@ -268,7 +268,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 575 件パス
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 579 件パス
 DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）

@@ -92,7 +92,7 @@ DEVICELAB_DRIVER=mock python -m backend.mcp_server --transport streamable-http -
 
 ```bash
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"             # 現行 575 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"             # 現行 579 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2-tier parallel UI smoke tests (ui_core / ui_qa)
