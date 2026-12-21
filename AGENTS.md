@@ -53,7 +53,7 @@
 
 - **排他ロック**: すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 経由で実行し、「同一 `serial` は直列化、異なる `serial` は非ブロック並列実行」をテストで保証すること。
 - **監査バンドル（`audit_bundle.py`）**: 常に3点セット（① 1枚または複数枚のコンタクトシートPNG、② `devicelab.audit_bundle.v1` 準拠JSON、③ チャットアプリ貼り付け用の圧縮 `fix-plan.md`）を生成可能に保つこと。
-- **ツールスキーマ衛生**: MCP公開ツールは高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持し、無秩序にツール数を増やさないこと（現行 **30 ツール / 8 タグ**：`core`, `fleet`, `qa`, `hardware`, `notify`, `native`, `vision`, `automation`）。
+- **ツールスキーマ衛生**: MCP公開ツールは高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持し、無秩序にツール数を増やさないこと（現行 **31 ツール / 8 タグ**：`core`, `fleet`, `qa`, `hardware`, `notify`, `native`, `vision`, `automation`）。
 
 ### 4.1 Phase 5–7（Vision Assist / Delta Perception / Dynamic Watchers）不変条件・変更境界
 `backend/automations/`、`backend/core/fleet.py`、`backend/mcp_server.py`、`backend/modules/native_workflow.py` を変更する際は、以下の原則を必ず維持すること。
@@ -74,6 +74,10 @@
    - `automations_state.json` はウォッチャー空時に `"watchers"` キーを省略して既存スキーマ互換を保つ。
    - **Phase 7.5（WS ＆ UI 境界）**: `WS /ws/events` の `automation_updated` ペイロードには最小メタデータのみを含め、OCR 全文・通知本文・OTP 等の生テキストを絶対に含めない。
    - `#watchersModal` は明示起動原則を守り（閉時は `/api/automations/events` をポーリングしない）、Live Touch アコーディオンの既存 4 ボタン契約を侵食しない。
+9. **Phase 8（iOS WDA Native Wiring / `tree_snapshot_scope` / Fail-Loud / Circuit Breaker）**:
+   - WDA セッション既定の低レイテンシ設定（`snapshotMaxDepth=1`）は常時解除せず、ツリー／要素操作は必ず再入可能な `tree_snapshot_scope()` 経由で実行し離脱時に `1` へ戻すこと。
+   - `_is_invalid_session()` は要素系 HTTP `404`（`no such element` / `stale element reference` 等）でセッションを再生成しないこと。
+   - ドライバ層が `ok: False` や `unsupported_*` を返した場合、上位 `Fleet`（`tap_ocr_text` / `scroll_to_ocr_anchor` 等）は握りつぶさず明示失敗（Fail-Loud）を返すこと。
 
 ### 4.2 iOS / WDA ホットプラグハーネス不変条件（`scripts/start_wda.sh`）
 - macOS 標準 `/bin/bash`（**Bash 3.2 互換**）を維持し、`declare -A` 等の Bash 4+ 構文を使用しない。
@@ -89,7 +93,7 @@
 ```bash
 # バックエンド依存・静的解析・テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 545 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 557 件パス
 pytest -q tests/test_vision_and_workflow.py   # Phase 5 Vision / Workflow 契約検証
 
 # ローカルサーバー起動（ポート 8801、モックモード例）

@@ -1,10 +1,10 @@
 # DeviceLab 技術仕様書（v2.1 / 俯瞰・即応 HITL コックピット ＆ 異 OS・多台数 MCP / Fleet 基盤）
 
 - **初版作成日**: 2026-12-10
-- **改訂日**: 2026-12-21（Phase 7.5 完了：`3a3bfb4` / `b2153fe` Watchers & Events UI / REST API / 軽量 WS 同期、Phase 7 完了：動的ウォッチャー・SQLite WAL 共有イベント Inbox・MCP 30 ツール）
-- **ステータス**: Phase 1–7.5 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **30 ツール / 8 タグ**・非 UI テスト 545 件パス）→ 運用・継続改善フェーズ
+- **改訂日**: 2026-12-21（Phase 8 完了：`ad3b5fc` / `ecb0178` / `1f08c3b` iOS WDA ネイティブ完全配線・汎用 `set_picker_value`・Stall Circuit Breaker・再入可能 `tree_snapshot_scope()`・MCP 31 ツール）
+- **ステータス**: Phase 1–8 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **31 ツール / 8 タグ**・非 UI テスト 557 件パス）→ 運用・継続改善フェーズ
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
-- **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 30 ツール・接続設定・トラブルシュート早見表）
+- **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 31 ツール・接続設定・トラブルシュート早見表）
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
 
 ---
@@ -89,8 +89,8 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
   - `Fleet.list_devices()` は `2.0s` TTL キャッシュ（`DEFAULT_DISCOVERY_CACHE_TTL_SEC = 2.0`）を保持し、`devices_changed` ブロードキャストで世代無効化する。
   - `GET /api/devices/{serial}/screenshot` は `PREVIEW_CACHE_TTL_SEC = 0.8s`（`ETag` / `If-None-Match` 304 対応）、`_preview_lock(clean)` による端末別直列化、WebP / JPEG / PNG エンコード前の `get_screenshot_semaphore()` 解放を維持しつつ、キャッシュミス時の存在確認を `Fleet.is_device_in_discovery_cache(serial)` 優先として不要なフル `_inspect_device()` 連打を抑止する。
   - `AndroidAdbDriver.take_screenshot()` は `returncode != 0` / 空バイト / PNG マジックバイト（`b"\x89PNG\r\n\x1a\n"`）不一致で `RuntimeError`、タイムアウト（`15.0s`）で `TimeoutError` を送出し、`DeviceSession.take_screenshot()` は有効な PNG のときのみ `is_black_screen()` を評価して `HITL_REQUIRED` 誤汚染を防止する（REST 応答はタイムアウト `HTTP 504` / 取得失敗・不正 PNG `HTTP 502`）。
-- **エージェントファーストな基礎 MCP ツール群（全 30 ツール・8 タグ実装済み）**:
-  - `core`（1）、`fleet`（10）、`qa`（3）、`hardware`（1）、`notify`（2）、`native`（2）、`vision`（5）、`automation`（6）の計 **30 ツール**を提供（詳細は §5 および `docs/CURRENT_ARCHITECTURE_AND_MCP.md`）。
+- **エージェントファーストな基礎 MCP ツール群（全 31 ツール・8 タグ実装済み）**:
+  - `core`（1）、`fleet`（11）、`qa`（3）、`hardware`（1）、`notify`（2）、`native`（2）、`vision`（5）、`automation`（6）の計 **31 ツール**を提供（詳細は §5 および `docs/CURRENT_ARCHITECTURE_AND_MCP.md`）。
 - **ドライバ抽象化**:
   - `DeviceDriver` / `PowerDriver` プロトコル、`CompositeDriver`（Android + iOS 混在統合）、`MockFleetDriver` により、コア基盤が OS 固有詳細へ直接依存しない構造を維持する。
 
@@ -232,7 +232,7 @@ devicelab/
 
 ツールスキーマ肥大化を防ぐため、高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持する。すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 内で実行する。
 
-### 5.1 現行実装ツール（全 30 ツール / Core・Module 分類）
+### 5.1 現行実装ツール（全 31 ツール / Core・Module 分類）
 | ツール名 | レイヤー / タグ | 機能概要 |
 | :--- | :--- | :--- |
 | `list_devices()` | Core (`core`) | 接続端末一覧・OS/ブラウザ・ポート・バッテリー・熱予兆・現在ジョブ状態を取得。 |
@@ -241,7 +241,8 @@ devicelab/
 | `get_ui_tree(serial, xpath=None)` | Core (`fleet`) | 圧縮フラット JSON 形式で UI ツリーを取得（空 `EditText` / `Switch` / `RadioButton` 保持）。 |
 | `wait_for_element(serial, text=None, resource_id=None, desc=None, xpath=None, timeout_sec=10.0, poll_interval_sec=0.5)` | Core (`fleet`) | ポーリング間隔中は `Fleet.session` ロックを解放したまま `timeout_sec` 上限内で指定要素を待機（PR #95・#97）。 |
 | `tap_element(serial, text=None, resource_id=None, desc=None)` | Core (`fleet`) | 決定論タップ。未検出時は `{status:"not_found", screenshot_path, black_screen_detected}` を返却。 |
-| `input_text_safe(serial, text, resource_id=None, clear_first=True)` | Core (`fleet`) | `clear_by_keys()` + `set_text()` による安全テキスト入力。 |
+| `input_text_safe(serial, text, resource_id=None, clear_first=True)` | Core (`fleet`) | Android `clear_by_keys()` + `set_text()` / iOS WDA `/wda/keys` による安全テキスト入力。 |
+| `set_picker_value(serial, target_value, wheel_index=0, max_steps=15, order="auto", observe_delta=False)` | Core (`fleet`) | iOS `XCUIElementTypePickerWheel`（Direct→適応オフセット＋オーバーシュート反転→打ち切り）/ Android `NumberPicker` 向けの汎用 3 段階ハイブリッド収束。 |
 | `list_apps(serial, include_system=False)` | Core (`fleet`) | Android 端末のインストール済みパッケージ一覧を取得（iOS は明示的に `supported: False` を返却）（PR #96）。 |
 | `open_app(serial, package_or_bundle_id)` | Core (`fleet`) | Android パッケージ名（`monkey`）または iOS Bundle ID（WDA `launch_app` / `activate_app`）でアプリ起動（PR #96・#97）。 |
 | `get_notifications(serial, limit=20)` | Core (`fleet`) | Android の通知レコード（`dumpsys notification --noredact`）を取得（iOS は明示的に `supported: False` を返却）（PR #96）。 |
@@ -252,7 +253,7 @@ devicelab/
 | `hardware_vbus_cycle(serial, delay_sec=3)` | Module (`hardware`) | `DEVICELAB_ALLOW_WRITE=1` 時のみ、`uhubctl` で対象ポートの VBUS を物理サイクル。 |
 | `triage_notifications(serial, package=None, query=None, regex=None, otp_only=False, limit=50)` | Module (`notify`) | `package` / `query` / `regex` / `otp_only` で通知を絞り込み、4–8 桁の OTP コードを抽出。 |
 | `wait_for_notification(serial, package=None, query=None, regex=None, otp_only=False, timeout_s=10.0, poll_interval_s=0.5)` | Module (`notify`) | ポーリング間隔中は `Fleet.session` を解放し、`timeout_s` 厳守で一致通知・OTP を待機。 |
-| `run_native_workflow(serial, steps, hitl_on_failure=True, workflow_name=None)` | Module (`native`) | 最大 20 ステップの宣言的ネイティブ操作（9 アクション・`{{otp}}` 展開・OTP リダクション対応）を実行し、失敗・`FLAG_SECURE`・タイムアウト時は `_fail_workflow` から単一回の `cockpit_focus` HITL を発火。 |
+| `run_native_workflow(serial, steps, hitl_on_failure=True, workflow_name=None)` | Module (`native`) | 最大 20 ステップの宣言的ネイティブ操作（10 アクション［`set_picker` 含む］・`{{otp}}` 展開・Stall Circuit Breaker 即打ち切り）を実行し、失敗・タイムアウト時は `_fail_workflow` から単一回の `cockpit_focus` HITL を発火。 |
 | `open_deep_link(serial, uri)` | Module (`native`) | `validate_deep_link` で検証した `http(s)` / カスタムスキーム URI を起動（Android `am start -W -a VIEW -d <quoted>` / iOS WDA `POST /session/{sid}/url`）。 |
 | `get_semantic_view(serial, min_confidence=0.3, settle_first=False, settle_timeout_sec=3.0, include_som_image=False, som_max_edge=960)` | Module (`vision`) | Apple Vision OCR v2 による `0.0..100.0` パーセント座標・`orientation`・中央クロップ 64bit `dhash` を返却し、軽量スナップショットを更新（既定 `include_som_image=False`）。 |
 | `get_screen_delta(serial, min_confidence=0.3, settle_first=False, settle_timeout_sec=3.0, update_baseline=True, dhash_threshold=2)` | Module (`vision`) | 軽量スナップショットと現フレームの `dhash` ハミング距離＋OCR `Counter` 多重集合差分（`added` / `removed` / `screen_changed`）を返却。 |
@@ -267,7 +268,7 @@ devicelab/
 | `poll_automation_events(serials=None, source_id=None, since_seq=0, limit=50, wait_timeout_sec=0.0)` | Module (`automation`) | SQLite WAL 共有イベント Inbox から SEP-3415 互換（`events`, `cursor`, `latest_seq`, `truncated`, `has_more`, `next_poll_ms`, `timed_out`）でイベントを取得。 |
 
 ### 5.2 タグ分離と公開衛生
-- `TOOL_TAGS` は単一タグ構成を維持し、`core`（1）、`fleet`（10）、`qa`（3）、`hardware`（1）、`notify`（2）、`native`（2：`run_native_workflow`, `open_deep_link`）、`vision`（5：`get_semantic_view`, `get_screen_delta`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`）、`automation`（6：`list_automations`, `set_automation_enabled`, `run_automation_once`, `arm_watcher`, `disarm_watcher`, `poll_automation_events`）の計 **30 ツール / 8 タグ**として `--include-tags` で独立分離可能としている。
+- `TOOL_TAGS` は単一タグ構成を維持し、`core`（1）、`fleet`（11）、`qa`（3）、`hardware`（1）、`notify`（2）、`native`（2：`run_native_workflow`, `open_deep_link`）、`vision`（5：`get_semantic_view`, `get_screen_delta`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`）、`automation`（6：`list_automations`, `set_automation_enabled`, `run_automation_once`, `arm_watcher`, `disarm_watcher`, `poll_automation_events`）の計 **31 ツール / 8 タグ**として `--include-tags` で独立分離可能としている。
 
 ---
 
@@ -351,7 +352,7 @@ AI エージェントへの MCP 直接返却と、チャットアプリへの手
 # バックエンド静的解析・フロントエンド構文チェック・非 UI テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
 node --check frontend/app.js
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 545 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 557 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2 層 UI スモークテスト（3 シャード並列）
@@ -396,3 +397,7 @@ DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 - **Phase 7.5: Watchers & Events コックピット UI 可視化・緊急 Disarm・WS リアルタイム同期（完了・`3a3bfb4` / `b2153fe`）**:
   1. **Batch 1 API / WS（`3a3bfb4`）**: `GET /api/automations/events`（認証不要・`order=desc|asc`・非ブロッキング）、`DELETE /api/automations/watchers/{watcher_id}` および `DELETE /api/automations/watchers?serial=<serial>`（Bearer 必須）、ならびに最小メタデータ 6 キーの `automation_updated` WS ブロードキャストを追加。
   2. **Batch 2 コックピット UI（`b2153fe`）**: 明示起動 `#watchersModal`（`Automation` アコーディオン内 `#btnOpenWatchersModal` 起動、閉時非ポーリング、単体／端末単位緊急 Disarm、ショートカット誤爆防止）、Overview タイル軽量バッジ（`.watcher-tile-badge` / `.watcher-skip-badge`）、および `tests/test_watchers_modal_ui.py` を追加（`ui_core` 126 件・非 UI **545 件パス**）。
+- **Phase 8: iOS WDA ネイティブ完全配線・汎用 `set_picker_value`・Stall Circuit Breaker・MCP 31 ツール（完了・`ad3b5fc` / `ecb0178` / `1f08c3b`）**:
+  1. **Batch 1（`ad3b5fc`）**: `IosWebKitDriver.open_app` のレジストリ解決修正、WDA `/source` XML パース（`parse_wda_source_xml`）、`tap_coordinates` / `swipe` / `tap_element` / `input_text_safe` の WDA 委譲、および `Fleet`（`tap_ocr_text` / `scroll_to_ocr_anchor`）のサイレント No-Op 根絶（Fail-Loud）。
+  2. **Batch 2（`ecb0178`）**: WDA 要素・ピッカー API、汎用 `set_picker_value`（3 段階ハイブリッド収束・`fleet` タグ計 **31 ツール / 8 タグ**・`run_native_workflow` `set_picker` 含む 10 アクション）、および `Fleet` 汎用 Stall Circuit Breaker（連続無変化／同一操作無変化 3 回遮断）を追加。
+  3. **Batch 3.5–3.6（`1f08c3b`）**: `_is_invalid_session()` の要素系 HTTP `404` 誤爆修正と再入可能 `tree_snapshot_scope()`（`snapshotMaxDepth` `1 ↔ 50` 動的切替・復元）を実装し、実機 iOS クリーンルーム検証完走・非 UI テスト **557 件パス**。

@@ -1,6 +1,6 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（Phase 7.5 完了：`3a3bfb4` / `b2153fe` Watchers & Events REST API・軽量 WS 通知・コックピット UI 可視化＆緊急 Disarm、Phase 7 動的ウォッチャー・SQLite WAL 共有イベント Inbox・MCP 30 ツール、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。  
+> 本ドキュメントは `main`（Phase 8 完了：`ad3b5fc` / `ecb0178` / `1f08c3b` iOS WDA ネイティブ配線・再入可能 `tree_snapshot_scope()`・汎用 `set_picker_value`・Stall Circuit Breaker・MCP 31 ツール、Phase 7.5 Watchers & Events UI / API / WS、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。  
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
@@ -54,7 +54,7 @@ DeviceLab は、複数の実機（Android / iPhone / iPad）を 1 画面で俯�
 
 ### 2.1 起動方法・認証・タグ絞り込み
 
-`backend/mcp_server.py` は FastMCP ベースで **30 ツール**（8 タグ）を提供します。
+`backend/mcp_server.py` は FastMCP ベースで **31 ツール**（8 タグ）を提供します。
 
 ```bash
 # stdio モード（ローカルエージェント直接接続）
@@ -72,7 +72,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 - HTTP / SSE トランスポートは `BearerAuthMiddleware` により定数時間比較の Bearer トークン検証を必須化（未認証・不正トークンは HTTP `401` / WS `1008`）。
 - 破壊的・電源・シェル系操作は `DEVICELAB_ALLOW_WRITE` / `DEVICELAB_ALLOW_SHELL`（既定 `0`）の環境変数ゲートで保護されます。
 
-### 2.2 登録ツール一覧（全 30 ツール / 8 タグ）
+### 2.2 登録ツール一覧（全 31 ツール / 8 タグ）
 
 | タグ | ツール名 | 主な用途 | 注意点 |
 | --- | --- | --- | --- |
@@ -82,7 +82,8 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | `fleet` | `get_ui_tree` | 圧縮 UI ツリー取得 | 空 `EditText` / `Switch` / `RadioButton` を保持 |
 | `fleet` | `wait_for_element` | 要素出現待機 | ポーリング間隔でロック解放 |
 | `fleet` | `tap_element` | 要素指定タップ | 対象端末の `asyncio.Lock` 内で直列化 |
-| `fleet` | `input_text_safe` | 安全なテキスト入力 | `clear_by_keys()`（5 回分割）＋ `set_text()` |
+| `fleet` | `input_text_safe` | 安全なテキスト入力 | `clear_by_keys()`（5 回分割）＋ `set_text()` / iOS WDA `/wda/keys` |
+| `fleet` | `set_picker_value` | 汎用ピッカー値設定（3 段階収束） | iOS `XCUIElementTypePickerWheel`（Direct→適応オフセット→打ち切り）/ Android `NumberPicker`、`observe_delta` 対応 |
 | `fleet` | `list_apps` | インストール済みアプリ一覧 | iOS は明示的に非対応レスポンス |
 | `fleet` | `open_app` | アプリ起動 | パッケージ / Bundle ID 厳格バリデーション |
 | `fleet` | `get_notifications` | 通知一覧取得 | Android `dumpsys notification --noredact` パース |
@@ -93,7 +94,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | `hardware` | `hardware_vbus_cycle` | USB ハブ VBUS リセット | 環境変数ゲート必須（破壊的操作） |
 | `notify` | `triage_notifications` | 通知トリアージ・OTP 抽出 | 純粋関数ベース、誤検知抑制 |
 | `notify` | `wait_for_notification` | 通知待機（OTP 等） | 待機中は端末ロックを解放 |
-| `native` | `run_native_workflow` | 最大 20 ステップのネイティブ巡回（9 アクション） | `{{otp}}` 展開・OTP リダクション、失敗・`FLAG_SECURE`・タイムアウト時は `_fail_workflow` から単一回の `cockpit_focus` HITL 引継 |
+| `native` | `run_native_workflow` | 最大 20 ステップのネイティブ巡回（10 アクション） | `{{otp}}` 展開・OTP リダクション、`set_picker` 対応、Stall Circuit Breaker 即打ち切り、失敗時は `_fail_workflow` から単一回の `cockpit_focus` HITL 引継 |
 | `native` | `open_deep_link` | 安全な Deep Link / URI 起動 | `validate_deep_link` で危険スキーム・メタ文字拒否。Android `am start -W -a VIEW -d <quoted>` / iOS WDA `POST /session/{sid}/url` |
 | `vision` | `get_semantic_view` | OCR 意味解析・座標・`dhash` 取得 | `0.0..100.0` パーセント座標・`orientation`・中央クロップ 64bit `dhash`。軽量スナップショット更新、既定 `include_som_image=False` |
 | `vision` | `get_screen_delta` | セマンティック差分取得（Phase 6A） | `dhash` ハミング距離＋OCR `Counter` 多重集合差分（`added` / `removed` / `screen_changed`）。`update_baseline=False` 可 |
@@ -128,9 +129,10 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
   - `ocr_vision.py`: キャッシュバイナリ `~/.devicelab/bin/devicelab-vision-ocr-v2`。`--json` 指定時は `["ja-JP", "en-US"]` かつ左上原点 Y 軸反転済み JSON を出力、引数なし呼び出しは従来互換プレーンテキストを維持。`DEVICELAB_DRIVER=mock` では `swiftc` を呼ばず決定論的ダミー `OcrBox` を返却。
   - `vision_assist.py`: `Pillow` と標準ライブラリのみの純粋同期ヘルパー（`decode_png_image`, `compute_dhash`, `hamming_distance`, `frame_diff_ratio`, `render_som_png_b64`, `analyze_frame_semantics`, `match_ocr_pattern`）。`Fleet` からは常に `asyncio.to_thread` 経由で呼び出し。
   - `base.py` / `registry.py` / `runner.py` / `scripts/the_tower_watch.py`: プラグイン式 Automation 基盤（Wave ラベル必須 ROI OCR および Gem シアン・白の独立カウント検知）。
-- **`run_native_workflow` 全 9 アクション契約（`backend/modules/native_workflow.py`）**:
+- **`run_native_workflow` 全 10 アクション契約（`backend/modules/native_workflow.py`）**:
   - 既存 6 種：`open_app`, `wait_for_element`, `tap_element`, `input_text`, `wait_for_notification`, `keyevent`
   - Phase 5 追加 3 種：`wait_for_settled`（`fail_on_timeout` 既定 `False`）, `tap_ocr`, `scroll_to_ocr`
+  - Phase 8 追加 1 種：`set_picker`（`target_value`, `wheel_index`, `max_steps`, `order`）
   - 入力検証（正規表現コンパイル・`direction`・`max_swipes` 等）はセッションロック取得前に完結。
 - **`FLAG_SECURE` / 単一 HITL 発火フロー**:
   - 黒画面検知時は OCR をスキップし `DeviceStatus.HITL_REQUIRED` をマーク。
@@ -145,6 +147,10 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
     - `DELETE /api/automations/watchers/{watcher_id}`（Bearer 必須・単体緊急 Disarm、不在時は HTTP `404`）
     - `DELETE /api/automations/watchers?serial=<serial>`（Bearer 必須・端末単位一括 Disarm）
     - `WS /ws/events` へ `automation_updated`（最小メタデータ 6 キー：`reason`, `serial`, `source_id`, `event_type`, `latest_event_seq`, `active_watcher_count`、生テキスト非含有）を配信。
+  - **Phase 8 iOS WDA / 安全機構契約（`wda_proxy.py` / `ios_webkit.py` / `fleet.py`）**:
+    - 再入可能 `tree_snapshot_scope()`：Live Touch 低レイテンシ既定（`snapshotMaxDepth=1`）を常時解除せず、ツリー／要素操作スコープ中のみ `50` へ一時昇格して `finally` で復元（ネスト時は最外殻入退室のみ送信）。
+    - 要素系 HTTP `404`（`no such element` / `stale element reference` 等）では `_is_invalid_session()` が `False` を返し、セッション再生成による UUID 消失を抑止。
+    - `Fleet` 汎用 Stall Circuit Breaker：連続無変化または同一操作無変化が `3` 回に達した時点で遮断（`escalate_on_stall=True` 時は `HITL_REQUIRED`＋`cockpit_focus` 発火、`open_app` / `open_deep_link` 成功や `screen_changed=True` でリセット）。
 - **Android Overview `F5` リロード統一（`backend/core/drivers/android_adb.py`）**:
   - `KEYCODE_F5` を Chrome / Firefox 共通の `adb shell input keyevent KEYCODE_REFRESH` へ一本化（非ゼロ終了時のみ `KEYCODE_F5` へフォールバック、`com.discord` の `skipped_push_app` 維持）。
 
@@ -257,7 +263,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 545 件パス
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 557 件パス
 DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）
