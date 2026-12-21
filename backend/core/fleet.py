@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextvars
+import inspect
 import io
 import logging
 import math
@@ -332,7 +333,22 @@ class DeviceSession:
         text: str | None = None,
         resource_id: str | None = None,
         desc: str | None = None,
+        include_post_hint: bool = False,
     ) -> dict[str, Any]:
+        if include_post_hint:
+            target_drv: Any = self.fleet.driver
+            resolver = getattr(target_drv, "_resolve_driver", None)
+            if callable(resolver):
+                target_drv = await resolver(self.serial)
+            params = inspect.signature(target_drv.tap_element).parameters
+            if "include_post_hint" in params:
+                return await target_drv.tap_element(
+                    self.serial,
+                    text=text,
+                    resource_id=resource_id,
+                    desc=desc,
+                    include_post_hint=True,
+                )
         return await self.fleet.driver.tap_element(
             self.serial, text=text, resource_id=resource_id, desc=desc
         )
@@ -1106,13 +1122,19 @@ class Fleet:
         text: str | None = None,
         resource_id: str | None = None,
         desc: str | None = None,
+        include_post_hint: bool = False,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
         src_tok = _active_pulse_source.set("tap_element")
         em_tok = _pulse_emitted_in_scope.set(False)
         try:
             async with self.session(clean, "tap_element") as sess:
-                res = await sess.tap_element(text=text, resource_id=resource_id, desc=desc)
+                res = await sess.tap_element(
+                    text=text,
+                    resource_id=resource_id,
+                    desc=desc,
+                    include_post_hint=include_post_hint,
+                )
             already_emitted = _pulse_emitted_in_scope.get()
         finally:
             _active_pulse_source.reset(src_tok)

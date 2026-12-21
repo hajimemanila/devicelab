@@ -900,6 +900,7 @@ class IosWebKitDriver:
         text: str | None = None,
         resource_id: str | None = None,
         desc: str | None = None,
+        include_post_hint: bool = False,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
         wda = self._resolve_wda_optional(clean)
@@ -975,13 +976,51 @@ class IosWebKitDriver:
         x_pct = max(0.0, min(100.0, (cx_pt / win_w) * 100.0))
         y_pct = max(0.0, min(100.0, (cy_pt / win_h) * 100.0))
         tap_res = await self.tap_coordinates(clean, x_pct, y_pct)
-        return {
+        out: dict[str, Any] = {
             **tap_res,
             "selector": selector,
             "matched_ref": matched.ref,
             "matched_text": matched.text,
             "matched_bounds": matched.bounds,
         }
+        if include_post_hint and tap_res.get("ok") is True:
+            post_hint = await self._build_ios_tap_post_hint(clean, wda, len(nodes))
+            if post_hint:
+                out["post_hint"] = post_hint
+        return out
+
+    async def _build_ios_tap_post_hint(
+        self,
+        serial: str,
+        wda: Any,
+        pre_element_count: int,
+    ) -> dict[str, Any]:
+        hint: dict[str, Any] = {}
+        await asyncio.sleep(0.35)
+        req_fn = getattr(wda, "_request", None)
+        if callable(req_fn):
+            try:
+                app_info = await req_fn("GET", "/wda/activeAppInfo", session_scoped=False)
+                if isinstance(app_info, dict):
+                    val = app_info.get("value")
+                    bundle_id = val.get("bundleId") if isinstance(val, dict) else None
+                    if isinstance(bundle_id, str) and bundle_id.strip():
+                        hint["active_app"] = bundle_id.strip()
+            except Exception:
+                pass
+        try:
+            post_nodes = await self.get_ui_tree(serial)
+            hint["element_count"] = len(post_nodes)
+            hint["element_count_delta"] = len(post_nodes) - pre_element_count
+            for node in post_nodes:
+                if node.cls == "XCUIElementTypeNavigationBar" and node.text:
+                    nav = str(node.text).strip()
+                    if nav:
+                        hint["nav_title"] = nav[:40]
+                        break
+        except Exception:
+            pass
+        return hint
 
     async def input_text_safe(
         self,
@@ -1175,6 +1214,23 @@ class IosWebKitDriver:
 
         eid = sorted_ids[wheel_index]
         target_rect = sortable[wheel_index][4]
+
+        async def _attach_all_wheels(result: dict[str, Any], cur_val: str | None) -> dict[str, Any]:
+            values: list[str] = []
+            for idx, wid in enumerate(sorted_ids):
+                if idx == wheel_index:
+                    values.append("" if cur_val is None else str(cur_val))
+                    continue
+                try:
+                    wval = await wda.get_element_attribute(wid, "value")
+                except Exception:
+                    return result
+                if wval is None:
+                    return result
+                values.append(str(wval))
+            result["all_wheels"] = values
+            return result
+
         wheel_center_pct: dict[str, float] = {}
         get_win_fn = getattr(wda, "get_window_size", None)
         if isinstance(target_rect, dict) and callable(get_win_fn):
@@ -1196,18 +1252,21 @@ class IosWebKitDriver:
 
         initial = await wda.get_element_attribute(eid, "value")
         if _picker_value_matches(initial, target):
-            return {
-                "ok": True,
-                "stage": "already_matched",
-                "steps": 0,
-                "before": initial,
-                "after": initial,
-                "current_value": initial,
-                "format_hint": _format_picker_hint(initial),
-                "wheel_index": wheel_index,
-                "wheel_count": wheel_count,
-                **wheel_center_pct,
-            }
+            return await _attach_all_wheels(
+                {
+                    "ok": True,
+                    "stage": "already_matched",
+                    "steps": 0,
+                    "before": initial,
+                    "after": initial,
+                    "current_value": initial,
+                    "format_hint": _format_picker_hint(initial),
+                    "wheel_index": wheel_index,
+                    "wheel_count": wheel_count,
+                    **wheel_center_pct,
+                },
+                initial,
+            )
 
         # Stage 1: Direct value set with format-normalized candidates (up to 3)
         steps = 0
@@ -1222,18 +1281,21 @@ class IosWebKitDriver:
                     cur = await wda.get_element_attribute(eid, "value")
                     if _picker_value_matches(cur, target):
                         self._invalidate_qa_cache(clean)
-                        return {
-                            "ok": True,
-                            "stage": "direct_value",
-                            "steps": steps,
-                            "before": initial,
-                            "after": cur,
-                            "current_value": cur,
-                            "format_hint": _format_picker_hint(cur),
-                            "wheel_index": wheel_index,
-                            "wheel_count": wheel_count,
-                            **wheel_center_pct,
-                        }
+                        return await _attach_all_wheels(
+                            {
+                                "ok": True,
+                                "stage": "direct_value",
+                                "steps": steps,
+                                "before": initial,
+                                "after": cur,
+                                "current_value": cur,
+                                "format_hint": _format_picker_hint(cur),
+                                "wheel_index": wheel_index,
+                                "wheel_count": wheel_count,
+                                **wheel_center_pct,
+                            },
+                            cur,
+                        )
                 except Exception as exc:
                     logger.debug(
                         "Direct picker value set failed on %s with %r (%s); trying next",
@@ -1293,18 +1355,21 @@ class IosWebKitDriver:
                 cur = await wda.get_element_attribute(eid, "value")
                 if _picker_value_matches(cur, target):
                     self._invalidate_qa_cache(clean)
-                    return {
-                        "ok": True,
-                        "stage": "adaptive_step",
-                        "steps": steps,
-                        "before": initial,
-                        "after": cur,
-                        "current_value": cur,
-                        "format_hint": _format_picker_hint(cur),
-                        "wheel_index": wheel_index,
-                        "wheel_count": wheel_count,
-                        **wheel_center_pct,
-                    }
+                    return await _attach_all_wheels(
+                        {
+                            "ok": True,
+                            "stage": "adaptive_step",
+                            "steps": steps,
+                            "before": initial,
+                            "after": cur,
+                            "current_value": cur,
+                            "format_hint": _format_picker_hint(cur),
+                            "wheel_index": wheel_index,
+                            "wheel_count": wheel_count,
+                            **wheel_center_pct,
+                        },
+                        cur,
+                    )
 
                 new_tok = _parse_numeric_token(cur)
                 new_num = new_tok[2] if new_tok is not None else None
@@ -1339,20 +1404,23 @@ class IosWebKitDriver:
                         reversed_once = True
 
         # Stage 3: Hard exhaustion / recommend HITL
-        return {
-            "ok": False,
-            "stage": "exhausted",
-            "steps": steps,
-            "before": initial,
-            "after": cur,
-            "current_value": cur,
-            "format_hint": _format_picker_hint(cur),
-            "wheel_index": wheel_index,
-            "wheel_count": wheel_count,
-            "recommend_hitl": True,
-            "error": f"Failed to set picker wheel {wheel_index} to {target!r} (last={cur!r})",
-            **wheel_center_pct,
-        }
+        return await _attach_all_wheels(
+            {
+                "ok": False,
+                "stage": "exhausted",
+                "steps": steps,
+                "before": initial,
+                "after": cur,
+                "current_value": cur,
+                "format_hint": _format_picker_hint(cur),
+                "wheel_index": wheel_index,
+                "wheel_count": wheel_count,
+                "recommend_hitl": True,
+                "error": f"Failed to set picker wheel {wheel_index} to {target!r} (last={cur!r})",
+                **wheel_center_pct,
+            },
+            cur,
+        )
 
     async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
         clean = validate_serial(serial)

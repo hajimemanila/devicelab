@@ -861,6 +861,7 @@ class AndroidAdbDriver:
         text: str | None = None,
         resource_id: str | None = None,
         desc: str | None = None,
+        include_post_hint: bool = False,
     ) -> dict[str, Any]:
         def _tap() -> dict[str, Any]:
             d = self._connect_u2(serial)
@@ -890,6 +891,27 @@ class AndroidAdbDriver:
                 except Exception:
                     extra = {}
                 el.click()
+                if include_post_hint:
+                    post_hint: dict[str, Any] = {}
+                    time.sleep(0.25)
+                    try:
+                        d_info = d.info
+                        if isinstance(d_info, dict):
+                            pkg = d_info.get("currentPackageName")
+                            if isinstance(pkg, str) and pkg.strip():
+                                post_hint["active_app"] = pkg.strip()
+                    except Exception:
+                        pass
+                    try:
+                        post_info = el.info
+                        if isinstance(post_info, dict):
+                            post_hint["element_still_present"] = True
+                            if "checked" in post_info:
+                                post_hint["checked"] = bool(post_info["checked"])
+                    except Exception:
+                        pass
+                    if post_hint:
+                        extra["post_hint"] = post_hint
                 return {"status": "ok", "selector": selector, **extra}
             return {"status": "not_found"}
 

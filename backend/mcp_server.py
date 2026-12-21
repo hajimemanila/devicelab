@@ -200,15 +200,25 @@ def _register_device_tools(
         )
 
     @register_tool(
-        "Deterministically tap a UI element by text, resource_id, or content-desc."
+        "Deterministically tap a UI element by text, resource_id, or content-desc. "
+        "Pass include_post_hint=true to receive a lightweight post_hint receipt "
+        "(active_app / nav_title / element_count_delta / checked) in one call "
+        "and skip a follow-up get_ui_tree."
     )
     async def tap_element(
         serial: str,
         text: str | None = None,
         resource_id: str | None = None,
         desc: str | None = None,
+        include_post_hint: bool = False,
     ) -> dict[str, Any]:
-        return await fleet.tap_element(serial, text=text, resource_id=resource_id, desc=desc)
+        return await fleet.tap_element(
+            serial,
+            text=text,
+            resource_id=resource_id,
+            desc=desc,
+            include_post_hint=include_post_hint,
+        )
 
     @register_tool(
         "Safely clear via KEYCODE_DEL chunks and enter text with el.set_text()."
@@ -225,7 +235,8 @@ def _register_device_tools(
 
     @register_tool(
         "Set a picker wheel (iOS XCUIElementTypePickerWheel / Android NumberPicker) "
-        "to target_value using 3-stage hybrid convergence."
+        "to target_value using 3-stage hybrid convergence; returns all_wheels "
+        "with current values of all wheels on screen when available."
     )
     async def set_picker_value(
         serial: str,
