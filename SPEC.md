@@ -1,7 +1,7 @@
 # DeviceLab 技術仕様書（v2.1 / 俯瞰・即応 HITL コックピット ＆ 異 OS・多台数 MCP / Fleet 基盤）
 
 - **初版作成日**: 2026-12-10
-- **改訂日**: 2026-12-21（Phase 6A `63d12aa`・Phase 6B `8666eb4`・`mcp_server.py:main()` パッシブ `AutomationRunner` 配線同期）
+- **改訂日**: 2026-12-21（Phase 6A `63d12aa`・Phase 6B `8666eb4`・パッシブ `AutomationRunner` 配線 `9c621fd`・WDA ホットプラグ／DerivedData 分離 `2877a5d`・Physical Device Execution Harness 位置づけ同期 `a9d459b` / `cf8d1e0`）
 - **ステータス**: Phase 1–6 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **27 ツール / 8 タグ**・非 UI テスト 513 件パス）→ 運用・継続改善フェーズ
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
 - **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 27 ツール・接続設定・トラブルシュート早見表）
@@ -14,7 +14,7 @@
 ### 1.1 DeviceLab が解く課題と固有の価値
 DeviceLab は「単体 Android の軽量 MCP ラッパー」を目指さない。単体端末の簡易操作であれば既存ツールと差別化できず、実運用でボトルネックとなる「複数端末の同時把握」と「自動化の例外・認証・決済等に対する人間の即時介入（HITL）」を解決できない。
 
-DeviceLab 固有の優位性は、以下の **2 つの柱を単一のローカル基盤上で両立すること** にある。
+DeviceLab 固有の優位性は、**モバイル実機向けハイブリッド Computer-Use ハーネス（Physical Device Execution Harness）** として、Callable MCP の 4 層（`Observation` / `Action` / `Guardrails` / `Lifecycle`）で Raw Computer-Use の弱点（画像トークン消費・多段往復遅延・OTP 露出・ソフトキーボード誤タップ・接続断）を吸収しつつ、以下の **2 つの柱を単一のローカル基盤上で両立すること** にある。
 
 1. **俯瞰 & 即応 HITL Web UI（人間の操作・監視コックピット）**
    - 複数台・異 OS（Android / iOS / iPadOS）の物理スマホ・タブレットを **1 画面で俯瞰監視** し、異常・認証要求・確認が必要な瞬間に **Stream Deck / ホットキー起点で Live Touch の HITL 介入へ 0 遅延で切り込める Web UI**。
@@ -136,7 +136,7 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
 - **DeviceLab 標準ポート**:
   - **`127.0.0.1:8801`**: ダッシュボード UI ＋ WebSocket ＋ REST API
   - **`127.0.0.1:8802`**: MCP Streamable HTTP / SSE
-  - 補助ローカルブリッジ（参考・非干渉運用）: `ws-scrcpy-web` (`8805`), WDA (`8100+i` / MJPEG `9100+i`, `/tmp/devicelab_wda_map.json`), `ios_webkit_debug_proxy` (`9221`, プロキシ `9222-9232`)
+  - 補助ローカルブリッジ（参考・非干渉運用）: `ws-scrcpy-web` (`8805`), WDA (`8100+i` / MJPEG `9100+i`, `/tmp/devicelab_wda_map.json`, `scripts/start_wda.sh` ホットプラグ管理・DerivedData 分離), `ios_webkit_debug_proxy` (`9221`, プロキシ `9222-9232`)
 - **ローカル API 保護**: 変更系 REST API および破壊的・電源・シェル系ツールには起動時生成の **Bearer トークン認証** と環境変数ゲート（`DEVICELAB_ALLOW_WRITE=1`, `DEVICELAB_ALLOW_SHELL=0` デフォルト無効）を必須とする。
 - **コマンドインジェクション防止**: `adb` / `uhubctl` / `scrcpy` の呼び出しに `shell=True` や文字列結合を使用せず、必ず引数リスト（`shell=False`）と入力バリデーションを通す。
 - **公開リポジトリ衛生**: `~/.android/adbkey`、`adbkey.pub`、端末の実シリアル、実機スクショ、ローカル LAN IP、`.env` は `.gitignore` で完全除外し、テストでは常にダミーシリアル（`mock-android-01`, `mock-ios-01` 等）を用いる。
@@ -181,6 +181,7 @@ devicelab/
 │   └── api_server.py                # FastAPI + WebSocket（ポート 8801 配信・UI ホスト・Wi-Fi API）
 ├── frontend/                        # コア俯瞰/HITL UI ＋ モジュールパネル（QA / Fleet / Hardware / Automation）
 ├── scripts/
+│   ├── start_wda.sh                 # iOS / WDA ホットプラグ監視・端末別 DerivedData 分離（Bash 3.2 互換）
 │   └── run_ui_smoke.sh              # 2 層 UI スモークランナー（core: 83件 / qa: 53件）
 └── tests/                           # MockFleetDriver による全自動テスト群（test_vision_and_workflow.py 含む）
 ```
@@ -215,6 +216,11 @@ devicelab/
 
 ### 4.3 iOS / iPadOS（異 OS 統合制御）
 - `pymobiledevice3`（トンネル・スクショ）＋ `ios-webkit-debug-proxy`（WebKit Inspector・ポート `9221`、プロキシ `9222-9232`）および複数 UDID 別ポート分離 WDA（`8100+i` / MJPEG `9100+i`、`/tmp/devicelab_wda_map.json`、`WdaProxyRegistry` の Fail-Closed HTTP `503` ガード）を `IosWebKitDriver` で抽象化し、`CompositeDriver` 経由で Android と共通のインターフェース（俯瞰監視・Live Touch・URL 検証・スクショ）としてコア UI および MCP へ提供する。
+- **`scripts/start_wda.sh --foreground` のホットプラグ運用契約（`2877a5d`）**:
+  - Bash 3.2 互換（`declare -A` 非使用）で `5` 秒間隔の `idevice_id -l` ホットプラグ監視を行い、接続 `0` 台時も終了せず `{}` マップを出力して待機継続する。
+  - 端末別 DerivedData 分離（`-derivedDataPath "/tmp/devicelab-wda-dd/<udid>"`）と状態ディレクトリ（`/tmp/devicelab-wda-state/<udid>/`）・最小空きスロット割当（`8100+idx` / `9100+idx`）によりロック競合とポートずれを回避する。
+  - 単体子プロセス異常終了時は稼働中の他端末を道連れにせず対象端末のみ個別自己修復（`stop_device` → `start_device`）する。
+  - `/tmp/devicelab_wda_map.json` を `${WDA_MAP_FILE}.tmp.$$` → `mv -f` でアトミック置換し、`WdaProxyRegistry` の `os.stat()`（`path` / `st_mtime_ns` / `st_size`）変化検知で無再起動ホットリロードする（通常の USB 抜き差し・ポート移動で `com.devicelab.wda` / `com.devicelab.server` の手動再起動は不要）。
 
 ---
 
@@ -372,4 +378,7 @@ DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
   3. **Native Workflow 9 アクション化 & 単一 HITL 保証**: `wait_for_settled`, `tap_ocr`, `scroll_to_ocr` を追加し、`hitl_on_not_found=False`（`FLAG_SECURE` 経路含む）で `_fail_workflow` の単一 `cockpit_focus` 発火と OTP リダクションを保証。`tests/test_vision_and_workflow.py` 追加（非 UI テスト 487 件パス）。
 - **Phase 6: デルタ知覚・Deep Link・Automation MCP（完了・`63d12aa` / `8666eb4`）**:
   1. **Phase 6A デルタ知覚（`63d12aa`）**: `compute_semantic_delta`（`Counter` 多重集合差分＋`dhash` 距離）、軽量 `Fleet._vision_snapshots` キャッシュ（`som_image_b64` 非保存）、`get_screen_delta`（`vision` タグ 4 → 5）、および `tap_ocr_text` / `scroll_to_ocr_anchor` の `observe_delta=True` を追加。
-  2. **Phase 6B Deep Link & Automation MCP（`8666eb4`＋パッシブ配線）**: `validate_deep_link`＋全ドライバー／`Fleet`／MCP `open_deep_link`（`native` タグ 1 → 2）、`automation` タグ 3 ツール（`list_automations`, `set_automation_enabled`, `run_automation_once`、計 **27 ツール / 8 タグ**）、および `mcp_server.py:main()` へのパッシブ `AutomationRunner`（`.start()` 呼び出しなし）注入を完了。
+  2. **Phase 6B Deep Link & Automation MCP（`8666eb4`＋パッシブ配線 `9c621fd`）**: `validate_deep_link`＋全ドライバー／`Fleet`／MCP `open_deep_link`（`native` タグ 1 → 2）、`automation` タグ 3 ツール（`list_automations`, `set_automation_enabled`, `run_automation_once`、計 **27 ツール / 8 タグ**）、および `mcp_server.py:main()` へのパッシブ `AutomationRunner`（`.start()` 呼び出しなし）注入を完了。
+- **WDA ホットプラグ自動化・ハーネス文書同期（完了・`2877a5d` / `a9d459b` / `cf8d1e0`）**:
+  1. **iOS / WDA ホットプラグ監視・DerivedData 分離（`2877a5d`）**: `scripts/start_wda.sh` を Bash 3.2 互換の `5` 秒間隔ホットプラグ監視・端末別 DerivedData（`/tmp/devicelab-wda-dd/<udid>`）・状態ディレクトリ（`/tmp/devicelab-wda-state/<udid>/`）・最小空きスロット割当・単体自己修復・アトミックマップ更新（`os.stat()` 無再起動ホットリロード）へ改修。
+  2. **Physical Device Execution Harness ドキュメント同期（`a9d459b` / `cf8d1e0`）**: `README.md`・`docs/CURRENT_ARCHITECTURE_AND_MCP.md`・`AGENTS.md`・`SPEC.md` を Callable MCP 4 層位置づけと現行 WDA ホットプラグ契約へ同期。

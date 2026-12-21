@@ -6,7 +6,7 @@
 
 ## 1. プロジェクト概要とSSOT
 
-- **プロダクト**: **DeviceLab** — 自宅の1〜10台の余剰スマホ・タブレット（Android / iPhone / iPad）をAIコーディングと並走するローカル実機検証コックピット（`Web QA`）兼、自然言語指示で複数端末へ並列タスクを振り分けるデバイスフリート基盤（`Fleet Dispatch`）。
+- **プロダクト**: **DeviceLab** — 自宅の1〜10台の余剰スマホ・タブレット（Android / iPhone / iPad）をAIコーディングと並走するローカル実機検証コックピット（`Web QA`）兼、自然言語指示で複数端末へ並列タスクを振り分けるデバイスフリート基盤（`Fleet Dispatch`）。**モバイル実機向けハイブリッド Computer-Use ハーネス（Physical Device Execution Harness）** として、`Observation` / `Action` / `Guardrails` / `Lifecycle` の 4 層で Raw Computer-Use の弱点を吸収する。
 - **技術仕様SSOT**: `SPEC.md`（`devicelab_specification_v2.md`）
 - **UIデザインSSOT**: `.stitch/DESIGN.md`
 
@@ -55,7 +55,7 @@
 - **監査バンドル（`audit_bundle.py`）**: 常に3点セット（① 1枚または複数枚のコンタクトシートPNG、② `devicelab.audit_bundle.v1` 準拠JSON、③ チャットアプリ貼り付け用の圧縮 `fix-plan.md`）を生成可能に保つこと。
 - **ツールスキーマ衛生**: MCP公開ツールは高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持し、無秩序にツール数を増やさないこと（現行 **27 ツール / 8 タグ**：`core`, `fleet`, `qa`, `hardware`, `notify`, `native`, `vision`, `automation`）。
 
-### 4.1 Phase 5（Vision Assist）不変条件・変更境界
+### 4.1 Phase 5–6（Vision Assist / Delta Perception）不変条件・変更境界
 `backend/automations/ocr_vision.py`、`vision_assist.py`、`backend/core/fleet.py`、`backend/mcp_server.py`、`backend/modules/native_workflow.py` を変更する際は、以下の 7 原則を必ず維持すること。
 
 1. **`vision` タグ分離**: `vision` 5 ツール（`get_semantic_view`, `get_screen_delta`, `wait_for_screen_settled`, `tap_ocr_text`, `scroll_to_ocr_anchor`）は独立タグ `"vision"` の下に配置し、`--include-tags qa,fleet` など既存タグの公開ツールセットに混入させない。
@@ -67,6 +67,13 @@
 5. **単一 HITL 発火保証**: `run_native_workflow` 経由の `tap_ocr` / `scroll_to_ocr` は `hitl_on_not_found=False`（`_capture_ocr_frame(..., trigger_hitl=False)` およびスワイプ後 `FLAG_SECURE` 分岐含む）で呼び出し、`_fail_workflow` からのみ単一回の `cockpit_focus` 通知・OTP リダクションを実行する。
 6. **`FLAG_SECURE` 即時検知**: 黒画面検知時は OCR をスキップし、`DeviceStatus.HITL_REQUIRED` を即座にマークする。
 7. **Mock 完全対応 ＆ `ocr_vision` 後方互換**: `DEVICELAB_DRIVER=mock` では `swiftc` を呼ばず決定論的ダミー `OcrBox` を返す。`backend/automations/ocr_vision.py` のバイナリキャッシュは `~/.devicelab/bin/devicelab-vision-ocr-v2` を用い、`--json` 指定時のみ `["ja-JP", "en-US"]`・左上原点 Y 軸反転済み JSON を出力し、引数なし呼び出しは従来互換プレーンテキストを維持する。
+
+### 4.2 iOS / WDA ホットプラグハーネス不変条件（`scripts/start_wda.sh`）
+- macOS 標準 `/bin/bash`（**Bash 3.2 互換**）を維持し、`declare -A` 等の Bash 4+ 構文を使用しない。
+- `--foreground` は `5` 秒間隔で `idevice_id -l` を監視し、接続 `0` 台時も終了せず `{}` マップを出力して待機継続する。
+- `xcodebuild` は端末別に `-derivedDataPath "/tmp/devicelab-wda-dd/<udid>"` へ分離する（デフォルト DerivedData 共有によるロック競合防止）。
+- 状態・PID・最小空きポートスロット（`8100+idx` / `9100+idx`）は `/tmp/devicelab-wda-state/<udid>/` で独立管理し、単体異常終了時も稼働中の他端末を道連れ停止せず対象端末のみ再起動する。
+- `/tmp/devicelab_wda_map.json` は一時ファイル（`${WDA_MAP_FILE}.tmp.$$`）経由の `mv -f` アトミック置換で更新し、`backend/wda_proxy.py` が `os.stat()`（`path` / `st_mtime_ns` / `st_size`）で無再起動ホットリロードする。通常の USB 抜き差し・ポート移動では `com.devicelab.wda` / `com.devicelab.server` の手動再起動を要求しない。
 
 ---
 
