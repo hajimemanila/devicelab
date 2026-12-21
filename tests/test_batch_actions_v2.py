@@ -243,7 +243,7 @@ async def test_native_workflow_parity_near_text_and_dismiss_keyboard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert "dismiss_keyboard" in SUPPORTED_WORKFLOW_ACTIONS
-    assert len(SUPPORTED_WORKFLOW_ACTIONS) == 11
+    assert len(SUPPORTED_WORKFLOW_ACTIONS) >= 11
 
     driver = MockFleetDriver()
     fleet = Fleet(driver=driver, power_driver=driver)

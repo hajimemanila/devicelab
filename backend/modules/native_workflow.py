@@ -29,6 +29,7 @@ SUPPORTED_WORKFLOW_ACTIONS: frozenset[str] = frozenset(
         "scroll_to_ocr",
         "set_picker",
         "dismiss_keyboard",
+        "swipe_row",
     }
 )
 
@@ -321,6 +322,29 @@ def validate_native_workflow_steps(steps: list[dict[str, Any]]) -> list[dict[str
                     "wheel_index": wheel_index,
                     "max_steps": max_steps,
                     "order": order.strip().lower(),
+                }
+            )
+        elif action == "swipe_row":
+            raw_anchor = raw.get("anchor_text")
+            if not isinstance(raw_anchor, str) or not raw_anchor.strip():
+                raise ValueError(
+                    f"Step {idx} (swipe_row): anchor_text must be a non-empty string"
+                )
+            raw_dir = raw.get("direction", "left")
+            if not isinstance(raw_dir, str) or raw_dir.strip().lower() not in {"left", "right"}:
+                raise ValueError(f"Step {idx} (swipe_row): direction must be 'left' or 'right'")
+            duration_ms = _validate_int_field(
+                f"steps[{idx}].duration_ms",
+                raw.get("duration_ms", 350),
+                minimum=50,
+                maximum=3000,
+            )
+            normalized.append(
+                {
+                    "action": "swipe_row",
+                    "anchor_text": raw_anchor.strip(),
+                    "direction": raw_dir.strip().lower(),
+                    "duration_ms": duration_ms,
                 }
             )
 

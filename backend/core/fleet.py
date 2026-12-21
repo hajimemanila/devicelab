@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from backend.automations.ocr_vision import OcrBox, ocr_boxes_from_image
 from backend.automations.vision_assist import (
@@ -266,6 +266,7 @@ def _parse_and_validate_batch_steps(
             raw_max_steps: Any = raw_step.max_steps
             raw_min_conf: Any = raw_step.min_confidence
             raw_occurrence: Any = raw_step.occurrence
+            raw_duration_ms: Any = raw_step.duration_ms
             step: ActionStep | None = raw_step
         elif isinstance(raw_step, dict):
             raw_action = raw_step.get("action")
@@ -275,6 +276,7 @@ def _parse_and_validate_batch_steps(
             raw_max_steps = raw_step.get("max_steps", 15)
             raw_min_conf = raw_step.get("min_confidence", 0.3)
             raw_occurrence = raw_step.get("occurrence", 0)
+            raw_duration_ms = raw_step.get("duration_ms")
             step = None
         else:
             raw_action = None
@@ -284,6 +286,7 @@ def _parse_and_validate_batch_steps(
             raw_max_steps = 15
             raw_min_conf = 0.3
             raw_occurrence = 0
+            raw_duration_ms = None
             step = None
 
         if raw_action == "scroll" and isinstance(raw_percent, bool):
@@ -318,6 +321,11 @@ def _parse_and_validate_batch_steps(
                     f"Invalid occurrence: {raw_occurrence!r} "
                     "(must be an integer between -100 and 100)"
                 )
+        if raw_action == "swipe_row" and isinstance(raw_duration_ms, bool):
+            raise ValueError(
+                f"Invalid duration_ms: {raw_duration_ms!r} "
+                "(must be an integer between 50 and 3000)"
+            )
 
         if step is None:
             step = ActionStep.model_validate(raw_step)
@@ -357,6 +365,17 @@ def _parse_and_validate_batch_steps(
                 "min_confidence", step.min_confidence, minimum=0.0, maximum=1.0
             )
             _validate_bounded_int("occurrence", step.occurrence, minimum=-100, maximum=100)
+        elif step.action == "swipe_row":
+            if not isinstance(step.anchor_text, str) or not step.anchor_text.strip():
+                raise ValueError("swipe_row step requires non-empty anchor_text")
+            raw_dir = step.direction if step.direction is not None else "left"
+            clean_dir = str(raw_dir).strip().lower()
+            if clean_dir not in {"left", "right"}:
+                raise ValueError(
+                    f"Invalid swipe_row direction: {step.direction!r} (expected 'left' or 'right')"
+                )
+            dur = step.duration_ms if step.duration_ms is not None else 350
+            _validate_bounded_int("duration_ms", dur, minimum=50, maximum=3000)
 
     if total_wait_sec > MAX_BATCH_WAIT_SEC:
         raise ValueError(
@@ -1760,6 +1779,130 @@ class Fleet:
             _exec,
         )
 
+    async def _resolve_anchor_row_y_pct(
+        self,
+        sess: DeviceSession,
+        anchor_text: str,
+    ) -> float | None:
+        """Resolve normalized Y center (8..92%) for anchor_text via UI tree then OCR fallback."""
+        anchor = str(anchor_text or "").strip()
+        if not anchor:
+            return None
+        needle = anchor.lower()
+
+        nodes = await sess.get_ui_tree()
+        max_y = 0.0
+        matches: list[tuple[float, float]] = []  # (area, y_center)
+        for node in nodes:
+            bbox = _parse_node_bounds(node.bounds)
+            if bbox is None:
+                continue
+            max_y = max(max_y, bbox[3])
+            hay = " ".join(str(v or "") for v in (node.text, node.desc, node.resource_id)).lower()
+            if needle in hay:
+                area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+                cy = (bbox[1] + bbox[3]) / 2.0
+                matches.append((area, cy))
+
+        if matches and max_y > 0.0:
+            _, best_cy = min(matches, key=lambda item: item[0])
+            raw_pct = (best_cy / max_y) * 100.0
+            return round(max(8.0, min(92.0, raw_pct)), 2)
+
+        png_bytes = await sess.take_screenshot()
+        if await asyncio.to_thread(is_black_screen, png_bytes):
+            self.mark_status(sess.serial, DeviceStatus.HITL_REQUIRED)
+            return None
+
+        semantics = await asyncio.to_thread(
+            analyze_frame_semantics,
+            png_bytes,
+            min_confidence=0.3,
+            include_som_image=False,
+        )
+        boxes_raw = semantics.get("boxes")
+        boxes = list(boxes_raw) if isinstance(boxes_raw, list) else []
+        for box in boxes:
+            if not isinstance(box, dict):
+                continue
+            if needle in str(box.get("text", "")).lower():
+                center = box.get("center_pct")
+                if isinstance(center, (list, tuple)) and len(center) >= 2:
+                    raw_pct = float(center[1])
+                    return round(max(8.0, min(92.0, raw_pct)), 2)
+        return None
+
+    async def sess_swipe_row(
+        self,
+        sess: DeviceSession,
+        *,
+        anchor_text: str,
+        direction: Literal["left", "right"] = "left",
+        duration_ms: int = 350,
+    ) -> dict[str, Any]:
+        """Swipe horizontally across the row containing anchor_text without acquiring a lock."""
+        serial = sess.serial
+        clean_anchor = str(anchor_text or "").strip()
+        if not clean_anchor:
+            raise ValueError("swipe_row requires non-empty anchor_text")
+        clean_dir = str(direction or "left").strip().lower()
+        if clean_dir not in {"left", "right"}:
+            raise ValueError(f"Invalid direction: {direction!r} (expected 'left' or 'right')")
+        clean_duration = _validate_bounded_int("duration_ms", duration_ms, minimum=50, maximum=3000)
+        _require_driver_method(self.driver, "swipe", "Driver does not support swipe gestures")
+
+        row_y_pct = await self._resolve_anchor_row_y_pct(sess, clean_anchor)
+        if row_y_pct is None:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "anchor_text": clean_anchor,
+                "direction": clean_dir,
+            }
+
+        # Corrected safe margins avoid iOS left-edge Back swipe interference.
+        if clean_dir == "left":
+            x1_pct, x2_pct = 82.0, 18.0
+        else:
+            x1_pct, x2_pct = 20.0, 82.0
+
+        src_tok = _active_pulse_source.set("swipe_row")
+        em_tok = _pulse_emitted_in_scope.set(False)
+        try:
+            res = await sess.swipe(
+                x1_pct, row_y_pct, x2_pct, row_y_pct, duration_ms=clean_duration
+            )
+            self.clear_visual_qa_state(serial)
+            failed, _ = _is_driver_action_failed(res)
+            _pulse_emitted_in_scope.set(True)
+            await self._emit_action_pulse(
+                serial,
+                kind="swipe",
+                source="swipe_row",
+                x_pct=x1_pct,
+                y_pct=row_y_pct,
+                x2_pct=x2_pct,
+                y2_pct=row_y_pct,
+                duration_ms=clean_duration,
+                ok=not failed,
+            )
+        finally:
+            _active_pulse_source.reset(src_tok)
+            _pulse_emitted_in_scope.reset(em_tok)
+
+        base_res = res if isinstance(res, dict) else {}
+        return {
+            **base_res,
+            "ok": not failed,
+            "status": "ok" if not failed else str(base_res.get("status") or "failed"),
+            "anchor_text": clean_anchor,
+            "direction": clean_dir,
+            "row_y_pct": row_y_pct,
+            "x1_pct": x1_pct,
+            "x2_pct": x2_pct,
+            "duration_ms": clean_duration,
+        }
+
     async def sess_dismiss_keyboard(self, sess: DeviceSession) -> dict[str, Any]:
         """Dismiss the soft keyboard on an already-locked DeviceSession (no broadcast/lock)."""
         _require_driver_method(
@@ -2474,6 +2617,24 @@ class Fleet:
                             action,
                             str(res.get("error") or "set_picker failed"),
                         )
+                elif action == "swipe_row":
+                    async with self.session(clean, "swipe_row") as sess:
+                        res = await self.sess_swipe_row(
+                            sess,
+                            anchor_text=step["anchor_text"],
+                            direction=step["direction"],
+                            duration_ms=step["duration_ms"],
+                        )
+                    if not res.get("ok"):
+                        return await _fail_workflow(
+                            idx,
+                            action,
+                            str(
+                                res.get("error")
+                                or res.get("reason")
+                                or f"swipe_row anchor not found: {step['anchor_text']!r}"
+                            ),
+                        )
                 else:  # pragma: no cover
                     raise ValueError(f"Unsupported action: {action}")
             except Exception as exc:
@@ -2620,6 +2781,15 @@ class Fleet:
                         pattern=step.pattern or "",
                         min_confidence=step.min_confidence,
                         occurrence=step.occurrence,
+                    )
+                elif step.action == "swipe_row":
+                    row_dir = step.direction if step.direction in {"left", "right"} else "left"
+                    row_dur = step.duration_ms if step.duration_ms is not None else 350
+                    out = await self.sess_swipe_row(
+                        sess,
+                        anchor_text=step.anchor_text or "",
+                        direction=row_dir,
+                        duration_ms=row_dur,
                     )
                 else:
                     raise ValueError(f"Unsupported action: {step.action}")

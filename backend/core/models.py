@@ -120,6 +120,7 @@ class ActionStep(BaseModel):
         "dismiss_keyboard",
         "set_picker",
         "tap_ocr",
+        "swipe_row",
     ]
     text: str | None = None
     resource_id: str | None = None
@@ -137,6 +138,9 @@ class ActionStep(BaseModel):
     pattern: str | None = None
     min_confidence: float = 0.3
     occurrence: int = 0
+    anchor_text: str | None = None
+    direction: Literal["left", "right", "up", "down"] | None = None
+    duration_ms: int | None = None
 
 
 class FleetJobState(BaseModel):
