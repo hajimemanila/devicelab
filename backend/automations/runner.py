@@ -21,6 +21,15 @@ from PIL import Image
 from backend.automations.base import AutomationContext, BaseAutomation
 from backend.automations.event_store import AutomationEventStore
 from backend.automations.registry import load_automations
+from backend.automations.watchers import (
+    MAX_WATCHERS_PER_DEVICE,
+    MAX_WATCHERS_TOTAL,
+    WatcherRuntimeState,
+    WatcherSpec,
+    evaluate_watcher_for_serial,
+    validate_and_build_watcher,
+    watcher_from_dict,
+)
 from backend.core.models import DeviceStatus
 
 logger = logging.getLogger(__name__)
@@ -95,7 +104,10 @@ class AutomationRunner:
         self._scripts_by_id: dict[str, BaseAutomation] = {s.id: s for s in self._scripts}
         self._tick_interval_sec = max(0.1, float(tick_interval_sec))
         self._state_stat: tuple[int, int] | None = self._read_state_stat()
-        self._enabled: dict[str, dict[str, bool]] = self._load_enabled_state()
+        loaded_enabled, loaded_watchers = self._load_state()
+        self._enabled: dict[str, dict[str, bool]] = loaded_enabled
+        self._watchers: dict[str, WatcherSpec] = loaded_watchers
+        self._watcher_states: dict[tuple[str, str], WatcherRuntimeState] = {}
         self._states: dict[tuple[str, str], _ScriptRuntimeState] = {}
         self._skip_stats: dict[str, dict[str, Any]] = {}
         self._task: asyncio.Task[None] | None = None
@@ -116,53 +128,77 @@ class AutomationRunner:
         except OSError:
             return None
 
-    def _parse_enabled_state(self) -> dict[str, dict[str, bool]] | None:
+    def _parse_state(self) -> tuple[dict[str, dict[str, bool]], dict[str, WatcherSpec]] | None:
         if not self._state_path.is_file():
             return None
         raw = json.loads(self._state_path.read_text(encoding="utf-8"))
-        enabled_map = raw.get("enabled") if isinstance(raw, dict) else None
-        if not isinstance(enabled_map, dict):
+        if not isinstance(raw, dict):
             return None
-        clean: dict[str, dict[str, bool]] = {}
-        for serial, per_script in enabled_map.items():
-            if not isinstance(serial, str) or not isinstance(per_script, dict):
-                continue
-            inner = {
-                str(sid): bool(val)
-                for sid, val in per_script.items()
-                if isinstance(sid, str) and isinstance(val, bool)
-            }
-            if inner:
-                clean[serial] = inner
-        return clean
+        enabled_map = raw.get("enabled")
+        clean_enabled: dict[str, dict[str, bool]] = {}
+        if isinstance(enabled_map, dict):
+            for serial, per_script in enabled_map.items():
+                if not isinstance(serial, str) or not isinstance(per_script, dict):
+                    continue
+                inner = {
+                    str(sid): bool(val)
+                    for sid, val in per_script.items()
+                    if isinstance(sid, str) and isinstance(val, bool)
+                }
+                if inner:
+                    clean_enabled[serial] = inner
+        elif "watchers" not in raw:
+            return None
 
-    def _load_enabled_state(self) -> dict[str, dict[str, bool]]:
+        clean_watchers: dict[str, WatcherSpec] = {}
+        watchers_map = raw.get("watchers")
+        if isinstance(watchers_map, dict):
+            for wid, w_raw in watchers_map.items():
+                if not isinstance(w_raw, dict):
+                    continue
+                try:
+                    spec = watcher_from_dict(
+                        {**w_raw, "watcher_id": w_raw.get("watcher_id") or wid}
+                    )
+                except ValueError as exc:
+                    logger.warning("Skipping invalid persisted watcher %s: %s", wid, exc)
+                    continue
+                clean_watchers[spec.watcher_id] = spec
+        return clean_enabled, clean_watchers
+
+    def _load_state(self) -> tuple[dict[str, dict[str, bool]], dict[str, WatcherSpec]]:
         try:
-            parsed = self._parse_enabled_state()
-            return parsed if parsed is not None else {}
+            parsed = self._parse_state()
+            return parsed if parsed is not None else ({}, {})
         except Exception as exc:
             logger.warning("Failed to load automations_state.json: %s", exc)
-            return {}
+            return {}, {}
+
+    def _load_enabled_state(self) -> dict[str, dict[str, bool]]:
+        enabled, _ = self._load_state()
+        return enabled
 
     def _maybe_reload_state(self) -> None:
         current_stat = self._read_state_stat()
         if current_stat is None or current_stat == self._state_stat:
             return
         try:
-            parsed = self._parse_enabled_state()
+            parsed = self._parse_state()
         except Exception as exc:
             logger.warning("Failed to hot-reload automations_state.json: %s", exc)
             return
         if parsed is None:
             return
-        prev = self._enabled
-        self._enabled = parsed
+        new_enabled, new_watchers = parsed
+        prev_enabled = self._enabled
+        self._enabled = new_enabled
+        self._watchers = new_watchers
         self._state_stat = current_stat
-        all_serials = set(prev.keys()) | set(parsed.keys())
+        all_serials = set(prev_enabled.keys()) | set(new_enabled.keys())
         for serial in all_serials:
             for script_id in self._scripts_by_id:
-                was_on = bool(prev.get(serial, {}).get(script_id, False))
-                now_on = bool(parsed.get(serial, {}).get(script_id, False))
+                was_on = bool(prev_enabled.get(serial, {}).get(script_id, False))
+                now_on = bool(new_enabled.get(serial, {}).get(script_id, False))
                 if was_on != now_on:
                     rt = self._states.setdefault((serial, script_id), _ScriptRuntimeState())
                     if not now_on:
@@ -170,11 +206,23 @@ class AutomationRunner:
                         rt.script_state = {}
                     else:
                         rt.last_attempt_at = 0.0
+        stale_w_keys = [
+            key
+            for key in self._watcher_states
+            if key[0] not in self._watchers or key[1] not in self._watchers[key[0]].serials
+        ]
+        for key in stale_w_keys:
+            self._watcher_states.pop(key, None)
 
-    def _save_enabled_state(self) -> None:
+    def _save_state(self) -> None:
         try:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps({"enabled": self._enabled}, ensure_ascii=False, indent=2) + "\n"
+            state_obj: dict[str, Any] = {"enabled": self._enabled}
+            if self._watchers:
+                state_obj["watchers"] = {
+                    wid: spec.to_dict() for wid, spec in self._watchers.items()
+                }
+            payload = json.dumps(state_obj, ensure_ascii=False, indent=2) + "\n"
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
@@ -189,6 +237,9 @@ class AutomationRunner:
             self._state_stat = self._read_state_stat()
         except Exception as exc:
             logger.warning("Failed to persist automations_state.json: %s", exc)
+
+    def _save_enabled_state(self) -> None:
+        self._save_state()
 
     def is_enabled(self, serial: str, script_id: str) -> bool:
         self._maybe_reload_state()
@@ -210,6 +261,107 @@ class AutomationRunner:
             # Allow prompt first execution on next loop tick.
             rt.last_attempt_at = 0.0
         return rt.to_dict(enabled=bool(enabled))
+
+    def arm_watcher(
+        self,
+        *,
+        serials: list[str],
+        trigger: dict[str, Any],
+        action: dict[str, Any] | None = None,
+        name: str | None = None,
+        watcher_id: str | None = None,
+        interval_sec: float = 5.0,
+        ttl_sec: float = 1800.0,
+        one_shot: bool = True,
+        max_fires: int = 1,
+        cooldown_sec: float = 10.0,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        self._maybe_reload_state()
+        spec = validate_and_build_watcher(
+            serials=serials,
+            trigger=trigger,
+            action=action,
+            name=name,
+            watcher_id=watcher_id,
+            interval_sec=interval_sec,
+            ttl_sec=ttl_sec,
+            one_shot=one_shot,
+            max_fires=max_fires,
+            cooldown_sec=cooldown_sec,
+            created_at=now,
+        )
+        existing_without = {k: v for k, v in self._watchers.items() if k != spec.watcher_id}
+        if len(existing_without) + 1 > MAX_WATCHERS_TOTAL:
+            raise ValueError(f"Watcher limit exceeded (max {MAX_WATCHERS_TOTAL} total)")
+        for serial in spec.serials:
+            dev_count = sum(1 for w in existing_without.values() if serial in w.serials)
+            if dev_count + 1 > MAX_WATCHERS_PER_DEVICE:
+                raise ValueError(
+                    f"Watcher limit exceeded for {serial} (max {MAX_WATCHERS_PER_DEVICE})"
+                )
+        self._watchers[spec.watcher_id] = spec
+        for serial in spec.serials:
+            self._watcher_states.pop((spec.watcher_id, serial), None)
+        self._save_state()
+        return spec.to_dict()
+
+    def disarm_watcher(
+        self,
+        *,
+        watcher_id: str | None = None,
+        serial: str | None = None,
+    ) -> dict[str, Any]:
+        self._maybe_reload_state()
+        clean_wid = (
+            watcher_id.strip() if isinstance(watcher_id, str) and watcher_id.strip() else None
+        )
+        clean_serial = serial.strip() if isinstance(serial, str) and serial.strip() else None
+        if clean_wid is None and clean_serial is None:
+            raise ValueError("Either 'watcher_id' or 'serial' is required")
+
+        removed: list[str] = []
+        detached: list[str] = []
+        if clean_wid is not None:
+            spec = self._watchers.pop(clean_wid, None)
+            if spec is not None:
+                removed.append(clean_wid)
+                for s in spec.serials:
+                    self._watcher_states.pop((clean_wid, s), None)
+        else:
+            for wid in list(self._watchers.keys()):
+                spec = self._watchers[wid]
+                if clean_serial not in spec.serials:
+                    continue
+                remaining = [s for s in spec.serials if s != clean_serial]
+                self._watcher_states.pop((wid, clean_serial), None)
+                if remaining:
+                    spec.serials = remaining
+                    detached.append(wid)
+                else:
+                    self._watchers.pop(wid, None)
+                    removed.append(wid)
+        if removed or detached:
+            self._save_state()
+        return {"removed": removed, "detached": detached, "count": len(removed) + len(detached)}
+
+    def list_watchers(
+        self,
+        *,
+        serial: str | None = None,
+        include_expired: bool = False,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        self._maybe_reload_state()
+        ts = time.time() if now is None else float(now)
+        out: list[dict[str, Any]] = []
+        for spec in self._watchers.values():
+            if not include_expired and ts >= spec.expires_at:
+                continue
+            if serial is not None and serial not in spec.serials:
+                continue
+            out.append(spec.to_dict())
+        return out
 
     async def poll_events(
         self,
@@ -260,12 +412,15 @@ class AutomationRunner:
                     metric_by_serial[serial] = str(entry["metric_text"])
             devices_payload[serial] = per_script_out
 
+        active_watchers = self.list_watchers(include_expired=False)
         return {
             "scripts": scripts_payload,
             "devices": devices_payload,
             "metric_by_serial": metric_by_serial,
             "latest_event_seq": self._event_store.latest_seq(),
             "skip_by_serial": {k: dict(v) for k, v in self._skip_stats.items()},
+            "watchers": active_watchers,
+            "active_watcher_count": len(active_watchers),
         }
 
     def start(self) -> None:
@@ -419,9 +574,30 @@ class AutomationRunner:
 
     async def run_due_once(self, *, now: float | None = None) -> int:
         self._maybe_reload_state()
-        if not self._scripts:
+        ts = time.time() if now is None else float(now)
+
+        # Prune expired watchers first and emit 'expired' events.
+        expired_ids = [wid for wid, spec in self._watchers.items() if ts >= spec.expires_at]
+        if expired_ids:
+            for wid in expired_ids:
+                spec = self._watchers.pop(wid, None)
+                if spec is None:
+                    continue
+                for serial in spec.serials:
+                    self._watcher_states.pop((wid, serial), None)
+                    await self._event_store.append_async(
+                        serial=serial,
+                        source_id=wid,
+                        source_kind="watcher",
+                        event_type="expired",
+                        summary=f"watcher {spec.name} expired",
+                        details={"watcher_id": wid, "name": spec.name},
+                        timestamp=ts,
+                    )
+            self._save_state()
+
+        if not self._scripts and not self._watchers:
             return 0
-        ts = time.time() if now is None else now
 
         try:
             devices = await self._runtime.fleet.list_devices()
@@ -430,7 +606,7 @@ class AutomationRunner:
             logger.debug("Skipping automation tick (list_devices failed): %s", exc)
             return 0
 
-        eligible: list[tuple[str, list[BaseAutomation]]] = []
+        eligible: list[tuple[str, list[BaseAutomation], list[WatcherSpec]]] = []
         for serial in sorted(active_serials):
             due_scripts: list[BaseAutomation] = []
             for script in self._scripts:
@@ -440,7 +616,19 @@ class AutomationRunner:
                 if rt.last_attempt_at > 0 and (ts - rt.last_attempt_at) < script.interval_sec:
                     continue
                 due_scripts.append(script)
-            if not due_scripts:
+
+            due_watchers: list[WatcherSpec] = []
+            for spec in list(self._watchers.values()):
+                if serial not in spec.serials:
+                    continue
+                w_state = self._watcher_states.setdefault(
+                    (spec.watcher_id, serial), WatcherRuntimeState()
+                )
+                if w_state.last_eval_ts > 0 and (ts - w_state.last_eval_ts) < spec.interval_sec:
+                    continue
+                due_watchers.append(spec)
+
+            if not due_scripts and not due_watchers:
                 continue
             reason = self._get_interference_reason(serial)
             if reason is not None:
@@ -452,27 +640,86 @@ class AutomationRunner:
                     "ts": ts,
                 }
                 continue
-            eligible.append((serial, due_scripts))
+            eligible.append((serial, due_scripts, due_watchers))
 
         if not eligible:
             return 0
 
         sem = asyncio.Semaphore(self._max_concurrency)
+        state_dirty = False
 
-        async def _run_serial(serial: str, scripts: list[BaseAutomation]) -> int:
+        async def _run_serial(
+            serial: str, scripts: list[BaseAutomation], watchers: list[WatcherSpec]
+        ) -> int:
+            nonlocal state_dirty
             async with sem:
                 count = 0
                 for script in scripts:
                     await self.run_script_for_device(serial, script.id, now=ts)
                     count += 1
+                for spec in watchers:
+                    if spec.watcher_id not in self._watchers:
+                        continue
+                    w_state = self._watcher_states.setdefault(
+                        (spec.watcher_id, serial), WatcherRuntimeState()
+                    )
+                    try:
+                        eval_res = await evaluate_watcher_for_serial(
+                            spec,
+                            w_state,
+                            serial=serial,
+                            fleet=self._runtime.fleet,
+                            load_image_fn=self._load_device_image,
+                            tap_norm_fn=self._tap_norm,
+                            is_interfered_fn=self._get_interference_reason,
+                            now=ts,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Watcher %s failed on %s: %s", spec.watcher_id, serial, exc
+                        )
+                        await self._event_store.append_async(
+                            serial=serial,
+                            source_id=spec.watcher_id,
+                            source_kind="watcher",
+                            event_type="error",
+                            summary=str(exc),
+                            details={"watcher_id": spec.watcher_id},
+                            timestamp=ts,
+                        )
+                        continue
+                    count += 1
+                    if eval_res.get("fired"):
+                        await self._event_store.append_async(
+                            serial=serial,
+                            source_id=spec.watcher_id,
+                            source_kind="watcher",
+                            event_type=str(eval_res.get("event_type") or "triggered"),
+                            summary=str(eval_res.get("summary") or f"{spec.name} triggered"),
+                            details=eval_res.get("details") or {},
+                            timestamp=ts,
+                            redact_numeric_codes=(spec.trigger["type"] == "notification"),
+                        )
+                        if spec.one_shot or w_state.fire_count >= spec.max_fires:
+                            current_spec = self._watchers.get(spec.watcher_id)
+                            if current_spec is not None and serial in current_spec.serials:
+                                remaining = [s for s in current_spec.serials if s != serial]
+                                self._watcher_states.pop((spec.watcher_id, serial), None)
+                                if remaining:
+                                    current_spec.serials = remaining
+                                else:
+                                    self._watchers.pop(spec.watcher_id, None)
+                                state_dirty = True
                 return count
 
         results = await asyncio.gather(
-            *(_run_serial(serial, scripts) for serial, scripts in eligible),
+            *(_run_serial(serial, scripts, watchers) for serial, scripts, watchers in eligible),
             return_exceptions=True,
         )
+        if state_dirty:
+            self._save_state()
         executed = 0
-        for (serial, _), res in zip(eligible, results, strict=True):
+        for (serial, _, _), res in zip(eligible, results, strict=True):
             if isinstance(res, Exception):
                 logger.warning("Automation serial task failed for %s: %s", serial, res)
             else:
