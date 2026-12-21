@@ -337,6 +337,11 @@ const state = {
   watchersEventsLoading: false,
   watchersEventsError: '',
   watchersDisarmInFlight: {},
+  watchersActiveTab: 'watchers',
+  actionHistoryItems: [],
+  actionHistoryMeta: null,
+  actionHistoryLoading: false,
+  actionHistoryError: '',
   previewEtags: {},
   previewInFlight: {},
   previewSeq: {},
@@ -508,6 +513,12 @@ const els = {
   watchersActiveList: document.getElementById('watchersActiveList'),
   watchersEventsMeta: document.getElementById('watchersEventsMeta'),
   watchersEventsList: document.getElementById('watchersEventsList'),
+  tabWatcherEvents: document.getElementById('tabWatcherEvents'),
+  tabActionHistory: document.getElementById('tabActionHistory'),
+  watchersTabPanelEvents: document.getElementById('watchersTabPanelEvents'),
+  watchersTabPanelHistory: document.getElementById('watchersTabPanelHistory'),
+  actionHistoryMeta: document.getElementById('actionHistoryMeta'),
+  actionHistoryList: document.getElementById('actionHistoryList'),
   watchersToastStack: document.getElementById('watchersToastStack'),
   toastStack: document.getElementById('toastStack'),
   syncScrollSlider: document.getElementById('syncScrollSlider'),
@@ -7586,6 +7597,24 @@ function syncWatchersSerialFilterOptions() {
 function renderWatchersModal() {
   if (!els.watchersModal) return;
   syncWatchersSerialFilterOptions();
+  const isHistoryTab = state.watchersActiveTab === 'action_history';
+  if (els.tabWatcherEvents) {
+    els.tabWatcherEvents.classList.toggle('is-active', !isHistoryTab);
+    els.tabWatcherEvents.setAttribute('aria-selected', String(!isHistoryTab));
+  }
+  if (els.tabActionHistory) {
+    els.tabActionHistory.classList.toggle('is-active', isHistoryTab);
+    els.tabActionHistory.setAttribute('aria-selected', String(isHistoryTab));
+  }
+  if (els.watchersTabPanelEvents) {
+    els.watchersTabPanelEvents.hidden = isHistoryTab;
+  }
+  if (els.watchersTabPanelHistory) {
+    els.watchersTabPanelHistory.hidden = !isHistoryTab;
+  }
+  if (isHistoryTab) {
+    renderActionHistoryPanel();
+  }
   const filterSerial = state.watchersFilterSerial || '';
   const allWatchers = Array.isArray(state.automations?.watchers)
     ? state.automations.watchers
@@ -7777,6 +7806,139 @@ async function disarmWatchersForSelectedSerial() {
     if (els.watchersModal?.open) {
       renderWatchersModal();
     }
+  }
+}
+
+let actionHistoryRefreshTimer = null;
+
+function scheduleActionHistoryRefresh() {
+  if (!els.watchersModal?.open || state.watchersActiveTab !== 'action_history') return;
+  if (actionHistoryRefreshTimer !== null) return;
+  actionHistoryRefreshTimer = window.setTimeout(() => {
+    actionHistoryRefreshTimer = null;
+    if (els.watchersModal?.open && state.watchersActiveTab === 'action_history') {
+      void fetchActionHistory();
+    }
+  }, 250);
+}
+
+function renderActionHistoryPanel() {
+  if (els.actionHistoryMeta) {
+    if (state.actionHistoryError) {
+      els.actionHistoryMeta.textContent = `取得エラー: ${state.actionHistoryError}`;
+    } else if (state.actionHistoryLoading) {
+      els.actionHistoryMeta.textContent = '読み込み中...';
+    } else if (state.actionHistoryMeta) {
+      const parts = [
+        `${state.actionHistoryItems.length}件`,
+        `seq:${Number(state.actionHistoryMeta.latest_seq) || 0}`,
+      ];
+      els.actionHistoryMeta.textContent = parts.join(' · ');
+    } else {
+      els.actionHistoryMeta.textContent = '';
+    }
+  }
+  const listEl = els.actionHistoryList;
+  if (!listEl) return;
+  listEl.textContent = '';
+  if (state.actionHistoryError) {
+    const errDiv = document.createElement('div');
+    errDiv.className = 'notify-empty is-error';
+    errDiv.textContent = state.actionHistoryError;
+    listEl.appendChild(errDiv);
+    return;
+  }
+  if (state.actionHistoryItems.length === 0) {
+    const emptyDiv = document.createElement('div');
+    emptyDiv.className = 'notify-empty mono';
+    emptyDiv.textContent = state.actionHistoryLoading
+      ? '操作履歴を読み込み中...'
+      : '操作履歴はありません。';
+    listEl.appendChild(emptyDiv);
+    return;
+  }
+  for (const item of state.actionHistoryItems) {
+    const row = document.createElement('div');
+    row.className = 'automation-event-row action-history-row';
+    const seq = Number(item?.seq) || 0;
+    row.dataset.actionSeq = String(seq);
+
+    const seqEl = document.createElement('span');
+    seqEl.className = 'automation-event-row__seq mono';
+    seqEl.textContent = `#${seq}`;
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 'automation-event-row__time mono';
+    timeEl.textContent = formatEventClock(item?.ts);
+
+    const caller = String(item?.caller || 'cli');
+    const callerEl = document.createElement('span');
+    const callerCls =
+      caller === 'mcp'
+        ? 'is-mcp'
+        : caller === 'api'
+          ? 'is-api'
+          : caller === 'automation'
+            ? 'is-auto'
+            : 'is-cli';
+    callerEl.className = `event-type-badge action-caller-badge ${callerCls} mono`;
+    callerEl.textContent = caller;
+
+    const statusEl = document.createElement('span');
+    const ok = Boolean(item?.ok);
+    statusEl.className = `event-type-badge ${ok ? 'is-action' : 'is-error'} mono`;
+    statusEl.textContent = ok ? 'OK' : 'ERR';
+
+    const metaEl = document.createElement('span');
+    metaEl.className = 'automation-event-row__source mono';
+    const elapsedMs = Number(item?.elapsed_ms) || 0;
+    metaEl.textContent = `${String(item?.serial || '—')} · ${String(item?.action || '—')} · ${elapsedMs}ms`;
+
+    const summaryEl = document.createElement('span');
+    summaryEl.className = 'automation-event-row__summary';
+    summaryEl.textContent = String(item?.summary || '');
+
+    row.append(seqEl, timeEl, callerEl, statusEl, metaEl, summaryEl);
+    listEl.appendChild(row);
+  }
+}
+
+async function fetchActionHistory() {
+  state.actionHistoryLoading = true;
+  state.actionHistoryError = '';
+  if (els.watchersModal?.open && state.watchersActiveTab === 'action_history') {
+    renderActionHistoryPanel();
+  }
+  try {
+    const qs = new URLSearchParams({ order: 'desc', limit: '50' });
+    if (state.watchersFilterSerial) {
+      qs.set('serial', state.watchersFilterSerial);
+    }
+    const data = await apiGet(`/api/action-history?${qs.toString()}`);
+    state.actionHistoryItems = Array.isArray(data?.items) ? data.items : [];
+    state.actionHistoryMeta = {
+      latest_seq: Number(data?.latest_seq) || 0,
+      count: Number(data?.count) || 0,
+    };
+  } catch (err) {
+    state.actionHistoryError = err?.message || '操作履歴の取得に失敗しました';
+  } finally {
+    state.actionHistoryLoading = false;
+    if (els.watchersModal?.open && state.watchersActiveTab === 'action_history') {
+      renderActionHistoryPanel();
+    }
+  }
+}
+
+function setWatchersActiveTab(tab) {
+  const nextTab = tab === 'action_history' ? 'action_history' : 'watchers';
+  state.watchersActiveTab = nextTab;
+  renderWatchersModal();
+  if (!els.watchersModal?.open) return;
+  if (nextTab === 'action_history') {
+    void fetchActionHistory();
+  } else {
+    void fetchAutomationEvents();
   }
 }
 
@@ -8786,6 +8948,7 @@ function setupWebSocket() {
         }
         if (msg.type === 'action_pulse') {
           renderActionPulse(msg);
+          scheduleActionHistoryRefresh();
           return;
         }
         if (msg.type === 'visual_qa_cleared') {
@@ -9524,11 +9687,27 @@ function bindEvents() {
   els.watchersSerialFilter?.addEventListener('change', () => {
     state.watchersFilterSerial = els.watchersSerialFilter.value || '';
     renderWatchersModal();
-    void fetchAutomationEvents();
+    if (state.watchersActiveTab === 'action_history') {
+      void fetchActionHistory();
+    } else {
+      void fetchAutomationEvents();
+    }
   });
 
   els.btnWatchersRefresh?.addEventListener('click', () => {
-    void Promise.all([fetchAutomations({ force: true }), fetchAutomationEvents()]);
+    if (state.watchersActiveTab === 'action_history') {
+      void fetchActionHistory();
+    } else {
+      void Promise.all([fetchAutomations({ force: true }), fetchAutomationEvents()]);
+    }
+  });
+
+  els.tabWatcherEvents?.addEventListener('click', () => {
+    setWatchersActiveTab('watchers');
+  });
+
+  els.tabActionHistory?.addEventListener('click', () => {
+    setWatchersActiveTab('action_history');
   });
 
   els.btnWatchersDisarmDevice?.addEventListener('click', () => {

@@ -4675,6 +4675,65 @@ dialog.live-touch-modal::backdrop {
   gap: 8px;
 }
 
+.watchers-tabs {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 6px;
+}
+
+.watchers-tab {
+  appearance: none;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.watchers-tab:hover {
+  color: var(--text);
+  background: var(--surface-elevated);
+}
+
+.watchers-tab.is-active {
+  color: var(--text);
+  background: var(--surface-elevated);
+  border-color: var(--border-strong);
+}
+
+.watchers-tab-panel[hidden] {
+  display: none;
+}
+
+.action-history-row {
+  grid-template-columns: auto auto auto auto minmax(160px, auto) minmax(0, 1fr);
+}
+
+.action-caller-badge.is-mcp {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+}
+
+.action-caller-badge.is-api {
+  background: rgba(167, 139, 250, 0.16);
+  color: #a78bfa;
+}
+
+.action-caller-badge.is-auto {
+  background: rgba(250, 204, 21, 0.16);
+  color: #facc15;
+}
+
+.action-caller-badge.is-cli {
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
+}
+
 .watcher-card {
   display: flex;
   flex-direction: column;

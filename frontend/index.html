@@ -394,19 +394,34 @@
         <button type="button" class="btn btn-info notify-touch-target" id="btnWatchersRefresh">Refresh</button>
         <button type="button" class="btn btn-danger notify-touch-target" id="btnWatchersDisarmDevice" disabled>Disarm Device</button>
       </div>
+      <div class="watchers-tabs" role="tablist" aria-label="Watchers modal tabs">
+        <button type="button" class="watchers-tab is-active" id="tabWatcherEvents" role="tab" aria-selected="true" aria-controls="watchersTabPanelEvents" data-watchers-tab="watchers">Watcher Events</button>
+        <button type="button" class="watchers-tab" id="tabActionHistory" role="tab" aria-selected="false" aria-controls="watchersTabPanelHistory" data-watchers-tab="action_history">Action History</button>
+      </div>
     </div>
     <div class="notify-modal__body watchers-modal__body">
-      <section class="watchers-section" aria-labelledby="watchersActiveHeading">
-        <h3 id="watchersActiveHeading" class="watchers-section__title">Active Watchers</h3>
-        <div id="watchersActiveList" class="watchers-active-list"></div>
-      </section>
-      <section class="watchers-section" aria-labelledby="watchersEventsHeading">
-        <div class="watchers-section__head">
-          <h3 id="watchersEventsHeading" class="watchers-section__title">Recent Events</h3>
-          <span id="watchersEventsMeta" class="notify-meta-summary mono" role="status" aria-live="polite"></span>
-        </div>
-        <div id="watchersEventsList" class="watchers-events-list"></div>
-      </section>
+      <div id="watchersTabPanelEvents" class="watchers-tab-panel" role="tabpanel" aria-labelledby="tabWatcherEvents">
+        <section class="watchers-section" aria-labelledby="watchersActiveHeading">
+          <h3 id="watchersActiveHeading" class="watchers-section__title">Active Watchers</h3>
+          <div id="watchersActiveList" class="watchers-active-list"></div>
+        </section>
+        <section class="watchers-section" aria-labelledby="watchersEventsHeading">
+          <div class="watchers-section__head">
+            <h3 id="watchersEventsHeading" class="watchers-section__title">Recent Events</h3>
+            <span id="watchersEventsMeta" class="notify-meta-summary mono" role="status" aria-live="polite"></span>
+          </div>
+          <div id="watchersEventsList" class="watchers-events-list"></div>
+        </section>
+      </div>
+      <div id="watchersTabPanelHistory" class="watchers-tab-panel" role="tabpanel" aria-labelledby="tabActionHistory" hidden>
+        <section class="watchers-section" aria-labelledby="actionHistoryHeading">
+          <div class="watchers-section__head">
+            <h3 id="actionHistoryHeading" class="watchers-section__title">Action History</h3>
+            <span id="actionHistoryMeta" class="notify-meta-summary mono" role="status" aria-live="polite"></span>
+          </div>
+          <div id="actionHistoryList" class="watchers-events-list action-history-list"></div>
+        </section>
+      </div>
     </div>
     <div class="toast-stack modal-toast-stack notify-toast-stack" id="watchersToastStack" role="status" aria-live="polite" aria-atomic="false"></div>
   </dialog>

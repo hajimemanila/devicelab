@@ -1,6 +1,6 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（Phase 10 完了：`ca49ff9` / `55088a9` `near_text` 空間アンカー・自己一致許容・最小面積優先・`post_hint` 透過・Safe-Area スワイプクランプ・iOS `post_hint.active_app` 修正、Phase 9 Batch 1–17：`e413212` Self-Attesting Return `all_wheels` / `include_post_hint`、`2e0b945` `compute_dhash` 疎ページフォールバック・`scroll_to_ocr_anchor` 上部スワイプ帯、`55002e2` `tap_element` 空セレクタ拒否、iOS `set_soft_keyboard` 結線・MCP `dismiss_keyboard` 公開 `32` ツール・`b8827da` / `5481713` ツールバー退避フォールバック、Phase 8.3 `817cead` MCP `list_devices` `WDA_IOS_CAPABILITIES` 共通反映・`set_picker_value` 数値単体候補先頭化、Phase 8.2 `39c0b68` / `af8b187` / `8266e19`、Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`、Phase 7.5 Watchers & Events UI / API / WS、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。  
+> 本ドキュメントは `main`（Phase 11 完了：`de12df8` クロスプロセス Action History SQLite WAL ストア・`GET /api/action-history`・`#watchersModal` `Action History` サブタブ、Phase 10 完了：`ca49ff9` / `55088a9` `near_text` 空間アンカー・自己一致許容・最小面積優先・`post_hint` 透過・Safe-Area スワイプクランプ・iOS `post_hint.active_app` 修正、Phase 9 Batch 1–17：`e413212` Self-Attesting Return `all_wheels` / `include_post_hint`、`2e0b945` `compute_dhash` 疎ページフォールバック・`scroll_to_ocr_anchor` 上部スワイプ帯、`55002e2` `tap_element` 空セレクタ拒否、iOS `set_soft_keyboard` 結線・MCP `dismiss_keyboard` 公開 `32` ツール・`b8827da` / `5481713` ツールバー退避フォールバック、Phase 8.3 `817cead` MCP `list_devices` `WDA_IOS_CAPABILITIES` 共通反映・`set_picker_value` 数値単体候補先頭化、Phase 8.2 `39c0b68` / `af8b187` / `8266e19`、Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`、Phase 7.5 Watchers & Events UI / API / WS、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。  
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
@@ -269,7 +269,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 591 件パス
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 596 件パス
 DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）

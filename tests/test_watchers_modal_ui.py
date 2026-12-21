@@ -106,3 +106,62 @@ def test_watchers_tile_badge_modal_events_and_disarm(
             _expect(page.locator("#watchersSummaryBadge")).to_have_text("0 active")
             assert len(delete_calls) == 1
             assert "/api/automations/watchers/w_ui_smoke" in delete_calls[0][1]
+
+
+def test_watchers_modal_action_history_tab_lazy_and_filter(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Action History stays unpolled when closed and filters cleanly by serial when active."""
+    with run_mock_server(tmp_path) as handle:
+        store = handle.app.state.action_history_store
+        store._enabled = True
+        store.record(
+            "mock-android-01",
+            "tap_element",
+            ok=True,
+            elapsed_ms=42,
+            caller="mcp",
+            summary="tap_element text=OK",
+        )
+        store.record(
+            "mock-ios-01",
+            "swipe",
+            ok=False,
+            elapsed_ms=88,
+            caller="api",
+            summary="swipe err=blocked",
+        )
+
+        history_requests: list[str] = []
+        with browser_page(1440, 900) as page:
+            page.on(
+                "request",
+                lambda req: history_requests.append(req.url)
+                if "/api/action-history" in req.url
+                else None,
+            )
+            page.goto(handle.url, wait_until="networkidle")
+            _expect(page.locator("#watchersModal")).to_be_hidden()
+            assert history_requests == []
+
+            _ensure_automation_accordion_open(page)
+            page.click("#btnOpenWatchersModal")
+            _expect(page.locator("#watchersModal")).to_be_visible()
+            # Default tab is Watcher Events, so Action History is still untouched.
+            assert history_requests == []
+
+            page.click("#tabActionHistory")
+            _expect(page.locator("#watchersTabPanelHistory")).to_be_visible()
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(2)
+            _expect(page.locator("#actionHistoryList")).to_contain_text("tap_element")
+            _expect(page.locator("#actionHistoryList")).to_contain_text("42ms")
+            _expect(page.locator("#actionHistoryList")).to_contain_text("mcp")
+            _expect(page.locator("#actionHistoryList")).to_contain_text("api")
+            assert len(history_requests) == 1
+
+            page.select_option("#watchersSerialFilter", "mock-android-01")
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(1)
+            _expect(page.locator("#actionHistoryList")).to_contain_text("tap_element text=OK")
+            assert any("serial=mock-android-01" in u for u in history_requests)
+
