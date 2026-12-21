@@ -48,6 +48,7 @@ DEVICELAB_DRIVER=mock uvicorn backend.api_server:app --host 127.0.0.1 --port 880
   - **Phase 7.5 Watchers & Events コックピット UI**: Inspector の `Automation` アコーディオン内 `#btnOpenWatchersModal` から明示起動する `#watchersModal`（閉時は `/api/automations/events` 非ポーリング）、Overview タイル軽量バッジ（`.watcher-tile-badge` / 直近スキップ理由）、単体／端末単位の緊急 Disarm（Bearer 認証必須）、および最小メタデータ WS `automation_updated` によるリアルタイム同期。
   - **Phase 8 iOS WDA ネイティブ完全配線・汎用プリミティブ・Stall Circuit Breaker**: `IosWebKitDriver` を WDA レジストリへ完全配線（`open_app` / `get_ui_tree` WDA XML パース / `tap_element` / `tap_coordinates` / `swipe` / `input_text_safe`、再入可能 `tree_snapshot_scope()` による `snapshotMaxDepth` 動的切替＆要素系 404 セッション誤爆防止）、`Fleet` での `unsupported_*` サイレント No-Op 根絶（Fail-Loud）、汎用 `set_picker_value` 3 段階ハイブリッド収束（iOS `XCUIElementTypePickerWheel` / Android `NumberPicker` / `run_native_workflow` `set_picker` 含む 10 アクション）、および `Fleet` 汎用 Stall Circuit Breaker（連続無変化／同一操作無変化 3 回で遮断）。
   - **Phase 8.1 汎用ピッカーフォーマット正規化（`e839020`）**: `set_picker_value` へ数値ゼロ埋め／接辞フォーマット正規化候補トライ・距離別初期オフセット（オーバーシュート時反転縮小）・`current_value` / `format_hint` 応答返却を追加（特定アプリ・ロケール非依存）。
+  - **Phase 8.2 リアルタイム視覚フィードバック `action_pulse`（`39c0b68` / `af8b187`）**: 自動操作の正規化座標（`0..100`）とスワイプ軌跡を SQLite WAL クロスプロセス中継（`action_pulses.db`）および `WS /ws/events` 経由で配信し、Overview / Fleet タイルと iOS Live Touch へ独立 `.action-pulse-layer`（ネオングロー／リップル・上限 6 件・自動破棄・生テキスト非含有）として描画。
   - Android Overview `F5` リロードは Chrome / Firefox 共通の `KEYCODE_REFRESH` へ一本化（非ゼロ終了時のみ `KEYCODE_F5` フォールバック、`com.discord` の `skipped_push_app` 維持）。
 - **初期 URL ディープリンク**:
   - `/?focus=<serial>&live_touch=1` または `/?slot=<1-9>&live_touch=1` で起動直後に該当端末の Live Touch を 1 回のみ自動オープンします。
@@ -91,7 +92,7 @@ DEVICELAB_DRIVER=mock python -m backend.mcp_server --transport streamable-http -
 
 ```bash
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"             # 現行 561 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"             # 現行 566 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2-tier parallel UI smoke tests (ui_core / ui_qa)

@@ -1,8 +1,8 @@
 # DeviceLab 技術仕様書（v2.1 / 俯瞰・即応 HITL コックピット ＆ 異 OS・多台数 MCP / Fleet 基盤）
 
 - **初版作成日**: 2026-12-10
-- **改訂日**: 2026-12-21（Phase 8 / 8.1 完了：`ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020` iOS WDA ネイティブ完全配線・汎用 `set_picker_value` 正規化＆フォーマットヒント・Stall Circuit Breaker・再入可能 `tree_snapshot_scope()`・MCP 31 ツール）
-- **ステータス**: Phase 1–8.1 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **31 ツール / 8 タグ**・非 UI テスト 561 件パス）→ 運用・継続改善フェーズ
+- **改訂日**: 2026-12-21（Phase 8.2 完了：`39c0b68` / `af8b187` `action_pulse` リアルタイム視覚フィードバック・SQLite WAL クロスプロセス中継・独立オーバーレイ描画、Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`）
+- **ステータス**: Phase 1–8.2 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **31 ツール / 8 タグ**・非 UI テスト 566 件パス）→ 運用・継続改善フェーズ
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
 - **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 31 ツール・接続設定・トラブルシュート早見表）
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
@@ -352,7 +352,7 @@ AI エージェントへの MCP 直接返却と、チャットアプリへの手
 # バックエンド静的解析・フロントエンド構文チェック・非 UI テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
 node --check frontend/app.js
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 561 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 566 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2 層 UI スモークテスト（3 シャード並列）
@@ -397,8 +397,12 @@ DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 - **Phase 7.5: Watchers & Events コックピット UI 可視化・緊急 Disarm・WS リアルタイム同期（完了・`3a3bfb4` / `b2153fe`）**:
   1. **Batch 1 API / WS（`3a3bfb4`）**: `GET /api/automations/events`（認証不要・`order=desc|asc`・非ブロッキング）、`DELETE /api/automations/watchers/{watcher_id}` および `DELETE /api/automations/watchers?serial=<serial>`（Bearer 必須）、ならびに最小メタデータ 6 キーの `automation_updated` WS ブロードキャストを追加。
   2. **Batch 2 コックピット UI（`b2153fe`）**: 明示起動 `#watchersModal`（`Automation` アコーディオン内 `#btnOpenWatchersModal` 起動、閉時非ポーリング、単体／端末単位緊急 Disarm、ショートカット誤爆防止）、Overview タイル軽量バッジ（`.watcher-tile-badge` / `.watcher-skip-badge`）、および `tests/test_watchers_modal_ui.py` を追加（`ui_core` 126 件・非 UI **545 件パス**）。
+  - **Phase 8.2 `action_pulse` 視覚フィードバック契約**: `WS /ws/events` へ固定 12 キー（`type`, `seq`, `serial`, `kind`, `source`, `x_pct`, `y_pct`, `x2_pct`, `y2_pct`, `duration_ms`, `ok`, `ts`、生テキスト・OCR 文言・OTP 非含有、`0..100` 座標）で配信。`api_server.py` 内実行は `"direct"`（即時 `broadcast`）、スタンドアロン `stdio` MCP 実行は `action_pulses.db`（WAL）経由 `"ipc"`（0.15s 間隔中継）、`DEVICELAB_DRIVER=mock` かつ DB パス未設定時は `"off"`。`ContextVar` で二重発火を抑止し、Android `tap_element` は現行ドライバが座標非返却のためパルス未発火（`tap_coordinates` / `tap_ocr_text` / `swipe` は発火）。UI は既存 `[data-card-tap-overlay]` および `#liveTouchIframe` を破壊しない独立 `.action-pulse-layer`（`pointer-events: none`、1 レイヤー上限 6 件、自動破棄、`prefers-reduced-motion` 対応）へ描画。
 - **Phase 8: iOS WDA ネイティブ完全配線・汎用 `set_picker_value`・Stall Circuit Breaker・MCP 31 ツール（完了・`ad3b5fc` / `ecb0178` / `1f08c3b`）**:
   1. **Batch 1（`ad3b5fc`）**: `IosWebKitDriver.open_app` のレジストリ解決修正、WDA `/source` XML パース（`parse_wda_source_xml`）、`tap_coordinates` / `swipe` / `tap_element` / `input_text_safe` の WDA 委譲、および `Fleet`（`tap_ocr_text` / `scroll_to_ocr_anchor`）のサイレント No-Op 根絶（Fail-Loud）。
   2. **Batch 2（`ecb0178`）**: WDA 要素・ピッカー API、汎用 `set_picker_value`（3 段階ハイブリッド収束・`fleet` タグ計 **31 ツール / 8 タグ**・`run_native_workflow` `set_picker` 含む 10 アクション）、および `Fleet` 汎用 Stall Circuit Breaker（連続無変化／同一操作無変化 3 回遮断）を追加。
   3. **Batch 3.5–3.6（`1f08c3b`）**: `_is_invalid_session()` の要素系 HTTP `404` 誤爆修正と再入可能 `tree_snapshot_scope()`（`snapshotMaxDepth` `1 ↔ 50` 動的切替・復元）を実装し、実機 iOS クリーンルーム検証完走・非 UI テスト **557 件パス**。
   4. **Phase 8.1（`e839020`）**: `set_picker_value` へ汎用数値トークン抽出・ゼロ埋め／接辞フォーマット正規化候補トライ（最大 3 候補）、距離別初期オフセット（`0.18` / `0.14` / `0.12`・オーバーシュート時反転縮小）、および `current_value` / `format_hint` 応答返却を追加し、非 UI テスト **561 件パス**。
+- **Phase 8.2: タッチ座標ネオングロー `action_pulse` ＆ SQLite WAL クロスプロセス中継（完了・`39c0b68` / `af8b187`）**:
+  1. **Batch 1（`39c0b68`）**: `backend/core/action_pulse_store.py`（WAL・固定 12 キー・`max_rows=200`・期限切れ除外）、`Fleet` 送信モード切替（`direct` / `ipc` / `off`）＋ `ContextVar` 二重発火抑止、`ios_webkit.py` の `set_picker_value` 任意 `x_pct` / `y_pct` 付与、`api_server.py` リレーループを実装（非 UI **566 件パス**）。
+  2. **Batch 2（`af8b187`）**: Overview / Fleet タイルと iOS Live Touch `.live-touch-wda__viewport` へ独立 `.action-pulse-layer` を追加し、種別別ネオングロー（`tap` / `picker` / `swipe` / `is-error`）・レターボックス補正・上限 6 件・自動破棄・`prefers-reduced-motion` 対応と `tests/test_action_pulse_ui.py` を整備。

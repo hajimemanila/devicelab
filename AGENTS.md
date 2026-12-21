@@ -79,6 +79,9 @@
    - `_is_invalid_session()` は要素系 HTTP `404`（`no such element` / `stale element reference` 等）でセッションを再生成しないこと。
    - ドライバ層が `ok: False` や `unsupported_*` を返した場合、上位 `Fleet`（`tap_ocr_text` / `scroll_to_ocr_anchor` 等）は握りつぶさず明示失敗（Fail-Loud）を返すこと。
    - **Phase 8.1（`e839020`）**: `set_picker_value` はアプリ・ロケール固有のハードコードではなく、汎用数値フォーマット正規化候補トライと `current_value` / `format_hint` 返却で収束させること。
+10. **Phase 8.2（`action_pulse` 視覚パルス＆オーバーレイ隔離）**:
+    - `action_pulse` ペイロードは固定 12 キー（`0..100` 座標）のみとし、生テキスト・OCR 文言・OTP を絶対に含めないこと。配信失敗は best-effort で握りつぶし、実機操作結果（`ok` / 戻り値）を壊さないこと。
+    - UI オーバーレイ描画は既存の `[data-card-tap-overlay]` や Android `#liveTouchIframe` を破壊せず、独立 `.action-pulse-layer`（`pointer-events: none`、上限 6 件、自動破棄）へ隔離すること。
 
 ### 4.2 iOS / WDA ホットプラグハーネス不変条件（`scripts/start_wda.sh`）
 - macOS 標準 `/bin/bash`（**Bash 3.2 互換**）を維持し、`declare -A` 等の Bash 4+ 構文を使用しない。
@@ -94,7 +97,7 @@
 ```bash
 # バックエンド依存・静的解析・テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 561 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 566 件パス
 pytest -q tests/test_vision_and_workflow.py   # Phase 5 Vision / Workflow 契約検証
 
 # ローカルサーバー起動（ポート 8801、モックモード例）
