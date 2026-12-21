@@ -269,7 +269,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 596 件パス
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 597 件パス
 DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）
