@@ -1,13 +1,13 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（Phase 6 完了時点：`8666eb4`＋パッシブ `AutomationRunner` 配線）の実装および稼働構成に基づく実運用リファレンスです。  
+> 本ドキュメントは `main`（`2877a5d`：`scripts/start_wda.sh` ホットプラグ監視・DerivedData 分離、および `a9d459b`：Physical Device Execution Harness 軸の README 刷新）の実装および稼働構成に基づく実運用リファレンスです。  
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
 
 ## 1. システム概要・稼働サービス一覧
 
-DeviceLab は、複数の実機（Android / iPhone / iPad）を 1 画面で俯瞰監視し、即応 HITL（Live Touch）介入と並列 MCP / Fleet 実行を両立させるローカル検証基盤です。
+DeviceLab は、複数の実機（Android / iPhone / iPad）を 1 画面で俯瞰監視し、即応 HITL（Live Touch）介入と並列 MCP / Fleet 実行を両立させる **モバイル実機向けハイブリッド Computer-Use ハーネス（Physical Device Execution Harness）** です。Raw Computer-Use が抱える画像トークン消費・多段往復遅延・OTP 露出・ソフトキーボード誤タップ・接続断といった弱点を、Callable MCP の 4 層（`Observation` / `Action` / `Guardrails` / `Lifecycle`）で吸収します。
 
 ### 1.1 稼働サービス・ポート構成
 
@@ -16,7 +16,7 @@ DeviceLab は、複数の実機（Android / iPhone / iPad）を 1 画面で俯�
 | `com.devicelab.server` | `127.0.0.1:8801` | FastAPI REST API / WebSocket / PWA UI 配信 | `backend/api_server.py`（`DEVICELAB_DRIVER=hybrid`） |
 | DeviceLab MCP Server | `127.0.0.1:8802`（既定） | FastMCP（`stdio` / `streamable-http` / `sse`） | `backend/mcp_server.py` |
 | `com.devicelab.ws-scrcpy` | `8805` | Android Live Touch 埋め込みストリーム（`ws-scrcpy-web`） | 外部サービス連携 |
-| `com.devicelab.wda` | `8100+i` / MJPEG `9100+i` | iOS / iPadOS WebDriverAgent（複数 UDID 別ポート分離） | `scripts/start_wda.sh` / `/tmp/devicelab_wda_map.json` |
+| `com.devicelab.wda` | `8100+i` / MJPEG `9100+i` | iOS / iPadOS WebDriverAgent（Bash 3.2 互換 5 秒 USB ホットプラグ監視・端末別 DerivedData 分離・単体自己修復） | `scripts/start_wda.sh` / `/tmp/devicelab_wda_map.json` |
 | `com.devicelab.wda.resign` | — | WDA 署名更新用ジョブ | LaunchAgent |
 | `com.devicelab.iwdp` | `9221`（プロキシ範囲 `9222-9232`） | `ios_webkit_debug_proxy` | LaunchAgent |
 
@@ -28,9 +28,15 @@ DeviceLab は、複数の実機（Android / iPhone / iPad）を 1 画面で俯�
 - `mock` モード：`MockFleetDriver` により物理端末ゼロ環境で CI・自動テストを 100% 実行できます。
 - 共有 `WdaProxyRegistry`（`backend/wda_proxy.py`）：
   1. 環境変数 `DEVICELAB_WDA_ENDPOINTS`（JSON）
-  2. `DEVICELAB_WDA_MAP_FILE`（既定 `/tmp/devicelab_wda_map.json`、mtime キャッシュ）
+  2. `DEVICELAB_WDA_MAP_FILE`（既定 `/tmp/devicelab_wda_map.json`、`os.stat()` の `path` / `st_mtime_ns` / `st_size` 変化検知による無再起動ホットリロード）
   3. いずれかが有効で対象 UDID が欠落している場合は **Fail-Closed**（HTTP `503`、デフォルト `8100` へのフォールバック禁止）。
   4. 両方未設定時のみ `DEVICELAB_WDA_URL`（`http://127.0.0.1:8100`）/`DEVICELAB_WDA_MJPEG_URL`（`http://127.0.0.1:9100`）へフォールバック。
+- **`scripts/start_wda.sh --foreground` の現行契約（Bash 3.2 互換）**：
+  - 5 秒間隔で `idevice_id -l` を監視（接続 0 台時は `{}` を出力してプロセス終了せず待機継続）。
+  - 端末別 DerivedData 分離（`-derivedDataPath "/tmp/devicelab-wda-dd/<udid>"`）により複数 iOS 端末同時起動時のロック競合を回避。
+  - 端末別状態ディレクトリ（`/tmp/devicelab-wda-state/<udid>/`）で PID・ポートスロットを管理し、未使用の最小スロット（`8100+idx` / `9100+idx`）を割当。
+  - 単体子プロセス異常終了時は対象端末のみ `stop_device` → `start_device` で自己修復（正常稼働中の他端末を道連れにしない）。
+  - `/tmp/devicelab_wda_map.json` は一時ファイル（`${WDA_MAP_FILE}.tmp.$$`）から `mv -f` でアトミック置換するため、`com.devicelab.server` の再起動なしで即時反映。
 
 ### 1.3 非接触対象・保護境界
 
@@ -225,7 +231,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | `docs/*`、`tests/*`、`README.md`、`SPEC.md` | **不要** | `git status` / 該当テスト実行 |
 | `backend/*`（Python コード） | **必要**（`bootout` → `bootstrap`） | `/api/health` 200＋対象エンドポイント確認 |
 | `~/Library/LaunchAgents/com.devicelab.server.plist` | **必要**（`plutil -lint` 後に `bootout` → `bootstrap`） | `/api/health` 200＋`/api/devices` 確認 |
-| WDA / `ws-scrcpy` / `iwdp` 関連 plist・スクリプト | 対象サービスのみ明示承認の上で再起動 | `com.devicelab.server` は原則巻き込まない |
+| WDA / `ws-scrcpy` / `iwdp` 関連 plist・スクリプト | 対象サービスのみ明示承認の上で再起動（**通常の USB 抜き差し・ポート移動は `com.devicelab.wda` / `com.devicelab.server` ともに再起動不要**） | `com.devicelab.server` は原則巻き込まない |
 
 ### 5.3 標準検証コマンド
 
@@ -256,6 +262,7 @@ DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workfl
 | **Tailscale 経由の遅延・初回タイムアウト** | ① 高解像度端末（例：`3008x1880`）の `screencap -p` 転送＋WebP エンコード負荷<br>② プレビューキャッシュミス（`PREVIEW_CACHE_TTL_SEC = 0.8s` 切れ）<br>③ `Fleet.list_devices()`（`2.0s` TTL）未ヒット時のフル `_inspect_device()`<br>④ 同時取得数上限（`DEVICELAB_SCREENSHOT_CONCURRENCY`、既定 `4`）での待ち行列 | 上記 `curl` を初回・2 回目で連続計測（初回が数秒でも 2 回目が数 ms ならキャッシュ正常）。`#liveIntervalSelect` の現在値を確認。 | 広域・Tailscale 運用では `#liveIntervalSelect` を `2s` または `5s` に引き上げ（`localStorage` 永続化で再起動後も保持）。必要時のみ `DEVICELAB_SCREENSHOT_CONCURRENCY` を調整（`1..12`）。 |
 | **PWA キャッシュ・表示ズレ** | ① ブラウザが古い HTML / JS を保持している（`sw.js` はパススルーだがブラウザメモリ・`ETag` 304 は残る）<br>② ポーリング間隔（`devicelab.liveMonitorIntervalMs`）の意図しない値<br>③ Overview / Fleet モードで `#viewModeSwitcher`（`Grid` / `Compare`）が非表示（仕様） | `curl -sS http://127.0.0.1:8801/` で最新 HTML 配信を確認。DevTools Application / Console で `localStorage.getItem('devicelab.liveMonitorIntervalMs')` と `document.body.dataset.cockpitMode` を確認。 | 画面内の **`再読込`（`#btnPwaReload`）** を押下。ハードリロード相当が必要な場合はブラウザ再読込を実施。`Grid` / `Compare` 切替を使う場合は上部モードを `Web QA`（または `Ctrl+Alt+Shift+M`）へ切り替える。 |
 | **`HITL_REQUIRED` 誤判定の切り分け** | 真正の `FLAG_SECURE` / 黒画面（輝度平均 `< 6.0` かつ標準偏差 `< 4.0`）、または Visual QA / `run_native_workflow` 失敗時の遷移。なお通信失敗・空バイト・非 PNG・タイムアウトは Batch B-1 以降 `HITL_REQUIRED` をセットしない設計。 | `/api/devices` の `status` と `/api/devices/<serial>/screenshot` の HTTP ステータスを対比確認：`502`/`504` なら通信／取得エラー、`200` で真っ黒 PNG が返るなら真正の黒画面／`FLAG_SECURE` または端末スリープ。 | 端末ロック解除・保護画面（銀行／認証アプリ等）からの離脱後、画面更新または再検査を実行。コード変更なしで `HITL` が残る場合は対象アプリ表示を確認し、再取得しても再現するか切り分ける。 |
+| **iOS / WDA 切断・未復帰（USB 抜線・ポート移動後）** | ① 5 秒ホットプラグ監視の次回サイクル待ち（`idevice_id -l`）<br>② ケーブル／ハブ／前面ポート給電停止など物理層での切断<br>③ 初回 `DerivedData` ビルド中または子プロセス単体異常 | まず 5 秒以上待機して自動復帰を確認。未復帰なら `/tmp/devicelab_wda_map.json`、`/tmp/devicelab-wda-state/<udid>/`、`/tmp/devicelab-wda-dd/<udid>`、`ioreg -p IOUSB`、`pymobiledevice3 usbmux list` を Read-Only 確認。 | 通常の抜き差しでは `com.devicelab.wda` / `com.devicelab.server` の手動再起動は不要。USB 層に居ない場合はケーブル・ハブ・ポート（給電余裕）を切り分け。USB 層に居るのに WDA が上がらない場合のみ、`com.devicelab.wda` ログ確認の上で明示承認により単体再起動。 |
 
 ### 6.2 エスカレーション境界・非接触の再掲
 
@@ -267,4 +274,4 @@ DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workfl
   - `com.devicelab.wda.plist` / `com.devicelab.wda.resign.plist` / `com.devicelab.iwdp.plist` / `com.devicelab.ws-scrcpy.plist`
   - `backend/core/drivers/ios_webkit.py`、`backend/wda_proxy.py`、`scripts/start_wda.sh`
   - `~/.devicelab/wifi_targets.json` の Git コミット、およびポート `8799` へのアクセス・バインド
-  - iOS WDA 側（`8100+i` / `9100+i`）の不調時は、まず `/tmp/devicelab_wda_map.json` と `/api/devices/<udid>/wda/status` を Read-Only 確認し、明示承認がある場合のみ `com.devicelab.wda` 単体を扱う。
+  - USB の抜き差し・ポート移動では `com.devicelab.wda` / `com.devicelab.server` の再起動は原則不要です。`scripts/start_wda.sh` 自体の不具合・設定変更や USB 層認識後の起動不能時のみ、`/tmp/devicelab_wda_map.json` と `/api/devices/<udid>/wda/status` を Read-Only 確認の上、明示承認がある場合のみ `com.devicelab.wda` 単体を扱います。
