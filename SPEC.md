@@ -1,8 +1,8 @@
 # DeviceLab 技術仕様書（v2.1 / 俯瞰・即応 HITL コックピット ＆ 異 OS・多台数 MCP / Fleet 基盤）
 
 - **初版作成日**: 2026-12-10
-- **改訂日**: 2026-12-21（Phase 8 完了：`ad3b5fc` / `ecb0178` / `1f08c3b` iOS WDA ネイティブ完全配線・汎用 `set_picker_value`・Stall Circuit Breaker・再入可能 `tree_snapshot_scope()`・MCP 31 ツール）
-- **ステータス**: Phase 1–8 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **31 ツール / 8 タグ**・非 UI テスト 557 件パス）→ 運用・継続改善フェーズ
+- **改訂日**: 2026-12-21（Phase 8 / 8.1 完了：`ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020` iOS WDA ネイティブ完全配線・汎用 `set_picker_value` 正規化＆フォーマットヒント・Stall Circuit Breaker・再入可能 `tree_snapshot_scope()`・MCP 31 ツール）
+- **ステータス**: Phase 1–8.1 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **31 ツール / 8 タグ**・非 UI テスト 561 件パス）→ 運用・継続改善フェーズ
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
 - **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 31 ツール・接続設定・トラブルシュート早見表）
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
@@ -242,7 +242,7 @@ devicelab/
 | `wait_for_element(serial, text=None, resource_id=None, desc=None, xpath=None, timeout_sec=10.0, poll_interval_sec=0.5)` | Core (`fleet`) | ポーリング間隔中は `Fleet.session` ロックを解放したまま `timeout_sec` 上限内で指定要素を待機（PR #95・#97）。 |
 | `tap_element(serial, text=None, resource_id=None, desc=None)` | Core (`fleet`) | 決定論タップ。未検出時は `{status:"not_found", screenshot_path, black_screen_detected}` を返却。 |
 | `input_text_safe(serial, text, resource_id=None, clear_first=True)` | Core (`fleet`) | Android `clear_by_keys()` + `set_text()` / iOS WDA `/wda/keys` による安全テキスト入力。 |
-| `set_picker_value(serial, target_value, wheel_index=0, max_steps=15, order="auto", observe_delta=False)` | Core (`fleet`) | iOS `XCUIElementTypePickerWheel`（Direct→適応オフセット＋オーバーシュート反転→打ち切り）/ Android `NumberPicker` 向けの汎用 3 段階ハイブリッド収束。 |
+| `set_picker_value(serial, target_value, wheel_index=0, max_steps=15, order="auto", observe_delta=False)` | Core (`fleet`) | iOS `XCUIElementTypePickerWheel`（Stage 1 数値ゼロ埋め／接辞正規化候補 Direct→Stage 2 距離別初期オフセット＋オーバーシュート時反転縮小→Stage 3 打ち切り、`current_value` / `format_hint` 返却）/ Android `NumberPicker` 向けの汎用 3 段階ハイブリッド収束。 |
 | `list_apps(serial, include_system=False)` | Core (`fleet`) | Android 端末のインストール済みパッケージ一覧を取得（iOS は明示的に `supported: False` を返却）（PR #96）。 |
 | `open_app(serial, package_or_bundle_id)` | Core (`fleet`) | Android パッケージ名（`monkey`）または iOS Bundle ID（WDA `launch_app` / `activate_app`）でアプリ起動（PR #96・#97）。 |
 | `get_notifications(serial, limit=20)` | Core (`fleet`) | Android の通知レコード（`dumpsys notification --noredact`）を取得（iOS は明示的に `supported: False` を返却）（PR #96）。 |
@@ -352,7 +352,7 @@ AI エージェントへの MCP 直接返却と、チャットアプリへの手
 # バックエンド静的解析・フロントエンド構文チェック・非 UI テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
 node --check frontend/app.js
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 557 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 561 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2 層 UI スモークテスト（3 シャード並列）
@@ -401,3 +401,4 @@ DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
   1. **Batch 1（`ad3b5fc`）**: `IosWebKitDriver.open_app` のレジストリ解決修正、WDA `/source` XML パース（`parse_wda_source_xml`）、`tap_coordinates` / `swipe` / `tap_element` / `input_text_safe` の WDA 委譲、および `Fleet`（`tap_ocr_text` / `scroll_to_ocr_anchor`）のサイレント No-Op 根絶（Fail-Loud）。
   2. **Batch 2（`ecb0178`）**: WDA 要素・ピッカー API、汎用 `set_picker_value`（3 段階ハイブリッド収束・`fleet` タグ計 **31 ツール / 8 タグ**・`run_native_workflow` `set_picker` 含む 10 アクション）、および `Fleet` 汎用 Stall Circuit Breaker（連続無変化／同一操作無変化 3 回遮断）を追加。
   3. **Batch 3.5–3.6（`1f08c3b`）**: `_is_invalid_session()` の要素系 HTTP `404` 誤爆修正と再入可能 `tree_snapshot_scope()`（`snapshotMaxDepth` `1 ↔ 50` 動的切替・復元）を実装し、実機 iOS クリーンルーム検証完走・非 UI テスト **557 件パス**。
+  4. **Phase 8.1（`e839020`）**: `set_picker_value` へ汎用数値トークン抽出・ゼロ埋め／接辞フォーマット正規化候補トライ（最大 3 候補）、距離別初期オフセット（`0.18` / `0.14` / `0.12`・オーバーシュート時反転縮小）、および `current_value` / `format_hint` 応答返却を追加し、非 UI テスト **561 件パス**。

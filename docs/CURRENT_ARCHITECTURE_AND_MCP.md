@@ -1,6 +1,6 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（Phase 8 完了：`ad3b5fc` / `ecb0178` / `1f08c3b` iOS WDA ネイティブ配線・再入可能 `tree_snapshot_scope()`・汎用 `set_picker_value`・Stall Circuit Breaker・MCP 31 ツール、Phase 7.5 Watchers & Events UI / API / WS、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。  
+> 本ドキュメントは `main`（Phase 8 / 8.1 完了：`ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020` iOS WDA ネイティブ配線・再入可能 `tree_snapshot_scope()`・汎用 `set_picker_value` 正規化＆フォーマットヒント・Stall Circuit Breaker・MCP 31 ツール、Phase 7.5 Watchers & Events UI / API / WS、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。  
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
@@ -83,7 +83,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | `fleet` | `wait_for_element` | 要素出現待機 | ポーリング間隔でロック解放 |
 | `fleet` | `tap_element` | 要素指定タップ | 対象端末の `asyncio.Lock` 内で直列化 |
 | `fleet` | `input_text_safe` | 安全なテキスト入力 | `clear_by_keys()`（5 回分割）＋ `set_text()` / iOS WDA `/wda/keys` |
-| `fleet` | `set_picker_value` | 汎用ピッカー値設定（3 段階収束） | iOS `XCUIElementTypePickerWheel`（Direct→適応オフセット→打ち切り）/ Android `NumberPicker`、`observe_delta` 対応 |
+| `fleet` | `set_picker_value` | 汎用ピッカー値設定（3 段階収束） | iOS `XCUIElementTypePickerWheel`（汎用数値フォーマット正規化候補 Direct→距離別初期オフセット＋オーバーシュート反転縮小→打ち切り、`current_value` / `format_hint` 返却）/ Android `NumberPicker`、`observe_delta` 対応 |
 | `fleet` | `list_apps` | インストール済みアプリ一覧 | iOS は明示的に非対応レスポンス |
 | `fleet` | `open_app` | アプリ起動 | パッケージ / Bundle ID 厳格バリデーション |
 | `fleet` | `get_notifications` | 通知一覧取得 | Android `dumpsys notification --noredact` パース |
@@ -263,7 +263,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 557 件パス
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 561 件パス
 DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）
