@@ -8,7 +8,7 @@ import io
 import re
 from copy import deepcopy
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from PIL import Image, ImageDraw
@@ -333,6 +333,7 @@ class MockFleetDriver:
         self._picker_values: dict[str, list[str]] = {
             serial: ["7", "30", "AM"] for serial in self._devices
         }
+        self._mock_alerts: dict[str, dict[str, Any]] = {}
         self._last_inspect: dict[str, WebInspectResult] = {}
 
     async def _maybe_delay(self) -> None:
@@ -770,6 +771,61 @@ class MockFleetDriver:
             "after": target,
             "wheel_index": wheel_index,
             "wheel_count": len(wheels),
+        }
+
+    def set_mock_alert(
+        self,
+        serial: str,
+        *,
+        kind: str = "alert",
+        text: str = "Mock Permission Alert",
+        labels: list[str] | None = None,
+    ) -> None:
+        """Install a deterministic mock system alert for testing handle_system_alert."""
+        self._require_device(serial)
+        self._mock_alerts[serial] = {
+            "kind": kind,
+            "text": text,
+            "labels": list(labels) if labels is not None else [text, "Allow", "Don't Allow"],
+        }
+
+    def clear_mock_alert(self, serial: str) -> None:
+        """Remove any active mock system alert for serial."""
+        self._mock_alerts.pop(serial, None)
+
+    async def handle_system_alert(
+        self,
+        serial: str,
+        action: Literal["accept", "dismiss", "inspect"] = "accept",
+    ) -> dict[str, Any]:
+        clean_action = str(action or "accept").strip().lower()
+        if clean_action not in {"accept", "dismiss", "inspect"}:
+            raise ValueError(
+                f"Invalid alert action: {action!r} (expected 'accept', 'dismiss', or 'inspect')"
+            )
+        await self._maybe_delay()
+        self._require_device(serial)
+        alert = self._mock_alerts.get(serial)
+        if alert is None:
+            return {"ok": False, "status": "no_alert", "serial": serial}
+        if clean_action == "inspect":
+            return {
+                "ok": True,
+                "status": "ok",
+                "action": "inspect",
+                "serial": serial,
+                "kind": alert["kind"],
+                "text": alert["text"],
+                "labels": list(alert["labels"]),
+            }
+        self._mock_alerts.pop(serial, None)
+        return {
+            "ok": True,
+            "status": "ok",
+            "action": clean_action,
+            "serial": serial,
+            "kind": alert["kind"],
+            "text": alert["text"],
         }
 
     async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:

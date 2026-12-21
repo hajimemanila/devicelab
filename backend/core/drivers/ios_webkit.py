@@ -18,7 +18,7 @@ import weakref
 import xml.etree.ElementTree as ET
 from contextlib import nullcontext, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import websockets
 
@@ -260,6 +260,8 @@ def _clamp_bbox(raw_box: Any) -> BBox:
 
 _WDA_ALWAYS_KEEP_TYPES: frozenset[str] = frozenset(
     {
+        "XCUIElementTypeAlert",
+        "XCUIElementTypeSheet",
         "XCUIElementTypePickerWheel",
         "XCUIElementTypeSwitch",
         "XCUIElementTypeSlider",
@@ -314,6 +316,50 @@ _WDA_WRAPPER_TYPES: frozenset[str] = frozenset(
 _BOUNDS_RECT_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 _LEADING_INT_RE = re.compile(r"(-?\d+)")
 _NUMERIC_TOKEN_RE = re.compile(r"^([^\d]*?)(\d+)([^\d]*)$")
+
+
+def _extract_system_alert_hint(post_nodes: list[UiNode]) -> dict[str, Any] | None:
+    """Detect XCUIElementTypeAlert/Sheet from already-fetched UI tree (zero extra RTT)."""
+    alert_idx: int | None = None
+    alert_node: UiNode | None = None
+    for idx, node in enumerate(post_nodes):
+        if node.cls in {"XCUIElementTypeAlert", "XCUIElementTypeSheet"}:
+            alert_idx = idx
+            alert_node = node
+            break
+    if alert_node is None or alert_idx is None:
+        return None
+    kind = "alert" if alert_node.cls == "XCUIElementTypeAlert" else "sheet"
+    alert_bounds = _parse_bounds_tuple(alert_node.bounds)
+    labels: list[str] = []
+    seen: set[str] = set()
+
+    def _push_label(raw: str | None) -> None:
+        val = str(raw or "").strip()
+        if not val or val in seen or len(labels) >= 4:
+            return
+        seen.add(val)
+        labels.append(val[:60])
+
+    _push_label(alert_node.text)
+    if alert_bounds is not None:
+        ax1, ay1, ax2, ay2 = alert_bounds
+        for cand in post_nodes[alert_idx + 1 :]:
+            if len(labels) >= 4:
+                break
+            cb = _parse_bounds_tuple(cand.bounds)
+            if cb is None:
+                continue
+            cx = (cb[0] + cb[2]) / 2.0
+            cy = (cb[1] + cb[3]) / 2.0
+            if ax1 <= cx <= ax2 and ay1 <= cy <= ay2:
+                _push_label(cand.text)
+    if not labels:
+        for cand in post_nodes[alert_idx + 1 : alert_idx + 6]:
+            if len(labels) >= 4:
+                break
+            _push_label(cand.text)
+    return {"visible": True, "kind": kind, "labels": labels}
 
 
 def _extract_leading_int(text: str | None) -> int | None:
@@ -1026,6 +1072,9 @@ class IosWebKitDriver:
                     if nav:
                         hint["nav_title"] = nav[:40]
                         break
+            alert_hint = _extract_system_alert_hint(post_nodes)
+            if alert_hint is not None:
+                hint["system_alert"] = alert_hint
         except Exception:
             pass
         return hint
@@ -1182,6 +1231,51 @@ class IosWebKitDriver:
         if "error" in extra:
             result["error"] = extra["error"]
         return result
+
+    async def handle_system_alert(
+        self,
+        serial: str,
+        action: Literal["accept", "dismiss", "inspect"] = "accept",
+    ) -> dict[str, Any]:
+        """Inspect, accept, or dismiss an active iOS system alert via WDA."""
+        clean = validate_serial(serial)
+        clean_action = str(action or "accept").strip().lower()
+        if clean_action not in {"accept", "dismiss", "inspect"}:
+            raise ValueError(
+                f"Invalid alert action: {action!r} (expected 'accept', 'dismiss', or 'inspect')"
+            )
+        wda = self._resolve_wda_optional(clean)
+        method_name = {
+            "inspect": "get_alert_text",
+            "accept": "accept_alert",
+            "dismiss": "dismiss_alert",
+        }[clean_action]
+        alert_fn = getattr(wda, method_name, None) if wda is not None else None
+        if wda is None or not callable(alert_fn):
+            return {
+                "ok": False,
+                "supported": False,
+                "status": "unsupported",
+                "serial": clean,
+                "action": clean_action,
+            }
+        try:
+            raw_res = await alert_fn()
+        except Exception as exc:
+            logger.warning("iOS WDA %s failed for %s: %s", method_name, clean, exc)
+            return {
+                "ok": False,
+                "status": "error",
+                "serial": clean,
+                "action": clean_action,
+                "error": str(exc),
+            }
+        if clean_action in {"accept", "dismiss"}:
+            self._invalidate_qa_cache(clean)
+        res = dict(raw_res) if isinstance(raw_res, dict) else {}
+        res.setdefault("serial", clean)
+        res.setdefault("action", clean_action)
+        return res
 
     async def set_picker_value(
         self,

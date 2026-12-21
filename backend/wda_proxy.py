@@ -110,6 +110,23 @@ def _is_invalid_session(resp: httpx.Response, payload: dict[str, Any] | None) ->
     return False
 
 
+def _is_no_such_alert_payload(payload: dict[str, Any]) -> bool:
+    """Return True when WDA reports no active alert (HTTP 404 or status 27)."""
+    if payload.get("_http_status") == 404:
+        return True
+    if payload.get("status") == 27:
+        return True
+    val = payload.get("value")
+    if isinstance(val, dict):
+        if val.get("status") == 27:
+            return True
+        err = str(val.get("error") or "").lower()
+        msg = str(val.get("message") or "").lower()
+        if "no such alert" in err or "no such alert" in msg:
+            return True
+    return False
+
+
 class WdaProxyClient:
     """Async client managing WDA session lifecycle and coordinate scaling."""
 
@@ -727,6 +744,49 @@ class WdaProxyClient:
                 "soft_keyboard_visible": True,
                 "error": "Keyboard remained visible after dismiss and toolbar fallback",
             }
+
+    async def get_alert_text(self) -> dict[str, Any]:
+        payload = await self._request_with_session(
+            "GET",
+            "/session/{sid}/alert/text",
+            allow_error_payload=True,
+        )
+        if _is_no_such_alert_payload(payload):
+            return {"ok": False, "status": "no_alert"}
+        http_status = int(payload.get("_http_status", 200) or 200)
+        if http_status >= 400:
+            raise WdaUnavailableError(f"WDA command failed (HTTP {http_status})")
+        raw_val = payload.get("value")
+        text = str(raw_val) if raw_val is not None else ""
+        return {"ok": True, "status": "ok", "text": text}
+
+    async def accept_alert(self) -> dict[str, Any]:
+        payload = await self._request_with_session(
+            "POST",
+            "/session/{sid}/alert/accept",
+            json_body={},
+            allow_error_payload=True,
+        )
+        if _is_no_such_alert_payload(payload):
+            return {"ok": False, "status": "no_alert"}
+        http_status = int(payload.get("_http_status", 200) or 200)
+        if http_status >= 400:
+            raise WdaUnavailableError(f"WDA command failed (HTTP {http_status})")
+        return {"ok": True, "status": "ok", "action": "accept"}
+
+    async def dismiss_alert(self) -> dict[str, Any]:
+        payload = await self._request_with_session(
+            "POST",
+            "/session/{sid}/alert/dismiss",
+            json_body={},
+            allow_error_payload=True,
+        )
+        if _is_no_such_alert_payload(payload):
+            return {"ok": False, "status": "no_alert"}
+        http_status = int(payload.get("_http_status", 200) or 200)
+        if http_status >= 400:
+            raise WdaUnavailableError(f"WDA command failed (HTTP {http_status})")
+        return {"ok": True, "status": "ok", "action": "dismiss"}
 
     async def launch_app(self, bundle_id: str) -> dict[str, Any]:
         await self._request_with_session(

@@ -121,6 +121,7 @@ class ActionStep(BaseModel):
         "set_picker",
         "tap_ocr",
         "swipe_row",
+        "handle_alert",
     ]
     text: str | None = None
     resource_id: str | None = None
@@ -141,6 +142,8 @@ class ActionStep(BaseModel):
     anchor_text: str | None = None
     direction: Literal["left", "right", "up", "down"] | None = None
     duration_ms: int | None = None
+    alert_action: Literal["accept", "dismiss"] = "accept"
+    optional: bool = True
 
 
 class FleetJobState(BaseModel):

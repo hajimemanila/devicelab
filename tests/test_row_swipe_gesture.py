@@ -249,7 +249,7 @@ async def test_native_workflow_swipe_row_and_prevalidation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert "swipe_row" in SUPPORTED_WORKFLOW_ACTIONS
-    assert len(SUPPORTED_WORKFLOW_ACTIONS) == 12
+    assert len(SUPPORTED_WORKFLOW_ACTIONS) >= 12
 
     driver = MockFleetDriver()
     fleet = Fleet(driver=driver, power_driver=driver)

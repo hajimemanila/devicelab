@@ -23,7 +23,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -1017,6 +1017,128 @@ class AndroidAdbDriver:
             if pkg:
                 return pkg
         return None
+
+    async def handle_system_alert(
+        self,
+        serial: str,
+        action: Literal["accept", "dismiss", "inspect"] = "accept",
+    ) -> dict[str, Any]:
+        """Inspect, accept, or dismiss an active Android permissioncontroller dialog."""
+        clean = validate_serial(serial)
+        clean_action = str(action or "accept").strip().lower()
+        if clean_action not in {"accept", "dismiss", "inspect"}:
+            raise ValueError(
+                f"Invalid alert action: {action!r} (expected 'accept', 'dismiss', or 'inspect')"
+            )
+        perm_pkgs = frozenset(
+            {
+                "com.android.permissioncontroller",
+                "com.google.android.permissioncontroller",
+            }
+        )
+        fg_pkg = await self._read_foreground_package(clean)
+        if fg_pkg not in perm_pkgs:
+            return {
+                "ok": False,
+                "status": "no_alert",
+                "serial": clean,
+                "foreground_package": fg_pkg,
+            }
+
+        nodes = await self.get_ui_tree(clean)
+        if clean_action == "inspect":
+            labels: list[str] = []
+            seen: set[str] = set()
+            for node in nodes:
+                val = str(node.text or node.desc or "").strip()
+                if val and val not in seen:
+                    seen.add(val)
+                    labels.append(val[:60])
+                if len(labels) >= 4:
+                    break
+            return {
+                "ok": True,
+                "status": "ok",
+                "action": "inspect",
+                "serial": clean,
+                "foreground_package": fg_pkg,
+                "labels": labels,
+            }
+
+        if clean_action == "accept":
+            id_candidates = (
+                "permission_allow_button",
+                "permission_allow_foreground_only_button",
+                "permission_allow_one_time_button",
+                "permission_allow_all_button",
+            )
+            text_candidates = (
+                "while using the app",
+                "only this time",
+                "allow",
+                "アプリの使用時のみ",
+                "今回のみ",
+                "許可",
+            )
+        else:
+            id_candidates = (
+                "permission_deny_button",
+                "permission_deny_and_dont_ask_again_button",
+            )
+            text_candidates = (
+                "don't allow",
+                "don’t allow",
+                "deny",
+                "許可しない",
+                "拒否",
+            )
+
+        target: UiNode | None = None
+        for res_id in id_candidates:
+            for node in nodes:
+                if res_id in (node.resource_id or ""):
+                    target = node
+                    break
+            if target is not None:
+                break
+        if target is None:
+            for cand in text_candidates:
+                for node in nodes:
+                    txt = str(node.text or node.desc or "").strip().lower()
+                    if txt == cand or (len(cand) >= 4 and cand in txt):
+                        target = node
+                        break
+                if target is not None:
+                    break
+        if target is None:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "serial": clean,
+                "action": clean_action,
+                "foreground_package": fg_pkg,
+                "error": f"No {clean_action} button found in permission dialog",
+            }
+
+        tap_res = await self.tap_element(
+            clean,
+            resource_id=target.resource_id or None,
+            text=None if target.resource_id else (target.text or None),
+            desc=None if (target.resource_id or target.text) else (target.desc or None),
+        )
+        tap_failed = (
+            tap_res.get("ok") is False
+            or tap_res.get("status") in {"not_found", "error", "failed"}
+        )
+        return {
+            "ok": not tap_failed,
+            "status": "ok" if not tap_failed else str(tap_res.get("status") or "failed"),
+            "serial": clean,
+            "action": clean_action,
+            "foreground_package": fg_pkg,
+            "matched_ref": target.ref,
+            "matched_text": target.text,
+        }
 
     async def keyevent(self, serial: str, keycode: str | int) -> dict[str, Any]:
         clean = validate_serial(serial)

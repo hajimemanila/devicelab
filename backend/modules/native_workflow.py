@@ -30,6 +30,7 @@ SUPPORTED_WORKFLOW_ACTIONS: frozenset[str] = frozenset(
         "set_picker",
         "dismiss_keyboard",
         "swipe_row",
+        "handle_alert",
     }
 )
 
@@ -345,6 +346,25 @@ def validate_native_workflow_steps(steps: list[dict[str, Any]]) -> list[dict[str
                     "anchor_text": raw_anchor.strip(),
                     "direction": raw_dir.strip().lower(),
                     "duration_ms": duration_ms,
+                }
+            )
+        elif action == "handle_alert":
+            raw_alert_action = raw.get("alert_action", "accept")
+            if not isinstance(raw_alert_action, str) or raw_alert_action.strip().lower() not in {
+                "accept",
+                "dismiss",
+            }:
+                raise ValueError(
+                    f"Step {idx} (handle_alert): alert_action must be 'accept' or 'dismiss'"
+                )
+            optional = _validate_bool_field(
+                f"steps[{idx}].optional", raw.get("optional", True)
+            )
+            normalized.append(
+                {
+                    "action": "handle_alert",
+                    "alert_action": raw_alert_action.strip().lower(),
+                    "optional": optional,
                 }
             )
 

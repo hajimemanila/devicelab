@@ -267,6 +267,7 @@ def _parse_and_validate_batch_steps(
             raw_min_conf: Any = raw_step.min_confidence
             raw_occurrence: Any = raw_step.occurrence
             raw_duration_ms: Any = raw_step.duration_ms
+            raw_optional: Any = raw_step.optional
             step: ActionStep | None = raw_step
         elif isinstance(raw_step, dict):
             raw_action = raw_step.get("action")
@@ -277,6 +278,7 @@ def _parse_and_validate_batch_steps(
             raw_min_conf = raw_step.get("min_confidence", 0.3)
             raw_occurrence = raw_step.get("occurrence", 0)
             raw_duration_ms = raw_step.get("duration_ms")
+            raw_optional = raw_step.get("optional", True)
             step = None
         else:
             raw_action = None
@@ -287,6 +289,7 @@ def _parse_and_validate_batch_steps(
             raw_min_conf = 0.3
             raw_occurrence = 0
             raw_duration_ms = None
+            raw_optional = True
             step = None
 
         if raw_action == "scroll" and isinstance(raw_percent, bool):
@@ -326,6 +329,8 @@ def _parse_and_validate_batch_steps(
                 f"Invalid duration_ms: {raw_duration_ms!r} "
                 "(must be an integer between 50 and 3000)"
             )
+        if raw_action == "handle_alert" and not isinstance(raw_optional, bool):
+            raise ValueError(f"Invalid optional flag: {raw_optional!r} (must be a boolean)")
 
         if step is None:
             step = ActionStep.model_validate(raw_step)
@@ -376,6 +381,14 @@ def _parse_and_validate_batch_steps(
                 )
             dur = step.duration_ms if step.duration_ms is not None else 350
             _validate_bounded_int("duration_ms", dur, minimum=50, maximum=3000)
+        elif step.action == "handle_alert":
+            clean_alert = str(step.alert_action or "accept").strip().lower()
+            if clean_alert not in {"accept", "dismiss"}:
+                raise ValueError(
+                    f"Invalid alert_action: {step.alert_action!r} (expected 'accept' or 'dismiss')"
+                )
+            if not isinstance(step.optional, bool):
+                raise ValueError(f"Invalid optional flag: {step.optional!r} (must be a boolean)")
 
     if total_wait_sec > MAX_BATCH_WAIT_SEC:
         raise ValueError(
@@ -530,6 +543,22 @@ class DeviceSession:
 
     async def get_notifications(self, *, limit: int = 20) -> dict[str, Any]:
         return await self.fleet.driver.get_notifications(self.serial, limit=limit)
+
+    async def handle_system_alert(self, *, action: str = "accept") -> dict[str, Any]:
+        target_drv: Any = self.fleet.driver
+        resolver = getattr(target_drv, "_resolve_driver", None)
+        if callable(resolver):
+            target_drv = await resolver(self.serial)
+        alert_fn = getattr(target_drv, "handle_system_alert", None)
+        if not callable(alert_fn):
+            return {
+                "ok": False,
+                "supported": False,
+                "status": "unsupported",
+                "serial": self.serial,
+                "action": action,
+            }
+        return await alert_fn(self.serial, action=action)
 
     async def web_open_and_inspect(
         self, url: str, clear_cache: bool = False
@@ -1903,6 +1932,43 @@ class Fleet:
             "duration_ms": clean_duration,
         }
 
+    async def sess_handle_system_alert(
+        self,
+        sess: DeviceSession,
+        *,
+        alert_action: Literal["accept", "dismiss"] = "accept",
+        optional: bool = True,
+    ) -> dict[str, Any]:
+        """Handle an active system alert on an already-locked DeviceSession (no lock acquire)."""
+        clean_action = str(alert_action or "accept").strip().lower()
+        if clean_action not in {"accept", "dismiss"}:
+            raise ValueError(
+                f"Invalid alert_action: {alert_action!r} (expected 'accept' or 'dismiss')"
+            )
+        res = await sess.handle_system_alert(action=clean_action)
+        base = dict(res) if isinstance(res, dict) else {}
+        if base.get("status") == "no_alert":
+            if optional:
+                return {
+                    "ok": True,
+                    "status": "no_alert",
+                    "optional": True,
+                    "serial": sess.serial,
+                    "alert_action": clean_action,
+                }
+            return {
+                **base,
+                "ok": False,
+                "status": "no_alert",
+                "optional": False,
+                "serial": sess.serial,
+                "alert_action": clean_action,
+            }
+        base.setdefault("serial", sess.serial)
+        base.setdefault("alert_action", clean_action)
+        base["optional"] = bool(optional)
+        return base
+
     async def sess_dismiss_keyboard(self, sess: DeviceSession) -> dict[str, Any]:
         """Dismiss the soft keyboard on an already-locked DeviceSession (no broadcast/lock)."""
         _require_driver_method(
@@ -2635,6 +2701,19 @@ class Fleet:
                                 or f"swipe_row anchor not found: {step['anchor_text']!r}"
                             ),
                         )
+                elif action == "handle_alert":
+                    async with self.session(clean, "handle_alert") as sess:
+                        res = await self.sess_handle_system_alert(
+                            sess,
+                            alert_action=step["alert_action"],
+                            optional=step["optional"],
+                        )
+                    if res.get("ok") is False or res.get("status") in {"error", "failed"}:
+                        return await _fail_workflow(
+                            idx,
+                            action,
+                            str(res.get("error") or res.get("reason") or "handle_alert failed"),
+                        )
                 else:  # pragma: no cover
                     raise ValueError(f"Unsupported action: {action}")
             except Exception as exc:
@@ -2790,6 +2869,12 @@ class Fleet:
                         anchor_text=step.anchor_text or "",
                         direction=row_dir,
                         duration_ms=row_dur,
+                    )
+                elif step.action == "handle_alert":
+                    out = await self.sess_handle_system_alert(
+                        sess,
+                        alert_action=step.alert_action,
+                        optional=step.optional,
                     )
                 else:
                     raise ValueError(f"Unsupported action: {step.action}")

@@ -154,8 +154,8 @@ def _register_device_tools(
     @register_tool(
         "Execute multiple deterministic steps (tap with optional near_text/include_post_hint, "
         "input_text, open_url, wait, reload, scroll, dismiss_keyboard, set_picker, tap_ocr, "
-        "swipe_row) under a single Fleet.session(serial) lock; stops on first failed/not_found "
-        "step with failed_step."
+        "swipe_row, handle_alert) under a single Fleet.session(serial) lock; stops on first "
+        "failed/not_found step with failed_step."
     )
     async def batch_actions(
         serial: str,
@@ -402,8 +402,9 @@ def _register_fleet_and_workflow_tools(
     @register_tool(
         "Execute up to 20 declarative native steps (open_app, wait_for_element, tap_element "
         "with optional near_text, input_text, wait_for_notification, keyevent, wait_for_settled, "
-        "tap_ocr, scroll_to_ocr, set_picker, dismiss_keyboard, swipe_row) with {{otp}} template "
-        "expansion and automatic cockpit_focus HITL handoff on failure or timeout."
+        "tap_ocr, scroll_to_ocr, set_picker, dismiss_keyboard, swipe_row, handle_alert) with "
+        "{{otp}} template expansion and automatic cockpit_focus HITL handoff on failure or "
+        "timeout."
     )
     async def run_native_workflow(
         serial: str,
