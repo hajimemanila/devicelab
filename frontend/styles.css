@@ -5900,3 +5900,183 @@ dialog.notify-modal::backdrop {
   }
 }
 
+/* Phase 8.2: action_pulse neon-glow overlays (Overview/Fleet tiles + iOS WDA Live Touch) */
+.action-pulse-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+  overflow: hidden;
+}
+
+.action-pulse-layer--live-touch {
+  z-index: 3;
+}
+
+.action-pulse-tap,
+.action-pulse-picker {
+  position: absolute;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  --pulse-color: var(--info, #38bdf8);
+}
+
+.action-pulse-picker {
+  --pulse-color: var(--warn, #a78bfa);
+}
+
+.action-pulse-tap.is-error,
+.action-pulse-picker.is-error,
+.action-pulse-swipe.is-error {
+  --pulse-color: #f87171;
+}
+
+.action-pulse-tap__core,
+.action-pulse-picker__core {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  left: -6px;
+  top: -6px;
+  border-radius: 999px;
+  background: var(--pulse-color);
+  box-shadow: 0 0 10px var(--pulse-color), 0 0 22px var(--pulse-color);
+  animation: actionPulseCore 750ms ease-out forwards;
+}
+
+.action-pulse-tap__ring {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  left: -12px;
+  top: -12px;
+  border-radius: 999px;
+  border: 2px solid var(--pulse-color);
+  box-shadow: 0 0 12px var(--pulse-color);
+  animation: actionPulseRing 750ms ease-out forwards;
+}
+
+.action-pulse-picker__ring {
+  position: absolute;
+  width: 26px;
+  height: 26px;
+  left: -13px;
+  top: -13px;
+  border-radius: 999px;
+  border: 2px solid var(--pulse-color);
+  box-shadow: 0 0 14px var(--pulse-color);
+  animation: actionPulsePicker 850ms ease-out forwards;
+}
+
+.action-pulse-picker__ring--outer {
+  width: 40px;
+  height: 40px;
+  left: -20px;
+  top: -20px;
+  animation-delay: 110ms;
+}
+
+.action-pulse-swipe {
+  position: absolute;
+  pointer-events: none;
+  --pulse-color: var(--info, #38bdf8);
+  animation: actionPulseSwipeFade var(--pulse-duration, 450ms) ease-out forwards;
+}
+
+.action-pulse-swipe-svg {
+  display: block;
+  overflow: visible;
+}
+
+.action-pulse-swipe__line {
+  stroke: var(--pulse-color);
+  stroke-width: 3;
+  stroke-linecap: round;
+  filter: drop-shadow(0 0 6px var(--pulse-color));
+}
+
+.action-pulse-swipe__dot {
+  fill: var(--pulse-color);
+  opacity: 0.7;
+}
+
+.action-pulse-swipe__head {
+  fill: var(--pulse-color);
+  filter: drop-shadow(0 0 8px var(--pulse-color));
+  animation: actionPulseSwipeHead var(--pulse-duration, 450ms) ease-out forwards;
+}
+
+@keyframes actionPulseCore {
+  0% {
+    opacity: 1;
+    transform: scale(0.9);
+  }
+  70% {
+    opacity: 0.85;
+    transform: scale(1.1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.55);
+  }
+}
+
+@keyframes actionPulseRing {
+  0% {
+    opacity: 0.95;
+    transform: scale(0.4);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.4);
+  }
+}
+
+@keyframes actionPulsePicker {
+  0% {
+    opacity: 0.95;
+    transform: scale(0.5);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.9);
+  }
+}
+
+@keyframes actionPulseSwipeFade {
+  0% {
+    opacity: 1;
+  }
+  75% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes actionPulseSwipeHead {
+  0% {
+    opacity: 1;
+    transform: scale(1.2);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.5);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .action-pulse-tap__core,
+  .action-pulse-tap__ring,
+  .action-pulse-picker__core,
+  .action-pulse-picker__ring,
+  .action-pulse-swipe,
+  .action-pulse-swipe__head {
+    animation-name: actionPulseSwipeFade;
+    animation-duration: 280ms;
+    transform: none;
+  }
+}
+

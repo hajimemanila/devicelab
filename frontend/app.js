@@ -2862,6 +2862,205 @@ function getContainedImagePoint(img, clientX, clientY, { clamp = false } = {}) {
   return { x: Number(x.toFixed(4)), y: Number(y.toFixed(4)) };
 }
 
+const ACTION_PULSE_MAX_PER_LAYER = 6;
+
+function getContainedImageRect(img, container) {
+  if (!img || !container) return null;
+  const imgRect = img.getBoundingClientRect();
+  const boxRect = container.getBoundingClientRect();
+  if (!imgRect || !boxRect || imgRect.width <= 0 || imgRect.height <= 0) {
+    return null;
+  }
+  const natW = Number(img.naturalWidth) || Number(img.dataset?.deviceWidth) || 0;
+  const natH = Number(img.naturalHeight) || Number(img.dataset?.deviceHeight) || 0;
+  if (natW <= 0 || natH <= 0) {
+    return null;
+  }
+  let drawLeft = imgRect.left;
+  let drawTop = imgRect.top;
+  let drawWidth = imgRect.width;
+  let drawHeight = imgRect.height;
+
+  const imgAspect = natW / natH;
+  const boxAspect = imgRect.width / imgRect.height;
+  if (boxAspect > imgAspect) {
+    drawHeight = imgRect.height;
+    drawWidth = drawHeight * imgAspect;
+    drawLeft = imgRect.left + (imgRect.width - drawWidth) / 2;
+  } else {
+    drawWidth = imgRect.width;
+    drawHeight = drawWidth / imgAspect;
+    drawTop = imgRect.top + (imgRect.height - drawHeight) / 2;
+  }
+  if (!Number.isFinite(drawWidth) || !Number.isFinite(drawHeight) || drawWidth <= 0 || drawHeight <= 0) {
+    return null;
+  }
+  return {
+    left: drawLeft - boxRect.left,
+    top: drawTop - boxRect.top,
+    width: drawWidth,
+    height: drawHeight,
+  };
+}
+
+function clampPulsePct(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(100, n));
+}
+
+function pruneActionPulseLayer(layer) {
+  while (layer.childElementCount >= ACTION_PULSE_MAX_PER_LAYER) {
+    const oldest = layer.firstElementChild;
+    if (!oldest) break;
+    oldest.remove();
+  }
+}
+
+function schedulePulseRemoval(node, cleanupAfterMs) {
+  let removed = false;
+  const removeNode = () => {
+    if (removed) return;
+    removed = true;
+    node.remove();
+  };
+  node.addEventListener('animationend', removeNode, { once: true });
+  setTimeout(removeNode, cleanupAfterMs);
+}
+
+function appendPulseToLayer(layer, img, pulse) {
+  const rect = getContainedImageRect(img, layer);
+  if (!rect) return;
+  pruneActionPulseLayer(layer);
+
+  const px = rect.left + (pulse.xPct / 100) * rect.width;
+  const py = rect.top + (pulse.yPct / 100) * rect.height;
+  const isError = pulse.ok === false;
+  const errCls = isError ? ' is-error' : '';
+
+  if (pulse.kind === 'swipe' && pulse.x2Pct !== null && pulse.y2Pct !== null) {
+    const px2 = rect.left + (pulse.x2Pct / 100) * rect.width;
+    const py2 = rect.top + (pulse.y2Pct / 100) * rect.height;
+    const displayMs = Math.max(450, Math.min(1200, Math.round(pulse.durationMs || 450)));
+
+    const wrap = document.createElement('div');
+    wrap.className = `action-pulse-swipe${errCls}`;
+    wrap.style.left = `${rect.left}px`;
+    wrap.style.top = `${rect.top}px`;
+    wrap.style.width = `${rect.width}px`;
+    wrap.style.height = `${rect.height}px`;
+    wrap.style.setProperty('--pulse-duration', `${displayMs}ms`);
+
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('class', 'action-pulse-swipe-svg');
+    svg.setAttribute('viewBox', `0 0 ${rect.width} ${rect.height}`);
+    svg.setAttribute('width', String(rect.width));
+    svg.setAttribute('height', String(rect.height));
+
+    const x1 = px - rect.left;
+    const y1 = py - rect.top;
+    const x2 = px2 - rect.left;
+    const y2 = py2 - rect.top;
+
+    const line = document.createElementNS(svgNS, 'line');
+    line.setAttribute('class', 'action-pulse-swipe__line');
+    line.setAttribute('x1', x1.toFixed(1));
+    line.setAttribute('y1', y1.toFixed(1));
+    line.setAttribute('x2', x2.toFixed(1));
+    line.setAttribute('y2', y2.toFixed(1));
+
+    const startDot = document.createElementNS(svgNS, 'circle');
+    startDot.setAttribute('class', 'action-pulse-swipe__dot');
+    startDot.setAttribute('cx', x1.toFixed(1));
+    startDot.setAttribute('cy', y1.toFixed(1));
+    startDot.setAttribute('r', '4');
+
+    const endDot = document.createElementNS(svgNS, 'circle');
+    endDot.setAttribute('class', 'action-pulse-swipe__head');
+    endDot.setAttribute('cx', x2.toFixed(1));
+    endDot.setAttribute('cy', y2.toFixed(1));
+    endDot.setAttribute('r', '6');
+
+    svg.append(line, startDot, endDot);
+    wrap.appendChild(svg);
+    layer.appendChild(wrap);
+    schedulePulseRemoval(wrap, displayMs + 250);
+    return;
+  }
+
+  const isPicker = pulse.kind === 'picker';
+  const node = document.createElement('span');
+  node.className = `${isPicker ? 'action-pulse-picker' : 'action-pulse-tap'}${errCls}`;
+  node.style.left = `${px.toFixed(1)}px`;
+  node.style.top = `${py.toFixed(1)}px`;
+
+  if (isPicker) {
+    const r1 = document.createElement('span');
+    r1.className = 'action-pulse-picker__ring';
+    const r2 = document.createElement('span');
+    r2.className = 'action-pulse-picker__ring action-pulse-picker__ring--outer';
+    const core = document.createElement('span');
+    core.className = 'action-pulse-picker__core';
+    node.append(r1, r2, core);
+    layer.appendChild(node);
+    schedulePulseRemoval(node, 850 + 250);
+  } else {
+    const ring = document.createElement('span');
+    ring.className = 'action-pulse-tap__ring';
+    const core = document.createElement('span');
+    core.className = 'action-pulse-tap__core';
+    node.append(ring, core);
+    layer.appendChild(node);
+    schedulePulseRemoval(node, 750 + 250);
+  }
+}
+
+function renderActionPulse(event) {
+  const payload =
+    event && typeof event === 'object' && event.payload && typeof event.payload === 'object'
+      ? event.payload
+      : event;
+  if (!payload || typeof payload !== 'object') return;
+  const serial = typeof payload.serial === 'string' ? payload.serial : '';
+  if (!serial) return;
+  const xPct = clampPulsePct(payload.x_pct);
+  const yPct = clampPulsePct(payload.y_pct);
+  if (xPct === null || yPct === null) return;
+  const x2Pct = payload.x2_pct != null ? clampPulsePct(payload.x2_pct) : null;
+  const y2Pct = payload.y2_pct != null ? clampPulsePct(payload.y2_pct) : null;
+  const kind = payload.kind === 'swipe' || payload.kind === 'picker' ? payload.kind : 'tap';
+  const durationMs = Number.isFinite(Number(payload.duration_ms)) ? Number(payload.duration_ms) : 0;
+  const pulse = {
+    serial,
+    kind,
+    xPct,
+    yPct,
+    x2Pct,
+    y2Pct,
+    durationMs,
+    ok: payload.ok !== false,
+  };
+
+  const layers = document.querySelectorAll('.action-pulse-layer[data-action-pulse-serial]');
+  for (const layer of layers) {
+    if (layer.dataset.actionPulseSerial !== serial) continue;
+    const frame = layer.closest('.preview-frame');
+    const img = frame ? frame.querySelector('img[data-preview-serial]') : null;
+    if (img) {
+      appendPulseToLayer(layer, img, pulse);
+    }
+  }
+
+  if (els.liveTouchModal?.open && state.liveTouchSerial === serial) {
+    const wdaLayer = document.getElementById('liveTouchWdaPulseLayer');
+    const wdaImg = document.getElementById('liveTouchWdaImg');
+    if (wdaLayer && wdaImg) {
+      appendPulseToLayer(wdaLayer, wdaImg, pulse);
+    }
+  }
+}
+
 function renderIosWdaUnavailable(container, dev, detailText = '') {
   state.liveTouchWdaReady = false;
   syncLiveTouchToolbarCapabilities(dev);
@@ -2944,6 +3143,15 @@ function renderIosWdaLiveView(container, dev, status) {
   img.className = 'live-touch-wda__img';
   img.draggable = false;
   img.alt = `${dev.name} WDA ライブ画面`;
+  if (winW > 0 && winH > 0) {
+    img.dataset.deviceWidth = String(winW);
+    img.dataset.deviceHeight = String(winH);
+  }
+
+  const pulseLayer = document.createElement('div');
+  pulseLayer.id = 'liveTouchWdaPulseLayer';
+  pulseLayer.className = 'action-pulse-layer action-pulse-layer--live-touch';
+  pulseLayer.setAttribute('aria-hidden', 'true');
 
   const banner = document.createElement('div');
   banner.id = 'liveTouchWdaReconnectBanner';
@@ -3234,7 +3442,7 @@ function renderIosWdaLiveView(container, dev, status) {
     }
   };
 
-  viewport.append(img, banner);
+  viewport.append(img, pulseLayer, banner);
   container.appendChild(viewport);
 }
 
@@ -4866,6 +5074,7 @@ function renderGrid() {
             <img data-preview-serial="${escapeHtml(dev.serial)}" data-device-width="${dev.width || 0}" data-device-height="${dev.height || 0}" ${vm.shotUrl ? `src="${vm.shotUrl}"` : ''} alt="${escapeHtml(dev.name)} live screen" />
             <div class="preview-overlay-layer" data-overlay-serial="${escapeHtml(dev.serial)}">${vm.bboxesHtml}</div>
             ${buildCardTapOverlayHtml(dev)}
+            <div class="action-pulse-layer" data-action-pulse-serial="${escapeHtml(dev.serial)}" aria-hidden="true"></div>
             ${buildCardExpandBtnHtml(dev)}
           </div>
           <div class="device-card__head">
@@ -8573,6 +8782,10 @@ function setupWebSocket() {
         }
         if (msg.type === 'automation_updated') {
           scheduleAutomationWsRefresh();
+          return;
+        }
+        if (msg.type === 'action_pulse') {
+          renderActionPulse(msg);
           return;
         }
         if (msg.type === 'visual_qa_cleared') {
