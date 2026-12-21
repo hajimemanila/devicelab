@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
@@ -62,6 +63,9 @@ TOOL_TAGS: dict[str, str] = {
     "list_automations": "automation",
     "set_automation_enabled": "automation",
     "run_automation_once": "automation",
+    "arm_watcher": "automation",
+    "disarm_watcher": "automation",
+    "poll_automation_events": "automation",
 }
 
 
@@ -528,6 +532,84 @@ def _register_automation_tools(
             "state": result,
         }
 
+    @_register_tool(
+        "Arm a declarative dynamic watcher on one or more device serials."
+    )
+    async def arm_watcher(
+        serials: list[str],
+        trigger: dict[str, Any],
+        action: dict[str, Any] | None = None,
+        name: str | None = None,
+        watcher_id: str | None = None,
+        interval_sec: float = 5.0,
+        ttl_sec: float = 1800.0,
+        one_shot: bool = True,
+        max_fires: int = 1,
+        cooldown_sec: float = 10.0,
+    ) -> dict[str, Any]:
+        if automation_runner is None:
+            return {"ok": False, "error": "Automation runner is not configured"}
+        try:
+            watcher = automation_runner.arm_watcher(
+                serials=serials,
+                trigger=trigger,
+                action=action,
+                name=name,
+                watcher_id=watcher_id,
+                interval_sec=interval_sec,
+                ttl_sec=ttl_sec,
+                one_shot=one_shot,
+                max_fires=max_fires,
+                cooldown_sec=cooldown_sec,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "watcher": watcher}
+
+    @_register_tool(
+        "Disarm a dynamic watcher by watcher_id or detach all watchers from a device serial."
+    )
+    async def disarm_watcher(
+        watcher_id: str | None = None,
+        serial: str | None = None,
+    ) -> dict[str, Any]:
+        if automation_runner is None:
+            return {"ok": False, "error": "Automation runner is not configured"}
+        try:
+            clean_serial = validate_serial(serial) if serial is not None else None
+            result = automation_runner.disarm_watcher(
+                watcher_id=watcher_id,
+                serial=clean_serial,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, **result}
+
+    @_register_tool(
+        "Poll automation and watcher events from the shared SQLite WAL event inbox."
+    )
+    async def poll_automation_events(
+        serials: list[str] | None = None,
+        source_id: str | None = None,
+        since_seq: int = 0,
+        limit: int = 50,
+        wait_timeout_sec: float = 0.0,
+    ) -> dict[str, Any]:
+        if automation_runner is None:
+            return {"ok": False, "error": "Automation runner is not configured"}
+        try:
+            clean_serials = validate_serials(serials) if serials is not None else None
+            result = await automation_runner.poll_events(
+                serials=clean_serials,
+                source_id=source_id,
+                since_seq=since_seq,
+                limit=limit,
+                wait_timeout_sec=wait_timeout_sec,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, **result}
+
 
 def create_mcp_server(
     fleet: Fleet,
@@ -653,8 +735,12 @@ def main(argv: list[str] | None = None) -> None:
 
     tags = {t.strip() for t in args.include_tags.split(",") if t.strip()} or None
     runtime = create_fleet_runtime(driver_mode=args.driver)
-    output_root = getattr(runtime.bundle_gen, "output_root", None)
-    state_path = Path(output_root) / "automations_state.json" if output_root else None
+    env_state_path = os.environ.get("DEVICELAB_AUTOMATION_STATE_PATH", "").strip()
+    if env_state_path:
+        state_path: Path | None = Path(env_state_path)
+    else:
+        output_root = getattr(runtime.bundle_gen, "output_root", None)
+        state_path = Path(output_root) / "automations_state.json" if output_root else None
     # Passive runner only: never call .start() here to avoid duplicating api_server's loop.
     automation_runner = AutomationRunner(
         runtime=runtime,
