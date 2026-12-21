@@ -1,8 +1,8 @@
 # DeviceLab 技術仕様書（v2.1 / 俯瞰・即応 HITL コックピット ＆ 異 OS・多台数 MCP / Fleet 基盤）
 
 - **初版作成日**: 2026-12-10
-- **改訂日**: 2026-12-21（Phase 8.2 完了：`39c0b68` / `af8b187` `action_pulse` リアルタイム視覚フィードバック・SQLite WAL クロスプロセス中継・独立オーバーレイ描画、Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`）
-- **ステータス**: Phase 1–8.2 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **31 ツール / 8 タグ**・非 UI テスト 568 件パス）→ 運用・継続改善フェーズ
+- **改訂日**: 2026-12-22（Phase 8.3 完了：`817cead` MCP `list_devices` `WDA_IOS_CAPABILITIES` 共通反映・`set_picker_value` 数値単体候補先頭化、Phase 8.2 `39c0b68` / `af8b187` / `8266e19`、Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`）
+- **ステータス**: Phase 1–8.3 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **31 ツール / 8 タグ**・非 UI テスト 570 件パス）→ 運用・継続改善フェーズ
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
 - **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 31 ツール・接続設定・トラブルシュート早見表）
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
@@ -352,7 +352,7 @@ AI エージェントへの MCP 直接返却と、チャットアプリへの手
 # バックエンド静的解析・フロントエンド構文チェック・非 UI テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
 node --check frontend/app.js
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 568 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 570 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2 層 UI スモークテスト（3 シャード並列）
@@ -406,3 +406,4 @@ DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
   1. **Batch 1（`39c0b68`）**: `backend/core/action_pulse_store.py`（WAL・固定 12 キー・`max_rows=200`・期限切れ除外）、`Fleet` 送信モード切替（`direct` / `ipc` / `off`）＋ `ContextVar` 二重発火抑止、`ios_webkit.py` の `set_picker_value` 任意 `x_pct` / `y_pct` 付与、`api_server.py` リレーループを実装（非 UI **568 件パス**）。
   2. **Batch 2（`af8b187`）**: Overview / Fleet タイルと iOS Live Touch `.live-touch-wda__viewport` へ独立 `.action-pulse-layer` を追加し、種別別ネオングロー（`tap` / `picker` / `swipe` / `is-error`）・レターボックス補正・上限 6 件・自動破棄・`prefers-reduced-motion` 対応と `tests/test_action_pulse_ui.py` を整備。
   3. **契約サマリ（`action_pulse`）**: `WS /ws/events` へ固定 12 キー（`type`, `seq`, `serial`, `kind`, `source`, `x_pct`, `y_pct`, `x2_pct`, `y2_pct`, `duration_ms`, `ok`, `ts`、生テキスト・OCR 文言・OTP 非含有、`0..100` 座標）で配信。`api_server.py` 内実行は `"direct"`（即時 `broadcast`）、スタンドアロン `stdio` MCP 実行は `action_pulses.db`（WAL）経由 `"ipc"`（0.15s 間隔中継）、`DEVICELAB_DRIVER=mock` かつ DB パス未設定時は `"off"`。`ContextVar` で二重発火を抑止し、Android `tap_element` は `bounds` 取得成功時はパルス発火（`el.info` 取得失敗時はスキップ、`tap_coordinates` / `tap_ocr_text` / `swipe` は発火）。UI は既存 `[data-card-tap-overlay]` および `#liveTouchIframe` を破壊しない独立 `.action-pulse-layer`（`pointer-events: none`、1 レイヤー上限 6 件、自動破棄、`prefers-reduced-motion` 対応）へ描画。
+- **Phase 8.3: Quick Wins（完了・`817cead`）**: スタンドアロン MCP `list_devices` への `WDA_IOS_CAPABILITIES` 共通反映（`enrich_ios_wda_capabilities`）と、`set_picker_value` Stage 1 候補順の数値単体先頭化（ゼロ埋め版 → 非埋め版 → 接辞付き → 原文）を実装し、非 UI テスト **570 件パス**。
