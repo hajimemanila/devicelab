@@ -873,8 +873,24 @@ class AndroidAdbDriver:
                 selector["description"] = desc
             el = d(**selector)
             if el.exists(timeout=2.0):
+                extra: dict[str, Any] = {}
+                try:
+                    info = el.info
+                    if isinstance(info, dict):
+                        b = info.get("bounds") or info.get("visibleBounds")
+                        if isinstance(b, dict):
+                            left = int(b["left"])
+                            top = int(b["top"])
+                            right = int(b["right"])
+                            bottom = int(b["bottom"])
+                            if right > left and bottom > top:
+                                extra["bounds"] = f"[{left},{top}][{right},{bottom}]"
+                                extra["x"] = (left + right) // 2
+                                extra["y"] = (top + bottom) // 2
+                except Exception:
+                    extra = {}
                 el.click()
-                return {"status": "ok", "selector": selector}
+                return {"status": "ok", "selector": selector, **extra}
             return {"status": "not_found"}
 
         res = await asyncio.to_thread(_tap)

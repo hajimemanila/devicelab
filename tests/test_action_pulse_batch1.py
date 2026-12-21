@@ -12,9 +12,11 @@ from fastapi.testclient import TestClient
 from backend.api_server import create_app
 from backend.automations.ocr_vision import OcrBox
 from backend.core.action_pulse_store import ActionPulseStore
+from backend.core.drivers.android_adb import AndroidAdbDriver
 from backend.core.drivers.ios_webkit import IosWebKitDriver
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet
+from backend.core.models import DeviceInfo
 
 _ALLOWED_PULSE_KEYS = {
     "type",
@@ -283,3 +285,95 @@ def test_mock_mode_without_env_defaults_to_off(
     fleet = Fleet(MockFleetDriver())
     assert fleet._action_pulse_mode == "off"
     assert not (tmp_path / "action_pulses.db").exists()
+
+
+class _FakeU2Element:
+    def __init__(
+        self,
+        *,
+        info: dict[str, Any] | None = None,
+        raise_info: bool = False,
+    ) -> None:
+        self._info = info
+        self._raise_info = raise_info
+        self.clicked = False
+
+    def exists(self, timeout: float = 0.0) -> bool:
+        return True
+
+    @property
+    def info(self) -> dict[str, Any]:
+        if self._raise_info:
+            raise RuntimeError("uiautomator2 info unavailable")
+        return dict(self._info or {})
+
+    def click(self) -> None:
+        self.clicked = True
+
+
+class _FakeU2Device:
+    def __init__(self, element: _FakeU2Element) -> None:
+        self._element = element
+
+    def __call__(self, **kwargs: Any) -> _FakeU2Element:
+        return self._element
+
+
+async def test_android_tap_element_returns_bounds_and_emits_pulse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    el = _FakeU2Element(info={"bounds": {"left": 100, "top": 200, "right": 300, "bottom": 400}})
+    drv = AndroidAdbDriver()
+    monkeypatch.setattr(drv, "_connect_u2", lambda _serial: _FakeU2Device(el))
+    monkeypatch.setattr(drv, "_invalidate_qa_cache", lambda _serial: None)
+
+    res = await drv.tap_element("mock-android-01", text="OK")
+    assert el.clicked is True
+    assert res["status"] == "ok"
+    assert res["selector"] == {"text": "OK"}
+    assert res["bounds"] == "[100,200][300,400]"
+    assert res["x"] == 200
+    assert res["y"] == 300
+
+    # Verify Fleet.tap_element emits exactly ONE normalized action_pulse
+    fleet = Fleet(drv)
+    fleet.configure_action_pulse(mode="direct")
+    emitted: list[dict[str, Any]] = []
+
+    async def _fake_get_device(_serial: str) -> DeviceInfo:
+        return DeviceInfo(
+            serial="mock-android-01",
+            name="Mock Android",
+            os="Android",
+            browser="Chrome",
+            viewport="1000x2000",
+            width=1000,
+            height=2000,
+        )
+
+    async def _spy_broadcast(event_type: str, payload: dict[str, Any]) -> None:
+        if event_type == "action_pulse":
+            emitted.append(dict(payload))
+
+    monkeypatch.setattr(drv, "get_device", _fake_get_device)
+    monkeypatch.setattr(fleet, "get_device", _fake_get_device)
+    monkeypatch.setattr(fleet, "broadcast", _spy_broadcast)
+    await fleet.tap_element("mock-android-01", text="OK")
+    assert len(emitted) == 1
+    assert emitted[0]["source"] == "tap_element"
+    assert emitted[0]["kind"] == "tap"
+    assert emitted[0]["x_pct"] == 20.0
+    assert emitted[0]["y_pct"] == 15.0
+
+
+async def test_android_tap_element_survives_el_info_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    el = _FakeU2Element(raise_info=True)
+    drv = AndroidAdbDriver()
+    monkeypatch.setattr(drv, "_connect_u2", lambda _serial: _FakeU2Device(el))
+    monkeypatch.setattr(drv, "_invalidate_qa_cache", lambda _serial: None)
+
+    res = await drv.tap_element("mock-android-01", text="OK")
+    assert el.clicked is True
+    assert res == {"status": "ok", "selector": {"text": "OK"}}

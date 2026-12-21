@@ -154,7 +154,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
   - **Phase 8.2 `action_pulse` 視覚フィードバック契約（`action_pulse_store.py` / `fleet.py` / `api_server.py` / `frontend/`）**:
     - `WS /ws/events` へ固定 12 キー（`type`, `seq`, `serial`, `kind`, `source`, `x_pct`, `y_pct`, `x2_pct`, `y2_pct`, `duration_ms`, `ok`, `ts`、生テキスト・OCR 文言・OTP 非含有、`0..100` 座標）を配信。
     - `com.devicelab.server` 内操作は `"direct"`（即時 `broadcast`）、スタンドアロン `stdio` MCP 操作は `action_pulses.db`（WAL）経由 `"ipc"` → `0.15s` 間隔中継、`DEVICELAB_DRIVER=mock` かつ DB パス未設定時は `"off"`。
-    - `ContextVar` で二重発火を抑止。Android `tap_element` は現行ドライバが座標非返却のためパルス未発火（`tap_coordinates` / `tap_ocr_text` / `swipe` は発火）。
+    - `ContextVar` で二重発火を抑止。Android `tap_element` は `bounds` 取得成功時はパルス発火（`el.info` 取得失敗時はスキップ、`tap_coordinates` / `tap_ocr_text` / `swipe` は発火）。
     - 描画層は `.card-tap-overlay` と分離した兄弟レイヤー `.action-pulse-layer`（Overview / Fleet タイルおよび iOS Live Touch `.live-touch-wda__viewport`、Android `#liveTouchIframe` 非接触、1 レイヤー上限 6 件、自動破棄）。
 - **Android Overview `F5` リロード統一（`backend/core/drivers/android_adb.py`）**:
   - `KEYCODE_F5` を Chrome / Firefox 共通の `adb shell input keyevent KEYCODE_REFRESH` へ一本化（非ゼロ終了時のみ `KEYCODE_F5` へフォールバック、`com.discord` の `skipped_push_app` 維持）。
@@ -268,7 +268,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 566 件パス
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 568 件パス
 DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）
