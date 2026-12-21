@@ -46,6 +46,7 @@ TOOL_TAGS: dict[str, str] = {
     "tap_element": "fleet",
     "input_text_safe": "fleet",
     "set_picker_value": "fleet",
+    "dismiss_keyboard": "fleet",
     "list_apps": "fleet",
     "open_app": "fleet",
     "get_notifications": "fleet",
@@ -254,6 +255,13 @@ def _register_device_tools(
             order=order,
             observe_delta=observe_delta,
         )
+
+    @register_tool(
+        "Dismiss the on-screen soft keyboard on iOS (WDA) or Android "
+        "(ADB, only when IME is shown) to reveal obstructed buttons or form fields."
+    )
+    async def dismiss_keyboard(serial: str) -> dict[str, Any]:
+        return await fleet.set_soft_keyboard(serial, visible=False)
 
 
 def _register_app_and_notification_tools(register_tool: _ToolRegistrar, fleet: Fleet) -> None:
@@ -508,6 +516,7 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
         hitl_on_not_found: bool = True,
         observe_delta: bool = False,
         delta_settle_timeout_sec: float = 2.0,
+        dismiss_keyboard_on_stall: bool = False,
     ) -> dict[str, Any]:
         return await fleet.scroll_to_ocr_anchor(
             serial,
@@ -520,6 +529,7 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
             hitl_on_not_found=hitl_on_not_found,
             observe_delta=observe_delta,
             delta_settle_timeout_sec=delta_settle_timeout_sec,
+            dismiss_keyboard_on_stall=dismiss_keyboard_on_stall,
         )
 
 

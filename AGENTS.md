@@ -53,7 +53,7 @@
 
 - **排他ロック**: すべての端末操作は `Fleet.session(serial)` の `asyncio.Lock` 経由で実行し、「同一 `serial` は直列化、異なる `serial` は非ブロック並列実行」をテストで保証すること。
 - **監査バンドル（`audit_bundle.py`）**: 常に3点セット（① 1枚または複数枚のコンタクトシートPNG、② `devicelab.audit_bundle.v1` 準拠JSON、③ チャットアプリ貼り付け用の圧縮 `fix-plan.md`）を生成可能に保つこと。
-- **ツールスキーマ衛生**: MCP公開ツールは高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持し、無秩序にツール数を増やさないこと（現行 **31 ツール / 8 タグ**：`core`, `fleet`, `qa`, `hardware`, `notify`, `native`, `vision`, `automation`）。
+- **ツールスキーマ衛生**: MCP公開ツールは高シグナルな少数ツール＋`batch_actions`＋タグ絞込（`--include-tags`）を維持し、無秩序にツール数を増やさないこと（現行 **32 ツール / 8 タグ**：`core`, `fleet`, `qa`, `hardware`, `notify`, `native`, `vision`, `automation`）。
 
 ### 4.1 Phase 5–7（Vision Assist / Delta Perception / Dynamic Watchers）不変条件・変更境界
 `backend/automations/`、`backend/core/fleet.py`、`backend/mcp_server.py`、`backend/modules/native_workflow.py` を変更する際は、以下の原則を必ず維持すること。
@@ -97,7 +97,7 @@
 ```bash
 # バックエンド依存・静的解析・テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 579 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 583 件パス
 pytest -q tests/test_vision_and_workflow.py   # Phase 5 Vision / Workflow 契約検証
 
 # ローカルサーバー起動（ポート 8801、モックモード例）

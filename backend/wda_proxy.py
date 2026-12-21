@@ -274,6 +274,7 @@ class WdaProxyClient:
         path_template: str,
         *,
         json_body: dict[str, Any] | None = None,
+        allow_error_payload: bool = False,
     ) -> dict[str, Any]:
         client = self._get_http_client()
         for attempt in range(2):
@@ -294,6 +295,8 @@ class WdaProxyClient:
                 continue
 
             if resp.status_code >= 400:
+                if allow_error_payload:
+                    return {"_http_status": resp.status_code, **payload}
                 raise WdaUnavailableError(
                     f"WDA command failed (HTTP {resp.status_code})"
                 )
@@ -611,6 +614,38 @@ class WdaProxyClient:
             json_body={"name": name},
         )
         return {"status": "ok", "button": name}
+
+    async def dismiss_keyboard(self) -> dict[str, Any]:
+        payload = await self._request_with_session(
+            "POST",
+            "/session/{sid}/wda/keyboard/dismiss",
+            json_body={},
+            allow_error_payload=True,
+        )
+        http_status = payload.get("_http_status")
+        if isinstance(http_status, int) and http_status >= 400:
+            value = payload.get("value")
+            err_parts = [str(payload.get("error") or ""), str(payload.get("message") or "")]
+            if isinstance(value, dict):
+                err_parts.extend(
+                    [str(value.get("error") or ""), str(value.get("message") or "")]
+                )
+            elif isinstance(value, str):
+                err_parts.append(value)
+            err_text = " ".join(err_parts).lower()
+            if "keyboard" in err_text and any(
+                token in err_text
+                for token in (
+                    "not present",
+                    "no keyboard",
+                    "not visible",
+                    "not shown",
+                    "not active",
+                )
+            ):
+                return {"ok": True, "dismissed": False, "already_hidden": True}
+            raise WdaUnavailableError(f"WDA command failed (HTTP {http_status})")
+        return {"ok": True, "dismissed": True, "already_hidden": False}
 
     async def launch_app(self, bundle_id: str) -> dict[str, Any]:
         await self._request_with_session(

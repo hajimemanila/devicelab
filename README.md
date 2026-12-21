@@ -69,9 +69,9 @@ DEVICELAB_DRIVER=mock python -m backend.mcp_server --include-tags automation
 DEVICELAB_DRIVER=mock python -m backend.mcp_server --transport streamable-http --host 127.0.0.1 --port 8802
 ```
 
-登録済み MCP ツール（計 31 ツール / 8 タグ / `--include-tags` 対応）:
+登録済み MCP ツール（計 32 ツール / 8 タグ / `--include-tags` 対応）:
 - `core` (1): `list_devices`
-- `fleet` (11): `batch_actions`, `get_screenshot`, `get_ui_tree`, `wait_for_element`, `tap_element`, `input_text_safe`, `set_picker_value`, `list_apps`, `open_app`, `get_notifications`, `dispatch_fleet_jobs`
+- `fleet` (12): `batch_actions`, `get_screenshot`, `get_ui_tree`, `wait_for_element`, `tap_element`, `input_text_safe`, `set_picker_value`, `dismiss_keyboard`, `list_apps`, `open_app`, `get_notifications`, `dispatch_fleet_jobs`
 - `qa` (3): `web_sync_and_inspect`, `run_visual_qa`, `export_audit_bundle`
 - `hardware` (1): `hardware_vbus_cycle`
 - `notify` (2): `triage_notifications`, `wait_for_notification`
@@ -92,7 +92,7 @@ DEVICELAB_DRIVER=mock python -m backend.mcp_server --transport streamable-http -
 
 ```bash
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"             # 現行 579 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"             # 現行 583 件パス
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2-tier parallel UI smoke tests (ui_core / ui_qa)

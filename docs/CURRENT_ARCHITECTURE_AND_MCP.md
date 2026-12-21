@@ -1,6 +1,6 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（Phase 9 Batch 1–10：`e413212` Self-Attesting Return `all_wheels` / `include_post_hint`、`2e0b945` `compute_dhash` 疎ページフォールバック・`scroll_to_ocr_anchor` 上部スワイプ帯、`tap_element` 空セレクタ拒否、Phase 8.3 `817cead` MCP `list_devices` `WDA_IOS_CAPABILITIES` 共通反映・`set_picker_value` 数値単体候補先頭化、Phase 8.2 `39c0b68` / `af8b187` / `8266e19`、Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`、Phase 7.5 Watchers & Events UI / API / WS、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。  
+> 本ドキュメントは `main`（Phase 9 Batch 1–13：`e413212` Self-Attesting Return `all_wheels` / `include_post_hint`、`2e0b945` `compute_dhash` 疎ページフォールバック・`scroll_to_ocr_anchor` 上部スワイプ帯、`55002e2` `tap_element` 空セレクタ拒否、iOS `set_soft_keyboard` 結線・MCP `dismiss_keyboard` 公開 `32` ツール・`scroll_to_ocr_anchor` オプトイン退避、Phase 8.3 `817cead` MCP `list_devices` `WDA_IOS_CAPABILITIES` 共通反映・`set_picker_value` 数値単体候補先頭化、Phase 8.2 `39c0b68` / `af8b187` / `8266e19`、Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`、Phase 7.5 Watchers & Events UI / API / WS、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。  
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
@@ -54,7 +54,7 @@ DeviceLab は、複数の実機（Android / iPhone / iPad）を 1 画面で俯�
 
 ### 2.1 起動方法・認証・タグ絞り込み
 
-`backend/mcp_server.py` は FastMCP ベースで **31 ツール**（8 タグ）を提供します。
+`backend/mcp_server.py` は FastMCP ベースで **32 ツール**（8 タグ）を提供します。
 
 ```bash
 # stdio モード（ローカルエージェント直接接続）
@@ -72,7 +72,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 - HTTP / SSE トランスポートは `BearerAuthMiddleware` により定数時間比較の Bearer トークン検証を必須化（未認証・不正トークンは HTTP `401` / WS `1008`）。
 - 破壊的・電源・シェル系操作は `DEVICELAB_ALLOW_WRITE` / `DEVICELAB_ALLOW_SHELL`（既定 `0`）の環境変数ゲートで保護されます。
 
-### 2.2 登録ツール一覧（全 31 ツール / 8 タグ）
+### 2.2 登録ツール一覧（全 32 ツール / 8 タグ）
 
 | タグ | ツール名 | 主な用途 | 注意点 |
 | --- | --- | --- | --- |
@@ -84,6 +84,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | `fleet` | `tap_element` | 要素指定タップ | 対象端末の `asyncio.Lock` 内で直列化 |
 | `fleet` | `input_text_safe` | 安全なテキスト入力 | `clear_by_keys()`（5 回分割）＋ `set_text()` / iOS WDA `/wda/keys` |
 | `fleet` | `set_picker_value` | 汎用ピッカー値設定（3 段階収束） | iOS `XCUIElementTypePickerWheel`（汎用数値フォーマット正規化候補 Direct→距離別初期オフセット＋オーバーシュート反転縮小→打ち切り、`current_value` / `format_hint` 返却）/ Android `NumberPicker`、`observe_delta` 対応 |
+| `fleet` | `dismiss_keyboard` | ソフトキーボード非表示化 | iOS（WDA `/wda/keyboard/dismiss`）・Android（`mInputShown` 確認時のみ `KEYCODE_BACK`）共通 |
 | `fleet` | `list_apps` | インストール済みアプリ一覧 | iOS は明示的に非対応レスポンス |
 | `fleet` | `open_app` | アプリ起動 | パッケージ / Bundle ID 厳格バリデーション |
 | `fleet` | `get_notifications` | 通知一覧取得 | Android `dumpsys notification --noredact` パース |
@@ -268,7 +269,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 579 件パス
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 583 件パス
 DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）

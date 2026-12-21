@@ -31,7 +31,7 @@ def test_phase2_interaction_protocol_conformance() -> None:
     mock_driver = MockFleetDriver()
     assert isinstance(mock_driver, Phase2InteractionDriver)
     assert isinstance(AndroidAdbDriver(), Phase2InteractionDriver)
-    assert not isinstance(IosWebKitDriver(), Phase2InteractionDriver)
+    assert isinstance(IosWebKitDriver(), Phase2InteractionDriver)
     assert not isinstance(_MinimalDriverWithoutPhase2(), Phase2InteractionDriver)
 
 

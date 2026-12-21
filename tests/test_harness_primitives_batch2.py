@@ -124,7 +124,7 @@ async def test_ios_picker_stage3_exhausts_safely_on_frozen_wheel() -> None:
 
 # 2. MockFleetDriver / native_workflow set_picker & MCP tool #31
 async def test_mcp_set_picker_value_and_workflow_step(tmp_path) -> None:
-    assert len(mcp_server_module.TOOL_TAGS) == 31
+    assert len(mcp_server_module.TOOL_TAGS) == 32
     assert mcp_server_module.TOOL_TAGS["set_picker_value"] == "fleet"
 
     mock = MockFleetDriver()

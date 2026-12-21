@@ -2460,6 +2460,7 @@ class Fleet:
         hitl_on_not_found: bool = True,
         observe_delta: bool = False,
         delta_settle_timeout_sec: float = 2.0,
+        dismiss_keyboard_on_stall: bool = False,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
         compiled = _compile_ocr_regex(pattern)
@@ -2581,6 +2582,7 @@ class Fleet:
         hitl_on_not_found: bool = True,
         observe_delta: bool = False,
         delta_settle_timeout_sec: float = 2.0,
+        dismiss_keyboard_on_stall: bool = False,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
         compiled = _compile_ocr_regex(pattern)
@@ -2602,6 +2604,7 @@ class Fleet:
         prev_texts: set[str] | None = None
         initial_snapshot: dict[str, Any] | None = None
         swipes_done = 0
+        keyboard_dismissed = False
 
         for step in range(clean_max_swipes + 1):
             ok, boxes, orientation, curr_dhash, err_payload = await self._capture_ocr_frame(
@@ -2658,6 +2661,8 @@ class Fleet:
                     result["delta"] = delta_res
                     if delta_res.get("ok"):
                         result["screen_changed"] = bool(delta_res.get("screen_changed"))
+                if keyboard_dismissed:
+                    result["keyboard_dismissed"] = True
                 return result
 
             curr_texts = {b.text for b in boxes}
@@ -2667,23 +2672,37 @@ class Fleet:
                 and hamming_distance(prev_dhash, curr_dhash) <= 2
                 and curr_texts == prev_texts
             ):
-                err = f"Reached scroll end before finding OCR pattern: {pattern!r}"
-                if hitl_on_not_found:
-                    await self._trigger_vision_hitl(
-                        clean,
-                        source="scroll_to_ocr_anchor",
-                        reason=err,
-                        extra={"pattern": pattern, "reached_end": True},
-                    )
-                return {
-                    "ok": False,
-                    "found": False,
-                    "reached_end": True,
-                    "serial": clean,
-                    "swipes": swipes_done,
-                    "error": err,
-                    "hitl_triggered": bool(hitl_on_not_found),
-                }
+                if (
+                    dismiss_keyboard_on_stall
+                    and not keyboard_dismissed
+                    and step < clean_max_swipes
+                ):
+                    keyboard_dismissed = True
+                    try:
+                        await self.set_soft_keyboard(clean, visible=False)
+                    except Exception as exc:
+                        logger.debug("scroll_to_ocr_anchor dismiss_keyboard failed: %s", exc)
+                else:
+                    err = f"Reached scroll end before finding OCR pattern: {pattern!r}"
+                    if hitl_on_not_found:
+                        await self._trigger_vision_hitl(
+                            clean,
+                            source="scroll_to_ocr_anchor",
+                            reason=err,
+                            extra={"pattern": pattern, "reached_end": True},
+                        )
+                    payload: dict[str, Any] = {
+                        "ok": False,
+                        "found": False,
+                        "reached_end": True,
+                        "serial": clean,
+                        "swipes": swipes_done,
+                        "error": err,
+                        "hitl_triggered": bool(hitl_on_not_found),
+                    }
+                    if keyboard_dismissed:
+                        payload["keyboard_dismissed"] = True
+                    return payload
 
             if step >= clean_max_swipes:
                 break

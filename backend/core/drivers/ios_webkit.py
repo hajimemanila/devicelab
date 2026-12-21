@@ -1125,6 +1125,46 @@ class IosWebKitDriver:
             "duration_ms": duration_ms,
         }
 
+    async def set_soft_keyboard(
+        self, serial: str, visible: bool | None = None
+    ) -> dict[str, Any]:
+        """Hide the iOS soft keyboard via WDA; showing without focus is unsupported."""
+        clean = validate_serial(serial)
+        if visible is True:
+            return {
+                "ok": False,
+                "status": "unsupported",
+                "serial": clean,
+                "requested_visible": True,
+                "error": "Programmatically showing the iOS soft keyboard is not supported",
+            }
+        wda = self._resolve_wda_optional(clean)
+        dismiss_fn = getattr(wda, "dismiss_keyboard", None) if wda is not None else None
+        if wda is None or not callable(dismiss_fn):
+            return {"status": "unsupported_tier2_keyboard", "ok": False, "serial": clean}
+        try:
+            wda_res = await dismiss_fn()
+        except Exception as exc:
+            logger.warning("iOS WDA dismiss_keyboard failed for %s: %s", clean, exc)
+            return {
+                "status": "error",
+                "ok": False,
+                "serial": clean,
+                "reason": f"wda_dismiss_keyboard_failed: {exc}",
+            }
+        self._invalidate_qa_cache(clean)
+        extra = wda_res if isinstance(wda_res, dict) else {}
+        return {
+            "serial": clean,
+            "status": "ok",
+            "ok": bool(extra.get("ok", True)),
+            "soft_keyboard_visible": False,
+            "requested_visible": False if visible is False else None,
+            "action": "noop" if extra.get("already_hidden") else "hide",
+            "dismissed": bool(extra.get("dismissed", not extra.get("already_hidden", False))),
+            "already_hidden": bool(extra.get("already_hidden", False)),
+        }
+
     async def set_picker_value(
         self,
         serial: str,
