@@ -17,6 +17,7 @@ from backend.modules.native_workflow import (
     OTP_REDACTED_VALUE,
     redact_otp_payload,
     redact_otp_text,
+    validate_native_workflow_steps,
 )
 from tests.conftest import MockApiClient
 from tests.helpers import FakeMonotonicClock, make_mcp_stack
@@ -572,4 +573,398 @@ def test_http_and_ws_redact_otp_on_success_and_input_exception(
         focus_serialized = json.dumps(focus_event)
         assert "482913" not in focus_serialized
         assert "482-913" not in focus_serialized
+
+
+async def test_native_workflow_container_and_action_validation(tmp_path: Path) -> None:
+    _, fleet, _ = make_mcp_stack(tmp_path)
+
+    non_list_inputs: list[Any] = [
+        None,
+        "keyevent",
+        {"action": "keyevent", "key": "KEYCODE_HOME"},
+        ({"action": "keyevent", "key": "KEYCODE_HOME"},),
+        123,
+    ]
+    for bad_steps in non_list_inputs:
+        with pytest.raises(ValueError, match="steps must be a list of step dictionaries"):
+            validate_native_workflow_steps(bad_steps)
+        with pytest.raises(ValueError, match="steps must be a list of step dictionaries"):
+            await fleet.run_native_workflow("mock-android-01", bad_steps)
+
+    non_dict_step_lists: list[tuple[list[Any], str]] = [
+        (["not-a-dict"], "Step 0: must be a dictionary"),
+        ([123], "Step 0: must be a dictionary"),
+        ([None], "Step 0: must be a dictionary"),
+        (
+            [{"action": "keyevent", "key": "KEYCODE_HOME"}, ["nested"]],
+            "Step 1: must be a dictionary",
+        ),
+    ]
+    for bad_steps, expected_msg in non_dict_step_lists:
+        with pytest.raises(ValueError, match=expected_msg):
+            validate_native_workflow_steps(bad_steps)
+        with pytest.raises(ValueError, match=expected_msg):
+            await fleet.run_native_workflow("mock-android-01", bad_steps)
+
+    invalid_action_steps: list[dict[str, Any]] = [
+        {},
+        {"action": ""},
+        {"action": "   "},
+        {"action": None},
+        {"action": 123},
+        {"action": ["keyevent"]},
+        {"action": "KEYEVENT", "key": "KEYCODE_HOME"},
+        {"action": "SWIPE_ROW", "anchor_text": "Row Item"},
+        {"action": "HANDLE_ALERT"},
+    ]
+    for bad_step in invalid_action_steps:
+        with pytest.raises(ValueError, match="unsupported action"):
+            validate_native_workflow_steps([bad_step])
+        with pytest.raises(ValueError, match="unsupported action"):
+            await fleet.run_native_workflow("mock-android-01", [bad_step])
+
+    assert fleet._locks == {}
+
+
+async def test_native_workflow_swipe_row_validation_and_runtime_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, fleet, _ = make_mcp_stack(tmp_path)
+
+    # Defaults and case/whitespace normalization + duration_ms inclusive boundaries
+    normalized_defaults = validate_native_workflow_steps(
+        [{"action": "swipe_row", "anchor_text": "  Invoice #42  "}]
+    )
+    assert normalized_defaults == [
+        {
+            "action": "swipe_row",
+            "anchor_text": "Invoice #42",
+            "direction": "left",
+            "duration_ms": 350,
+        }
+    ]
+
+    normalized_bounds = validate_native_workflow_steps(
+        [
+            {
+                "action": "swipe_row",
+                "anchor_text": "\tRow A\n",
+                "direction": "  RiGhT  ",
+                "duration_ms": 50,
+            },
+            {
+                "action": "swipe_row",
+                "anchor_text": "  Row B ",
+                "direction": " LEFT ",
+                "duration_ms": 3000,
+            },
+        ]
+    )
+    assert normalized_bounds == [
+        {
+            "action": "swipe_row",
+            "anchor_text": "Row A",
+            "direction": "right",
+            "duration_ms": 50,
+        },
+        {
+            "action": "swipe_row",
+            "anchor_text": "Row B",
+            "direction": "left",
+            "duration_ms": 3000,
+        },
+    ]
+
+    # Invalid anchor_text (empty, whitespace, non-string)
+    for bad_anchor in ("", "   \t\n", None, 123, True, ["Invoice #42"]):
+        with pytest.raises(ValueError, match="anchor_text"):
+            validate_native_workflow_steps(
+                [{"action": "swipe_row", "anchor_text": bad_anchor}]
+            )
+
+    # Invalid direction variants
+    for bad_direction in ("up", "", "   ", None, 123, True):
+        with pytest.raises(ValueError, match="direction"):
+            validate_native_workflow_steps(
+                [
+                    {
+                        "action": "swipe_row",
+                        "anchor_text": "Invoice #42",
+                        "direction": bad_direction,
+                    }
+                ]
+            )
+
+    # Invalid duration_ms bounds and types
+    for bad_duration in (49, 3001, True, False, "350", 350.0, None):
+        with pytest.raises(ValueError, match="duration_ms"):
+            validate_native_workflow_steps(
+                [
+                    {
+                        "action": "swipe_row",
+                        "anchor_text": "Invoice #42",
+                        "duration_ms": bad_duration,
+                    }
+                ]
+            )
+
+    # Direct Fleet.sess_swipe_row argument validation
+    async with fleet.session("mock-android-01", "test-swipe-validation") as sess:
+        for bad_anchor in ("", "   ", None):
+            with pytest.raises(ValueError, match="anchor_text"):
+                await fleet.sess_swipe_row(
+                    sess, anchor_text=bad_anchor  # type: ignore[arg-type]
+                )
+        for bad_direction in ("up", "diagonal"):
+            with pytest.raises(ValueError, match="Invalid direction"):
+                await fleet.sess_swipe_row(
+                    sess,
+                    anchor_text="Invoice #42",
+                    direction=bad_direction,  # type: ignore[arg-type]
+                )
+        for bad_duration in (49, 3001, True, "350", 100.5):
+            with pytest.raises(ValueError, match="duration_ms"):
+                await fleet.sess_swipe_row(
+                    sess,
+                    anchor_text="Invoice #42",
+                    duration_ms=bad_duration,  # type: ignore[arg-type]
+                )
+
+    assert fleet._locks == {}
+
+    # Runtime anchor not_found error payload (both hitl_on_failure=False and True)
+    async def _empty_tree(_serial: str, xpath: str | None = None) -> list[UiNode]:
+        del xpath
+        return []
+
+    monkeypatch.setattr(driver, "get_ui_tree", _empty_tree)
+    monkeypatch.setattr(fleet_module, "is_black_screen", lambda _png: False)
+    monkeypatch.setattr(
+        fleet_module, "analyze_frame_semantics", lambda *_a, **_k: {"boxes": []}
+    )
+
+    sub_q = fleet.subscribe()
+    try:
+        failed_res = await fleet.run_native_workflow(
+            "mock-android-01",
+            [
+                {"action": "swipe_row", "anchor_text": "Missing Row", "direction": "left"},
+                {"action": "keyevent", "key": "KEYCODE_ENTER"},
+            ],
+            hitl_on_failure=False,
+            workflow_name="swipe-not-found-no-hitl",
+        )
+        assert failed_res["status"] == "failed"
+        assert failed_res["serial"] == "mock-android-01"
+        assert failed_res["workflow_name"] == "swipe-not-found-no-hitl"
+        assert failed_res["completed_steps"] == 0
+        assert failed_res["failed_step_index"] == 0
+        assert failed_res["failed_action"] == "swipe_row"
+        assert failed_res["hitl_triggered"] is False
+        assert failed_res["error"] == "swipe_row anchor not found: 'Missing Row'"
+        assert failed_res["step_results"] == [
+            {
+                "step_index": 0,
+                "action": "swipe_row",
+                "status": "failed",
+                "error": "swipe_row anchor not found: 'Missing Row'",
+            }
+        ]
+        assert fleet._locks == {}
+
+        no_hitl_events = []
+        while not sub_q.empty():
+            no_hitl_events.append(sub_q.get_nowait())
+        assert not any(e["type"] == "cockpit_focus" for e in no_hitl_events)
+
+        hitl_res = await fleet.run_native_workflow(
+            "mock-android-01",
+            [{"action": "swipe_row", "anchor_text": "Missing Row", "direction": "right"}],
+            hitl_on_failure=True,
+            workflow_name="swipe-not-found-hitl",
+        )
+        assert hitl_res["status"] == "hitl_required"
+        assert hitl_res["completed_steps"] == 0
+        assert hitl_res["failed_step_index"] == 0
+        assert hitl_res["failed_action"] == "swipe_row"
+        assert hitl_res["hitl_triggered"] is True
+        assert hitl_res["error"] == "swipe_row anchor not found: 'Missing Row'"
+        assert fleet._locks == {}
+
+        hitl_events = []
+        while not sub_q.empty():
+            hitl_events.append(sub_q.get_nowait())
+        focus_events = [e for e in hitl_events if e["type"] == "cockpit_focus"]
+        assert len(focus_events) == 1
+        assert focus_events[0]["payload"]["serial"] == "mock-android-01"
+        assert focus_events[0]["payload"]["source"] == "native_workflow"
+        assert focus_events[0]["payload"]["failed_action"] == "swipe_row"
+        assert focus_events[0]["payload"]["reason"] == "swipe_row anchor not found: 'Missing Row'"
+
+        dev = await fleet.get_device("mock-android-01")
+        assert dev.status == DeviceStatus.HITL_REQUIRED
+    finally:
+        fleet.unsubscribe(sub_q)
+
+
+async def test_native_workflow_handle_alert_validation_and_runtime_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, fleet, _ = make_mcp_stack(tmp_path)
+
+    # Defaults and case/whitespace normalization
+    assert validate_native_workflow_steps([{"action": "handle_alert"}]) == [
+        {"action": "handle_alert", "alert_action": "accept", "optional": True}
+    ]
+    assert validate_native_workflow_steps(
+        [
+            {"action": "handle_alert", "alert_action": "  AcCePt  ", "optional": False},
+            {"action": "handle_alert", "alert_action": "\tDISMISS\n", "optional": True},
+        ]
+    ) == [
+        {"action": "handle_alert", "alert_action": "accept", "optional": False},
+        {"action": "handle_alert", "alert_action": "dismiss", "optional": True},
+    ]
+
+    # Invalid alert_action and optional types
+    for bad_alert_action in ("", "   ", None, 123, True):
+        with pytest.raises(ValueError, match="alert_action"):
+            validate_native_workflow_steps(
+                [{"action": "handle_alert", "alert_action": bad_alert_action}]
+            )
+
+    for bad_optional in ("yes", 1, 0, None):
+        with pytest.raises(ValueError, match="optional"):
+            validate_native_workflow_steps(
+                [{"action": "handle_alert", "optional": bad_optional}]
+            )
+
+    # optional=True on no_alert continues cleanly to subsequent steps
+    opt_res = await fleet.run_native_workflow(
+        "mock-ios-01",
+        [
+            {"action": "handle_alert", "alert_action": "accept", "optional": True},
+            {"action": "keyevent", "key": "KEYCODE_ENTER"},
+        ],
+        hitl_on_failure=False,
+        workflow_name="alert-optional-continue",
+    )
+    assert opt_res["status"] == "completed"
+    assert opt_res["completed_steps"] == 2
+    assert opt_res["failed_step_index"] is None
+    assert opt_res["failed_action"] is None
+    assert opt_res["error"] is None
+    assert opt_res["hitl_triggered"] is False
+    assert opt_res["step_results"][0]["action"] == "handle_alert"
+    assert opt_res["step_results"][0]["result"]["ok"] is True
+    assert opt_res["step_results"][0]["result"]["status"] == "no_alert"
+    assert opt_res["step_results"][0]["result"]["optional"] is True
+    assert opt_res["step_results"][1]["action"] == "keyevent"
+    assert fleet._locks == {}
+
+    # optional=False on no_alert with hitl_on_failure=False vs True
+    sub_q = fleet.subscribe()
+    try:
+        req_no_hitl = await fleet.run_native_workflow(
+            "mock-ios-01",
+            [
+                {"action": "handle_alert", "alert_action": "dismiss", "optional": False},
+                {"action": "keyevent", "key": "KEYCODE_ENTER"},
+            ],
+            hitl_on_failure=False,
+            workflow_name="alert-required-no-hitl",
+        )
+        assert req_no_hitl["status"] == "failed"
+        assert req_no_hitl["completed_steps"] == 0
+        assert req_no_hitl["failed_step_index"] == 0
+        assert req_no_hitl["failed_action"] == "handle_alert"
+        assert req_no_hitl["error"] == "handle_alert failed"
+        assert req_no_hitl["hitl_triggered"] is False
+        assert req_no_hitl["step_results"] == [
+            {
+                "step_index": 0,
+                "action": "handle_alert",
+                "status": "failed",
+                "error": "handle_alert failed",
+            }
+        ]
+        assert fleet._locks == {}
+
+        events_no_hitl = []
+        while not sub_q.empty():
+            events_no_hitl.append(sub_q.get_nowait())
+        assert not any(e["type"] == "cockpit_focus" for e in events_no_hitl)
+
+        req_hitl = await fleet.run_native_workflow(
+            "mock-ios-01",
+            [{"action": "handle_alert", "alert_action": "dismiss", "optional": False}],
+            hitl_on_failure=True,
+            workflow_name="alert-required-hitl",
+        )
+        assert req_hitl["status"] == "hitl_required"
+        assert req_hitl["completed_steps"] == 0
+        assert req_hitl["failed_step_index"] == 0
+        assert req_hitl["failed_action"] == "handle_alert"
+        assert req_hitl["error"] == "handle_alert failed"
+        assert req_hitl["hitl_triggered"] is True
+        assert fleet._locks == {}
+
+        events_hitl = []
+        while not sub_q.empty():
+            events_hitl.append(sub_q.get_nowait())
+        focus_events = [e for e in events_hitl if e["type"] == "cockpit_focus"]
+        assert len(focus_events) == 1
+        assert focus_events[0]["payload"]["mode"] == "live_touch"
+        assert focus_events[0]["payload"]["serial"] == "mock-ios-01"
+        assert focus_events[0]["payload"]["source"] == "native_workflow"
+        assert focus_events[0]["payload"]["workflow_name"] == "alert-required-hitl"
+        assert focus_events[0]["payload"]["failed_step_index"] == 0
+        assert focus_events[0]["payload"]["failed_action"] == "handle_alert"
+        assert focus_events[0]["payload"]["reason"] == "handle_alert failed"
+
+        dev = await fleet.get_device("mock-ios-01")
+        assert dev.status == DeviceStatus.HITL_REQUIRED
+    finally:
+        fleet.unsubscribe(sub_q)
+
+    # optional=True still fails cleanly when the driver returns a real error
+    driver_error_cases: list[tuple[dict[str, Any], str]] = [
+        (
+            {"ok": False, "status": "error", "error": "WDA alert endpoint crashed"},
+            "WDA alert endpoint crashed",
+        ),
+        (
+            {"ok": True, "status": "failed", "reason": "permission controller unresponsive"},
+            "permission controller unresponsive",
+        ),
+        (
+            {"ok": False, "status": "error"},
+            "handle_alert failed",
+        ),
+    ]
+    for fake_response, expected_error in driver_error_cases:
+        async def _failing_alert(
+            _serial: str, action: str = "accept", _resp: dict[str, Any] = fake_response
+        ) -> dict[str, Any]:
+            del action
+            return dict(_resp)
+
+        monkeypatch.setattr(driver, "handle_system_alert", _failing_alert)
+        err_res = await fleet.run_native_workflow(
+            "mock-ios-01",
+            [
+                {"action": "handle_alert", "alert_action": "accept", "optional": True},
+                {"action": "keyevent", "key": "KEYCODE_ENTER"},
+            ],
+            hitl_on_failure=False,
+            workflow_name="alert-optional-driver-error",
+        )
+        assert err_res["status"] == "failed"
+        assert err_res["completed_steps"] == 0
+        assert err_res["failed_step_index"] == 0
+        assert err_res["failed_action"] == "handle_alert"
+        assert err_res["error"] == expected_error
+        assert err_res["hitl_triggered"] is False
+        assert fleet._locks == {}
+
 
