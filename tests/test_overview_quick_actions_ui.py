@@ -136,6 +136,7 @@ def test_overview_quick_actions_keyevents_client_shot_download_and_cooldown(
             arg=[android, ios],
             timeout=10_000,
         )
+        pause_live_monitor(page)
 
         # Select a different device so we verify quick actions stopPropagation.
         page.click(_card_selector("mock-android-02"))
@@ -168,11 +169,11 @@ def test_overview_quick_actions_keyevents_client_shot_download_and_cooldown(
             assert shots[0][0] == android
             assert shots[0][1].get("fresh") == ["1"]
             assert page.get_attribute(_card_selector("mock-android-02"), "aria-current") == "true"
-
-        # Rapid second click on F5 within cooldown is suppressed.
-        keyevents.clear()
-        page.click(_quick_btn_selector(android, "f5"))
-        assert keyevents == []
+            if action == "f5":
+                # Rapid second click on F5 within cooldown is suppressed.
+                keyevents.clear()
+                page.click(_quick_btn_selector(android, "f5"))
+                assert keyevents == []
 
         # Capture anchor downloads without hitting /screenshot API.
         page.evaluate(
@@ -388,6 +389,7 @@ def test_overview_ios_sends_keyevent_and_handles_skipped_unsupported_and_501(
         )
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector(_card_selector(ios), timeout=10_000)
+        pause_live_monitor(page)
 
         for action in ("f5", "page_up", "page_down"):
             assert page.get_attribute(_quick_btn_selector(ios, action), "aria-disabled") is None
