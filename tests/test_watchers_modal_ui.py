@@ -949,7 +949,7 @@ def test_watchers_modal_refresh_busy_state_and_close_cleanup(
 
             page.click("#btnCloseWatchersModal")
             _expect(page.locator("#watchersModal")).to_be_hidden()
-            assert page.evaluate("() => window.__heldRequests[0].aborted") is True
+            page.wait_for_function("() => window.__heldRequests[0]?.aborted === true")
             _expect(refresh_btn).to_be_enabled()
             _expect(refresh_btn).not_to_have_attribute("aria-busy", "true")
 
@@ -974,10 +974,10 @@ def test_watchers_modal_refresh_busy_state_and_close_cleanup(
                       }),
                     })
                   );
+                  document.getElementById('btnCloseWatchersModal')?.click();
                 }
                 """
             )
-            page.click("#btnCloseWatchersModal")
             _expect(page.locator("#watchersModal")).to_be_hidden()
             page.wait_for_timeout(400)
             assert history_requests == []
