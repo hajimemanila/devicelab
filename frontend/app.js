@@ -7610,13 +7610,13 @@ function renderWatchersModal() {
   if (!els.watchersModal) return;
   syncWatchersSerialFilterOptions();
   const isHistoryTab = state.watchersActiveTab === 'action_history';
-  if (els.tabWatcherEvents) {
-    els.tabWatcherEvents.classList.toggle('is-active', !isHistoryTab);
-    els.tabWatcherEvents.setAttribute('aria-selected', String(!isHistoryTab));
+  const activeTabEl = isHistoryTab ? els.tabActionHistory : els.tabWatcherEvents;
+  const tablist = activeTabEl?.closest('[role="tablist"]');
+  if (tablist) {
+    syncTablistState(tablist, activeTabEl);
   }
-  if (els.tabActionHistory) {
-    els.tabActionHistory.classList.toggle('is-active', isHistoryTab);
-    els.tabActionHistory.setAttribute('aria-selected', String(isHistoryTab));
+  if (els.btnWatchersDisarmDevice) {
+    els.btnWatchersDisarmDevice.hidden = isHistoryTab;
   }
   if (els.watchersTabPanelEvents) {
     els.watchersTabPanelEvents.hidden = isHistoryTab;
@@ -10669,14 +10669,15 @@ function bindEvents() {
       state.overviewTapAimSerial &&
       !els.liveTouchModal?.open &&
       !els.notifyModal?.open &&
-      !els.auditModal?.open
+      !els.auditModal?.open &&
+      !els.watchersModal?.open
     ) {
       e.preventDefault();
       exitOverviewTapAimMode({ notify: true });
       return;
     }
     if (!els.liveTouchModal?.open) return;
-    if (els.notifyModal?.open || els.auditModal?.open) return;
+    if (els.notifyModal?.open || els.auditModal?.open || els.watchersModal?.open) return;
 
     if (state.liveTouchOpenPopover) {
       if (e.key === 'Escape') {

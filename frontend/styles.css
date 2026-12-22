@@ -6091,6 +6091,14 @@ dialog.notify-modal::backdrop {
     max-height: min(86dvh, calc(100dvh - var(--sat) - var(--sab) - 16px));
     margin: calc(var(--sat) + 8px) auto calc(var(--sab) + 8px);
   }
+
+  .watchers-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 
 @media (max-width: 1024px) and (max-height: 500px) {
@@ -6102,6 +6110,27 @@ dialog.notify-modal::backdrop {
     max-height: calc(100vh - var(--sat) - var(--sab) - 16px);
     max-height: calc(100dvh - var(--sat) - var(--sab) - 16px);
     margin: calc(var(--sat) + 8px) calc(var(--sar) + 8px) calc(var(--sab) + 8px) calc(var(--sal) + 8px);
+  }
+
+  .watchers-modal .notify-modal__header {
+    padding: 4px 12px;
+    gap: 8px;
+  }
+
+  .watchers-modal .watchers-toolbar {
+    padding: 4px 12px;
+    gap: 4px;
+  }
+
+  .watchers-modal .watchers-tabs {
+    margin-top: 0;
+    padding-bottom: 2px;
+    gap: 6px;
+  }
+
+  .watchers-modal .watchers-modal__body {
+    padding: 8px 12px;
+    gap: 8px;
   }
 }
 

@@ -1054,5 +1054,158 @@ def test_watchers_modal_ws_automation_updated_skips_events_on_action_history_tab
             assert event_requests == []
 
 
+@pytest.mark.parametrize(("width", "height"), [(390, 844), (844, 390)])
+def test_watchers_modal_mobile_targets_roving_tabs_toolbar_and_landscape(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+    width: int,
+    height: int,
+) -> None:
+    """Mobile portrait/landscape keeps 44px tab targets, roving tabindex, and scoped toolbar."""
+    with run_mock_server(tmp_path) as handle:
+        runner = handle.app.state.automation_runner
+        runner.arm_watcher(
+            watcher_id="w_mobile_tab",
+            name="Mobile Tab Watcher",
+            serials=["mock-android-01"],
+            trigger={"type": "ui_element", "contains_any": ["Continue"]},
+            action={"type": "emit_only"},
+        )
+        asyncio.run(
+            runner.event_store.append_async(
+                serial="mock-android-01",
+                source_id="w_mobile_tab",
+                source_kind="watcher",
+                event_type="triggered",
+                summary="mobile watcher event row",
+            )
+        )
+        store = handle.app.state.action_history_store
+        store._enabled = True
+        store.record(
+            "mock-android-01",
+            "tap_element",
+            ok=True,
+            elapsed_ms=29,
+            caller="mcp",
+            summary="tap_element text=Continue",
+        )
+
+        with browser_page(width, height) as page:
+            page.goto(handle.url, wait_until="networkidle")
+            drawer_toggle = page.locator("#btnToggleDrawer")
+            if (
+                drawer_toggle.count() > 0
+                and drawer_toggle.first.is_visible()
+                and drawer_toggle.first.get_attribute("aria-expanded") == "false"
+            ):
+                drawer_toggle.first.click()
+            _ensure_automation_accordion_open(page)
+            page.click("#btnOpenWatchersModal")
+            _expect(page.locator("#watchersModal")).to_be_visible()
+
+            tab_events = page.locator("#tabWatcherEvents")
+            tab_history = page.locator("#tabActionHistory")
+            disarm_btn = page.locator("#btnWatchersDisarmDevice")
+
+            # Both tabs and toolbar touch targets meet >= 44x44px on mobile portrait & landscape.
+            for selector in (
+                "#tabWatcherEvents",
+                "#tabActionHistory",
+                "#btnCloseWatchersModal",
+                "#btnWatchersRefresh",
+                "#btnWatchersDisarmDevice",
+            ):
+                box = page.locator(selector).bounding_box()
+                assert box is not None, f"Missing bounding box for {selector}"
+                assert box["width"] >= 44, f"{selector} width {box['width']} < 44"
+                assert box["height"] >= 44, f"{selector} height {box['height']} < 44"
+
+            # Initial Watcher Events tab: roving tabindex & visible disabled Disarm Device button.
+            _expect(tab_events).to_have_attribute("aria-selected", "true")
+            _expect(tab_events).to_have_attribute("tabindex", "0")
+            _expect(tab_history).to_have_attribute("aria-selected", "false")
+            _expect(tab_history).to_have_attribute("tabindex", "-1")
+            _expect(disarm_btn).to_be_visible()
+            _expect(disarm_btn).to_be_disabled()
+
+            # Selecting a serial enables Disarm Device on Watcher Events.
+            page.select_option("#watchersSerialFilter", "mock-android-01")
+            _expect(disarm_btn).to_be_enabled()
+
+            # Switching to Action History syncs roving tabindex and hides Disarm Device.
+            tab_history.click()
+            _expect(page.locator("#watchersTabPanelHistory")).to_be_visible()
+            _expect(tab_history).to_have_attribute("aria-selected", "true")
+            _expect(tab_history).to_have_attribute("tabindex", "0")
+            _expect(tab_events).to_have_attribute("aria-selected", "false")
+            _expect(tab_events).to_have_attribute("tabindex", "-1")
+            _expect(disarm_btn).to_be_hidden()
+
+            # Switching back via ArrowLeft restores roving tabindex & Disarm Device enabled state.
+            tab_history.focus()
+            page.keyboard.press("ArrowLeft")
+            _expect(page.locator("#watchersTabPanelEvents")).to_be_visible()
+            _expect(tab_events).to_have_attribute("aria-selected", "true")
+            _expect(tab_events).to_have_attribute("tabindex", "0")
+            _expect(tab_history).to_have_attribute("aria-selected", "false")
+            _expect(tab_history).to_have_attribute("tabindex", "-1")
+            _expect(disarm_btn).to_be_visible()
+            _expect(disarm_btn).to_be_enabled()
+
+            # Clearing serial filter re-disables Disarm Device.
+            page.select_option("#watchersSerialFilter", "")
+            _expect(disarm_btn).to_be_disabled()
+
+            if height <= 500:
+                modal_box = page.locator("#watchersModal").bounding_box()
+                body_box = page.locator("#watchersModal .watchers-modal__body").bounding_box()
+                assert modal_box is not None and body_box is not None
+                assert modal_box["y"] >= 0
+                assert modal_box["y"] + modal_box["height"] <= height + 1
+                assert body_box["y"] < 170, (
+                    f"Landscape chrome too tall: body starts at y={body_box['y']}"
+                )
+                assert body_box["height"] >= 160, (
+                    f"Landscape body clipped: height={body_box['height']}"
+                )
+                watcher_card = page.locator(
+                    '#watchersActiveList .watcher-card[data-watcher-id="w_mobile_tab"]'
+                )
+                _expect(watcher_card).to_be_visible()
+                overflow = page.evaluate(
+                    """
+                    () => {
+                      const body = document.querySelector('#watchersModal .watchers-modal__body');
+                      return body ? body.scrollWidth - body.clientWidth : 0;
+                    }
+                    """
+                )
+                assert overflow <= 1
+
+
+def test_watchers_modal_escape_does_not_exit_overview_tap_aim_mode(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Pressing Escape while #watchersModal is open closes modal without exiting tap-aim mode."""
+    with browser_page(1440, 900) as page:
+        page.goto(live_server_url, wait_until="networkidle")
+        serial = "mock-android-01"
+        aim_btn = page.locator(f'[data-card-tap-aim="{serial}"]')
+        _expect(aim_btn).to_be_visible()
+        aim_btn.click()
+        _expect(aim_btn).to_have_attribute("aria-pressed", "true")
+
+        _ensure_automation_accordion_open(page)
+        page.click("#btnOpenWatchersModal")
+        _expect(page.locator("#watchersModal")).to_be_visible()
+
+        page.keyboard.press("Escape")
+        _expect(page.locator("#watchersModal")).to_be_hidden()
+        _expect(aim_btn).to_have_attribute("aria-pressed", "true")
+
+
+
 
 
