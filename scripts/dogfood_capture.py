@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import signal
@@ -426,6 +427,54 @@ def _write_json(path: Path, payload: dict[str, Any], *, private: bool = False) -
             os.chmod(path, 0o600)
 
 
+def compute_recording_sync_meta(
+    popen_at_epoch: float,
+    recording_exited_at_epoch: float,
+    video_duration_sec: float | None,
+) -> tuple[float, float, float, str]:
+    """Compute recording start epoch and source label from exit time minus duration."""
+    popen_r = round(float(popen_at_epoch), 3)
+    exited_r = round(max(popen_r, float(recording_exited_at_epoch)), 3)
+    if (
+        video_duration_sec is not None
+        and not isinstance(video_duration_sec, bool)
+        and math.isfinite(float(video_duration_sec))
+        and float(video_duration_sec) > 0.0
+    ):
+        backcalc = exited_r - float(video_duration_sec)
+        clamped = max(popen_r, min(exited_r, backcalc))
+        return popen_r, exited_r, round(clamped, 3), "duration_backcalc"
+    return popen_r, exited_r, popen_r, "popen_fallback"
+
+
+def annotate_action_history_offsets(
+    history_payload: dict[str, Any],
+    recording_started_at_epoch: float | None,
+) -> dict[str, Any]:
+    """Annotate each action item with signed video_offset_sec (negative values preserved)."""
+    valid_start = (
+        isinstance(recording_started_at_epoch, (int, float))
+        and not isinstance(recording_started_at_epoch, bool)
+        and math.isfinite(float(recording_started_at_epoch))
+    )
+    items = history_payload.get("items")
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            ts = item.get("ts")
+            if (
+                valid_start
+                and isinstance(ts, (int, float))
+                and not isinstance(ts, bool)
+                and math.isfinite(float(ts))
+            ):
+                item["video_offset_sec"] = round(float(ts) - float(recording_started_at_epoch), 2)
+            else:
+                item["video_offset_sec"] = None
+    return history_payload
+
+
 def _finalize_bundle(
     *,
     out_dir: Path,
@@ -438,16 +487,33 @@ def _finalize_bundle(
     before_seq: int,
     base_url: str,
     token: str | None,
+    popen_at_epoch: float | None = None,
+    recording_exited_at_epoch: float | None = None,
     command_returncode: int | None = None,
 ) -> dict[str, Any]:
-    ended_at = datetime.now(UTC).isoformat()
-    history_payload = fetch_action_history_since(
-        base_url, serial, before_seq, token=token
+    ended_epoch = (
+        float(recording_exited_at_epoch)
+        if recording_exited_at_epoch is not None
+        else time.time()
     )
-    _write_json(out_dir / "action_history.json", history_payload)
+    start_epoch_fallback = float(popen_at_epoch) if popen_at_epoch is not None else ended_epoch
+    ended_at = datetime.now(UTC).isoformat()
 
     video_bytes = recording_path.stat().st_size if recording_path.exists() else 0
     video_duration_sec = probe_video_duration_sec(recording_path)
+    popen_r, exited_r, rec_started_epoch, rec_started_source = compute_recording_sync_meta(
+        start_epoch_fallback, ended_epoch, video_duration_sec
+    )
+
+    history_payload = fetch_action_history_since(
+        base_url, serial, before_seq, token=token
+    )
+    history_payload["popen_at_epoch"] = popen_r
+    history_payload["recording_exited_at_epoch"] = exited_r
+    history_payload["recording_started_at_epoch"] = rec_started_epoch
+    history_payload["recording_started_at_source"] = rec_started_source
+    annotate_action_history_offsets(history_payload, rec_started_epoch)
+    _write_json(out_dir / "action_history.json", history_payload)
 
     meta: dict[str, Any] = {
         "task": sanitize_task_slug(task),
@@ -456,6 +522,10 @@ def _finalize_bundle(
         "serial_masked": mask_serial(serial),
         "started_at": started_at,
         "ended_at": ended_at,
+        "popen_at_epoch": popen_r,
+        "recording_exited_at_epoch": exited_r,
+        "recording_started_at_epoch": rec_started_epoch,
+        "recording_started_at_source": rec_started_source,
         "before_seq": int(before_seq),
         "after_seq": int(history_payload["after_seq"]),
         "video_bytes": video_bytes,
@@ -517,6 +587,7 @@ def cmd_run(
         base_url=root_url,
     )
     started_at = datetime.now(UTC).isoformat()
+    popen_at_epoch = round(time.time(), 3)
     rec_proc = _launch_recorder(rec_cmd, log_path)
     cmd_rc = 1
     try:
@@ -527,6 +598,7 @@ def cmd_run(
         print(f"Wrapped command failed: {exc}", file=sys.stderr)
     finally:
         _stop_popen(rec_proc)
+        recording_exited_at_epoch = round(time.time(), 3)
         summary = _finalize_bundle(
             out_dir=out_dir,
             recording_path=recording_path,
@@ -538,6 +610,8 @@ def cmd_run(
             before_seq=before_seq,
             base_url=root_url,
             token=token,
+            popen_at_epoch=popen_at_epoch,
+            recording_exited_at_epoch=recording_exited_at_epoch,
             command_returncode=cmd_rc,
         )
     return summary, cmd_rc
@@ -584,6 +658,7 @@ def cmd_start(
         base_url=root_url,
     )
     started_at = datetime.now(UTC).isoformat()
+    popen_at_epoch = round(time.time(), 3)
     rec_proc = _launch_recorder(rec_cmd, log_path)
 
     state_payload: dict[str, Any] = {
@@ -594,6 +669,7 @@ def cmd_start(
         "serial": dev["serial"],
         "serial_masked": dev["serial_masked"],
         "started_at": started_at,
+        "popen_at_epoch": popen_at_epoch,
         "max_seconds": bounded_sec,
         "before_seq": int(before_seq),
         "output_dir": str(out_dir),
@@ -635,6 +711,22 @@ def cmd_stop(
     recording_path = Path(str(state["recording_path"]))
     try:
         _stop_pid(pid)
+        recording_exited_at_epoch = round(time.time(), 3)
+        raw_popen = state.get("popen_at_epoch")
+        if (
+            isinstance(raw_popen, (int, float))
+            and not isinstance(raw_popen, bool)
+            and math.isfinite(float(raw_popen))
+            and float(raw_popen) > 0.0
+        ):
+            popen_at_epoch = float(raw_popen)
+        else:
+            try:
+                popen_at_epoch = datetime.fromisoformat(
+                    str(state.get("started_at") or "")
+                ).timestamp()
+            except ValueError:
+                popen_at_epoch = recording_exited_at_epoch
         return _finalize_bundle(
             out_dir=out_dir,
             recording_path=recording_path,
@@ -646,6 +738,8 @@ def cmd_stop(
             before_seq=int(state.get("before_seq") or 0),
             base_url=root_url,
             token=token,
+            popen_at_epoch=popen_at_epoch,
+            recording_exited_at_epoch=recording_exited_at_epoch,
         )
     finally:
         with contextlib.suppress(OSError):

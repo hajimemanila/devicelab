@@ -57,6 +57,7 @@ function defaultOpenAccordionsForMode(mode) {
       hardware: false,
       automation: false,
       'action-history': false,
+      dogfooding: false,
     };
   }
   if (mode === 'fleet') {
@@ -68,6 +69,7 @@ function defaultOpenAccordionsForMode(mode) {
       hardware: false,
       automation: false,
       'action-history': false,
+      dogfooding: false,
     };
   }
   return {
@@ -78,6 +80,7 @@ function defaultOpenAccordionsForMode(mode) {
     hardware: false,
     automation: false,
     'action-history': false,
+    dogfooding: false,
   };
 }
 
@@ -360,6 +363,12 @@ const state = {
   inspectorActionHistoryRequestSeq: 0,
   inspectorActionHistoryAbortController: null,
   inspectorActionHistoryLoadedSerial: null,
+  dogfoodStatus: null,
+  dogfoodLoading: false,
+  dogfoodError: '',
+  dogfoodRequestSeq: 0,
+  dogfoodAbortController: null,
+  dogfoodLoadedOnce: false,
   previewEtags: {},
   previewInFlight: {},
   previewSeq: {},
@@ -5936,6 +5945,9 @@ function computeInspectorSignature(dev, inspect, job) {
     state.inspectorActionHistoryLoadedSerial,
     state.inspectorActionHistoryItems.length,
     state.inspectorActionHistoryItems.filter((item) => item?.ok === false).length,
+    state.dogfoodLoadedOnce,
+    state.dogfoodStatus?.state || 'idle',
+    state.dogfoodStatus?.recent_bundles?.length || 0,
     job ? [job?.job_id ?? job?.id, job.status, job.layer, job.progress, job.logs] : null,
     inspect
       ? [inspect.url, inspect.cached, inspect.console_logs, inspect.network_logs]
@@ -6361,6 +6373,25 @@ function renderInspector() {
     <div id="inspectorActionHistoryList" class="inspector-history-list"></div>
   `;
 
+  const dogfoodState = String(state.dogfoodStatus?.state || 'idle');
+  const dogfoodBadge =
+    dogfoodState === 'recording'
+      ? '<span class="badge-chip is-recording mono">REC</span>'
+      : dogfoodState === 'stale'
+        ? '<span class="badge-chip is-warn mono">STALE</span>'
+        : '<span class="badge-chip mono">IDLE</span>';
+  const dogfoodContent = `
+    <div class="inspector-dogfood-bar">
+      <div class="inspector-dogfood-bar__left">
+        <span class="badge-chip mono" id="inspectorDogfoodStateBadge">${dogfoodState.toUpperCase()}</span>
+        <span class="inspector-dogfood-bar__meta mono" id="inspectorDogfoodMeta">Read-Only</span>
+      </div>
+      <button type="button" class="btn btn-secondary btn-sm" id="btnInspectorDogfoodRefresh">更新</button>
+    </div>
+    <div id="inspectorDogfoodActiveWrap"></div>
+    <div id="inspectorDogfoodList" class="inspector-dogfood-list"></div>
+  `;
+
   els.inspectorBody.innerHTML = [
     renderAccordionSection({
       key: 'visual-qa',
@@ -6404,6 +6435,12 @@ function renderInspector() {
       badgeHtml: actionHistoryBadge,
       contentHtml: actionHistoryContent,
     }),
+    renderAccordionSection({
+      key: 'dogfooding',
+      title: 'Dogfooding',
+      badgeHtml: dogfoodBadge,
+      contentHtml: dogfoodContent,
+    }),
   ].join('');
 
   renderInspectorActionHistoryPanel();
@@ -6414,6 +6451,15 @@ function renderInspector() {
     !state.inspectorActionHistoryLoading
   ) {
     void fetchInspectorActionHistory({ force: true });
+  }
+  renderInspectorDogfoodPanel();
+  if (
+    state.openAccordions.dogfooding &&
+    !state.drawerCollapsed &&
+    !state.dogfoodLoadedOnce &&
+    !state.dogfoodLoading
+  ) {
+    void fetchDogfoodStatus({ force: true });
   }
 
   els.inspectorBody.scrollTop = prevScrollTop;
@@ -6447,6 +6493,10 @@ function renderInspector() {
 
   document.getElementById('btnInspectorActionHistoryRefresh')?.addEventListener('click', () => {
     void fetchInspectorActionHistory({ force: true });
+  });
+
+  document.getElementById('btnInspectorDogfoodRefresh')?.addEventListener('click', () => {
+    void fetchDogfoodStatus({ force: true });
   });
 
   document.getElementById('btnInspectorOpenActionHistoryModal')?.addEventListener('click', (e) => {
@@ -8363,10 +8413,264 @@ async function fetchInspectorActionHistory({ force = false } = {}) {
   }
 }
 
+function isInspectorDogfoodVisible() {
+  return Boolean(state.openAccordions.dogfooding) && !state.drawerCollapsed;
+}
+
+function abortDogfoodFetch() {
+  const controller = state.dogfoodAbortController;
+  state.dogfoodAbortController = null;
+  if (controller && !controller.signal.aborted) {
+    controller.abort();
+  }
+}
+
+function formatDogfoodBytes(bytes) {
+  const num = Number(bytes);
+  if (!Number.isFinite(num) || num <= 0) return '0 B';
+  if (num < 1024) return `${Math.round(num)} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function copyDogfoodBundleJson(bundleId, buttonEl) {
+  if (!bundleId) return;
+  if (buttonEl instanceof HTMLButtonElement) {
+    buttonEl.disabled = true;
+  }
+  try {
+    const encodedId = encodeURIComponent(bundleId);
+    const data = await apiGet(`/api/dogfood/bundles/${encodedId}/bundle-json`);
+    await copyTextToClipboard(JSON.stringify(data, null, 2));
+    showToast(`Dogfood JSON をコピーしました (${bundleId})`, 'pass');
+  } catch (err) {
+    showToast(`JSON 取得失敗: ${err?.message || 'error'}`, 'fail');
+  } finally {
+    if (buttonEl instanceof HTMLButtonElement) {
+      buttonEl.disabled = false;
+    }
+  }
+}
+
+function renderInspectorDogfoodPanel() {
+  const stateBadge = document.getElementById('inspectorDogfoodStateBadge');
+  const metaEl = document.getElementById('inspectorDogfoodMeta');
+  const activeWrap = document.getElementById('inspectorDogfoodActiveWrap');
+  const listEl = document.getElementById('inspectorDogfoodList');
+  if (!stateBadge || !metaEl || !activeWrap || !listEl) return;
+
+  const statusObj = state.dogfoodStatus;
+  const recState = String(statusObj?.state || 'idle');
+  stateBadge.textContent = recState === 'recording' ? 'REC' : recState.toUpperCase();
+  stateBadge.className = 'badge-chip mono';
+  if (recState === 'recording') {
+    stateBadge.classList.add('is-recording');
+  } else if (recState === 'stale') {
+    stateBadge.classList.add('is-warn');
+  }
+
+  if (state.dogfoodLoading) {
+    metaEl.textContent = '読込中...';
+  } else if (state.dogfoodError) {
+    metaEl.textContent = '取得エラー';
+  } else {
+    const count = Array.isArray(statusObj?.recent_bundles) ? statusObj.recent_bundles.length : 0;
+    metaEl.textContent = `直近 ${count} / 5 件`;
+  }
+
+  activeWrap.replaceChildren();
+  const active = statusObj?.active;
+  if (active && typeof active === 'object') {
+    const box = document.createElement('div');
+    box.className = `inspector-dogfood-active${recState === 'stale' ? ' is-stale' : ''}`;
+
+    const title = document.createElement('div');
+    title.className = 'inspector-dogfood-active__title mono';
+    const labelPrefix = recState === 'recording' ? '録画中' : '残留状態';
+    title.textContent = `${labelPrefix}: ${String(active.task || 'dogfood')}`;
+
+    const devMeta = document.createElement('div');
+    devMeta.className = 'inspector-dogfood-active__meta mono';
+    devMeta.textContent = [
+      `${active.device_name || ''} (${active.serial_masked || '...'})`.trim(),
+      String(active.platform || ''),
+      String(active.started_at || ''),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    box.appendChild(title);
+    box.appendChild(devMeta);
+
+    const progress = statusObj?.progress;
+    if (progress && typeof progress === 'object') {
+      const progMeta = document.createElement('div');
+      progMeta.className = 'inspector-dogfood-active__meta mono';
+      progMeta.textContent = `進捗: ${Number(progress.count) || 0}件 / ERR ${Number(progress.failed_count) || 0}`;
+      box.appendChild(progMeta);
+
+      const latestItems = Array.isArray(progress.latest_items) ? progress.latest_items : [];
+      for (const item of latestItems.slice(0, 5)) {
+        const line = document.createElement('div');
+        line.className = 'inspector-history-row__summary mono';
+        const statusMark = item?.ok ? 'OK' : 'ERR';
+        line.textContent = `[${statusMark}] ${item?.action || 'action'} (${Number(item?.elapsed_ms) || 0}ms)`;
+        box.appendChild(line);
+      }
+    }
+    activeWrap.appendChild(box);
+  }
+
+  listEl.replaceChildren();
+  if (state.dogfoodError) {
+    const errDiv = document.createElement('div');
+    errDiv.className = 'inspector-history-empty';
+    errDiv.textContent = state.dogfoodError;
+    listEl.appendChild(errDiv);
+    return;
+  }
+
+  const bundles = Array.isArray(statusObj?.recent_bundles) ? statusObj.recent_bundles : [];
+  if (!bundles.length) {
+    const emptyDiv = document.createElement('div');
+    emptyDiv.className = 'inspector-history-empty';
+    emptyDiv.textContent = state.dogfoodLoading
+      ? 'Dogfooding 情報を読み込んでいます...'
+      : '保存済みの録画バンドルはまだありません。';
+    listEl.appendChild(emptyDiv);
+    return;
+  }
+
+  for (const bundle of bundles.slice(0, 5)) {
+    const bundleId = String(bundle?.bundle_id || '');
+    const row = document.createElement('div');
+    row.className = 'inspector-dogfood-bundle';
+
+    const head = document.createElement('div');
+    head.className = 'inspector-dogfood-bundle__head';
+
+    const taskEl = document.createElement('div');
+    taskEl.className = 'inspector-dogfood-bundle__task mono';
+    taskEl.textContent = String(bundle?.task || bundleId);
+
+    const devBadge = document.createElement('span');
+    devBadge.className = 'badge-chip mono';
+    devBadge.textContent = `${bundle?.device_name || ''} ${bundle?.serial_masked || ''}`.trim() || 'device';
+
+    head.appendChild(taskEl);
+    head.appendChild(devBadge);
+    row.appendChild(head);
+
+    const durText =
+      typeof bundle?.video_duration_sec === 'number'
+        ? `${bundle.video_duration_sec.toFixed(1)}s`
+        : '-';
+    const sizeText = formatDogfoodBytes(bundle?.video_bytes);
+    const actCount = Number(bundle?.action_history_count) || 0;
+    const failCount = Number(bundle?.action_history_failed_count) || 0;
+
+    const metaLine = document.createElement('div');
+    metaLine.className = 'inspector-dogfood-bundle__meta mono';
+    metaLine.textContent = [
+      bundle?.started_at ? String(bundle.started_at).slice(0, 19).replace('T', ' ') : bundleId,
+      `${durText} / ${sizeText}`,
+      `${actCount}件${failCount > 0 ? ` (${failCount} ERR)` : ''}`,
+    ].join(' · ');
+    row.appendChild(metaLine);
+
+    if (bundle?.recording_started_at_source) {
+      const srcLine = document.createElement('div');
+      srcLine.className = 'inspector-dogfood-bundle__source mono';
+      srcLine.textContent = `sync: ${String(bundle.recording_started_at_source)}`;
+      row.appendChild(srcLine);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'inspector-dogfood-bundle__actions';
+
+    if (bundle?.has_mp4 && bundleId) {
+      const dlLink = document.createElement('a');
+      dlLink.className = 'btn btn-secondary btn-sm inspector-dogfood-dl';
+      dlLink.href = `/api/dogfood/bundles/${encodeURIComponent(bundleId)}/files/recording.mp4`;
+      dlLink.setAttribute('download', `${bundleId}_recording.mp4`);
+      dlLink.textContent = 'MP4 DL';
+      actions.appendChild(dlLink);
+    }
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'btn btn-secondary btn-sm inspector-dogfood-copy';
+    copyBtn.textContent = 'JSON コピー';
+    copyBtn.addEventListener('click', () => {
+      void copyDogfoodBundleJson(bundleId, copyBtn);
+    });
+    actions.appendChild(copyBtn);
+
+    row.appendChild(actions);
+    listEl.appendChild(row);
+  }
+}
+
+async function fetchDogfoodStatus({ force = false } = {}) {
+  if (!isInspectorDogfoodVisible()) return;
+  if (!force && state.dogfoodLoadedOnce) return;
+
+  abortDogfoodFetch();
+  const controller = new AbortController();
+  state.dogfoodAbortController = controller;
+  const reqSeq = ++state.dogfoodRequestSeq;
+
+  state.dogfoodLoading = true;
+  state.dogfoodError = '';
+  renderInspectorDogfoodPanel();
+
+  try {
+    const data = await apiGet('/api/dogfood/status?limit=5', {
+      signal: controller.signal,
+    });
+    if (reqSeq !== state.dogfoodRequestSeq) return;
+    state.dogfoodStatus = data && typeof data === 'object' ? data : { state: 'idle', recent_bundles: [] };
+    state.dogfoodLoadedOnce = true;
+  } catch (err) {
+    if (crossViewCoordinator.isAbortError(err) || reqSeq !== state.dogfoodRequestSeq) {
+      return;
+    }
+    state.dogfoodError = err?.message || 'Dogfooding 状態の取得に失敗しました';
+  } finally {
+    if (state.dogfoodAbortController === controller) {
+      state.dogfoodAbortController = null;
+    }
+    if (reqSeq === state.dogfoodRequestSeq) {
+      state.dogfoodLoading = false;
+      renderInspectorDogfoodPanel();
+      const headerBadgeWrap = document.querySelector(
+        '[data-accordion-toggle="dogfooding"] .accordion-header__badges'
+      );
+      if (headerBadgeWrap) {
+        const nextState = String(state.dogfoodStatus?.state || 'idle');
+        headerBadgeWrap.replaceChildren();
+        const chip = document.createElement('span');
+        chip.className = 'badge-chip mono';
+        if (nextState === 'recording') {
+          chip.classList.add('is-recording');
+          chip.textContent = 'REC';
+        } else if (nextState === 'stale') {
+          chip.classList.add('is-warn');
+          chip.textContent = 'STALE';
+        } else {
+          chip.textContent = 'IDLE';
+        }
+        headerBadgeWrap.appendChild(chip);
+      }
+    }
+  }
+}
+
 function scheduleActionHistoryRefresh() {
   const modalVisible = Boolean(els.watchersModal?.open) && state.watchersActiveTab === 'action_history';
   const inspectorVisible = isInspectorActionHistoryVisible();
-  if (!modalVisible && !inspectorVisible) return;
+  const dogfoodVisible = isInspectorDogfoodVisible();
+  if (!modalVisible && !inspectorVisible && !dogfoodVisible) return;
   if (actionHistoryRefreshTimer !== null) return;
   actionHistoryRefreshTimer = window.setTimeout(() => {
     actionHistoryRefreshTimer = null;
@@ -8375,6 +8679,9 @@ function scheduleActionHistoryRefresh() {
     }
     if (isInspectorActionHistoryVisible()) {
       void fetchInspectorActionHistory({ force: true });
+    }
+    if (isInspectorDogfoodVisible()) {
+      void fetchDogfoodStatus({ force: true });
     }
   }, 250);
 }

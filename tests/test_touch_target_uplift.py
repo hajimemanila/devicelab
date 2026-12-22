@@ -129,7 +129,7 @@ def test_handheld_touch_targets_and_zero_overflow(
         assert qa_metrics["qaClearCache"]["width"] >= 20, qa_metrics
         assert qa_metrics["qaClearCache"]["height"] >= 20, qa_metrics
 
-        assert len(qa_metrics["accordionHeaders"]) == 7, qa_metrics["accordionHeaders"]
+        assert len(qa_metrics["accordionHeaders"]) == 8, qa_metrics["accordionHeaders"]
         for ctrl in qa_metrics["accordionHeaders"]:
             assert ctrl["height"] >= 44, (width, height, "accordion", ctrl)
 

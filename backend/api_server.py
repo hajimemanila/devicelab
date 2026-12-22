@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import io
+import json
 import logging
 import os
 import re
@@ -330,6 +331,184 @@ def _resolve_existing_bundle_path(output_root: Path, *parts: str) -> Path | None
     if root not in target.parents or not target.is_file():
         return None
     return target
+
+
+_DOGFOOD_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_DOGFOOD_ALLOWED_FILES = frozenset({"recording.mp4", "meta.json", "action_history.json"})
+_DOGFOOD_MEDIA_TYPES: dict[str, str] = {
+    "recording.mp4": "video/mp4",
+    "meta.json": "application/json",
+    "action_history.json": "application/json",
+}
+_DOGFOOD_STRIP_KEYS = frozenset(
+    {
+        "serial",
+        "pid",
+        "output_dir",
+        "recording_path",
+        "action_history_path",
+        "meta_path",
+        "base_url",
+    }
+)
+_USER_HOME_ABS_RE = re.compile(r"/Users/[^/\s\"']+")
+
+
+def _mask_dogfood_serial(value: Any) -> str:
+    clean = str(value or "").strip()
+    if len(clean) >= 4:
+        return f"...{clean[-4:]}"
+    return "..."
+
+
+def _sanitize_dogfood_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _USER_HOME_ABS_RE.sub("~", value)
+    if isinstance(value, list):
+        return [_sanitize_dogfood_value(item) for item in value]
+    if isinstance(value, dict):
+        has_masked = "serial_masked" in value
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if k in _DOGFOOD_STRIP_KEYS:
+                if k == "serial" and not has_masked:
+                    out["serial_masked"] = _mask_dogfood_serial(v)
+                continue
+            out[k] = _sanitize_dogfood_value(v)
+        return out
+    return value
+
+
+def _is_pid_alive_safe(pid: Any) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _read_json_file_safe(path: Path | None) -> dict[str, Any] | None:
+    if path is None or not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _build_dogfood_status_sync(
+    dogfood_root: Path,
+    *,
+    limit: int,
+    action_history_store: ActionHistoryStore,
+) -> dict[str, Any]:
+    capture_state = "idle"
+    active_info: dict[str, Any] | None = None
+    progress_info: dict[str, Any] | None = None
+
+    state_file = _resolve_existing_bundle_path(dogfood_root, ".active_capture.json")
+    raw_state = _read_json_file_safe(state_file)
+    if raw_state is not None:
+        capture_state = "recording" if _is_pid_alive_safe(raw_state.get("pid")) else "stale"
+        raw_serial = str(raw_state.get("serial") or "").strip()
+        serial_masked = str(
+            raw_state.get("serial_masked") or _mask_dogfood_serial(raw_serial)
+        )
+        raw_before_seq = raw_state.get("before_seq")
+        before_seq = (
+            int(raw_before_seq)
+            if isinstance(raw_before_seq, int) and not isinstance(raw_before_seq, bool)
+            else None
+        )
+        active_info = {
+            "task": _sanitize_dogfood_value(str(raw_state.get("task") or "")),
+            "platform": str(raw_state.get("platform") or ""),
+            "device_name": _sanitize_dogfood_value(str(raw_state.get("device_name") or "")),
+            "serial_masked": serial_masked,
+            "started_at": raw_state.get("started_at"),
+            "max_seconds": raw_state.get("max_seconds"),
+            "before_seq": before_seq,
+        }
+        if before_seq is not None and action_history_store.enabled:
+            try:
+                hist = action_history_store.list_actions(
+                    serial=raw_serial or None,
+                    since_seq=max(0, before_seq),
+                    limit=200,
+                    order="asc",
+                )
+                raw_items = hist.get("items") if isinstance(hist, dict) else []
+                items_list = [it for it in raw_items if isinstance(it, dict)]
+                failed_count = sum(1 for it in items_list if it.get("ok") is False)
+                latest_items = [
+                    _sanitize_dogfood_value(it) for it in reversed(items_list[-5:])
+                ]
+                progress_info = {
+                    "count": len(items_list),
+                    "failed_count": failed_count,
+                    "latest_items": latest_items,
+                }
+            except Exception:
+                progress_info = None
+
+    recent_bundles: list[dict[str, Any]] = []
+    if dogfood_root.exists() and dogfood_root.is_dir():
+        root_resolved = dogfood_root.resolve()
+        candidates: list[Path] = []
+        with suppress(OSError):
+            for entry in dogfood_root.iterdir():
+                if entry.name.startswith(".") or not _DOGFOOD_BUNDLE_ID_RE.fullmatch(entry.name):
+                    continue
+                resolved = entry.resolve()
+                if root_resolved not in resolved.parents or not resolved.is_dir():
+                    continue
+                candidates.append(entry)
+        candidates.sort(key=lambda p: p.name, reverse=True)
+        for entry in candidates[:limit]:
+            b_id = entry.name
+            meta_path = _resolve_existing_bundle_path(dogfood_root, b_id, "meta.json")
+            hist_path = _resolve_existing_bundle_path(dogfood_root, b_id, "action_history.json")
+            mp4_path = _resolve_existing_bundle_path(dogfood_root, b_id, "recording.mp4")
+            meta_raw = _read_json_file_safe(meta_path)
+            meta = _sanitize_dogfood_value(meta_raw) if meta_raw is not None else {}
+            video_bytes = meta.get("video_bytes")
+            if video_bytes is None and mp4_path is not None:
+                with suppress(OSError):
+                    video_bytes = mp4_path.stat().st_size
+            recent_bundles.append(
+                {
+                    "bundle_id": b_id,
+                    "task": meta.get("task") or b_id,
+                    "platform": meta.get("platform"),
+                    "device_name": meta.get("device_name"),
+                    "serial_masked": meta.get("serial_masked"),
+                    "started_at": meta.get("started_at"),
+                    "ended_at": meta.get("ended_at"),
+                    "video_bytes": video_bytes,
+                    "video_duration_sec": meta.get("video_duration_sec"),
+                    "action_history_count": meta.get("action_history_count"),
+                    "action_history_failed_count": meta.get("action_history_failed_count"),
+                    "recording_started_at_epoch": meta.get("recording_started_at_epoch"),
+                    "recording_started_at_source": meta.get("recording_started_at_source"),
+                    "has_mp4": mp4_path is not None,
+                    "has_meta": meta_raw is not None,
+                    "has_action_history": hist_path is not None,
+                }
+            )
+
+    return {
+        "state": capture_state,
+        "active": active_info,
+        "progress": progress_info,
+        "recent_bundles": recent_bundles,
+    }
 
 
 class QaSyncRequest(BaseModel):
@@ -1581,6 +1760,62 @@ def create_app(
             since_seq=since_seq,
             limit=clamped_limit,
             order=clean_order,
+        )
+
+    def _get_dogfood_root() -> Path:
+        override = os.environ.get("DEVICELAB_DOGFOOD_DIR", "").strip()
+        if override:
+            return Path(override)
+        return Path(runtime.bundle_gen.output_root) / "dogfood"
+
+    @app.get("/api/dogfood/status")
+    async def get_dogfood_status(
+        limit: int = Query(default=5, ge=1, le=20),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            _build_dogfood_status_sync,
+            _get_dogfood_root(),
+            limit=int(limit),
+            action_history_store=action_history_store,
+        )
+
+    @app.get("/api/dogfood/bundles/{bundle_id}/bundle-json")
+    async def get_dogfood_bundle_json(bundle_id: str) -> dict[str, Any]:
+        if not _DOGFOOD_BUNDLE_ID_RE.fullmatch(bundle_id):
+            raise HTTPException(status_code=404, detail="Dogfood bundle not found")
+        dogfood_root = _get_dogfood_root()
+        meta_path = await asyncio.to_thread(
+            _resolve_existing_bundle_path, dogfood_root, bundle_id, "meta.json"
+        )
+        hist_path = await asyncio.to_thread(
+            _resolve_existing_bundle_path, dogfood_root, bundle_id, "action_history.json"
+        )
+        if meta_path is None and hist_path is None:
+            raise HTTPException(status_code=404, detail="Dogfood bundle not found")
+        meta_raw = await asyncio.to_thread(_read_json_file_safe, meta_path)
+        hist_raw = await asyncio.to_thread(_read_json_file_safe, hist_path)
+        return {
+            "bundle_id": bundle_id,
+            "meta": _sanitize_dogfood_value(meta_raw) if meta_raw is not None else None,
+            "action_history": _sanitize_dogfood_value(hist_raw) if hist_raw is not None else None,
+        }
+
+    @app.get("/api/dogfood/bundles/{bundle_id}/files/{filename}")
+    async def get_dogfood_bundle_file(bundle_id: str, filename: str) -> FileResponse:
+        if (
+            not _DOGFOOD_BUNDLE_ID_RE.fullmatch(bundle_id)
+            or filename not in _DOGFOOD_ALLOWED_FILES
+        ):
+            raise HTTPException(status_code=404, detail="Dogfood bundle file not found")
+        target = await asyncio.to_thread(
+            _resolve_existing_bundle_path, _get_dogfood_root(), bundle_id, filename
+        )
+        if target is None:
+            raise HTTPException(status_code=404, detail="Dogfood bundle file not found")
+        return FileResponse(
+            target,
+            media_type=_DOGFOOD_MEDIA_TYPES[filename],
+            filename=f"{bundle_id}_{filename}",
         )
 
     @app.get("/api/automations/events")

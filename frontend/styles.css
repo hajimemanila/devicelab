@@ -4729,6 +4729,152 @@ dialog.live-touch-modal::backdrop {
   }
 }
 
+/* Standalone Inspector Dogfooding Module (Read-Only) */
+.inspector-dogfood-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  flex-wrap: wrap;
+}
+
+.inspector-dogfood-bar__left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.inspector-dogfood-bar__meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.badge-chip.is-recording {
+  color: #fff;
+  background: var(--fail);
+  border-color: var(--fail);
+  animation: dogfoodRecPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes dogfoodRecPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.65; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .badge-chip.is-recording {
+    animation: none;
+  }
+}
+
+.inspector-dogfood-active {
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: rgba(239, 68, 68, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.inspector-dogfood-active.is-stale {
+  border-color: var(--warn);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.inspector-dogfood-active__title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.inspector-dogfood-active__meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.inspector-dogfood-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.inspector-dogfood-bundle {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  min-width: 0;
+}
+
+.inspector-dogfood-bundle__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.inspector-dogfood-bundle__task {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.inspector-dogfood-bundle__meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.inspector-dogfood-bundle__source {
+  font-size: 10px;
+  color: var(--text-muted);
+  opacity: 0.78;
+}
+
+.inspector-dogfood-bundle__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.inspector-dogfood-dl {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@media (max-width: 1024px) {
+  .inspector-dogfood-bar .btn,
+  .inspector-dogfood-bundle__actions .btn {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 8px 12px;
+  }
+}
+
 .watcher-tile-badge-group {
   display: inline-flex;
   align-items: center;

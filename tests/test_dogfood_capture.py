@@ -252,3 +252,102 @@ def test_start_prevents_double_start_and_stop_cleans_state(
     assert stop_summary["after_seq"] == 6
     assert not state_path.exists()
     assert raw_serial not in Path(stop_summary["meta_path"]).read_text(encoding="utf-8")
+
+
+def test_compute_recording_sync_meta_and_signed_offsets() -> None:
+    # Normal duration_backcalc
+    popen_r, exited_r, started_epoch, source = dc.compute_recording_sync_meta(
+        1000.0, 1010.0, 7.6
+    )
+    assert popen_r == 1000.0
+    assert exited_r == 1010.0
+    assert started_epoch == 1002.4
+    assert source == "duration_backcalc"
+
+    # Clamped when duration exceeds elapsed window
+    _, _, clamped_epoch, clamped_src = dc.compute_recording_sync_meta(
+        1000.0, 1005.0, 12.0
+    )
+    assert clamped_epoch == 1000.0
+    assert clamped_src == "duration_backcalc"
+
+    # Fallback when video_duration_sec unavailable
+    _, _, fallback_epoch, fallback_src = dc.compute_recording_sync_meta(
+        1000.0, 1010.0, None
+    )
+    assert fallback_epoch == 1000.0
+    assert fallback_src == "popen_fallback"
+
+    # Signed video_offset_sec (negative before start preserved, never clamped to 0.0)
+    payload = {
+        "items": [
+            {"seq": 1, "ts": 1001.15},
+            {"seq": 2, "ts": 1004.90},
+            {"seq": 3, "ts": "invalid"},
+        ]
+    }
+    dc.annotate_action_history_offsets(payload, started_epoch)
+    assert payload["items"][0]["video_offset_sec"] == -1.25
+    assert payload["items"][1]["video_offset_sec"] == 2.5
+    assert payload["items"][2]["video_offset_sec"] is None
+
+
+def test_start_stop_bundle_includes_sync_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dogfood_dir = tmp_path / "dogfood"
+    alive_pids: set[int] = set()
+
+    class _FakeProc:
+        pid = 61616
+
+    def _fake_launch(cmd: list[str], log_path: Path) -> _FakeProc:
+        alive_pids.add(61616)
+        rec_arg = next(p for p in cmd if p.startswith("--record="))
+        Path(rec_arg.split("=", 1)[1]).write_bytes(b"mp4-data")
+        return _FakeProc()
+
+    def _fake_kill(pid: int, sig: int) -> None:
+        if sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+            alive_pids.discard(pid)
+
+    clock_values = iter([2000.0, 2010.0])
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(dogfood_dir))
+    monkeypatch.setattr(dc.time, "time", lambda: next(clock_values))
+    monkeypatch.setattr(dc, "fetch_ephemeral_token", lambda _u: None)
+    monkeypatch.setattr(dc, "fetch_devices", lambda _u, token=None: _sample_devices())
+    monkeypatch.setattr(dc, "fetch_latest_seq", lambda _u, _s, token=None: 2)
+    monkeypatch.setattr(
+        dc,
+        "fetch_action_history_since",
+        lambda _u, _s, before, token=None: {
+            "serial_masked": "...BBBB",
+            "before_seq": before,
+            "after_seq": 3,
+            "count": 1,
+            "failed_count": 0,
+            "max_elapsed_ms": 100,
+            "items": [{"seq": 3, "ts": 2003.5, "serial": "...BBBB", "ok": True}],
+        },
+    )
+    monkeypatch.setattr(dc, "probe_video_duration_sec", lambda _p: 8.0)
+    monkeypatch.setattr(dc, "_launch_recorder", _fake_launch)
+    monkeypatch.setattr(dc, "_is_pid_alive", lambda pid: pid in alive_pids)
+    monkeypatch.setattr(dc.os, "kill", _fake_kill)
+
+    dc.cmd_start(device_query="BBBB", task="sync-meta", max_seconds=60)
+    state_json = json.loads((dogfood_dir / ".active_capture.json").read_text(encoding="utf-8"))
+    assert state_json["popen_at_epoch"] == 2000.0
+
+    summary = dc.cmd_stop()
+    assert summary["popen_at_epoch"] == 2000.0
+    assert summary["recording_exited_at_epoch"] == 2010.0
+    assert summary["recording_started_at_epoch"] == 2002.0
+    assert summary["recording_started_at_source"] == "duration_backcalc"
+
+    meta = json.loads(Path(summary["meta_path"]).read_text(encoding="utf-8"))
+    hist = json.loads(Path(summary["action_history_path"]).read_text(encoding="utf-8"))
+    assert meta["recording_started_at_source"] == "duration_backcalc"
+    assert hist["recording_started_at_epoch"] == 2002.0
+    assert hist["items"][0]["video_offset_sec"] == 1.5
