@@ -131,7 +131,11 @@ class ActionPulseStore:
                 return
             current_id = self._current_db_file_id()
             if current_id is not None and current_id == self._db_file_id:
-                return
+                row = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_pulses'"
+                ).fetchone()
+                if row is not None:
+                    return
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS action_pulses (

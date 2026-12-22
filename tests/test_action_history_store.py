@@ -610,3 +610,27 @@ def test_action_history_since_seq_int64_overflow_preserves_latest_seq(tmp_path: 
         assert res == {"items": [], "latest_seq": 2, "count": 0}
 
 
+def test_action_history_recovers_on_inode_reuse_after_unlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "inode_reuse_history.db"
+    store = ActionHistoryStore(db_path, enabled=True)
+    monkeypatch.setattr(store, "_current_db_file_id", lambda: (1, 1))
+
+    r1 = store.record("mock-ios-01", "open_app", caller="api", summary="first")
+    assert r1 is not None and r1["seq"] == 1
+
+    # Simulate Linux ext4 inode reuse: unlink DB + sidecars while file_id stays (1, 1)
+    _unlink_sqlite_files(db_path)
+    assert store.list_actions(limit=10) == {"items": [], "latest_seq": 0, "count": 0}
+
+    r2 = store.record("mock-ios-01", "swipe", caller="mcp", summary="after reuse")
+    assert r2 is not None and r2["seq"] == 1
+    listed = store.list_actions(limit=10)
+    assert listed["latest_seq"] == 1
+    assert listed["count"] == 1
+    assert listed["items"][0]["action"] == "swipe"
+
+
+
