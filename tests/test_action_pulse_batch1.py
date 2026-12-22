@@ -497,3 +497,12 @@ def test_action_pulse_store_recovers_on_inode_reuse_after_unlink(
     assert pulses[0]["source"] == "tap_element"
 
 
+def test_clamp_pct_non_finite_values_return_zero() -> None:
+    from backend.core.action_pulse_store import clamp_pct
+
+    assert clamp_pct(float("nan")) == 0.0
+    assert clamp_pct(float("inf")) == 0.0
+    assert clamp_pct(float("-inf")) == 0.0
+
+
+

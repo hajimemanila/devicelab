@@ -727,6 +727,13 @@ def cmd_run(
     return summary, final_rc
 
 
+def _parse_state_pid(raw: Any) -> int:
+    """Return strictly positive non-bool int PID, else 0."""
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return 0
+
+
 def cmd_start(
     *,
     device_query: str,
@@ -742,17 +749,18 @@ def cmd_start(
 
     if state_path.exists():
         try:
-            existing = json.loads(state_path.read_text(encoding="utf-8"))
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            existing = {}
-        existing_pid = int(existing.get("pid") or 0)
-        if _is_pid_alive(existing_pid):
+            loaded = {}
+        existing = loaded if isinstance(loaded, dict) else {}
+        existing_pid = _parse_state_pid(existing.get("pid"))
+        if existing_pid > 0 and _is_pid_alive(existing_pid):
             raise RuntimeError(
                 f"Capture already active (pid={existing_pid}, "
                 f"device={existing.get('serial_masked', '...')})"
             )
         with contextlib.suppress(OSError):
-            state_path.unlink()
+            state_path.unlink(missing_ok=True)
 
     token = fetch_ephemeral_token(root_url)
     dev = resolve_device(fetch_devices(root_url, token=token), device_query)
@@ -815,14 +823,41 @@ def cmd_stop(
     if not state_path.exists():
         raise RuntimeError("No active capture found (.active_capture.json missing)")
 
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    pid = int(state.get("pid") or 0)
+    try:
+        loaded_state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        with contextlib.suppress(OSError):
+            state_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Corrupt .active_capture.json removed: {exc}") from exc
+
+    if not isinstance(loaded_state, dict):
+        with contextlib.suppress(OSError):
+            state_path.unlink(missing_ok=True)
+        raise RuntimeError("Corrupt .active_capture.json removed: expected JSON object")
+
+    raw_output_dir = loaded_state.get("output_dir")
+    raw_recording_path = loaded_state.get("recording_path")
+    if (
+        not isinstance(raw_output_dir, str)
+        or not raw_output_dir.strip()
+        or not isinstance(raw_recording_path, str)
+        or not raw_recording_path.strip()
+    ):
+        with contextlib.suppress(OSError):
+            state_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            "Corrupt .active_capture.json removed: missing output_dir or recording_path"
+        )
+
+    state = loaded_state
+    pid = _parse_state_pid(state.get("pid"))
     root_url = (base_url or str(state.get("base_url") or get_base_url())).rstrip("/")
     token = fetch_ephemeral_token(root_url)
-    out_dir = Path(str(state["output_dir"]))
-    recording_path = Path(str(state["recording_path"]))
+    out_dir = Path(raw_output_dir)
+    recording_path = Path(raw_recording_path)
     try:
-        _stop_pid(pid)
+        if pid > 0:
+            _stop_pid(pid)
         recording_exited_at_epoch = round(time.time(), 3)
         raw_popen = state.get("popen_at_epoch")
         if (

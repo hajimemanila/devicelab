@@ -583,16 +583,6 @@ def test_stop_fails_when_active_state_deleted_between_start_and_stop(
         ("invalid_json", "{not valid json"),
         ("non_dict_json", "[]"),
         (
-            "non_int_pid",
-            json.dumps(
-                {
-                    "pid": "not-an-int",
-                    "output_dir": "/tmp/unused-out",
-                    "recording_path": "/tmp/unused-out/recording.mp4",
-                }
-            ),
-        ),
-        (
             "missing_output_dir",
             json.dumps(
                 {
@@ -612,7 +602,7 @@ def test_stop_fails_when_active_state_deleted_between_start_and_stop(
         ),
     ],
 )
-def test_stop_corrupt_state_before_try_finally_leaves_state_file(
+def test_stop_corrupt_state_unlinks_state_file(
     case_name: str,
     raw_payload: str,
     tmp_path: Path,
@@ -636,7 +626,119 @@ def test_stop_corrupt_state_before_try_finally_leaves_state_file(
     err_payload = json.loads(captured.err)
     assert err_payload["ok"] is False
     assert err_payload["error"]
-    assert state_path.exists()
+    assert not state_path.exists()
+
+
+@pytest.mark.parametrize("bad_pid", [True, "not-an-int"])
+def test_stop_ignores_bool_and_non_int_pid_without_signaling(
+    bad_pid: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dogfood_dir = tmp_path / f"dogfood-pid-{type(bad_pid).__name__}"
+    out_dir = dogfood_dir / "20260101_000000_bad-pid"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    recording_path = out_dir / "recording.mp4"
+    recording_path.write_bytes(b"v" * 2048)
+    state_path = dogfood_dir / ".active_capture.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "pid": bad_pid,
+                "task": "bad-pid",
+                "platform": "android",
+                "device_name": "TestDroid",
+                "serial": "MOCK-AND-SER-9999-BBBB",
+                "serial_masked": "...BBBB",
+                "started_at": "2026-01-01T00:00:00+00:00",
+                "popen_at_epoch": 1000.0,
+                "before_seq": 0,
+                "output_dir": str(out_dir),
+                "recording_path": str(recording_path),
+                "base_url": "http://127.0.0.1:8801",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    stop_pid_calls: list[int] = []
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(dogfood_dir))
+    monkeypatch.setattr(dc, "fetch_ephemeral_token", lambda _u: None)
+    monkeypatch.setattr(
+        dc,
+        "fetch_action_history_since",
+        lambda _u, _s, before, token=None: {
+            "serial_masked": "...BBBB",
+            "before_seq": before,
+            "after_seq": before,
+            "count": 0,
+            "failed_count": 0,
+            "max_elapsed_ms": 0,
+            "items": [],
+        },
+    )
+    monkeypatch.setattr(dc, "probe_video_duration_sec", lambda _p: 2.0)
+    monkeypatch.setattr(dc, "_stop_pid", lambda pid: stop_pid_calls.append(pid))
+
+    rc = dc.main(["stop"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert stop_pid_calls == []
+    assert not state_path.exists()
+    summary = json.loads(captured.out)
+    assert summary["recording_ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("case_name", "raw_payload"),
+    [
+        ("invalid_json", "{not valid json"),
+        ("non_dict_json", "[]"),
+        ("non_int_pid", json.dumps({"pid": "not-an-int"})),
+        ("bool_pid", json.dumps({"pid": True})),
+    ],
+)
+def test_start_recovers_from_corrupt_and_bool_pid_state(
+    case_name: str,
+    raw_payload: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dogfood_dir = tmp_path / f"dogfood-start-{case_name}"
+    dogfood_dir.mkdir(parents=True, exist_ok=True)
+    state_path = dogfood_dir / ".active_capture.json"
+    state_path.write_text(raw_payload, encoding="utf-8")
+
+    alive_checks: list[int] = []
+
+    class _FakeProc:
+        pid = 72727
+
+    def _fake_launch(cmd: list[str], log_path: Path) -> _FakeProc:
+        rec_arg = next(p for p in cmd if p.startswith("--record="))
+        Path(rec_arg.split("=", 1)[1]).write_bytes(b"v" * 2048)
+        return _FakeProc()
+
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(dogfood_dir))
+    monkeypatch.setattr(dc, "fetch_ephemeral_token", lambda _u: None)
+    monkeypatch.setattr(dc, "fetch_devices", lambda _u, token=None: _sample_devices())
+    monkeypatch.setattr(dc, "fetch_latest_seq", lambda _u, _s, token=None: 0)
+    monkeypatch.setattr(dc, "_launch_recorder", _fake_launch)
+    monkeypatch.setattr(
+        dc, "_is_pid_alive", lambda pid: (alive_checks.append(pid), False)[1]
+    )
+
+    rc = dc.main(["start", "--device", "BBBB", "--task", f"recover-{case_name}"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert 1 not in alive_checks
+    out = json.loads(captured.out)
+    assert out["status"] == "recording"
+    assert out["pid"] == 72727
+    new_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert new_state["pid"] == 72727
 
 
 def test_stop_non_int_before_seq_unlinks_state_file(
