@@ -419,6 +419,53 @@
             <h3 id="actionHistoryHeading" class="watchers-section__title">Action History</h3>
             <span id="actionHistoryMeta" class="notify-meta-summary mono" role="status" aria-live="polite"></span>
           </div>
+          <div class="action-history-filter-bar" id="actionHistoryFilterBar" role="search" aria-label="Action History filters">
+            <div class="action-history-status-group" role="group" aria-label="Status filter">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm notify-touch-target action-history-status-chip is-active"
+                id="actionHistoryStatusAll"
+                data-action-history-status="all"
+                aria-pressed="true"
+              >All</button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm notify-touch-target action-history-status-chip"
+                id="actionHistoryStatusOk"
+                data-action-history-status="ok"
+                aria-pressed="false"
+              >OK</button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm notify-touch-target action-history-status-chip"
+                id="actionHistoryStatusErr"
+                data-action-history-status="err"
+                aria-pressed="false"
+              >ERR</button>
+            </div>
+            <label for="actionHistoryCallerFilter" class="visually-hidden">Caller filter</label>
+            <select id="actionHistoryCallerFilter" class="control-select notify-touch-target action-history-caller-select" aria-label="Filter by caller">
+              <option value="">All callers</option>
+              <option value="mcp">mcp</option>
+              <option value="api">api</option>
+              <option value="automation">automation</option>
+              <option value="cli">cli</option>
+            </select>
+            <label for="actionHistorySearchInput" class="visually-hidden">Search action history</label>
+            <input
+              id="actionHistorySearchInput"
+              class="control-input notify-touch-target action-history-search-input"
+              type="search"
+              placeholder="Filter action, summary, device..."
+              autocomplete="off"
+            />
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm notify-touch-target action-history-reset-btn"
+              id="btnActionHistoryReset"
+              disabled
+            >Reset</button>
+          </div>
           <div id="actionHistoryList" class="watchers-events-list action-history-list"></div>
         </section>
       </div>

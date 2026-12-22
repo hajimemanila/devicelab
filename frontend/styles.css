@@ -4710,6 +4710,77 @@ dialog.live-touch-modal::backdrop {
   display: none;
 }
 
+.action-history-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.action-history-status-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.action-history-status-chip {
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.action-history-status-chip.is-active,
+.action-history-status-chip[aria-pressed="true"] {
+  color: var(--text);
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.16);
+}
+
+.action-history-status-chip[data-action-history-status="ok"].is-active,
+.action-history-status-chip[data-action-history-status="ok"][aria-pressed="true"] {
+  border-color: var(--control-border-pass);
+  background: rgba(34, 197, 94, 0.16);
+}
+
+.action-history-status-chip[data-action-history-status="err"].is-active,
+.action-history-status-chip[data-action-history-status="err"][aria-pressed="true"] {
+  border-color: var(--control-border-fail);
+  background: rgba(244, 63, 94, 0.16);
+}
+
+.action-history-caller-select {
+  flex: 0 1 136px;
+  min-width: 112px;
+  max-width: 100%;
+}
+
+.action-history-search-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.action-history-reset-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.action-history-empty-filter {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.action-history-empty-reset {
+  white-space: nowrap;
+}
+
 .automation-event-row.action-history-row {
   grid-template-columns: auto auto auto auto minmax(140px, auto) minmax(0, 1fr) auto;
   align-items: center;
@@ -4916,6 +4987,28 @@ dialog.live-touch-modal::backdrop {
   .action-history-details__item {
     grid-template-columns: minmax(0, 1fr);
     gap: 2px;
+  }
+
+  .action-history-filter-bar {
+    gap: 6px;
+  }
+
+  .action-history-status-group {
+    flex: 1 1 auto;
+  }
+
+  .action-history-caller-select {
+    flex: 1 1 130px;
+    min-width: 0;
+  }
+
+  .action-history-search-input {
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+
+  .action-history-reset-btn {
+    flex: 0 0 auto;
   }
 }
 

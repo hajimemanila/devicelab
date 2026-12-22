@@ -395,3 +395,231 @@ def test_action_history_details_drawer_mobile_touch_targets(
             assert overflow <= 1
 
 
+def test_action_history_filter_bar_status_caller_search_and_reset(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Filter bar supports status chips, server caller query, debounced search, and reset."""
+    with run_mock_server(tmp_path) as handle:
+        store = handle.app.state.action_history_store
+        store._enabled = True
+        store.record(
+            "mock-android-01",
+            "tap_element",
+            ok=True,
+            elapsed_ms=28,
+            caller="mcp",
+            summary="tap_element text=Checkout",
+        )
+        store.record(
+            "mock-android-01",
+            "tap_element",
+            ok=False,
+            elapsed_ms=91,
+            caller="mcp",
+            summary="tap_element timeout waiting for Pay button",
+        )
+        store.record(
+            "mock-ios-01",
+            "swipe",
+            ok=True,
+            elapsed_ms=54,
+            caller="api",
+            summary="swipe direction=up",
+        )
+        store.record(
+            "mock-ios-01",
+            "input_text",
+            ok=False,
+            elapsed_ms=63,
+            caller="automation",
+            summary="input_text blocked by keyboard",
+        )
+
+        history_requests: list[str] = []
+        with browser_page(1440, 900) as page:
+            page.on(
+                "request",
+                lambda req: history_requests.append(req.url)
+                if "/api/action-history" in req.url
+                else None,
+            )
+            page.goto(handle.url, wait_until="networkidle")
+            _ensure_automation_accordion_open(page)
+            page.click("#btnOpenWatchersModal")
+            _expect(page.locator("#watchersModal")).to_be_visible()
+            assert history_requests == []
+
+            page.click("#tabActionHistory")
+            _expect(page.locator("#watchersTabPanelHistory")).to_be_visible()
+            _expect(page.locator("#actionHistoryFilterBar")).to_be_visible()
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(4)
+            _expect(page.locator("#actionHistoryStatusAll")).to_have_attribute(
+                "aria-pressed", "true"
+            )
+            _expect(page.locator("#actionHistoryStatusOk")).to_have_attribute(
+                "aria-pressed", "false"
+            )
+            _expect(page.locator("#actionHistoryStatusErr")).to_have_attribute(
+                "aria-pressed", "false"
+            )
+            _expect(page.locator("#btnActionHistoryReset")).to_be_disabled()
+            _expect(page.locator("#actionHistoryMeta")).to_contain_text("4件")
+            _expect(page.locator("#actionHistoryMeta")).to_contain_text("seq:")
+            assert len(history_requests) == 1
+
+            # Client-side ERR status chip filters without issuing a network request
+            page.click("#actionHistoryStatusErr")
+            _expect(page.locator("#actionHistoryStatusErr")).to_have_attribute(
+                "aria-pressed", "true"
+            )
+            _expect(page.locator("#actionHistoryStatusAll")).to_have_attribute(
+                "aria-pressed", "false"
+            )
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(2)
+            _expect(page.locator("#actionHistoryMeta")).to_contain_text("2 / 4件")
+            _expect(page.locator("#actionHistoryMeta")).to_contain_text("seq:")
+            _expect(page.locator("#btnActionHistoryReset")).to_be_enabled()
+            assert len(history_requests) == 1
+
+            # Client-side OK status chip also issues no extra network request
+            page.click("#actionHistoryStatusOk")
+            _expect(page.locator("#actionHistoryStatusOk")).to_have_attribute(
+                "aria-pressed", "true"
+            )
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(2)
+            assert len(history_requests) == 1
+
+            # Server-backed caller filter queries GET /api/action-history with caller=mcp
+            with page.expect_response(
+                lambda resp: "/api/action-history" in resp.url
+                and "caller=mcp" in resp.url
+                and resp.status == 200
+            ):
+                page.select_option("#actionHistoryCallerFilter", "mcp")
+            # Combined with OK chip -> 1 of 2 fetched mcp entries
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(1)
+            _expect(page.locator("#actionHistoryList")).to_contain_text("tap_element text=Checkout")
+            _expect(page.locator("#actionHistoryMeta")).to_contain_text("1 / 2件")
+
+            # Switch to ERR chip while caller=mcp is active
+            page.click("#actionHistoryStatusErr")
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(1)
+            _expect(page.locator("#actionHistoryList")).to_contain_text("waiting for Pay button")
+
+            # Toolbar Reset clears status + caller and re-fetches unfiltered history
+            with page.expect_response(
+                lambda resp: "/api/action-history" in resp.url
+                and "caller=" not in resp.url
+                and resp.status == 200
+            ):
+                page.click("#btnActionHistoryReset")
+            _expect(page.locator("#actionHistoryStatusAll")).to_have_attribute(
+                "aria-pressed", "true"
+            )
+            _expect(page.locator("#actionHistoryCallerFilter")).to_have_value("")
+            _expect(page.locator("#btnActionHistoryReset")).to_be_disabled()
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(4)
+            _expect(page.locator("#actionHistoryMeta")).to_contain_text("4件")
+
+            # Debounced keyword search filters client-side by summary, action, serial, device label
+            req_count_before_search = len(history_requests)
+            page.fill("#actionHistorySearchInput", "keyboard")
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(1)
+            _expect(page.locator("#actionHistoryList")).to_contain_text("input_text")
+            _expect(page.locator("#actionHistoryMeta")).to_contain_text("1 / 4件")
+            assert len(history_requests) == req_count_before_search
+
+            # Search by serial matches iOS rows
+            page.fill("#actionHistorySearchInput", "mock-ios-01")
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(2)
+            assert len(history_requests) == req_count_before_search
+
+            # Non-matching keyword shows empty-filter message and inline reset button
+            page.fill("#actionHistorySearchInput", "nonexistent-keyword-xyz")
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(0)
+            _expect(page.locator("#actionHistoryList .action-history-empty-filter")).to_be_visible()
+            _expect(page.locator("#actionHistoryList .action-history-empty-reset")).to_be_visible()
+
+            page.click("#actionHistoryList .action-history-empty-reset")
+            _expect(page.locator("#actionHistorySearchInput")).to_have_value("")
+            _expect(page.locator("#btnActionHistoryReset")).to_be_disabled()
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(4)
+            assert len(history_requests) == req_count_before_search
+
+
+def test_action_history_filter_bar_mobile_touch_targets_and_no_overflow(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Mobile viewport keeps all filter bar controls >= 44x44px with no horizontal overflow."""
+    with run_mock_server(tmp_path) as handle:
+        store = handle.app.state.action_history_store
+        store._enabled = True
+        store.record(
+            "mock-android-01",
+            "tap_element",
+            ok=True,
+            elapsed_ms=35,
+            caller="mcp",
+            summary="tap_element text=Submit",
+        )
+        store.record(
+            "mock-ios-01",
+            "swipe",
+            ok=False,
+            elapsed_ms=77,
+            caller="api",
+            summary="swipe failed on compact viewport",
+        )
+
+        with browser_page(390, 844) as page:
+            page.goto(handle.url, wait_until="networkidle")
+            drawer_toggle = page.locator("#btnToggleDrawer")
+            if (
+                drawer_toggle.count() > 0
+                and drawer_toggle.first.is_visible()
+                and drawer_toggle.first.get_attribute("aria-expanded") == "false"
+            ):
+                drawer_toggle.first.click()
+            _ensure_automation_accordion_open(page)
+            page.click("#btnOpenWatchersModal")
+            _expect(page.locator("#watchersModal")).to_be_visible()
+
+            page.click("#tabActionHistory")
+            _expect(page.locator("#watchersTabPanelHistory")).to_be_visible()
+            _expect(page.locator("#actionHistoryFilterBar")).to_be_visible()
+
+            for selector in (
+                "#actionHistoryStatusAll",
+                "#actionHistoryStatusOk",
+                "#actionHistoryStatusErr",
+                "#actionHistoryCallerFilter",
+                "#actionHistorySearchInput",
+                "#btnActionHistoryReset",
+            ):
+                box = page.locator(selector).bounding_box()
+                assert box is not None, f"Missing bounding box for {selector}"
+                assert box["width"] >= 44, f"{selector} width {box['width']} < 44"
+                assert box["height"] >= 44, f"{selector} height {box['height']} < 44"
+
+            overflows = page.evaluate(
+                """
+                () => {
+                  const bar = document.getElementById('actionHistoryFilterBar');
+                  const panel = document.getElementById('watchersTabPanelHistory');
+                  const list = document.getElementById('actionHistoryList');
+                  return {
+                    bar: bar ? bar.scrollWidth - bar.clientWidth : 0,
+                    panel: panel ? panel.scrollWidth - panel.clientWidth : 0,
+                    list: list ? list.scrollWidth - list.clientWidth : 0,
+                  };
+                }
+                """
+            )
+            assert overflows["bar"] <= 1
+            assert overflows["panel"] <= 1
+            assert overflows["list"] <= 1
+
+
+

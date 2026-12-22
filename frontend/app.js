@@ -343,6 +343,9 @@ const state = {
   actionHistoryLoading: false,
   actionHistoryError: '',
   actionHistoryExpandedSeqs: new Set(),
+  actionHistoryFilterStatus: 'all',
+  actionHistoryFilterCaller: '',
+  actionHistoryFilterQuery: '',
   previewEtags: {},
   previewInFlight: {},
   previewSeq: {},
@@ -519,6 +522,10 @@ const els = {
   watchersTabPanelEvents: document.getElementById('watchersTabPanelEvents'),
   watchersTabPanelHistory: document.getElementById('watchersTabPanelHistory'),
   actionHistoryMeta: document.getElementById('actionHistoryMeta'),
+  actionHistoryFilterBar: document.getElementById('actionHistoryFilterBar'),
+  actionHistoryCallerFilter: document.getElementById('actionHistoryCallerFilter'),
+  actionHistorySearchInput: document.getElementById('actionHistorySearchInput'),
+  btnActionHistoryReset: document.getElementById('btnActionHistoryReset'),
   actionHistoryList: document.getElementById('actionHistoryList'),
   watchersToastStack: document.getElementById('watchersToastStack'),
   toastStack: document.getElementById('toastStack'),
@@ -7810,7 +7817,127 @@ async function disarmWatchersForSelectedSerial() {
   }
 }
 
+const ACTION_HISTORY_SEARCH_DEBOUNCE_MS = 200;
 let actionHistoryRefreshTimer = null;
+let actionHistorySearchTimer = null;
+let actionHistoryRequestSeq = 0;
+let actionHistoryAbortController = null;
+
+function clearActionHistoryTimers() {
+  if (actionHistoryRefreshTimer !== null) {
+    window.clearTimeout(actionHistoryRefreshTimer);
+    actionHistoryRefreshTimer = null;
+  }
+  if (actionHistorySearchTimer !== null) {
+    window.clearTimeout(actionHistorySearchTimer);
+    actionHistorySearchTimer = null;
+  }
+}
+
+function abortActionHistoryRequest() {
+  actionHistoryRequestSeq += 1;
+  if (actionHistoryAbortController) {
+    actionHistoryAbortController.abort();
+    actionHistoryAbortController = null;
+  }
+}
+
+function resolveActionHistoryDeviceLabel(rawSerial) {
+  const serial = String(rawSerial || '');
+  const matchedDev = serial ? state.devices.find((d) => d.serial === serial) : null;
+  return String(matchedDev?.name || serial || '—');
+}
+
+function hasClientActionHistoryFilters() {
+  return (
+    state.actionHistoryFilterStatus !== 'all' ||
+    String(state.actionHistoryFilterQuery || '').trim().length > 0
+  );
+}
+
+function hasActiveActionHistoryFilters() {
+  const pendingInput = String(els.actionHistorySearchInput?.value || '').trim();
+  return (
+    hasClientActionHistoryFilters() ||
+    Boolean(state.actionHistoryFilterCaller) ||
+    pendingInput.length > 0
+  );
+}
+
+function syncActionHistoryFilterControls() {
+  if (els.actionHistoryFilterBar) {
+    const chips = els.actionHistoryFilterBar.querySelectorAll('[data-action-history-status]');
+    for (const chip of chips) {
+      const value = chip.getAttribute('data-action-history-status') || 'all';
+      const active = value === state.actionHistoryFilterStatus;
+      chip.classList.toggle('is-active', active);
+      chip.setAttribute('aria-pressed', String(active));
+    }
+  }
+  if (
+    els.actionHistoryCallerFilter &&
+    els.actionHistoryCallerFilter.value !== state.actionHistoryFilterCaller
+  ) {
+    els.actionHistoryCallerFilter.value = state.actionHistoryFilterCaller;
+  }
+  if (
+    els.actionHistorySearchInput &&
+    actionHistorySearchTimer === null &&
+    els.actionHistorySearchInput.value !== state.actionHistoryFilterQuery
+  ) {
+    els.actionHistorySearchInput.value = state.actionHistoryFilterQuery;
+  }
+  if (els.btnActionHistoryReset) {
+    els.btnActionHistoryReset.disabled = !hasActiveActionHistoryFilters();
+  }
+}
+
+function getFilteredActionHistoryItems() {
+  const status = state.actionHistoryFilterStatus;
+  const needle = String(state.actionHistoryFilterQuery || '').trim().toLowerCase();
+  if (status === 'all' && !needle) {
+    return state.actionHistoryItems;
+  }
+  return state.actionHistoryItems.filter((item) => {
+    const ok = Boolean(item?.ok);
+    if (status === 'ok' && !ok) return false;
+    if (status === 'err' && ok) return false;
+    if (!needle) return true;
+    const rawSerial = String(item?.serial || '');
+    const deviceLabel = resolveActionHistoryDeviceLabel(rawSerial);
+    const haystack = [
+      String(item?.action || ''),
+      String(item?.summary || ''),
+      String(item?.caller || 'cli'),
+      rawSerial,
+      deviceLabel,
+    ];
+    return haystack.some((field) => field.toLowerCase().includes(needle));
+  });
+}
+
+function resetActionHistoryFilters() {
+  if (actionHistorySearchTimer !== null) {
+    window.clearTimeout(actionHistorySearchTimer);
+    actionHistorySearchTimer = null;
+  }
+  const hadCaller = Boolean(state.actionHistoryFilterCaller);
+  state.actionHistoryFilterStatus = 'all';
+  state.actionHistoryFilterCaller = '';
+  state.actionHistoryFilterQuery = '';
+  if (els.actionHistorySearchInput) {
+    els.actionHistorySearchInput.value = '';
+  }
+  if (els.actionHistoryCallerFilter) {
+    els.actionHistoryCallerFilter.value = '';
+  }
+  syncActionHistoryFilterControls();
+  if (hadCaller) {
+    void fetchActionHistory();
+  } else {
+    renderActionHistoryPanel();
+  }
+}
 
 function scheduleActionHistoryRefresh() {
   if (!els.watchersModal?.open || state.watchersActiveTab !== 'action_history') return;
@@ -7965,14 +8092,22 @@ function buildActionHistoryDetailsDrawer(item, seq, drawerId) {
 }
 
 function renderActionHistoryPanel() {
+  syncActionHistoryFilterControls();
+  const filteredItems = getFilteredActionHistoryItems();
+  const clientFiltered = hasClientActionHistoryFilters();
+  const anyFiltered = hasActiveActionHistoryFilters();
+
   if (els.actionHistoryMeta) {
     if (state.actionHistoryError) {
       els.actionHistoryMeta.textContent = `取得エラー: ${state.actionHistoryError}`;
     } else if (state.actionHistoryLoading) {
       els.actionHistoryMeta.textContent = '読み込み中...';
     } else if (state.actionHistoryMeta) {
+      const countLabel = clientFiltered
+        ? `${filteredItems.length} / ${state.actionHistoryItems.length}件`
+        : `${state.actionHistoryItems.length}件`;
       const parts = [
-        `${state.actionHistoryItems.length}件`,
+        countLabel,
         `seq:${Number(state.actionHistoryMeta.latest_seq) || 0}`,
       ];
       els.actionHistoryMeta.textContent = parts.join(' · ');
@@ -7990,16 +8125,41 @@ function renderActionHistoryPanel() {
     listEl.appendChild(errDiv);
     return;
   }
-  if (state.actionHistoryItems.length === 0) {
+  if (state.actionHistoryLoading && state.actionHistoryItems.length === 0) {
+    const loadingDiv = document.createElement('div');
+    loadingDiv.className = 'notify-empty mono';
+    loadingDiv.textContent = '操作履歴を読み込み中...';
+    listEl.appendChild(loadingDiv);
+    return;
+  }
+  if (filteredItems.length === 0) {
+    if (anyFiltered) {
+      const emptyWrap = document.createElement('div');
+      emptyWrap.className = 'notify-empty action-history-empty-filter';
+
+      const msg = document.createElement('div');
+      msg.className = 'mono';
+      msg.textContent = 'フィルタ条件に一致する操作履歴はありません。';
+
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'btn btn-secondary btn-sm notify-touch-target action-history-empty-reset';
+      resetBtn.textContent = 'Reset filters';
+      resetBtn.addEventListener('click', () => {
+        resetActionHistoryFilters();
+      });
+
+      emptyWrap.append(msg, resetBtn);
+      listEl.appendChild(emptyWrap);
+      return;
+    }
     const emptyDiv = document.createElement('div');
     emptyDiv.className = 'notify-empty mono';
-    emptyDiv.textContent = state.actionHistoryLoading
-      ? '操作履歴を読み込み中...'
-      : '操作履歴はありません。';
+    emptyDiv.textContent = '操作履歴はありません。';
     listEl.appendChild(emptyDiv);
     return;
   }
-  for (const item of state.actionHistoryItems) {
+  for (const item of filteredItems) {
     const ok = Boolean(item?.ok);
     const seq = Number(item?.seq) || 0;
     const isExpanded = state.actionHistoryExpandedSeqs.has(seq);
@@ -8043,8 +8203,7 @@ function renderActionHistoryPanel() {
     const metaEl = document.createElement('span');
     metaEl.className = 'automation-event-row__source mono';
     const rawSerial = String(item?.serial || '');
-    const matchedDev = rawSerial ? state.devices.find((d) => d.serial === rawSerial) : null;
-    const deviceLabel = String(matchedDev?.name || rawSerial || '—');
+    const deviceLabel = resolveActionHistoryDeviceLabel(rawSerial);
     const elapsedMs = Number(item?.elapsed_ms) || 0;
     metaEl.textContent = `${deviceLabel} · ${String(item?.action || '—')} · ${elapsedMs}ms`;
     if (rawSerial) {
@@ -8098,6 +8257,13 @@ function renderActionHistoryPanel() {
 }
 
 async function fetchActionHistory() {
+  const reqSeq = ++actionHistoryRequestSeq;
+  if (actionHistoryAbortController) {
+    actionHistoryAbortController.abort();
+  }
+  const controller = new AbortController();
+  actionHistoryAbortController = controller;
+
   state.actionHistoryLoading = true;
   state.actionHistoryError = '';
   if (els.watchersModal?.open && state.watchersActiveTab === 'action_history') {
@@ -8108,7 +8274,13 @@ async function fetchActionHistory() {
     if (state.watchersFilterSerial) {
       qs.set('serial', state.watchersFilterSerial);
     }
-    const data = await apiGet(`/api/action-history?${qs.toString()}`);
+    if (state.actionHistoryFilterCaller) {
+      qs.set('caller', state.actionHistoryFilterCaller);
+    }
+    const data = await apiGet(`/api/action-history?${qs.toString()}`, {
+      signal: controller.signal,
+    });
+    if (reqSeq !== actionHistoryRequestSeq) return;
     state.actionHistoryItems = Array.isArray(data?.items) ? data.items : [];
     const activeSeqs = new Set(state.actionHistoryItems.map((item) => Number(item?.seq) || 0));
     for (const seq of Array.from(state.actionHistoryExpandedSeqs)) {
@@ -8121,8 +8293,11 @@ async function fetchActionHistory() {
       count: Number(data?.count) || 0,
     };
   } catch (err) {
+    if (err?.name === 'AbortError' || reqSeq !== actionHistoryRequestSeq) return;
     state.actionHistoryError = err?.message || '操作履歴の取得に失敗しました';
   } finally {
+    if (reqSeq !== actionHistoryRequestSeq) return;
+    actionHistoryAbortController = null;
     state.actionHistoryLoading = false;
     if (els.watchersModal?.open && state.watchersActiveTab === 'action_history') {
       renderActionHistoryPanel();
@@ -9878,6 +10053,8 @@ function bindEvents() {
       toastStackEl: els.watchersToastStack,
       returnFocusKey: 'watchersModalReturnFocus',
       onBeforeFocusRestore: () => {
+        clearActionHistoryTimers();
+        abortActionHistoryRequest();
         state.actionHistoryExpandedSeqs.clear();
         setButtonBusy(els.btnWatchersRefresh, false);
         setButtonBusy(els.btnWatchersDisarmDevice, false);
@@ -9909,6 +10086,46 @@ function bindEvents() {
 
   els.tabActionHistory?.addEventListener('click', () => {
     setWatchersActiveTab('action_history');
+  });
+
+  els.actionHistoryFilterBar?.addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-action-history-status]');
+    if (!chip || !els.actionHistoryFilterBar.contains(chip)) return;
+    const nextStatus = chip.getAttribute('data-action-history-status') || 'all';
+    if (nextStatus !== 'all' && nextStatus !== 'ok' && nextStatus !== 'err') return;
+    if (state.actionHistoryFilterStatus === nextStatus) return;
+    state.actionHistoryFilterStatus = nextStatus;
+    renderActionHistoryPanel();
+  });
+
+  els.actionHistoryCallerFilter?.addEventListener('change', () => {
+    state.actionHistoryFilterCaller = els.actionHistoryCallerFilter.value || '';
+    syncActionHistoryFilterControls();
+    if (els.watchersModal?.open && state.watchersActiveTab === 'action_history') {
+      void fetchActionHistory();
+    }
+  });
+
+  els.actionHistorySearchInput?.addEventListener('input', () => {
+    const nextQuery = els.actionHistorySearchInput.value || '';
+    if (els.btnActionHistoryReset) {
+      els.btnActionHistoryReset.disabled = !hasActiveActionHistoryFilters();
+    }
+    if (actionHistorySearchTimer !== null) {
+      window.clearTimeout(actionHistorySearchTimer);
+    }
+    actionHistorySearchTimer = window.setTimeout(() => {
+      actionHistorySearchTimer = null;
+      if (!els.watchersModal?.open) return;
+      state.actionHistoryFilterQuery = nextQuery;
+      if (state.watchersActiveTab === 'action_history') {
+        renderActionHistoryPanel();
+      }
+    }, ACTION_HISTORY_SEARCH_DEBOUNCE_MS);
+  });
+
+  els.btnActionHistoryReset?.addEventListener('click', () => {
+    resetActionHistoryFilters();
   });
 
   els.btnWatchersDisarmDevice?.addEventListener('click', () => {
