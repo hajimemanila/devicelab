@@ -11,9 +11,10 @@ import pytest
 from backend import mcp_server as mcp_server_module
 from backend.core.action_history_store import ActionHistoryStore
 from backend.core.drivers.mock_driver import MockFleetDriver
-from backend.core.fleet import Fleet, _parse_and_validate_batch_steps
+from backend.core.fleet import Fleet, _action_history_active, _parse_and_validate_batch_steps
 from backend.core.models import ActionStep, UiNode
 from backend.modules.native_workflow import SUPPORTED_WORKFLOW_ACTIONS
+from backend.wda_proxy import WdaUnavailableError
 
 
 def _sample_alarm_nodes() -> list[UiNode]:
@@ -307,6 +308,277 @@ def test_batch_actions_v2_prevalidation_rejects_invalid_inputs() -> None:
         ]
     )
     assert [s.action for s in parsed] == ["dismiss_keyboard", "set_picker", "tap_ocr"]
+
+
+def _make_isolated_fleet(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[MockFleetDriver, Fleet, ActionHistoryStore]:
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    store = ActionHistoryStore(db_path=tmp_path / "action_history.db", enabled=True)
+    fleet.configure_action_history(store=store, enabled=True)
+    monkeypatch.setattr(
+        driver, "get_ui_tree", lambda _serial, xpath=None: _async_val(_sample_alarm_nodes())
+    )
+    return driver, fleet, store
+
+
+def _mid_sequence_steps(middle_step: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "action": "input_text",
+            "text": "Before",
+            "resource_id": "com.devicelab.app:id/before",
+        },
+        middle_step,
+        {
+            "action": "input_text",
+            "text": "After",
+            "resource_id": "com.devicelab.app:id/after",
+        },
+    ]
+
+
+def _step_for_action(action_name: str) -> tuple[dict[str, Any], str]:
+    if action_name == "dismiss_keyboard":
+        return {"action": "dismiss_keyboard"}, "set_soft_keyboard"
+    if action_name == "swipe_row":
+        return (
+            {
+                "action": "swipe_row",
+                "anchor_text": "08:00",
+                "direction": "left",
+                "duration_ms": 250,
+            },
+            "swipe",
+        )
+    if action_name == "handle_alert":
+        return {"action": "handle_alert", "alert_action": "accept", "optional": False}, (
+            "handle_system_alert"
+        )
+    raise AssertionError(f"Unexpected action_name: {action_name}")
+
+
+def _assert_locks_and_history_released(fleet: Fleet) -> None:
+    assert fleet._locks == {}
+    assert fleet._lock_states == {}
+    assert fleet._lock_waiters == {}
+    assert _action_history_active.get() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action_name", "driver_response"),
+    [
+        (
+            "dismiss_keyboard",
+            {
+                "ok": False,
+                "status": "failed",
+                "soft_keyboard_visible": True,
+                "error": "ime_busy",
+            },
+        ),
+        (
+            "swipe_row",
+            {
+                "ok": False,
+                "status": "failed",
+                "error": "swipe_rejected",
+            },
+        ),
+        (
+            "handle_alert",
+            {
+                "ok": False,
+                "status": "unsupported",
+                "reason": "alert_api_unavailable",
+            },
+        ),
+        (
+            "handle_alert",
+            {
+                "ok": False,
+                "status": "error",
+                "error": "wda_alert_error",
+            },
+        ),
+    ],
+    ids=[
+        "dismiss_keyboard_ok_false",
+        "swipe_row_driver_swipe_failed",
+        "handle_alert_unsupported",
+        "handle_alert_error",
+    ],
+)
+async def test_batch_actions_v2_mid_sequence_soft_failure_aborts_and_releases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action_name: str,
+    driver_response: dict[str, Any],
+) -> None:
+    driver, fleet, store = _make_isolated_fleet(tmp_path, monkeypatch)
+    middle_step, driver_method = _step_for_action(action_name)
+
+    async def _soft_fail(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return dict(driver_response)
+
+    monkeypatch.setattr(driver, driver_method, _soft_fail)
+
+    out = await fleet.batch_actions(
+        "mock-android-01",
+        _mid_sequence_steps(middle_step),
+        return_ui_tree=False,
+    )
+
+    assert out["status"] == "failed"
+    assert out["ok"] is False
+    assert out["failed_step"] == 2
+    assert out["executed"] == 2
+    assert len(out["results"]) == 2
+    assert out["results"][1]["action"] == action_name
+    assert driver._inputs["mock-android-01"]["com.devicelab.app:id/before"] == "Before"
+    assert "com.devicelab.app:id/after" not in driver._inputs["mock-android-01"]
+
+    _assert_locks_and_history_released(fleet)
+
+    data = store.list_actions(limit=20, order="desc")
+    assert data["count"] == 1
+    rows = data["items"]
+    assert len(rows) == 1
+    assert rows[0]["action"] == "batch_actions"
+    assert rows[0]["ok"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action_name", ["handle_alert", "swipe_row", "dismiss_keyboard"])
+@pytest.mark.parametrize(
+    "exc_cls",
+    [RuntimeError, WdaUnavailableError, asyncio.TimeoutError],
+    ids=["runtime_error", "wda_unavailable", "timeout_error"],
+)
+async def test_batch_actions_v2_mid_sequence_exception_propagates_and_cleans_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action_name: str,
+    exc_cls: type[Exception],
+) -> None:
+    driver, fleet, store = _make_isolated_fleet(tmp_path, monkeypatch)
+    middle_step, driver_method = _step_for_action(action_name)
+    err_msg = f"injected {exc_cls.__name__} in {action_name}"
+
+    async def _raise_error(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise exc_cls(err_msg)
+
+    monkeypatch.setattr(driver, driver_method, _raise_error)
+
+    with pytest.raises(exc_cls, match=err_msg):
+        await fleet.batch_actions(
+            "mock-android-01",
+            _mid_sequence_steps(middle_step),
+            return_ui_tree=False,
+        )
+
+    assert driver._inputs["mock-android-01"]["com.devicelab.app:id/before"] == "Before"
+    assert "com.devicelab.app:id/after" not in driver._inputs["mock-android-01"]
+
+    _assert_locks_and_history_released(fleet)
+
+    data = store.list_actions(limit=20, order="desc")
+    assert data["count"] == 1
+    rows = data["items"]
+    assert len(rows) == 1
+    assert rows[0]["action"] == "batch_actions"
+    assert rows[0]["ok"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action_name", ["handle_alert", "swipe_row", "dismiss_keyboard"])
+async def test_batch_actions_v2_mid_sequence_task_cancel_cleans_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action_name: str,
+) -> None:
+    driver, fleet, store = _make_isolated_fleet(tmp_path, monkeypatch)
+    middle_step, driver_method = _step_for_action(action_name)
+    entered = asyncio.Event()
+    blocker = asyncio.Event()
+
+    async def _block_until_cancelled(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        entered.set()
+        await blocker.wait()
+        return {"ok": True}
+
+    monkeypatch.setattr(driver, driver_method, _block_until_cancelled)
+
+    task = asyncio.create_task(
+        fleet.batch_actions(
+            "mock-android-01",
+            _mid_sequence_steps(middle_step),
+            return_ui_tree=False,
+        )
+    )
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert driver._inputs["mock-android-01"]["com.devicelab.app:id/before"] == "Before"
+    assert "com.devicelab.app:id/after" not in driver._inputs["mock-android-01"]
+
+    _assert_locks_and_history_released(fleet)
+
+    # Production currently records ok=True on asyncio.CancelledError; assert single-row logging.
+    data = store.list_actions(limit=20, order="desc")
+    assert data["count"] == 1
+    rows = data["items"]
+    assert len(rows) == 1
+    assert rows[0]["action"] == "batch_actions"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action_name", ["handle_alert", "swipe_row", "dismiss_keyboard"])
+async def test_batch_actions_v2_mid_sequence_wait_for_timeout_cleans_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action_name: str,
+) -> None:
+    driver, fleet, store = _make_isolated_fleet(tmp_path, monkeypatch)
+    middle_step, driver_method = _step_for_action(action_name)
+    entered = asyncio.Event()
+    blocker = asyncio.Event()
+
+    async def _block_forever(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        entered.set()
+        await blocker.wait()
+        return {"ok": True}
+
+    monkeypatch.setattr(driver, driver_method, _block_forever)
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(
+            fleet.batch_actions(
+                "mock-android-01",
+                _mid_sequence_steps(middle_step),
+                return_ui_tree=False,
+            ),
+            timeout=0.05,
+        )
+
+    assert entered.is_set()
+    assert driver._inputs["mock-android-01"]["com.devicelab.app:id/before"] == "Before"
+    assert "com.devicelab.app:id/after" not in driver._inputs["mock-android-01"]
+
+    _assert_locks_and_history_released(fleet)
+
+    # Production currently records ok=True on asyncio.CancelledError; assert single-row logging.
+    data = store.list_actions(limit=20, order="desc")
+    assert data["count"] == 1
+    rows = data["items"]
+    assert len(rows) == 1
+    assert rows[0]["action"] == "batch_actions"
 
 
 async def _async_val[T](value: T) -> T:
