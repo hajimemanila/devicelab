@@ -336,12 +336,16 @@ const state = {
   watchersEventsMeta: null,
   watchersEventsLoading: false,
   watchersEventsError: '',
+  watchersEventsRequestSeq: 0,
+  watchersEventsAbortController: null,
   watchersDisarmInFlight: {},
   watchersActiveTab: 'watchers',
   actionHistoryItems: [],
   actionHistoryMeta: null,
   actionHistoryLoading: false,
   actionHistoryError: '',
+  actionHistoryRequestSeq: 0,
+  actionHistoryAbortController: null,
   actionHistoryExpandedSeqs: new Set(),
   actionHistoryFilterStatus: 'all',
   actionHistoryFilterCaller: '',
@@ -7732,11 +7736,26 @@ function renderWatchersModal() {
   }
 }
 
+function abortWatchersEventsFetch() {
+  const controller = state.watchersEventsAbortController;
+  state.watchersEventsAbortController = null;
+  if (controller && !controller.signal.aborted) {
+    controller.abort();
+  }
+}
+
 async function fetchAutomationEvents() {
+  abortWatchersEventsFetch();
+  const controller = new AbortController();
+  state.watchersEventsAbortController = controller;
+  const reqSeq = ++state.watchersEventsRequestSeq;
+  const isActiveTab = () =>
+    Boolean(els.watchersModal?.open) && state.watchersActiveTab === 'watchers';
+
   state.watchersEventsLoading = true;
   state.watchersEventsError = '';
-  setButtonBusy(els.btnWatchersRefresh, true);
-  if (els.watchersModal?.open) {
+  if (isActiveTab()) {
+    setButtonBusy(els.btnWatchersRefresh, true);
     renderWatchersModal();
   }
   try {
@@ -7744,7 +7763,10 @@ async function fetchAutomationEvents() {
     if (state.watchersFilterSerial) {
       qs.set('serial', state.watchersFilterSerial);
     }
-    const data = await apiGet(`/api/automations/events?${qs.toString()}`);
+    const data = await apiGet(`/api/automations/events?${qs.toString()}`, {
+      signal: controller.signal,
+    });
+    if (reqSeq !== state.watchersEventsRequestSeq) return;
     state.watchersEvents = Array.isArray(data?.events) ? data.events : [];
     state.watchersEventsMeta = {
       latest_seq: Number(data?.latest_seq) || 0,
@@ -7752,12 +7774,20 @@ async function fetchAutomationEvents() {
       has_more: Boolean(data?.has_more),
     };
   } catch (err) {
+    if (crossViewCoordinator.isAbortError(err) || reqSeq !== state.watchersEventsRequestSeq) {
+      return;
+    }
     state.watchersEventsError = err?.message || 'イベント取得に失敗しました';
   } finally {
-    state.watchersEventsLoading = false;
-    setButtonBusy(els.btnWatchersRefresh, false);
-    if (els.watchersModal?.open) {
-      renderWatchersModal();
+    if (state.watchersEventsAbortController === controller) {
+      state.watchersEventsAbortController = null;
+    }
+    if (reqSeq === state.watchersEventsRequestSeq) {
+      state.watchersEventsLoading = false;
+      if (isActiveTab()) {
+        setButtonBusy(els.btnWatchersRefresh, false);
+        renderWatchersModal();
+      }
     }
   }
 }
@@ -7776,7 +7806,9 @@ async function disarmSingleWatcher(watcherId) {
     showToast(`Watcher 解除: ${watcherId}`, 'pass');
     renderGrid();
     renderInspector();
-    await fetchAutomationEvents();
+    if (els.watchersModal?.open && state.watchersActiveTab === 'watchers') {
+      await fetchAutomationEvents();
+    }
   } catch (err) {
     showToast(`Watcher 解除失敗: ${err.message}`, 'fail');
   } finally {
@@ -7806,7 +7838,9 @@ async function disarmWatchersForSelectedSerial() {
     );
     renderGrid();
     renderInspector();
-    await fetchAutomationEvents();
+    if (els.watchersModal?.open && state.watchersActiveTab === 'watchers') {
+      await fetchAutomationEvents();
+    }
   } catch (err) {
     showToast(`一括解除失敗: ${err.message}`, 'fail');
   } finally {
@@ -7820,26 +7854,38 @@ async function disarmWatchersForSelectedSerial() {
 const ACTION_HISTORY_SEARCH_DEBOUNCE_MS = 200;
 let actionHistoryRefreshTimer = null;
 let actionHistorySearchTimer = null;
-let actionHistoryRequestSeq = 0;
-let actionHistoryAbortController = null;
 
-function clearActionHistoryTimers() {
+function clearActionHistoryRefreshTimer() {
   if (actionHistoryRefreshTimer !== null) {
     window.clearTimeout(actionHistoryRefreshTimer);
     actionHistoryRefreshTimer = null;
   }
+}
+
+function clearActionHistoryTimers() {
+  clearActionHistoryRefreshTimer();
   if (actionHistorySearchTimer !== null) {
     window.clearTimeout(actionHistorySearchTimer);
     actionHistorySearchTimer = null;
   }
 }
 
-function abortActionHistoryRequest() {
-  actionHistoryRequestSeq += 1;
-  if (actionHistoryAbortController) {
-    actionHistoryAbortController.abort();
-    actionHistoryAbortController = null;
+function abortActionHistoryFetch() {
+  const controller = state.actionHistoryAbortController;
+  state.actionHistoryAbortController = null;
+  if (controller && !controller.signal.aborted) {
+    controller.abort();
   }
+}
+
+function cancelWatchersModalFetches() {
+  clearActionHistoryTimers();
+  abortWatchersEventsFetch();
+  abortActionHistoryFetch();
+  state.watchersEventsRequestSeq += 1;
+  state.actionHistoryRequestSeq += 1;
+  state.watchersEventsLoading = false;
+  state.actionHistoryLoading = false;
 }
 
 function resolveActionHistoryDeviceLabel(rawSerial) {
@@ -8257,16 +8303,18 @@ function renderActionHistoryPanel() {
 }
 
 async function fetchActionHistory() {
-  const reqSeq = ++actionHistoryRequestSeq;
-  if (actionHistoryAbortController) {
-    actionHistoryAbortController.abort();
-  }
+  clearActionHistoryRefreshTimer();
+  abortActionHistoryFetch();
   const controller = new AbortController();
-  actionHistoryAbortController = controller;
+  state.actionHistoryAbortController = controller;
+  const reqSeq = ++state.actionHistoryRequestSeq;
+  const isActiveTab = () =>
+    Boolean(els.watchersModal?.open) && state.watchersActiveTab === 'action_history';
 
   state.actionHistoryLoading = true;
   state.actionHistoryError = '';
-  if (els.watchersModal?.open && state.watchersActiveTab === 'action_history') {
+  if (isActiveTab()) {
+    setButtonBusy(els.btnWatchersRefresh, true);
     renderActionHistoryPanel();
   }
   try {
@@ -8280,7 +8328,7 @@ async function fetchActionHistory() {
     const data = await apiGet(`/api/action-history?${qs.toString()}`, {
       signal: controller.signal,
     });
-    if (reqSeq !== actionHistoryRequestSeq) return;
+    if (reqSeq !== state.actionHistoryRequestSeq) return;
     state.actionHistoryItems = Array.isArray(data?.items) ? data.items : [];
     const activeSeqs = new Set(state.actionHistoryItems.map((item) => Number(item?.seq) || 0));
     for (const seq of Array.from(state.actionHistoryExpandedSeqs)) {
@@ -8293,28 +8341,49 @@ async function fetchActionHistory() {
       count: Number(data?.count) || 0,
     };
   } catch (err) {
-    if (err?.name === 'AbortError' || reqSeq !== actionHistoryRequestSeq) return;
+    if (crossViewCoordinator.isAbortError(err) || reqSeq !== state.actionHistoryRequestSeq) {
+      return;
+    }
     state.actionHistoryError = err?.message || '操作履歴の取得に失敗しました';
   } finally {
-    if (reqSeq !== actionHistoryRequestSeq) return;
-    actionHistoryAbortController = null;
-    state.actionHistoryLoading = false;
-    if (els.watchersModal?.open && state.watchersActiveTab === 'action_history') {
-      renderActionHistoryPanel();
+    if (state.actionHistoryAbortController === controller) {
+      state.actionHistoryAbortController = null;
+    }
+    if (reqSeq === state.actionHistoryRequestSeq) {
+      state.actionHistoryLoading = false;
+      if (isActiveTab()) {
+        setButtonBusy(els.btnWatchersRefresh, false);
+        renderActionHistoryPanel();
+      }
     }
   }
+}
+
+async function refreshActiveWatchersTab() {
+  if (state.watchersActiveTab === 'action_history') {
+    await fetchActionHistory();
+    return;
+  }
+  await Promise.all([fetchAutomations({ force: true }), fetchAutomationEvents()]);
 }
 
 function setWatchersActiveTab(tab) {
   const nextTab = tab === 'action_history' ? 'action_history' : 'watchers';
   state.watchersActiveTab = nextTab;
+  clearActionHistoryRefreshTimer();
+  if (nextTab === 'action_history') {
+    abortWatchersEventsFetch();
+    state.watchersEventsRequestSeq += 1;
+    state.watchersEventsLoading = false;
+  } else {
+    abortActionHistoryFetch();
+    state.actionHistoryRequestSeq += 1;
+    state.actionHistoryLoading = false;
+  }
+  setButtonBusy(els.btnWatchersRefresh, false);
   renderWatchersModal();
   if (!els.watchersModal?.open) return;
-  if (nextTab === 'action_history') {
-    void fetchActionHistory();
-  } else {
-    void fetchAutomationEvents();
-  }
+  void refreshActiveWatchersTab();
 }
 
 async function openWatchersModal({ serial = '', returnFocusEl = null } = {}) {
@@ -8326,7 +8395,7 @@ async function openWatchersModal({ serial = '', returnFocusEl = null } = {}) {
     registerOpenModal(els.watchersModal);
   }
   renderWatchersModal();
-  await Promise.all([fetchAutomations({ force: true }), fetchAutomationEvents()]);
+  await refreshActiveWatchersTab();
   if (els.watchersModal.open) {
     renderWatchersModal();
   }
@@ -9191,7 +9260,7 @@ function setupWebSocket() {
     automationWsRefreshTimer = window.setTimeout(() => {
       automationWsRefreshTimer = null;
       void fetchAutomations({ force: true });
-      if (els.watchersModal?.open) {
+      if (els.watchersModal?.open && state.watchersActiveTab === 'watchers') {
         void fetchAutomationEvents();
       }
     }, 350);
@@ -10053,8 +10122,7 @@ function bindEvents() {
       toastStackEl: els.watchersToastStack,
       returnFocusKey: 'watchersModalReturnFocus',
       onBeforeFocusRestore: () => {
-        clearActionHistoryTimers();
-        abortActionHistoryRequest();
+        cancelWatchersModalFetches();
         state.actionHistoryExpandedSeqs.clear();
         setButtonBusy(els.btnWatchersRefresh, false);
         setButtonBusy(els.btnWatchersDisarmDevice, false);
@@ -10065,19 +10133,14 @@ function bindEvents() {
   els.watchersSerialFilter?.addEventListener('change', () => {
     state.watchersFilterSerial = els.watchersSerialFilter.value || '';
     renderWatchersModal();
-    if (state.watchersActiveTab === 'action_history') {
-      void fetchActionHistory();
-    } else {
-      void fetchAutomationEvents();
+    if (els.watchersModal?.open) {
+      void refreshActiveWatchersTab();
     }
   });
 
   els.btnWatchersRefresh?.addEventListener('click', () => {
-    if (state.watchersActiveTab === 'action_history') {
-      void fetchActionHistory();
-    } else {
-      void Promise.all([fetchAutomations({ force: true }), fetchAutomationEvents()]);
-    }
+    if (!els.watchersModal?.open) return;
+    void refreshActiveWatchersTab();
   });
 
   els.tabWatcherEvents?.addEventListener('click', () => {

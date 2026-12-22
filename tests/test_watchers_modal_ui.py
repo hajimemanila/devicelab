@@ -622,4 +622,437 @@ def test_action_history_filter_bar_mobile_touch_targets_and_no_overflow(
             assert overflows["list"] <= 1
 
 
+def test_watchers_modal_stale_responses_never_overwrite_newer_results(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Rapid serial filter changes abort prior fetches and ignore out-of-order stale responses."""
+    with run_mock_server(tmp_path) as handle:
+        runner = handle.app.state.automation_runner
+        asyncio.run(
+            runner.event_store.append_async(
+                serial="mock-android-01",
+                source_id="w_android",
+                source_kind="watcher",
+                event_type="triggered",
+                summary="android-stale-event",
+            )
+        )
+        asyncio.run(
+            runner.event_store.append_async(
+                serial="mock-ios-01",
+                source_id="w_ios",
+                source_kind="watcher",
+                event_type="triggered",
+                summary="ios-fresh-event",
+            )
+        )
+        store = handle.app.state.action_history_store
+        store._enabled = True
+        store.record(
+            "mock-android-01",
+            "tap_element",
+            ok=True,
+            elapsed_ms=25,
+            caller="mcp",
+            summary="android-stale-action",
+        )
+        store.record(
+            "mock-ios-01",
+            "swipe",
+            ok=True,
+            elapsed_ms=33,
+            caller="api",
+            summary="ios-fresh-action",
+        )
+
+        with browser_page(1440, 900) as page:
+            page.add_init_script(
+                """
+                (() => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__heldRequests = [];
+                  window.__holdPrefixes = [];
+                  window.fetch = (input, init = {}) => {
+                    const url = typeof input === 'string' ? input : String(input?.url || '');
+                    const shouldHold = window.__holdPrefixes.some((p) => url.includes(p));
+                    if (!shouldHold) {
+                      return origFetch(input, init);
+                    }
+                    const entry = {
+                      url,
+                      aborted: Boolean(init?.signal?.aborted),
+                      release: null,
+                    };
+                    if (init?.signal) {
+                      init.signal.addEventListener('abort', () => {
+                        entry.aborted = true;
+                      });
+                    }
+                    const responsePromise = origFetch(input, { ...init, signal: undefined });
+                    return new Promise((resolve, reject) => {
+                      entry.release = () => responsePromise.then(resolve, reject);
+                      window.__heldRequests.push(entry);
+                    });
+                  };
+                })();
+                """
+            )
+            page.goto(handle.url, wait_until="networkidle")
+            _ensure_automation_accordion_open(page)
+            page.click("#btnOpenWatchersModal")
+            _expect(page.locator("#watchersModal")).to_be_visible()
+            _expect(page.locator("#watchersEventsList .automation-event-row")).to_have_count(2)
+
+            # Hold the first /api/automations/events request (mock-android-01), then switch quickly
+            # to mock-ios-01 so the newer response arrives first and the stale one resolves later.
+            page.evaluate(
+                "() => { window.__holdPrefixes = ["
+                "'/api/automations/events?order=desc&limit=50&serial=mock-android-01']; }"
+            )
+            page.select_option("#watchersSerialFilter", "mock-android-01")
+            page.wait_for_function("() => window.__heldRequests.length === 1")
+
+            page.select_option("#watchersSerialFilter", "mock-ios-01")
+            _expect(page.locator("#watchersEventsList .automation-event-row")).to_have_count(1)
+            _expect(page.locator("#watchersEventsList")).to_contain_text("ios-fresh-event")
+
+            first_ev_aborted = page.evaluate("() => window.__heldRequests[0].aborted")
+            assert first_ev_aborted is True
+
+            # Even if the stale response resolves late without AbortError, seq guard drops it.
+            page.evaluate("() => window.__heldRequests[0].release()")
+            page.wait_for_timeout(120)
+            _expect(page.locator("#watchersEventsList .automation-event-row")).to_have_count(1)
+            _expect(page.locator("#watchersEventsList")).to_contain_text("ios-fresh-event")
+            _expect(page.locator("#watchersEventsList")).not_to_contain_text("android-stale-event")
+
+            # Repeat stale-response rejection test on Action History tab.
+            page.evaluate("() => { window.__heldRequests = []; window.__holdPrefixes = []; }")
+            page.select_option("#watchersSerialFilter", "")
+            page.click("#tabActionHistory")
+            _expect(page.locator("#watchersTabPanelHistory")).to_be_visible()
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(2)
+
+            page.evaluate(
+                "() => { window.__holdPrefixes = ["
+                "'/api/action-history?order=desc&limit=50&serial=mock-android-01']; }"
+            )
+            page.select_option("#watchersSerialFilter", "mock-android-01")
+            page.wait_for_function("() => window.__heldRequests.length === 1")
+
+            page.select_option("#watchersSerialFilter", "mock-ios-01")
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(1)
+            _expect(page.locator("#actionHistoryList")).to_contain_text("ios-fresh-action")
+
+            first_hist_aborted = page.evaluate("() => window.__heldRequests[0].aborted")
+            assert first_hist_aborted is True
+
+            page.evaluate("() => window.__heldRequests[0].release()")
+            page.wait_for_timeout(120)
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(1)
+            _expect(page.locator("#actionHistoryList")).to_contain_text("ios-fresh-action")
+            _expect(page.locator("#actionHistoryList")).not_to_contain_text("android-stale-action")
+
+
+def test_watchers_modal_reopen_on_action_history_fetches_active_tab_only(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Reopening #watchersModal while Action History is active fetches history and not events."""
+    with run_mock_server(tmp_path) as handle:
+        store = handle.app.state.action_history_store
+        store._enabled = True
+        store.record(
+            "mock-android-01",
+            "tap_element",
+            ok=True,
+            elapsed_ms=20,
+            caller="mcp",
+            summary="initial-action-row",
+        )
+
+        event_requests: list[str] = []
+        history_requests: list[str] = []
+        with browser_page(1440, 900) as page:
+            page.on(
+                "request",
+                lambda req: event_requests.append(req.url)
+                if "/api/automations/events" in req.url
+                else (
+                    history_requests.append(req.url)
+                    if "/api/action-history" in req.url
+                    else None
+                ),
+            )
+            page.goto(handle.url, wait_until="networkidle")
+            _ensure_automation_accordion_open(page)
+            page.click("#btnOpenWatchersModal")
+            _expect(page.locator("#watchersModal")).to_be_visible()
+
+            page.click("#tabActionHistory")
+            _expect(page.locator("#watchersTabPanelHistory")).to_be_visible()
+            _expect(page.locator("#actionHistoryList")).to_contain_text("initial-action-row")
+
+            page.click("#btnCloseWatchersModal")
+            _expect(page.locator("#watchersModal")).to_be_hidden()
+
+            store.record(
+                "mock-ios-01",
+                "swipe",
+                ok=True,
+                elapsed_ms=41,
+                caller="api",
+                summary="reopen-fresh-action-row",
+            )
+            event_requests.clear()
+            history_requests.clear()
+
+            page.click("#btnOpenWatchersModal")
+            _expect(page.locator("#watchersModal")).to_be_visible()
+            _expect(page.locator("#watchersTabPanelHistory")).to_be_visible()
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(2)
+            _expect(page.locator("#actionHistoryList")).to_contain_text("reopen-fresh-action-row")
+            assert len(history_requests) == 1
+            assert event_requests == []
+
+
+def test_watchers_modal_refresh_busy_state_and_close_cleanup(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Refresh shows busy state on both tabs, and closing aborts in-flight fetches & timers."""
+    with run_mock_server(tmp_path) as handle:
+        store = handle.app.state.action_history_store
+        store._enabled = True
+        store.record(
+            "mock-android-01",
+            "tap_element",
+            ok=True,
+            elapsed_ms=30,
+            caller="mcp",
+            summary="busy-check-row",
+        )
+
+        history_requests: list[str] = []
+        with browser_page(1440, 900) as page:
+            page.add_init_script(
+                """
+                (() => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__heldRequests = [];
+                  window.__holdPrefixes = [];
+                  window.fetch = (input, init = {}) => {
+                    const url = typeof input === 'string' ? input : String(input?.url || '');
+                    const shouldHold = window.__holdPrefixes.some((p) => url.includes(p));
+                    if (!shouldHold) {
+                      return origFetch(input, init);
+                    }
+                    const entry = {
+                      url,
+                      aborted: Boolean(init?.signal?.aborted),
+                      release: null,
+                    };
+                    return new Promise((resolve, reject) => {
+                      const onAbort = () => {
+                        entry.aborted = true;
+                        const err = new DOMException('Aborted', 'AbortError');
+                        reject(err);
+                      };
+                      if (init?.signal) {
+                        if (init.signal.aborted) {
+                          onAbort();
+                          return;
+                        }
+                        init.signal.addEventListener('abort', onAbort, { once: true });
+                      }
+                      entry.release = () => {
+                        origFetch(input, init).then(resolve, reject);
+                      };
+                      window.__heldRequests.push(entry);
+                    });
+                  };
+
+                  const OrigWS = window.WebSocket;
+                  window.__testWs = null;
+                  window.WebSocket = function (...args) {
+                    const ws = new OrigWS(...args);
+                    window.__testWs = ws;
+                    return ws;
+                  };
+                  window.WebSocket.prototype = OrigWS.prototype;
+                  window.WebSocket.CONNECTING = OrigWS.CONNECTING;
+                  window.WebSocket.OPEN = OrigWS.OPEN;
+                  window.WebSocket.CLOSING = OrigWS.CLOSING;
+                  window.WebSocket.CLOSED = OrigWS.CLOSED;
+                })();
+                """
+            )
+            page.on(
+                "request",
+                lambda req: history_requests.append(req.url)
+                if "/api/action-history" in req.url
+                else None,
+            )
+            page.goto(handle.url, wait_until="networkidle")
+            _ensure_automation_accordion_open(page)
+            page.click("#btnOpenWatchersModal")
+            _expect(page.locator("#watchersModal")).to_be_visible()
+
+            refresh_btn = page.locator("#btnWatchersRefresh")
+
+            # 1. Busy state on Watcher Events tab
+            page.evaluate(
+                "() => { window.__heldRequests = []; "
+                "window.__holdPrefixes = ['/api/automations/events']; }"
+            )
+            refresh_btn.click()
+            page.wait_for_function("() => window.__heldRequests.length === 1")
+            _expect(refresh_btn).to_be_disabled()
+            _expect(refresh_btn).to_have_attribute("aria-busy", "true")
+            assert "is-loading" in (refresh_btn.get_attribute("class") or "")
+
+            page.evaluate("() => window.__heldRequests[0].release()")
+            _expect(refresh_btn).to_be_enabled()
+            _expect(refresh_btn).not_to_have_attribute("aria-busy", "true")
+            assert "is-loading" not in (refresh_btn.get_attribute("class") or "")
+
+            # 2. Busy state on Action History tab
+            page.evaluate("() => { window.__heldRequests = []; window.__holdPrefixes = []; }")
+            page.click("#tabActionHistory")
+            _expect(page.locator("#watchersTabPanelHistory")).to_be_visible()
+            _expect(page.locator("#actionHistoryList .action-history-row")).to_have_count(1)
+
+            page.evaluate(
+                "() => { window.__heldRequests = []; "
+                "window.__holdPrefixes = ['/api/action-history']; }"
+            )
+            refresh_btn.click()
+            page.wait_for_function("() => window.__heldRequests.length === 1")
+            _expect(refresh_btn).to_be_disabled()
+            _expect(refresh_btn).to_have_attribute("aria-busy", "true")
+            assert "is-loading" in (refresh_btn.get_attribute("class") or "")
+
+            page.evaluate("() => window.__heldRequests[0].release()")
+            _expect(refresh_btn).to_be_enabled()
+            _expect(refresh_btn).not_to_have_attribute("aria-busy", "true")
+            assert "is-loading" not in (refresh_btn.get_attribute("class") or "")
+
+            # 3. Closing while Action History refresh is in flight aborts fetch & resets busy state
+            page.evaluate(
+                "() => { window.__heldRequests = []; "
+                "window.__holdPrefixes = ['/api/action-history']; }"
+            )
+            refresh_btn.click()
+            page.wait_for_function("() => window.__heldRequests.length === 1")
+            _expect(refresh_btn).to_be_disabled()
+
+            page.click("#btnCloseWatchersModal")
+            _expect(page.locator("#watchersModal")).to_be_hidden()
+            assert page.evaluate("() => window.__heldRequests[0].aborted") is True
+            _expect(refresh_btn).to_be_enabled()
+            _expect(refresh_btn).not_to_have_attribute("aria-busy", "true")
+
+            # 4. Closing cancels pending actionHistoryRefreshTimer so zero fetches fire while closed
+            page.evaluate("() => { window.__heldRequests = []; window.__holdPrefixes = []; }")
+            page.click("#btnOpenWatchersModal")
+            _expect(page.locator("#watchersModal")).to_be_visible()
+            _expect(page.locator("#watchersTabPanelHistory")).to_be_visible()
+            _expect(refresh_btn).to_be_enabled()
+
+            history_requests.clear()
+            page.evaluate(
+                """
+                () => {
+                  window.__testWs?.dispatchEvent(
+                    new MessageEvent('message', {
+                      data: JSON.stringify({
+                        type: 'action_pulse',
+                        serial: 'mock-android-01',
+                        action: 'tap',
+                        ok: true,
+                      }),
+                    })
+                  );
+                }
+                """
+            )
+            page.click("#btnCloseWatchersModal")
+            _expect(page.locator("#watchersModal")).to_be_hidden()
+            page.wait_for_timeout(400)
+            assert history_requests == []
+
+
+def test_watchers_modal_ws_automation_updated_skips_events_on_action_history_tab(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """WebSocket automation_updated refreshes automations but skips events on Action History tab."""
+    with run_mock_server(tmp_path) as handle:
+        automations_requests: list[str] = []
+        event_requests: list[str] = []
+        with browser_page(1440, 900) as page:
+            page.add_init_script(
+                """
+                (() => {
+                  const OrigWS = window.WebSocket;
+                  window.__testWs = null;
+                  window.WebSocket = function (...args) {
+                    const ws = new OrigWS(...args);
+                    window.__testWs = ws;
+                    return ws;
+                  };
+                  window.WebSocket.prototype = OrigWS.prototype;
+                  window.WebSocket.CONNECTING = OrigWS.CONNECTING;
+                  window.WebSocket.OPEN = OrigWS.OPEN;
+                  window.WebSocket.CLOSING = OrigWS.CLOSING;
+                  window.WebSocket.CLOSED = OrigWS.CLOSED;
+                })();
+                """
+            )
+            page.on(
+                "request",
+                lambda req: event_requests.append(req.url)
+                if "/api/automations/events" in req.url
+                else (
+                    automations_requests.append(req.url)
+                    if req.url.rstrip("/").endswith("/api/automations")
+                    else None
+                ),
+            )
+            page.goto(handle.url, wait_until="networkidle")
+            _ensure_automation_accordion_open(page)
+            page.click("#btnOpenWatchersModal")
+            _expect(page.locator("#watchersModal")).to_be_visible()
+
+            page.click("#tabActionHistory")
+            _expect(page.locator("#watchersTabPanelHistory")).to_be_visible()
+
+            automations_requests.clear()
+            event_requests.clear()
+
+            with page.expect_response(
+                lambda resp: resp.url.rstrip("/").endswith("/api/automations")
+                and resp.status == 200
+            ):
+                page.evaluate(
+                    """
+                    () => {
+                      window.__testWs?.dispatchEvent(
+                        new MessageEvent('message', {
+                          data: JSON.stringify({
+                            type: 'automation_updated',
+                            payload: { active_watcher_count: 0 },
+                          }),
+                        })
+                      );
+                    }
+                    """
+                )
+            page.wait_for_timeout(150)
+            assert len(automations_requests) >= 1
+            assert event_requests == []
+
+
+
 
