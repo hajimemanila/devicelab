@@ -3197,7 +3197,7 @@ function renderIosWdaLiveView(container, dev, status) {
   banner.append(bannerText, retryBtn);
 
   let activePointer = null;
-  let pointerGestureInFlight = false;
+  const inFlightGestures = new Set(); // 'tap' | 'swipe'
   const onPointerDown = (e) => {
     if (state.liveTouchOpenPopover) return;
     if (activePointer || !e.isPrimary) return;
@@ -3228,14 +3228,15 @@ function renderIosWdaLiveView(container, dev, status) {
     } catch {
       // ignore if pointer capture was already released
     }
-    if (pointerGestureInFlight) return;
     const signal = crossViewCoordinator.getLiveTouchSignal();
     if (!signal || signal.aborted) return;
     const endNorm =
       getContainedImagePoint(img, e.clientX, e.clientY, { clamp: true }) || gesture.startNorm;
     const dist = Math.hypot(e.clientX - gesture.startClientX, e.clientY - gesture.startClientY);
-    pointerGestureInFlight = true;
-    if (dist < 10) {
+    const gestureKind = dist < 10 ? 'tap' : 'swipe';
+    if (inFlightGestures.has(gestureKind)) return;
+    inFlightGestures.add(gestureKind);
+    if (gestureKind === 'tap') {
       appendPulseToLayer(pulseLayer, img, {
         serial: dev.serial,
         kind: 'tap',
@@ -3259,7 +3260,7 @@ function renderIosWdaLiveView(container, dev, status) {
           showToast(`WDA タップ失敗: ${err.message}`, 'fail');
         })
         .finally(() => {
-          pointerGestureInFlight = false;
+          inFlightGestures.delete('tap');
         });
     } else {
       appendPulseToLayer(pulseLayer, img, {
@@ -3288,7 +3289,7 @@ function renderIosWdaLiveView(container, dev, status) {
           showToast(`WDA スワイプ失敗: ${err.message}`, 'fail');
         })
         .finally(() => {
-          pointerGestureInFlight = false;
+          inFlightGestures.delete('swipe');
         });
     }
   };
@@ -3478,7 +3479,7 @@ function renderIosWdaLiveView(container, dev, status) {
   state.liveTouchWdaCleanup = () => {
     disposed = true;
     activePointer = null;
-    pointerGestureInFlight = false;
+    inFlightGestures.clear();
     clearReconnectTimer();
     if (wheelTimer !== null) {
       clearTimeout(wheelTimer);
