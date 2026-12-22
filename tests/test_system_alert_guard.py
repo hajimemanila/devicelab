@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ import pytest
 
 from backend import mcp_server as mcp_server_module
 from backend.core.action_history_store import ActionHistoryStore
-from backend.core.drivers.android_adb import AndroidAdbDriver
+from backend.core.drivers.android_adb import AndroidAdbDriver, _parse_foreground_package
 from backend.core.drivers.ios_webkit import IosWebKitDriver
 from backend.core.drivers.mock_driver import MockFleetDriver
 from backend.core.fleet import Fleet, _parse_and_validate_batch_steps
@@ -414,3 +415,379 @@ async def test_android_handle_system_alert_disconnect_oem_and_invalid_action(
     monkeypatch.setattr(driver, "_adb", _adb_oem_pkg)
     res_oem = await driver.handle_system_alert("mock-android-01", "accept")
     assert res_oem["status"] == "no_alert"
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        (
+            "  mCurrentFocus=Window{1234 u0 com.android.permissioncontroller/"
+            "com.android.permissioncontroller.permission.ui.GrantPermissionsActivity}\n",
+            "com.android.permissioncontroller",
+        ),
+        (
+            "  mFocusedApp=ActivityRecord{abcd u0 "
+            "com.google.android.permissioncontroller/.Main t12}\n",
+            "com.google.android.permissioncontroller",
+        ),
+        (
+            "  topResumedActivity=ActivityRecord{ef01 u0 com.example.app/.HomeActivity t5}\n",
+            "com.example.app",
+        ),
+        (
+            "  mResumedActivity: ActivityRecord{2345 u0 "
+            "com.lbe.security.miui/.PermissionActivity t9}\n",
+            "com.lbe.security.miui",
+        ),
+        (
+            "  mResumedActivity: ActivityRecord{2345 u0 com.example.bg/.BgActivity t9}\n"
+            "  mCurrentFocus=Window{1234 u0 com.android.permissioncontroller/.GrantActivity}\n",
+            "com.android.permissioncontroller",
+        ),
+        ("", None),
+        ("mCurrentFocus=null\nFocusedApplication: none\n", None),
+        (
+            "  mCurrentFocus=Window{1234 u0 android/com.android.internal.app.ResolverActivity}\n",
+            None,
+        ),
+    ],
+)
+def test_android_parse_foreground_package_keys_and_unmatched(
+    output: str,
+    expected: str | None,
+) -> None:
+    assert _parse_foreground_package(output) == expected
+
+
+@pytest.mark.asyncio
+async def test_android_read_foreground_package_fallback_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = AndroidAdbDriver()
+    calls: list[tuple[str, ...]] = []
+
+    # 1. dumpsys window succeeds -> returns early without calling dumpsys activity activities
+    async def _adb_window_hit(_serial: str, *args: str, **_kw: Any) -> Any:
+        calls.append(args)
+        return subprocess.CompletedProcess(
+            args=["adb", *args],
+            returncode=0,
+            stdout="mCurrentFocus=Window{1 u0 com.android.permissioncontroller/.Grant}\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(driver, "_adb", _adb_window_hit)
+    assert await driver._read_foreground_package("mock-android-01") == (
+        "com.android.permissioncontroller"
+    )
+    assert calls == [("shell", "dumpsys", "window")]
+
+    # 2. dumpsys window has no match -> falls back to dumpsys activity activities
+    calls.clear()
+
+    async def _adb_fallback_hit(_serial: str, *args: str, **_kw: Any) -> Any:
+        calls.append(args)
+        if args == ("shell", "dumpsys", "window"):
+            return subprocess.CompletedProcess(
+                args=["adb", *args],
+                returncode=0,
+                stdout="mCurrentFocus=null\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(
+            args=["adb", *args],
+            returncode=0,
+            stdout=(
+                "topResumedActivity=ActivityRecord{2 u0 "
+                "com.google.android.permissioncontroller/.Main}\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(driver, "_adb", _adb_fallback_hit)
+    assert await driver._read_foreground_package("mock-android-01") == (
+        "com.google.android.permissioncontroller"
+    )
+    assert calls == [
+        ("shell", "dumpsys", "window"),
+        ("shell", "dumpsys", "activity", "activities"),
+    ]
+
+    # 3. ConnectionError (OSError subclass): None when raise_on_error=False, RuntimeError when True
+    async def _adb_conn_err(_serial: str, *_args: str, **_kw: Any) -> Any:
+        raise ConnectionError("adb server connection reset")
+
+    monkeypatch.setattr(driver, "_adb", _adb_conn_err)
+    assert await driver._read_foreground_package("mock-android-01") is None
+    with pytest.raises(RuntimeError, match="Failed to read foreground package"):
+        await driver._read_foreground_package("mock-android-01", raise_on_error=True)
+    with pytest.raises(RuntimeError, match="Failed to read foreground package"):
+        await driver.handle_system_alert("mock-android-01", "accept")
+
+    # 4. Unexpected RuntimeError propagates immediately from both helpers
+    async def _adb_runtime_err(_serial: str, *_args: str, **_kw: Any) -> Any:
+        raise RuntimeError("unexpected adb runtime failure")
+
+    monkeypatch.setattr(driver, "_adb", _adb_runtime_err)
+    with pytest.raises(RuntimeError, match="unexpected adb runtime failure"):
+        await driver._read_foreground_package("mock-android-01")
+    with pytest.raises(RuntimeError, match="unexpected adb runtime failure"):
+        await driver.handle_system_alert("mock-android-01", "accept")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "oem_pkg",
+    [
+        "com.lbe.security.miui",
+        "com.miui.securitycenter",
+        "com.android.systemui",
+        "android",
+    ],
+)
+async def test_android_handle_system_alert_oem_packages_return_no_alert(
+    oem_pkg: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = AndroidAdbDriver()
+    monkeypatch.setattr(
+        driver, "_read_foreground_package", lambda _s, **_kw: _async_val(oem_pkg)
+    )
+
+    async def _fail_ui_tree(_serial: str) -> list[UiNode]:
+        raise AssertionError("get_ui_tree should not be called for non-permissioncontroller pkgs")
+
+    monkeypatch.setattr(driver, "get_ui_tree", _fail_ui_tree)
+    res = await driver.handle_system_alert("mock-android-01", "accept")
+    assert res == {
+        "ok": False,
+        "status": "no_alert",
+        "serial": "mock-android-01",
+        "foreground_package": oem_pkg,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "nodes", "expected_ref", "expected_text", "expected_tap"),
+    [
+        (
+            "accept",
+            [
+                UiNode(
+                    ref="t1",
+                    **{"class": "android.widget.TextView"},
+                    text="Camera permission required",
+                    bounds="[60,700][1020,820]",
+                ),
+                UiNode(
+                    ref="b1",
+                    **{"class": "android.widget.Button"},
+                    text="While using the app",
+                    bounds="[100,900][980,1020]",
+                    clickable=True,
+                ),
+            ],
+            "b1",
+            "While using the app",
+            {"resource_id": None, "text": "While using the app", "desc": None},
+        ),
+        (
+            "accept",
+            [
+                UiNode(
+                    ref="t2",
+                    **{"class": "android.widget.TextView"},
+                    text="カメラへのアクセス",
+                    bounds="[60,700][1020,820]",
+                ),
+                UiNode(
+                    ref="b2",
+                    **{"class": "android.widget.Button"},
+                    text="許可",
+                    bounds="[100,900][980,1020]",
+                    clickable=True,
+                ),
+            ],
+            "b2",
+            "許可",
+            {"resource_id": None, "text": "許可", "desc": None},
+        ),
+        (
+            "dismiss",
+            [
+                UiNode(
+                    ref="t3",
+                    **{"class": "android.widget.TextView"},
+                    text="カメラへのアクセス",
+                    bounds="[60,700][1020,820]",
+                ),
+                UiNode(
+                    ref="b3",
+                    **{"class": "android.widget.Button"},
+                    text="許可しない",
+                    bounds="[100,1040][980,1160]",
+                    clickable=True,
+                ),
+            ],
+            "b3",
+            "許可しない",
+            {"resource_id": None, "text": "許可しない", "desc": None},
+        ),
+        (
+            "accept",
+            [
+                UiNode(
+                    ref="b4",
+                    **{"class": "android.widget.Button"},
+                    text="",
+                    desc="Only this time",
+                    bounds="[100,900][980,1020]",
+                    clickable=True,
+                ),
+            ],
+            "b4",
+            "",
+            {"resource_id": None, "text": None, "desc": "Only this time"},
+        ),
+        (
+            "dismiss",
+            [
+                UiNode(
+                    ref="b5",
+                    **{"class": "android.widget.Button"},
+                    text="",
+                    desc="Deny",
+                    bounds="[100,1040][980,1160]",
+                    clickable=True,
+                ),
+            ],
+            "b5",
+            "",
+            {"resource_id": None, "text": None, "desc": "Deny"},
+        ),
+    ],
+)
+async def test_android_handle_system_alert_text_and_desc_fallback(
+    action: str,
+    nodes: list[UiNode],
+    expected_ref: str,
+    expected_text: str,
+    expected_tap: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = AndroidAdbDriver()
+    tapped: list[dict[str, Any]] = []
+
+    async def _fake_tap(
+        serial: str,
+        *,
+        text: str | None = None,
+        resource_id: str | None = None,
+        desc: str | None = None,
+    ) -> dict[str, Any]:
+        assert serial == "mock-android-01"
+        tapped.append({"resource_id": resource_id, "text": text, "desc": desc})
+        return {"ok": True, "status": "ok"}
+
+    monkeypatch.setattr(
+        driver,
+        "_read_foreground_package",
+        lambda _s, **_kw: _async_val("com.android.permissioncontroller"),
+    )
+    monkeypatch.setattr(driver, "get_ui_tree", lambda _s: _async_val(nodes))
+    monkeypatch.setattr(driver, "tap_element", _fake_tap)
+
+    res = await driver.handle_system_alert("mock-android-01", action)  # type: ignore[arg-type]
+    assert res["ok"] is True
+    assert res["status"] == "ok"
+    assert res["action"] == action
+    assert res["matched_ref"] == expected_ref
+    assert res["matched_text"] == expected_text
+    assert tapped == [expected_tap]
+
+
+@pytest.mark.asyncio
+async def test_android_handle_system_alert_not_found_and_tap_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = AndroidAdbDriver()
+    monkeypatch.setattr(
+        driver,
+        "_read_foreground_package",
+        lambda _s, **_kw: _async_val("com.google.android.permissioncontroller"),
+    )
+
+    # 1. No matching button -> status="not_found", tap_element not called
+    unmatched_nodes = [
+        UiNode(
+            ref="u1",
+            **{"class": "android.widget.TextView"},
+            text="System notice",
+            bounds="[60,700][1020,820]",
+        ),
+        UiNode(
+            ref="u2",
+            **{"class": "android.widget.Button"},
+            text="Later",
+            bounds="[100,900][980,1020]",
+            clickable=True,
+        ),
+    ]
+
+    async def _fail_tap(*_args: Any, **_kw: Any) -> dict[str, Any]:
+        raise AssertionError("tap_element should not be called when no button matches")
+
+    monkeypatch.setattr(driver, "get_ui_tree", lambda _s: _async_val(unmatched_nodes))
+    monkeypatch.setattr(driver, "tap_element", _fail_tap)
+
+    not_found = await driver.handle_system_alert("mock-android-01", "accept")
+    assert not_found["ok"] is False
+    assert not_found["status"] == "not_found"
+    assert not_found["action"] == "accept"
+    assert not_found["foreground_package"] == "com.google.android.permissioncontroller"
+    assert "No accept button found" in not_found["error"]
+
+    # 2. tap_element failure propagation (ok=False and error status values)
+    matched_nodes = [
+        UiNode(
+            ref="m1",
+            **{"class": "android.widget.Button"},
+            text="While using the app",
+            bounds="[100,900][980,1020]",
+            clickable=True,
+        )
+    ]
+    monkeypatch.setattr(driver, "get_ui_tree", lambda _s: _async_val(matched_nodes))
+
+    for tap_response, expected_status in (
+        ({"ok": False}, "failed"),
+        ({"ok": False, "status": "error"}, "error"),
+        ({"status": "not_found"}, "not_found"),
+        ({"status": "error"}, "error"),
+        ({"status": "failed"}, "failed"),
+    ):
+        monkeypatch.setattr(
+            driver,
+            "tap_element",
+            lambda *_a, _resp=tap_response, **_kw: _async_val(_resp),
+        )
+        res = await driver.handle_system_alert("mock-android-01", "accept")
+        assert res["ok"] is False
+        assert res["status"] == expected_status
+        assert res["matched_ref"] == "m1"
+
+
+@pytest.mark.asyncio
+async def test_android_handle_system_alert_validation_errors() -> None:
+    driver = AndroidAdbDriver()
+    for bad_serial in ("", "   "):
+        with pytest.raises(ValueError):
+            await driver.handle_system_alert(bad_serial, "accept")
+        with pytest.raises(ValueError):
+            await driver._read_foreground_package(bad_serial)
+
+    for bad_action in ("tap", "cancel"):
+        with pytest.raises(ValueError, match="Invalid alert action"):
+            await driver.handle_system_alert("mock-android-01", bad_action)  # type: ignore[arg-type]
+
