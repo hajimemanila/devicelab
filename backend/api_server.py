@@ -72,6 +72,109 @@ from backend.wda_proxy import (
 )
 
 logger = logging.getLogger("devicelab.api")
+
+_LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
+_API_HANDLER_ATTR = "_devicelab_api_handler"
+_POLLING_EXACT_PATHS: frozenset[str] = frozenset(
+    {
+        "/api/automations",
+        "/api/automations/events",
+        "/api/devices",
+        "/api/jobs",
+        "/api/health",
+        "/api/action-history",
+        "/api/dogfood/status",
+    }
+)
+_POLLING_REGEX_PATHS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^/api/devices/[^/]+/screenshot$"),
+    re.compile(r"^/api/devices/[^/]+/inspect$"),
+    re.compile(r"^/api/devices/[^/]+/wda/status$"),
+)
+
+
+class PollingAccessLogFilter(logging.Filter):
+    """Suppress routine 2xx/3xx polling GET access logs unless opted out."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        opt_out = os.environ.get("DEVICELAB_ACCESS_LOG_POLLING", "").strip().lower()
+        if opt_out in {"1", "true", "yes", "on"}:
+            return True
+
+        args = record.args
+        if not isinstance(args, tuple) or len(args) != 5:
+            return True
+
+        _, method, full_path, _, status_code = args
+        if not isinstance(method, str) or method.upper() != "GET":
+            return True
+        if not isinstance(full_path, str):
+            return True
+        if isinstance(status_code, bool):
+            return True
+        try:
+            code = int(status_code)
+        except (TypeError, ValueError):
+            return True
+
+        if not (200 <= code <= 399):
+            return True
+
+        path = urlsplit(full_path).path
+        if path in _POLLING_EXACT_PATHS:
+            return False
+        return not any(pattern.fullmatch(path) for pattern in _POLLING_REGEX_PATHS)
+
+
+def _ensure_timestamped_formatter(handler: logging.Handler) -> None:
+    """Idempotently prepend %(asctime)s with an ISO-like datefmt to a handler formatter."""
+    formatter = handler.formatter
+    if formatter is None:
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s: %(message)s", datefmt=_LOG_DATEFMT)
+        )
+        return
+    if formatter.usesTime():
+        return
+    style = getattr(formatter, "_style", None)
+    current_fmt = getattr(formatter, "_fmt", None) or getattr(style, "_fmt", None)
+    if (
+        isinstance(style, logging.PercentStyle)
+        and isinstance(current_fmt, str)
+        and "%(asctime)" not in current_fmt
+    ):
+        new_fmt = f"%(asctime)s {current_fmt}"
+        formatter._fmt = new_fmt
+        style._fmt = new_fmt
+        if not formatter.datefmt:
+            formatter.datefmt = _LOG_DATEFMT
+
+
+def configure_api_logging() -> None:
+    """Idempotently configure uvicorn access filtering, log timestamps, and devicelab.api output."""
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, PollingAccessLogFilter) for f in access_logger.filters):
+        access_logger.addFilter(PollingAccessLogFilter())
+
+    for logger_name in ("uvicorn", "uvicorn.access", "uvicorn.error"):
+        for handler in logging.getLogger(logger_name).handlers:
+            _ensure_timestamped_formatter(handler)
+
+    api_logger = logging.getLogger("devicelab.api")
+    if api_logger.level == logging.NOTSET or api_logger.level > logging.INFO:
+        api_logger.setLevel(logging.INFO)
+    api_logger.propagate = True
+    if not any(getattr(h, _API_HANDLER_ATTR, False) for h in api_logger.handlers):
+        api_handler = logging.StreamHandler()
+        api_handler.setLevel(logging.INFO)
+        api_handler.setFormatter(
+            logging.Formatter(
+                "%(asctime)s %(levelname)s [%(name)s] %(message)s",
+                datefmt=_LOG_DATEFMT,
+            )
+        )
+        setattr(api_handler, _API_HANDLER_ATTR, True)
+        api_logger.addHandler(api_handler)
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 PREVIEW_CACHE_TTL_SEC = 0.8
 DEFAULT_SCREENSHOT_CONCURRENCY = 4
@@ -740,6 +843,7 @@ def create_app(
         else "ephemeral"
     )
     token = api_token or generate_api_token()
+    configure_api_logging()
     logger.info("DeviceLab API ready (driver=%s, token=%s)", runtime.driver_mode, token_status)
 
     runtime.fleet.configure_action_pulse(mode="direct")
@@ -780,6 +884,7 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        configure_api_logging()
         wifi_task: asyncio.Task[list[str]] | None = None
         pulse_task: asyncio.Task[None] | None = None
         if runtime.driver_mode in {"android", "hybrid"}:
