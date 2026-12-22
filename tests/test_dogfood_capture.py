@@ -42,9 +42,14 @@ def test_build_recording_command_ios_and_android(tmp_path: Path) -> None:
         base_url="http://127.0.0.1:8801",
     )
     assert ios_cmd[0] == "/opt/homebrew/bin/ffmpeg"
+    assert "-use_wallclock_as_timestamps" in ios_cmd
+    wall_idx = ios_cmd.index("-use_wallclock_as_timestamps")
+    in_idx = ios_cmd.index("-i")
+    assert wall_idx < in_idx and ios_cmd[wall_idx + 1] == "1"
+    assert "-fps_mode" in ios_cmd and ios_cmd[ios_cmd.index("-fps_mode") + 1] == "cfr"
     assert "h264_videotoolbox" in ios_cmd
     assert "-t" in ios_cmd and ios_cmd[ios_cmd.index("-t") + 1] == "120"
-    assert "fps=4,scale='min(720,iw)':-2" in ios_cmd
+    assert "setpts=PTS-STARTPTS,fps=4,scale='min(720,iw)':-2" in ios_cmd
     assert any(part.endswith("/wda/mjpeg") for part in ios_cmd)
     assert ios_cmd[-1] == str(out_mp4)
 
@@ -154,6 +159,7 @@ def test_run_mode_stops_recorder_on_nonzero_and_exception_and_masks_udid(
     )
     monkeypatch.setattr(dc, "probe_video_duration_sec", lambda _p: 3.5)
     monkeypatch.setattr(dc, "_launch_recorder", _fake_launch)
+    monkeypatch.setattr(dc, "FIRST_FRAME_WAIT_TIMEOUT_SEC", 0.0)
     monkeypatch.setattr(dc.subprocess, "run", _fake_subproc_run)
 
     # Case 1: non-zero exit
@@ -351,3 +357,49 @@ def test_start_stop_bundle_includes_sync_metadata(
     assert meta["recording_started_at_source"] == "duration_backcalc"
     assert hist["recording_started_at_epoch"] == 2002.0
     assert hist["items"][0]["video_offset_sec"] == 1.5
+
+
+def test_wait_for_first_frame_ready_exit_and_timeout(tmp_path: Path) -> None:
+    log_path = tmp_path / "recorder.log"
+
+    class _AliveProc:
+        def poll(self) -> int | None:
+            return None
+
+    class _ExitedProc:
+        def poll(self) -> int:
+            return 1
+
+    # Ready immediately when frame >= 1 appears
+    log_path.write_text("frame=    0 fps=0.0\nframe=    1 fps=0.8\n", encoding="utf-8")
+    assert (
+        dc._wait_for_first_frame(
+            log_path, _AliveProc(), timeout_sec=0.5, poll_interval_sec=0.01
+        )
+        is True
+    )
+
+    # Early exit without frame >= 1 returns False
+    log_path.write_text("frame=    0 fps=0.0\n", encoding="utf-8")
+    assert (
+        dc._wait_for_first_frame(
+            log_path, _ExitedProc(), timeout_sec=0.5, poll_interval_sec=0.01
+        )
+        is False
+    )
+
+    # Timeout without frame >= 1 returns False quickly
+    assert (
+        dc._wait_for_first_frame(
+            log_path, _AliveProc(), timeout_sec=0.05, poll_interval_sec=0.01
+        )
+        is False
+    )
+
+    # Zero timeout returns False immediately
+    assert (
+        dc._wait_for_first_frame(
+            log_path, _AliveProc(), timeout_sec=0.0, poll_interval_sec=0.01
+        )
+        is False
+    )

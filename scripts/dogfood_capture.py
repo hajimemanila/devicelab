@@ -35,9 +35,12 @@ DEFAULT_FFPROBE_BIN = "/opt/homebrew/bin/ffprobe"
 DEFAULT_SCRCPY_BIN = "/opt/homebrew/bin/scrcpy"
 DEFAULT_MAX_SECONDS = 180
 MAX_SECONDS_LIMIT = 600
+FIRST_FRAME_WAIT_TIMEOUT_SEC = 3.0
+FIRST_FRAME_POLL_INTERVAL_SEC = 0.1
 ACTIVE_STATE_FILENAME = ".active_capture.json"
 TOKEN_META_RE = re.compile(r'<meta\s+name="devicelab-token"\s+content="([^"]+)"')
 SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+FIRST_FRAME_RE = re.compile(r"frame=\s*[1-9]\d*")
 
 
 def _repo_root() -> Path:
@@ -191,6 +194,8 @@ def build_recording_command(
         return [
             bin_path,
             "-y",
+            "-use_wallclock_as_timestamps",
+            "1",
             "-f",
             "mpjpeg",
             "-i",
@@ -198,7 +203,9 @@ def build_recording_command(
             "-t",
             str(bounded_sec),
             "-vf",
-            "fps=4,scale='min(720,iw)':-2",
+            "setpts=PTS-STARTPTS,fps=4,scale='min(720,iw)':-2",
+            "-fps_mode",
+            "cfr",
             "-c:v",
             "h264_videotoolbox",
             "-b:v",
@@ -546,6 +553,37 @@ def _finalize_bundle(
     }
 
 
+def _wait_for_first_frame(
+    log_path: Path,
+    proc: Any,
+    *,
+    timeout_sec: float | None = None,
+    poll_interval_sec: float = FIRST_FRAME_POLL_INTERVAL_SEC,
+) -> bool:
+    """Wait briefly for iOS ffmpeg to log frame >= 1; return False on timeout or early exit."""
+    eff_timeout = (
+        FIRST_FRAME_WAIT_TIMEOUT_SEC if timeout_sec is None else float(timeout_sec)
+    )
+    if eff_timeout <= 0.0:
+        return False
+    deadline = time.monotonic() + eff_timeout
+    while True:
+        try:
+            if log_path.exists():
+                text = log_path.read_text(encoding="utf-8", errors="ignore")
+                if FIRST_FRAME_RE.search(text):
+                    return True
+        except OSError:
+            pass
+        poll_fn = getattr(proc, "poll", None)
+        if callable(poll_fn) and poll_fn() is not None:
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return False
+        time.sleep(min(float(poll_interval_sec), remaining))
+
+
 def _launch_recorder(cmd: list[str], log_path: Path) -> subprocess.Popen[bytes]:
     with log_path.open("ab") as log_fp:
         return subprocess.Popen(
@@ -589,6 +627,8 @@ def cmd_run(
     started_at = datetime.now(UTC).isoformat()
     popen_at_epoch = round(time.time(), 3)
     rec_proc = _launch_recorder(rec_cmd, log_path)
+    if dev["platform"] == "ios":
+        _wait_for_first_frame(log_path, rec_proc)
     cmd_rc = 1
     try:
         completed = subprocess.run(command, check=False, shell=False)
@@ -660,6 +700,8 @@ def cmd_start(
     started_at = datetime.now(UTC).isoformat()
     popen_at_epoch = round(time.time(), 3)
     rec_proc = _launch_recorder(rec_cmd, log_path)
+    if dev["platform"] == "ios":
+        _wait_for_first_frame(log_path, rec_proc)
 
     state_payload: dict[str, Any] = {
         "pid": int(rec_proc.pid),
