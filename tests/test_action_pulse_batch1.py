@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -11,7 +13,12 @@ from fastapi.testclient import TestClient
 
 from backend.api_server import create_app
 from backend.automations.ocr_vision import OcrBox
-from backend.core.action_pulse_store import ActionPulseStore
+from backend.core.action_pulse_store import (
+    ActionPulseStore,
+    build_action_pulse_payload,
+    clamp_pct,
+    resolve_action_pulse_db_path,
+)
 from backend.core.drivers.android_adb import AndroidAdbDriver
 from backend.core.drivers.ios_webkit import IosWebKitDriver
 from backend.core.drivers.mock_driver import MockFleetDriver
@@ -505,4 +512,351 @@ def test_clamp_pct_non_finite_values_return_zero() -> None:
     assert clamp_pct(float("-inf")) == 0.0
 
 
+def test_clamp_pct_and_build_action_pulse_payload_edge_cases() -> None:
+    # Coordinate clamping: out-of-range, non-finite, and 2-decimal rounding
+    assert clamp_pct(-0.01) == 0.0
+    assert clamp_pct(-50.0) == 0.0
+    assert clamp_pct(100.01) == 100.0
+    assert clamp_pct(123.456) == 100.0
+    assert clamp_pct(0) == 0.0
+    assert clamp_pct(100) == 100.0
+    assert clamp_pct(42.346) == 42.35
+    assert clamp_pct(float("nan")) == 0.0
+    assert clamp_pct(float("inf")) == 0.0
+    assert clamp_pct(float("-inf")) == 0.0
 
+    # Unknown kind/source fallbacks, duration_ms clamping, coordinate clamping, finite ts
+    payload = build_action_pulse_payload(
+        serial="mock-ios-01",
+        kind="unknown_gesture",
+        source="unknown_source",
+        x_pct=150.5,
+        y_pct=-12.3,
+        x2_pct=float("nan"),
+        y2_pct=float("inf"),
+        duration_ms=9999,
+        ok=False,
+        ts=1700000000.25,
+        seq=7,
+    )
+    assert set(payload.keys()) == _ALLOWED_PULSE_KEYS
+    assert payload["type"] == "action_pulse"
+    assert payload["seq"] == 7
+    assert payload["serial"] == "mock-ios-01"
+    assert payload["kind"] == "tap"
+    assert payload["source"] == "tap_coordinates"
+    assert payload["x_pct"] == 100.0
+    assert payload["y_pct"] == 0.0
+    assert payload["x2_pct"] == 0.0
+    assert payload["y2_pct"] == 0.0
+    assert payload["duration_ms"] == 3000
+    assert payload["ok"] is False
+    assert payload["ts"] == 1700000000.25
+
+    # Negative duration_ms clamps to 0; optional x2_pct/y2_pct stay None
+    neg_dur = build_action_pulse_payload(
+        serial="mock-ios-01",
+        kind="picker",
+        source="set_picker_value",
+        x_pct=float("-inf"),
+        y_pct=50.129,
+        duration_ms=-250,
+        ts=1700000001.0,
+    )
+    assert neg_dur["kind"] == "picker"
+    assert neg_dur["source"] == "set_picker_value"
+    assert neg_dur["x_pct"] == 0.0
+    assert neg_dur["y_pct"] == 50.13
+    assert neg_dur["x2_pct"] is None
+    assert neg_dur["y2_pct"] is None
+    assert neg_dur["duration_ms"] == 0
+    assert neg_dur["seq"] is None
+
+    # Non-finite or None ts falls back to a finite current timestamp
+    before = time.time()
+    for bad_ts in (None, float("nan"), float("inf"), float("-inf")):
+        p = build_action_pulse_payload(
+            serial="mock-ios-01",
+            kind="swipe",
+            source="swipe",
+            x_pct=10.0,
+            y_pct=20.0,
+            ts=bad_ts,
+        )
+        assert math.isfinite(p["ts"])
+        assert before - 1.0 <= p["ts"] <= time.time() + 1.0
+
+    # Unknown keyword arguments must raise TypeError to protect the 12-key contract
+    with pytest.raises(TypeError):
+        build_action_pulse_payload(
+            serial="mock-ios-01",
+            kind="tap",
+            source="tap_ocr_text",
+            x_pct=10.0,
+            y_pct=20.0,
+            text="SECRET OTP 123456",  # type: ignore[call-arg]
+        )
+
+
+def test_resolve_action_pulse_db_path_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in (
+        "DEVICELAB_ACTION_PULSE_DB_PATH",
+        "DEVICELAB_AUTOMATION_STATE_PATH",
+        "DEVICELAB_OUTPUT_DIR",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    explicit_db = tmp_path / "explicit" / "custom_pulses.db"
+    state_file = tmp_path / "state_dir" / "automations_state.json"
+    default_dir = tmp_path / "default_dir"
+    output_dir = tmp_path / "output_dir"
+
+    # 1. DEVICELAB_ACTION_PULSE_DB_PATH wins over all other sources
+    monkeypatch.setenv("DEVICELAB_ACTION_PULSE_DB_PATH", str(explicit_db))
+    monkeypatch.setenv("DEVICELAB_AUTOMATION_STATE_PATH", str(state_file))
+    monkeypatch.setenv("DEVICELAB_OUTPUT_DIR", str(output_dir))
+    assert resolve_action_pulse_db_path(default_dir=default_dir) == explicit_db
+
+    # 2. Whitespace-only pulse path falls through to DEVICELAB_AUTOMATION_STATE_PATH parent
+    monkeypatch.setenv("DEVICELAB_ACTION_PULSE_DB_PATH", "   ")
+    assert (
+        resolve_action_pulse_db_path(default_dir=default_dir)
+        == state_file.parent / "action_pulses.db"
+    )
+
+    # 3. default_dir wins over DEVICELAB_OUTPUT_DIR when pulse/state env vars are unset
+    monkeypatch.delenv("DEVICELAB_ACTION_PULSE_DB_PATH", raising=False)
+    monkeypatch.delenv("DEVICELAB_AUTOMATION_STATE_PATH", raising=False)
+    assert resolve_action_pulse_db_path(default_dir=default_dir) == default_dir / "action_pulses.db"
+
+    # 4. DEVICELAB_OUTPUT_DIR applies when default_dir is None
+    assert resolve_action_pulse_db_path() == output_dir / "action_pulses.db"
+
+    # 5. Repo default audit_output/action_pulses.db when all env vars are unset
+    monkeypatch.delenv("DEVICELAB_OUTPUT_DIR", raising=False)
+    repo_default = resolve_action_pulse_db_path()
+    assert repo_default.name == "action_pulses.db"
+    assert repo_default.parent.name == "audit_output"
+
+
+def test_action_pulse_store_fresh_row_clamping_and_12_key_stripping(tmp_path: Path) -> None:
+    db_path = tmp_path / "fresh_sanitized.db"
+    store = ActionPulseStore(db_path, max_rows=10)
+    now = time.time()
+
+    seq1 = store.append(
+        {
+            "serial": "mock-ios-01",
+            "kind": "invalid_kind",
+            "source": "invalid_source",
+            "x_pct": 123.456,
+            "y_pct": -5.0,
+            "x2_pct": float("nan"),
+            "y2_pct": float("inf"),
+            "duration_ms": 9999,
+            "ok": True,
+            "ts": now,
+            "text": "SECRET OTP 999999",
+            "pattern": "SECRET",
+            "otp": "999999",
+            "type": "spoofed_type",
+            "seq": 999,
+        }
+    )
+    seq2 = store.append(
+        {
+            "serial": "mock-ios-01",
+            "kind": "swipe",
+            "source": "swipe",
+            "x_pct": float("-inf"),
+            "y_pct": float("nan"),
+            "x2_pct": 200.0,
+            "y2_pct": -10.0,
+            "duration_ms": -50,
+            "ok": False,
+            "ts": now,
+            "text": "do-not-leak",
+            "otp": "123456",
+        }
+    )
+    assert seq1 == 1
+    assert seq2 == 2
+
+    pulses, last_seq = store.fetch_since(0, now=now)
+    assert last_seq == 2
+    assert len(pulses) == 2
+
+    first, second = pulses
+    for ev in pulses:
+        assert set(ev.keys()) == _ALLOWED_PULSE_KEYS
+        assert ev["type"] == "action_pulse"
+        for forbidden in ("text", "pattern", "otp"):
+            assert forbidden not in ev
+
+    assert first["seq"] == 1
+    assert first["kind"] == "tap"
+    assert first["source"] == "tap_coordinates"
+    assert first["x_pct"] == 100.0
+    assert first["y_pct"] == 0.0
+    assert first["x2_pct"] == 0.0
+    assert first["y2_pct"] == 0.0
+    assert first["duration_ms"] == 3000
+    assert first["ok"] is True
+
+    assert second["seq"] == 2
+    assert second["kind"] == "swipe"
+    assert second["source"] == "swipe"
+    assert second["x_pct"] == 0.0
+    assert second["y_pct"] == 0.0
+    assert second["x2_pct"] == 100.0
+    assert second["y2_pct"] == 0.0
+    assert second["duration_ms"] == 0
+    assert second["ok"] is False
+
+
+def test_action_pulse_store_append_validation_and_fetch_since_bounds(tmp_path: Path) -> None:
+    db_path = tmp_path / "bounds_pulses.db"
+    store = ActionPulseStore(db_path, max_rows=205)
+    now = time.time()
+
+    # Empty/missing serial or invalid duration_ms must return None without persisting
+    assert store.append({"serial": "", "x_pct": 10.0, "y_pct": 20.0, "ts": now}) is None
+    assert store.append({"x_pct": 10.0, "y_pct": 20.0, "ts": now}) is None
+    assert (
+        store.append(
+            {
+                "serial": "mock-ios-01",
+                "x_pct": 10.0,
+                "y_pct": 20.0,
+                "duration_ms": "not-an-int",
+                "ts": now,
+            }
+        )
+        is None
+    )
+    assert (
+        store.append(
+            {
+                "serial": "mock-ios-01",
+                "x_pct": 10.0,
+                "y_pct": 20.0,
+                "duration_ms": None,
+                "ts": now,
+            }
+        )
+        is None
+    )
+    assert (
+        store.append(
+            {
+                "serial": "mock-ios-01",
+                "x_pct": 10.0,
+                "y_pct": 20.0,
+                "duration_ms": float("nan"),
+                "ts": now,
+            }
+        )
+        is None
+    )
+    assert store.latest_seq() == 0
+
+    # Empty store with negative since_seq clamps since_seq to 0
+    assert store.fetch_since(-10, now=now) == ([], 0)
+
+    # Seed 205 fresh rows (first row slightly older to test max_age_sec floor)
+    for idx in range(205):
+        row_ts = now - 0.1 if idx == 0 else now
+        seq = store.append(
+            {
+                "serial": "mock-ios-01",
+                "kind": "tap",
+                "source": "tap_coordinates",
+                "x_pct": 10.0,
+                "y_pct": 20.0,
+                "ts": row_ts,
+            }
+        )
+        assert seq == idx + 1
+
+    # Negative since_seq clamps to 0; limit <= 0 clamps to 1
+    one_row, last_one = store.fetch_since(-5, limit=0, max_age_sec=5.0, now=now)
+    assert len(one_row) == 1
+    assert one_row[0]["seq"] == 1
+    assert last_one == 1
+
+    one_row_neg, last_one_neg = store.fetch_since(-1, limit=-20, max_age_sec=5.0, now=now)
+    assert len(one_row_neg) == 1
+    assert one_row_neg[0]["seq"] == 1
+    assert last_one_neg == 1
+
+    # limit > 200 clamps to 200
+    capped, last_capped = store.fetch_since(0, limit=500, max_age_sec=5.0, now=now)
+    assert len(capped) == 200
+    assert capped[0]["seq"] == 1
+    assert capped[-1]["seq"] == 200
+    assert last_capped == 200
+
+    # Negative max_age_sec clamps to 0.0: ts == now - 0.1 is excluded, ts == now is included
+    zero_age, last_zero_age = store.fetch_since(0, limit=2, max_age_sec=-5.0, now=now)
+    assert [ev["seq"] for ev in zero_age] == [2]
+    assert last_zero_age == 2
+
+
+def test_action_pulse_store_deleted_db_reads_and_fresh_recreation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "deleted_pulses.db"
+    store = ActionPulseStore(db_path, max_rows=10)
+    now = time.time()
+
+    seq1 = store.append(
+        {
+            "serial": "mock-ios-01",
+            "kind": "tap",
+            "source": "tap_coordinates",
+            "x_pct": 25.0,
+            "y_pct": 75.0,
+            "ts": now,
+        }
+    )
+    assert seq1 == 1
+
+    # Delete DB file and any WAL/SHM sidecars on disk
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        if p.exists():
+            p.unlink()
+
+    # Existing store must return ([], 0) without crashing on fetch_since(0)
+    assert store.fetch_since(0, now=now) == ([], 0)
+
+    # Fresh ActionPulseStore on the same path recreates schema and persists cleanly
+    fresh_store = ActionPulseStore(db_path, max_rows=10)
+    seq_fresh = fresh_store.append(
+        {
+            "serial": "mock-ios-01",
+            "kind": "picker",
+            "source": "set_picker_value",
+            "x_pct": 40.0,
+            "y_pct": 60.0,
+            "ts": now,
+        }
+    )
+    assert seq_fresh == 1
+    pulses, last_seq = fresh_store.fetch_since(0, now=now)
+    assert last_seq == 1
+    assert len(pulses) == 1
+    assert set(pulses[0].keys()) == _ALLOWED_PULSE_KEYS
+    assert pulses[0]["source"] == "set_picker_value"
+
+    # Fail-safe exception handling in fetch_since returns ([], clean_since) on SQLite errors
+    def _boom() -> sqlite3.Connection:
+        raise sqlite3.OperationalError("no such table: action_pulses")
+
+    monkeypatch.setattr(fresh_store, "_connect", _boom)
+    assert fresh_store.fetch_since(5, now=now) == ([], 5)
+    assert fresh_store.fetch_since(-3, now=now) == ([], 0)
