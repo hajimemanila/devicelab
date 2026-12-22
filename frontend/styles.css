@@ -3962,6 +3962,7 @@ dialog.audit-modal::backdrop {
 
 /* Fullscreen Live Touch Modal */
 dialog.live-touch-modal {
+  --lt-toolbar-width: 48px;
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border-strong);
@@ -4200,8 +4201,8 @@ dialog.live-touch-modal::backdrop {
 }
 
 .live-touch-toolbar {
-  width: 48px;
-  flex: 0 0 48px;
+  width: var(--lt-toolbar-width);
+  flex: 0 0 var(--lt-toolbar-width);
   height: 100%;
   overflow-y: auto;
   overflow-x: hidden;
@@ -4474,7 +4475,7 @@ dialog.live-touch-modal::backdrop {
   top: 0;
   left: 0;
   bottom: 0;
-  right: 48px;
+  right: var(--lt-toolbar-width);
   z-index: 5;
   display: flex;
   align-items: center;
@@ -5515,13 +5516,9 @@ dialog.live-touch-modal::backdrop {
     height: 100%;
   }
 
-  .live-touch-toolbar {
-    width: 56px;
-    flex: 0 0 56px;
-  }
-
   @media (min-height: 501px) {
     .live-touch-toolbar {
+      padding-bottom: 24px;
       -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent 100%);
       mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent 100%);
     }
@@ -5535,7 +5532,58 @@ dialog.live-touch-modal::backdrop {
     flex: 0 0 var(--touch-target-primary);
   }
 
+  .lt-popover__close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: var(--touch-target-primary);
+    min-height: var(--touch-target-primary);
+    padding: 0;
+    touch-action: manipulation;
+  }
+
+  .lt-checkbox-row {
+    min-height: var(--touch-target-primary);
+    gap: 8px;
+    touch-action: manipulation;
+  }
+
+  .lt-checkbox-row input[type="checkbox"] {
+    width: var(--touch-checkbox-size);
+    height: var(--touch-checkbox-size);
+    flex-shrink: 0;
+  }
+
+  #btnLiveTouchSendText {
+    min-width: var(--touch-target-primary);
+    min-height: var(--touch-target-primary);
+    padding: 8px 14px;
+    touch-action: manipulation;
+  }
+
+  .lt-shortcut-item {
+    display: inline-flex;
+    align-items: center;
+    min-width: var(--touch-target-primary);
+    min-height: var(--touch-target-primary);
+    padding: 10px 12px;
+    touch-action: manipulation;
+  }
+
+  .lt-shortcut-row .lt-shortcut-item {
+    justify-content: center;
+  }
+
+  .live-touch-wda__retry-btn {
+    height: auto;
+    min-width: var(--touch-target-primary);
+    min-height: var(--touch-target-primary);
+    padding: 8px 14px;
+    touch-action: manipulation;
+  }
+
   dialog.live-touch-modal {
+    --lt-toolbar-width: 56px;
     width: var(--live-touch-modal-width, min(520px, calc(100vw - var(--sal) - var(--sar) - 16px)));
     max-width: min(94vw, calc(100vw - var(--sal) - var(--sar) - 16px));
     height: min(90vh, calc(100vh - var(--sat) - var(--sab) - 16px));
@@ -5772,6 +5820,7 @@ dialog.live-touch-modal::backdrop {
   }
 
   dialog.live-touch-modal {
+    --lt-toolbar-width: 148px;
     width: calc(100vw - var(--sal) - var(--sar));
     max-width: calc(100vw - var(--sal) - var(--sar));
     height: calc(100vh - var(--sat) - var(--sab));
@@ -5803,7 +5852,7 @@ dialog.live-touch-modal::backdrop {
   .live-touch-modal__nav .btn-sm:not(#btnCloseLiveTouch) {
     position: relative;
     min-width: var(--touch-target-primary);
-    min-height: var(--touch-target-compact);
+    min-height: var(--touch-target-primary);
     padding: 4px 10px;
   }
 
@@ -5825,8 +5874,6 @@ dialog.live-touch-modal::backdrop {
   }
 
   .live-touch-toolbar {
-    width: 148px;
-    flex: 0 0 148px;
     display: grid;
     grid-template-columns: repeat(3, 44px);
     grid-auto-rows: 44px;
