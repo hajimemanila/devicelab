@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from typing import Any
@@ -14,6 +15,8 @@ from backend.wda_proxy import (
     WDA_TREE_SNAPSHOT_MAX_DEPTH,
     WdaProxyClient,
     WdaUnavailableError,
+    _is_invalid_session,
+    _is_no_such_alert_payload,
 )
 
 ALERT_METHODS: tuple[str, ...] = ("get_alert_text", "accept_alert", "dismiss_alert")
@@ -319,3 +322,95 @@ async def test_tree_snapshot_scope_restores_depth_on_renewed_session_id() -> Non
         ("/session/sess-2/appium/settings", {"settings": WDA_LOW_LATENCY_SETTINGS}),
         ("/session/sess-2/appium/settings", {"settings": {"snapshotMaxDepth": 1}}),
     ]
+
+
+@pytest.mark.parametrize("exc_kind", ["cancelled", "unavailable"])
+async def test_tree_snapshot_scope_rolls_back_refcount_on_enter_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    exc_kind: str,
+) -> None:
+    fake = FakeWdaTransportBackend()
+    client = _make_client(fake)
+    try:
+        # Ensure session is created first with normal settings
+        await client.get_window_size()
+        orig_update = client._update_settings
+        fail_once = True
+
+        async def _flaky_update(sid: str, settings: dict[str, Any]) -> None:
+            nonlocal fail_once
+            if fail_once and settings == {"snapshotMaxDepth": WDA_TREE_SNAPSHOT_MAX_DEPTH}:
+                fail_once = False
+                if exc_kind == "cancelled":
+                    raise asyncio.CancelledError("cancelled during enter")
+                raise WdaUnavailableError("settings post failed")
+            await orig_update(sid, settings)
+
+        monkeypatch.setattr(client, "_update_settings", _flaky_update)
+        expected_exc = asyncio.CancelledError if exc_kind == "cancelled" else WdaUnavailableError
+        with pytest.raises(expected_exc):
+            async with client.tree_snapshot_scope():
+                pytest.fail("body should not execute when enter update fails")
+
+        assert client._tree_depth_refcount == 0
+
+        # Subsequent scope enters and restores cleanly
+        async with client.tree_snapshot_scope():
+            assert client._tree_depth_refcount == 1
+        assert client._tree_depth_refcount == 0
+    finally:
+        await _close_client(client)
+
+
+@pytest.mark.parametrize("method_name", ALERT_METHODS)
+async def test_alert_methods_raise_on_persistent_invalid_session_404(
+    method_name: str,
+) -> None:
+    fake = FakeWdaTransportBackend()
+
+    def _persistent_invalid_session(request: httpx.Request, sid: str) -> httpx.Response:
+        del request
+        return httpx.Response(
+            404,
+            json={
+                "value": {"error": "invalid session id", "message": "session expired"},
+                "sessionId": sid,
+            },
+        )
+
+    fake.alert_handler = _persistent_invalid_session
+    client = _make_client(fake)
+    try:
+        with pytest.raises(WdaUnavailableError, match="HTTP 404"):
+            await _call_alert_method(client, method_name)
+    finally:
+        await _close_client(client)
+
+
+def test_is_no_such_alert_payload_and_is_invalid_session_strictness() -> None:
+    # Explicit no-such-alert signals -> True
+    assert _is_no_such_alert_payload(
+        {"_http_status": 404, "value": {"error": "no such alert", "message": "none"}}
+    ) is True
+    assert _is_no_such_alert_payload({"_http_status": 404, "status": 27}) is True
+    assert _is_no_such_alert_payload({"value": {"status": 27}}) is True
+
+    # Generic 404 or session errors -> False
+    assert _is_no_such_alert_payload({"_http_status": 404}) is False
+    assert _is_no_such_alert_payload(
+        {"_http_status": 404, "value": {"error": "invalid session id", "message": "expired"}}
+    ) is False
+    assert _is_no_such_alert_payload(
+        {"_http_status": 404, "value": {"error": "unknown command"}}
+    ) is False
+
+    # _is_invalid_session rejects legacy status=27 and bare/non-JSON 404
+    resp_404 = httpx.Response(404, content=b"not found")
+    assert _is_invalid_session(resp_404, {}) is False
+    assert _is_invalid_session(resp_404, {"status": 27}) is False
+    assert _is_invalid_session(resp_404, {"value": {"status": 27}}) is False
+    assert _is_invalid_session(
+        resp_404, {"value": {"error": "invalid session id", "message": "expired"}}
+    ) is True
+    assert _is_invalid_session(resp_404, {"status": 6}) is True
+

@@ -90,13 +90,18 @@ _NON_SESSION_404_MARKERS: tuple[str, ...] = (
 
 
 def _is_invalid_session(resp: httpx.Response, payload: dict[str, Any] | None) -> bool:
+    del resp
     err = ""
     msg = ""
     if payload:
         if payload.get("status") == 6:
             return True
+        if payload.get("status") == 27:
+            return False
         value = payload.get("value")
         if isinstance(value, dict):
+            if value.get("status") == 27:
+                return False
             err = str(value.get("error") or "").lower()
             msg = str(value.get("message") or "").lower()
     if "invalid session id" in err or "session not created" in err or "no such session" in err:
@@ -105,15 +110,11 @@ def _is_invalid_session(resp: httpx.Response, payload: dict[str, Any] | None) ->
         return True
     if any(marker in err or marker in msg for marker in _NON_SESSION_404_MARKERS):
         return False
-    if resp.status_code == 404:
-        return not err and not msg
     return False
 
 
 def _is_no_such_alert_payload(payload: dict[str, Any]) -> bool:
-    """Return True when WDA reports no active alert (HTTP 404 or status 27)."""
-    if payload.get("_http_status") == 404:
-        return True
+    """Return True only when WDA explicitly reports no active alert (status 27 / no such alert)."""
     if payload.get("status") == 27:
         return True
     val = payload.get("value")
@@ -122,6 +123,14 @@ def _is_no_such_alert_payload(payload: dict[str, Any]) -> bool:
             return True
         err = str(val.get("error") or "").lower()
         msg = str(val.get("message") or "").lower()
+        if (
+            "invalid session id" in err
+            or "session not created" in err
+            or "no such session" in err
+            or "session does not exist" in msg
+            or "invalid session" in msg
+        ):
+            return False
         if "no such alert" in err or "no such alert" in msg:
             return True
     return False
@@ -224,7 +233,11 @@ class WdaProxyClient:
             self._tree_depth_refcount += 1
             entered_outer = self._tree_depth_refcount == 1
             if entered_outer:
-                await self._update_settings(sid, {"snapshotMaxDepth": depth})
+                try:
+                    await self._update_settings(sid, {"snapshotMaxDepth": depth})
+                except BaseException:
+                    self._tree_depth_refcount = max(0, self._tree_depth_refcount - 1)
+                    raise
         try:
             yield
         finally:
