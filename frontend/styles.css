@@ -4230,10 +4230,17 @@ dialog.live-touch-modal::backdrop {
   background: transparent;
   color: var(--text-muted);
   cursor: pointer;
-  transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease);
+  transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease), transform 90ms var(--ease), opacity 150ms var(--ease);
 }
 
 .lt-tool-btn:hover:not(:disabled) {
+  background: var(--surface-elevated);
+  border-color: var(--control-border-strong);
+  color: var(--text);
+}
+
+.lt-tool-btn:active:not(:disabled):not(.is-busy) {
+  transform: scale(0.92);
   background: var(--surface-elevated);
   border-color: var(--control-border-strong);
   color: var(--text);
@@ -4248,6 +4255,32 @@ dialog.live-touch-modal::backdrop {
   background: rgba(56, 189, 248, 0.14);
   border-color: var(--control-border-info);
   color: var(--info);
+}
+
+.lt-tool-btn.is-busy,
+.lt-tool-btn[aria-busy="true"] {
+  cursor: progress;
+  background: rgba(56, 189, 248, 0.12);
+  border-color: var(--control-border-info);
+  color: var(--info);
+  animation: ltToolBtnPulse 900ms ease-in-out infinite;
+}
+
+@keyframes ltToolBtnPulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lt-tool-btn.is-busy,
+  .lt-tool-btn[aria-busy="true"] {
+    animation: none;
+    opacity: 0.72;
+  }
 }
 
 .lt-tool-btn--accent:not(:disabled) {

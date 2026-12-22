@@ -376,6 +376,8 @@ const state = {
   liveTouchOrientation: null, // 'portrait' | 'landscape' | null
   liveTouchStreamDimensions: null, // { width: number, height: number } | null
   liveTouchOpenPopover: null, // 'text' | 'shortcuts' | 'hotkeys' | null
+  liveTouchBusyActions: new Map(), // action -> busyToken
+  liveTouchBusySeq: 0,
   liveTouchEmbedRequestId: 0,
   liveTouchEmbedTimeoutId: null,
   liveTouchEmbedHost: '',
@@ -3195,6 +3197,7 @@ function renderIosWdaLiveView(container, dev, status) {
   banner.append(bannerText, retryBtn);
 
   let activePointer = null;
+  let pointerGestureInFlight = false;
   const onPointerDown = (e) => {
     if (state.liveTouchOpenPopover) return;
     if (activePointer || !e.isPrimary) return;
@@ -3225,12 +3228,24 @@ function renderIosWdaLiveView(container, dev, status) {
     } catch {
       // ignore if pointer capture was already released
     }
+    if (pointerGestureInFlight) return;
     const signal = crossViewCoordinator.getLiveTouchSignal();
     if (!signal || signal.aborted) return;
     const endNorm =
       getContainedImagePoint(img, e.clientX, e.clientY, { clamp: true }) || gesture.startNorm;
     const dist = Math.hypot(e.clientX - gesture.startClientX, e.clientY - gesture.startClientY);
+    pointerGestureInFlight = true;
     if (dist < 10) {
+      appendPulseToLayer(pulseLayer, img, {
+        serial: dev.serial,
+        kind: 'tap',
+        xPct: clampPulsePct(gesture.startNorm.x * 100) ?? 0,
+        yPct: clampPulsePct(gesture.startNorm.y * 100) ?? 0,
+        x2Pct: null,
+        y2Pct: null,
+        durationMs: 0,
+        ok: true,
+      });
       apiPost(
         `/api/devices/${encodedSerial}/wda/tap`,
         {
@@ -3238,11 +3253,25 @@ function renderIosWdaLiveView(container, dev, status) {
           y: gesture.startNorm.y,
         },
         { signal }
-      ).catch((err) => {
-        if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
-        showToast(`WDA タップ失敗: ${err.message}`, 'fail');
-      });
+      )
+        .catch((err) => {
+          if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
+          showToast(`WDA タップ失敗: ${err.message}`, 'fail');
+        })
+        .finally(() => {
+          pointerGestureInFlight = false;
+        });
     } else {
+      appendPulseToLayer(pulseLayer, img, {
+        serial: dev.serial,
+        kind: 'swipe',
+        xPct: clampPulsePct(gesture.startNorm.x * 100) ?? 0,
+        yPct: clampPulsePct(gesture.startNorm.y * 100) ?? 0,
+        x2Pct: clampPulsePct(endNorm.x * 100) ?? 0,
+        y2Pct: clampPulsePct(endNorm.y * 100) ?? 0,
+        durationMs: 250,
+        ok: true,
+      });
       apiPost(
         `/api/devices/${encodedSerial}/wda/swipe`,
         {
@@ -3253,10 +3282,14 @@ function renderIosWdaLiveView(container, dev, status) {
           duration: 0.25,
         },
         { signal }
-      ).catch((err) => {
-        if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
-        showToast(`WDA スワイプ失敗: ${err.message}`, 'fail');
-      });
+      )
+        .catch((err) => {
+          if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
+          showToast(`WDA スワイプ失敗: ${err.message}`, 'fail');
+        })
+        .finally(() => {
+          pointerGestureInFlight = false;
+        });
     }
   };
 
@@ -3312,6 +3345,7 @@ function renderIosWdaLiveView(container, dev, status) {
     clearReconnectTimer();
     reconnectAttempt = 0;
     clearStreamErrorUi();
+    applyIosLiveTouchDimensions(dev, img.naturalWidth, img.naturalHeight, img);
   };
 
   const onImgError = () => {
@@ -3444,6 +3478,7 @@ function renderIosWdaLiveView(container, dev, status) {
   state.liveTouchWdaCleanup = () => {
     disposed = true;
     activePointer = null;
+    pointerGestureInFlight = false;
     clearReconnectTimer();
     if (wheelTimer !== null) {
       clearTimeout(wheelTimer);
@@ -3779,20 +3814,105 @@ async function runLiveTouchVisualQa(dev) {
   }
 }
 
+function applyIosLiveTouchDimensions(dev, width, height, imgEl = null) {
+  if (!dev || !isLiveModalOpen() || state.liveTouchSerial !== dev.serial) return false;
+  const w = Number(width);
+  const h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return false;
+  // Ignore tiny placeholder frames (e.g. 1x1 test PNGs) matching handleLiveTouchDimensionsMessage.
+  if (Math.max(w, h) < 200) return false;
+
+  const targetImg = imgEl || document.getElementById('liveTouchWdaImg');
+  if (targetImg) {
+    targetImg.dataset.deviceWidth = String(Math.round(w));
+    targetImg.dataset.deviceHeight = String(Math.round(h));
+  }
+
+  const prev = state.liveTouchStreamDimensions;
+  if (prev && prev.width === w && prev.height === h) {
+    return false;
+  }
+  state.liveTouchStreamDimensions = { width: w, height: h };
+  updateLiveTouchModalWidth(dev);
+  return true;
+}
+
+async function refreshIosLiveTouchDimensions(dev, signal) {
+  if (!dev || !isIosDevice(dev) || !isLiveModalOpen() || state.liveTouchSerial !== dev.serial) {
+    return;
+  }
+  try {
+    const status = await apiGet(
+      `/api/devices/${encodeURIComponent(dev.serial)}/wda/status`,
+      { signal }
+    );
+    if (
+      signal?.aborted ||
+      !crossViewCoordinator.isLiveTouchActive() ||
+      state.liveTouchSerial !== dev.serial ||
+      !els.liveTouchModal?.open
+    ) {
+      return;
+    }
+    const winW = Number(status?.windowSize?.width) || 0;
+    const winH = Number(status?.windowSize?.height) || 0;
+    if (winW > 0 && winH > 0) {
+      applyIosLiveTouchDimensions(dev, winW, winH);
+      return;
+    }
+  } catch (err) {
+    if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
+  }
+  const wdaImg = document.getElementById('liveTouchWdaImg');
+  if (wdaImg) {
+    applyIosLiveTouchDimensions(dev, wdaImg.naturalWidth, wdaImg.naturalHeight, wdaImg);
+  }
+}
+
+function setLiveTouchActionBusy(action, busy) {
+  if (!els.liveTouchModal || !action) return;
+  const controls = els.liveTouchModal.querySelectorAll(
+    `[data-lt-action="${CSS.escape(action)}"]`
+  );
+  for (const el of controls) {
+    if (busy) {
+      el.setAttribute('aria-busy', 'true');
+      el.classList.add('is-busy');
+    } else {
+      el.removeAttribute('aria-busy');
+      el.classList.remove('is-busy');
+    }
+  }
+}
+
+function clearLiveTouchBusyActions() {
+  state.liveTouchBusyActions.clear();
+  if (!els.liveTouchModal) return;
+  for (const el of els.liveTouchModal.querySelectorAll('[data-lt-action]')) {
+    el.removeAttribute('aria-busy');
+    el.classList.remove('is-busy');
+  }
+}
+
 async function dispatchLiveTouchAction(action, extraParams = {}) {
   const dev = getLiveTouchDevice();
   if (!dev || !action) return;
-  if (action === 'visual_qa') {
-    await runLiveTouchVisualQa(dev);
-    return;
-  }
   const signal = crossViewCoordinator.getLiveTouchSignal();
   if (!signal || signal.aborted) return;
-  const params = { ...extraParams };
-  if (action === 'open_url' && !params.url) {
-    params.url = getActiveTargetUrl(dev.serial);
-  }
+  if (state.liveTouchBusyActions.has(action)) return;
+
+  const busyToken = ++state.liveTouchBusySeq;
+  state.liveTouchBusyActions.set(action, busyToken);
+  setLiveTouchActionBusy(action, true);
   try {
+    if (action === 'visual_qa') {
+      await runLiveTouchVisualQa(dev);
+      return;
+    }
+    const params = { ...extraParams };
+    if (action === 'open_url' && !params.url) {
+      params.url = getActiveTargetUrl(dev.serial);
+    }
     await apiPost(
       `/api/devices/${encodeURIComponent(dev.serial)}/action`,
       {
@@ -3805,9 +3925,17 @@ async function dispatchLiveTouchAction(action, extraParams = {}) {
     if (action === 'open_url' || action === 'open_settings' || action === 'close_statusbar') {
       closeLiveTouchPopovers({ restoreFocus: true });
     }
+    if (action === 'rotate_toggle' && isIosDevice(dev)) {
+      await refreshIosLiveTouchDimensions(dev, signal);
+    }
   } catch (err) {
     if (crossViewCoordinator.shouldSuppressLiveTouchError(err, signal)) return;
     showToast(`操作失敗 (${action}): ${err.message}`, 'fail');
+  } finally {
+    if (state.liveTouchBusyActions.get(action) === busyToken) {
+      state.liveTouchBusyActions.delete(action);
+      setLiveTouchActionBusy(action, false);
+    }
   }
 }
 
@@ -3901,6 +4029,7 @@ async function toggleLiveTouchSoftKeyboard() {
 function resetLiveTouchModalState() {
   teardownLiveTouchEmbedState();
   teardownLiveTouchWdaView();
+  clearLiveTouchBusyActions();
   state.liveTouchSerial = null;
   state.liveTouchNativeBar = false;
   state.liveTouchOrientation = null;
@@ -3969,6 +4098,7 @@ function openLiveTouchModal(dev) {
     state.liveTouchReturnFocus = captureFocusTarget();
   }
   crossViewCoordinator.enterLiveTouch();
+  clearLiveTouchBusyActions();
   state.liveTouchSerial = dev.serial;
   state.liveTouchNativeBar = false;
   state.liveTouchStreamDimensions = null;
