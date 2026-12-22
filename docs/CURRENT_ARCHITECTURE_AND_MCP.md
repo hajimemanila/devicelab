@@ -1,6 +1,6 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（`a9c0fb7`・Phase 11–12 Hardening Batch 1–7 反映済み：CI run `51069581354` 全 7 ジョブ `success`／Phase 12 完了：`e3bad50`・`22a691b`・`94b1fc3`［`batch_actions` 11 アクション / `run_native_workflow` 13 アクション・MCP `32` ツール不変］、Phase 11 完了：`de12df8` Action History SQLite WAL・`GET /api/action-history`・`#watchersModal` `Action History` サブタブ、Phase 10 完了：`ca49ff9` / `55088a9`、Phase 9 Batch 1–17、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。
+> 本ドキュメントは `main`（`d9f49d8` / PR #181 反映済み・`a9c0fb7` Phase 11–12 Hardening Batch 1–7：CI run `51069581354` 全 7 ジョブ `success`／Phase 12 完了：`e3bad50`・`22a691b`・`94b1fc3`［`batch_actions` 11 アクション / `run_native_workflow` 13 アクション・MCP `32` ツール不変］、Phase 11 完了：`de12df8` Action History SQLite WAL・`GET /api/action-history`・`#watchersModal` `Action History` サブタブ、Phase 10 完了：`ca49ff9` / `55088a9`、Phase 9 Batch 1–17、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
@@ -274,7 +274,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 745 件パス（261 deselected）
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 750 件パス（261 deselected）
 DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）

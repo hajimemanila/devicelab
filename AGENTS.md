@@ -101,7 +101,7 @@
 ```bash
 # バックエンド依存・静的解析・テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 745 件パス（261 deselected）
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 750 件パス（261 deselected）
 pytest -q tests/test_vision_and_workflow.py   # Phase 5 Vision / Workflow 契約検証
 
 # ローカルサーバー起動（ポート 8801、モックモード例）

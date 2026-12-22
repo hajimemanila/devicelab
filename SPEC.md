@@ -1,8 +1,8 @@
 # DeviceLab 技術仕様書（v2.1 / 俯瞰・即応 HITL コックピット ＆ 異 OS・多台数 MCP / Fleet 基盤）
 
 - **初版作成日**: 2026-12-10
-- **改訂日**: 2026-12-22（Phase 11–12 Hardening Batch 1–7 完了：`a9c0fb7`、CI run `51069581354` 全 7 ジョブ `success`／Phase 9 Batch 1 `e413212`／Phase 8.3 `817cead`／Phase 8.2 `39c0b68` / `af8b187` / `8266e19`／Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`）
-- **ステータス**: Phase 1–12 ＋ Hardening Batch 1–7 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **32 ツール / 8 タグ**・非 UI テスト 745 件パス）→ 運用・継続改善フェーズ
+- **改訂日**: 2026-12-22（PR #181 `d9f49d8` 反映・非 UI テスト `750` 件パス／Phase 11–12 Hardening Batch 1–7 完了：`a9c0fb7`、CI run `51069581354` 全 7 ジョブ `success`／Phase 9 Batch 1 `e413212`／Phase 8.3 `817cead`／Phase 8.2 `39c0b68` / `af8b187` / `8266e19`／Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`）
+- **ステータス**: Phase 1–12 ＋ Hardening Batch 1–7 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **32 ツール / 8 タグ**・非 UI テスト 750 件パス）→ 運用・継続改善フェーズ
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
 - **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 32 ツール・接続設定・トラブルシュート早見表）
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
@@ -353,7 +353,7 @@ AI エージェントへの MCP 直接返却と、チャットアプリへの手
 # バックエンド静的解析・フロントエンド構文チェック・非 UI テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
 node --check frontend/app.js
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 745 件パス（261 deselected）
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"          # 現行 750 件パス（261 deselected）
 DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 # 2 層 UI スモークテスト（3 シャード並列）
@@ -414,4 +414,4 @@ DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 - **Phase 10: 幾何プリミティブ・`active_app` 修正（完了・`ca49ff9` / `55088a9`）**: `tap_element` / `tap_ocr_text` の `near_text` 空間アンカー（Y 重なり優先・最短距離・自己一致許容・最小面積優先・`post_hint` 透過）、`Fleet.swipe` の Safe-Area クランプ（既定有効・`safe_area=False` で解除）、および iOS `_build_ios_tap_post_hint` の `_request_no_session` 経由 `active_app` 取得（`post_nodes[0].text` フォールバック付き）を実装・実機検証完了（非 UI テスト **591 件パス**）。
 - **Phase 11: クロスプロセス Action History ＆ UI タブ（完了・`de12df8` / `ed84d7c` / `73dd5dd`）**: SQLite WAL リングバッファ（`action_history.db`・機密／base64／入力平文除外）、`Fleet` 共通フック（`ContextVar` 再入防止＋caller 識別）、`GET /api/action-history`、`#watchersModal` 内 `Action History` サブタブ（既定閉・ゼロポーリング）、および `73dd5dd`（`serial` 非破壊・モバイル折り返し修正）を実装（非 UI テスト **597 件パス**）。
 - **Phase 12: Zero-Tool-Bloat Batch v2・`swipe_row`・Zero-RTT System Alert ＆ `handle_alert`（完了・`e3bad50` / `22a691b` / `94b1fc3`）**: ロック非取得 `DeviceSession` ヘルパー共通化により MCP **32 ツール**不変のまま `batch_actions`（11 アクション：`dismiss_keyboard` / `set_picker` / `tap_ocr` / `swipe_row` / `handle_alert` 追加＋`tap` の `near_text`・`include_post_hint`）および `run_native_workflow`（13 アクション：`dismiss_keyboard` / `swipe_row` / `handle_alert` 追加＋`tap_element` の `near_text`）を拡張。さらに iOS `post_hint.system_alert`（`XCUIElementTypeAlert`/`Sheet` の Zero-RTT 露出）と WDA `/alert/*`・Android `permissioncontroller` 対応 `handle_alert` を実装。
-- **Phase 11–12 Hardening Batch 1–7（完了・PR #174〜#180 / `f692d96`〜`a9c0fb7`・CI run `51069581354` 全 7 ジョブ `success`）**: `ActionHistoryStore` / `ActionPulseStore` の `(st_dev, st_ino)`＋`sqlite_master` チェックによる DB inode 再利用復旧・`since_seq` int64 上限ガード（`f692d96` / `270e973`）、`wda_proxy.py` の `tree_snapshot_scope()` 入場時 refcount ロールバック・`_is_no_such_alert_payload` / `_is_invalid_session` 厳格化（`b7dcd0c`）、`fleet.py` の `CancelledError` `ok=False` 記録・`dismiss_keyboard` ソフト失敗時非ブロードキャスト（`2b96130`）、`api_server.py` の Dogfood `/files/*.json` サニタイズ済み `JSONResponse`（`attachment`・`16 MiB`・`404`/`413`/`422`）・循環 symlink 防御・`_MAX_SANITIZE_DEPTH=32`（`e9d8f46`）、`dogfood_capture.py` の破損 state 削除・`bool`/非 `int` PID 除外（`579f37d`）、および `android_adb.py` の `handle_system_alert()` `raise_on_error=True`・例外シリアル非含有・テキストフォールバック `clickable` 完全一致化（`a91a8f9` / `050aae6` / `a9c0fb7`）を完了（非 UI テスト **745 件パス**・`261 deselected`）。
+- **Phase 11–12 Hardening Batch 1–7（完了・PR #174〜#180 / `f692d96`〜`a9c0fb7`・CI run `51069581354` 全 7 ジョブ `success`）**: `ActionHistoryStore` / `ActionPulseStore` の `(st_dev, st_ino)`＋`sqlite_master` チェックによる DB inode 再利用復旧・`since_seq` int64 上限ガード（`f692d96` / `270e973`）、`wda_proxy.py` の `tree_snapshot_scope()` 入場時 refcount ロールバック・`_is_no_such_alert_payload` / `_is_invalid_session` 厳格化（`b7dcd0c`）、`fleet.py` の `CancelledError` `ok=False` 記録・`dismiss_keyboard` ソフト失敗時非ブロードキャスト（`2b96130`）、`api_server.py` の Dogfood `/files/*.json` サニタイズ済み `JSONResponse`（`attachment`・`16 MiB`・`404`/`413`/`422`）・循環 symlink 防御・`_MAX_SANITIZE_DEPTH=32`（`e9d8f46`）、`dogfood_capture.py` の破損 state 削除・`bool`/非 `int` PID 除外（`579f37d`）、および `android_adb.py` の `handle_system_alert()` `raise_on_error=True`・例外シリアル非含有・テキストフォールバック `clickable` 完全一致化（`a91a8f9` / `050aae6` / `a9c0fb7`）、ならびに PR #181（`d9f49d8`：`ActionPulseStore` エッジケーステスト `+5` 関数）を完了（非 UI テスト **750 件パス**・`261 deselected`）。
