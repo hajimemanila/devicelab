@@ -342,6 +342,7 @@ const state = {
   actionHistoryMeta: null,
   actionHistoryLoading: false,
   actionHistoryError: '',
+  actionHistoryExpandedSeqs: new Set(),
   previewEtags: {},
   previewInFlight: {},
   previewSeq: {},
@@ -7822,6 +7823,147 @@ function scheduleActionHistoryRefresh() {
   }, 250);
 }
 
+function formatActionHistoryCopyPayload(item) {
+  const details =
+    item?.details && typeof item.details === 'object' && !Array.isArray(item.details)
+      ? item.details
+      : {};
+  return JSON.stringify(
+    {
+      seq: Number(item?.seq) || 0,
+      ts: item?.ts ?? null,
+      caller: String(item?.caller || 'cli'),
+      ok: Boolean(item?.ok),
+      serial: String(item?.serial || ''),
+      action: String(item?.action || ''),
+      elapsed_ms: Number(item?.elapsed_ms) || 0,
+      summary: String(item?.summary || ''),
+      details,
+    },
+    null,
+    2
+  );
+}
+
+function buildActionHistoryDetailsDrawer(item, seq, drawerId) {
+  const drawer = document.createElement('div');
+  drawer.className = 'action-history-row__details';
+  drawer.id = drawerId;
+
+  const ok = Boolean(item?.ok);
+  const summaryText = String(item?.summary || '').trim();
+  const details =
+    item?.details && typeof item.details === 'object' && !Array.isArray(item.details)
+      ? item.details
+      : {};
+
+  const header = document.createElement('div');
+  header.className = 'action-history-details__header';
+
+  const heading = document.createElement('span');
+  heading.className = 'action-history-details__title mono';
+  heading.textContent = `Action #${seq} details`;
+
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'btn btn-ghost btn-sm notify-touch-target action-history-details__copy';
+  copyBtn.textContent = 'Copy';
+  copyBtn.setAttribute('aria-label', `Copy action #${seq} diagnostic payload`);
+  copyBtn.addEventListener('click', async () => {
+    try {
+      await copyTextToClipboard(formatActionHistoryCopyPayload(item));
+      showToast(`Copied action #${seq}`, 'pass');
+    } catch (err) {
+      showToast(`Copy failed: ${err?.message || 'Clipboard unavailable'}`, 'fail');
+    }
+  });
+
+  header.append(heading, copyBtn);
+  drawer.appendChild(header);
+
+  if (!ok) {
+    const errorBox = document.createElement('div');
+    errorBox.className = 'action-history-details__error';
+    errorBox.setAttribute('role', 'alert');
+
+    const errorLabel = document.createElement('div');
+    errorLabel.className = 'action-history-details__error-label mono';
+    errorLabel.textContent = 'Error';
+    errorBox.appendChild(errorLabel);
+
+    const rawErr = details.error;
+    let errorDetailText = '';
+    if (rawErr !== undefined && rawErr !== null && rawErr !== '') {
+      errorDetailText =
+        typeof rawErr === 'object' ? JSON.stringify(rawErr, null, 2) : String(rawErr);
+    }
+    if (errorDetailText) {
+      const errorMsg = document.createElement('div');
+      errorMsg.className = 'action-history-details__error-message mono';
+      errorMsg.textContent = errorDetailText;
+      errorBox.appendChild(errorMsg);
+    }
+    if (summaryText) {
+      const errorSummary = document.createElement('div');
+      errorSummary.className = 'action-history-details__error-summary';
+      errorSummary.textContent = summaryText;
+      errorBox.appendChild(errorSummary);
+    }
+    if (!errorDetailText && !summaryText) {
+      const fallback = document.createElement('div');
+      fallback.className = 'action-history-details__error-summary';
+      fallback.textContent = 'Action failed';
+      errorBox.appendChild(fallback);
+    }
+
+    drawer.appendChild(errorBox);
+  } else if (summaryText) {
+    const summaryFull = document.createElement('div');
+    summaryFull.className = 'action-history-details__summary';
+    summaryFull.textContent = summaryText;
+    drawer.appendChild(summaryFull);
+  }
+
+  const detailEntries = Object.entries(details);
+  if (detailEntries.length > 0) {
+    const dl = document.createElement('dl');
+    dl.className = 'action-history-details__list';
+
+    for (const [key, value] of detailEntries) {
+      const itemWrap = document.createElement('div');
+      itemWrap.className = 'action-history-details__item';
+
+      const dt = document.createElement('dt');
+      dt.className = 'action-history-details__key mono';
+      dt.textContent = String(key);
+
+      const dd = document.createElement('dd');
+      dd.className = 'action-history-details__value';
+      if (value !== null && typeof value === 'object') {
+        const pre = document.createElement('pre');
+        pre.className = 'action-history-details__pre mono';
+        pre.textContent = JSON.stringify(value, null, 2);
+        dd.appendChild(pre);
+      } else {
+        dd.classList.add('mono');
+        dd.textContent = value === null || value === undefined ? 'null' : String(value);
+      }
+
+      itemWrap.append(dt, dd);
+      dl.appendChild(itemWrap);
+    }
+
+    drawer.appendChild(dl);
+  } else {
+    const emptyNote = document.createElement('div');
+    emptyNote.className = 'action-history-details__empty mono';
+    emptyNote.textContent = 'No additional details.';
+    drawer.appendChild(emptyNote);
+  }
+
+  return drawer;
+}
+
 function renderActionHistoryPanel() {
   if (els.actionHistoryMeta) {
     if (state.actionHistoryError) {
@@ -7858,9 +8000,19 @@ function renderActionHistoryPanel() {
     return;
   }
   for (const item of state.actionHistoryItems) {
+    const ok = Boolean(item?.ok);
+    const seq = Number(item?.seq) || 0;
+    const isExpanded = state.actionHistoryExpandedSeqs.has(seq);
+    const drawerId = `action-history-details-${seq}`;
+
     const row = document.createElement('div');
     row.className = 'automation-event-row action-history-row';
-    const seq = Number(item?.seq) || 0;
+    if (!ok) {
+      row.classList.add('is-error');
+    }
+    if (isExpanded) {
+      row.classList.add('is-expanded');
+    }
     row.dataset.actionSeq = String(seq);
 
     const seqEl = document.createElement('span');
@@ -7885,7 +8037,6 @@ function renderActionHistoryPanel() {
     callerEl.textContent = caller;
 
     const statusEl = document.createElement('span');
-    const ok = Boolean(item?.ok);
     statusEl.className = `event-type-badge ${ok ? 'is-action' : 'is-error'} mono`;
     statusEl.textContent = ok ? 'OK' : 'ERR';
 
@@ -7904,7 +8055,44 @@ function renderActionHistoryPanel() {
     summaryEl.className = 'automation-event-row__summary';
     summaryEl.textContent = String(item?.summary || '');
 
-    row.append(seqEl, timeEl, callerEl, statusEl, metaEl, summaryEl);
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'btn btn-ghost btn-sm notify-touch-target action-history-row__toggle';
+    toggleBtn.setAttribute('aria-expanded', String(isExpanded));
+    toggleBtn.setAttribute('aria-controls', drawerId);
+    toggleBtn.setAttribute(
+      'aria-label',
+      `${isExpanded ? 'Hide' : 'Show'} details for action #${seq}`
+    );
+    toggleBtn.textContent = isExpanded ? 'Hide' : 'Details';
+
+    toggleBtn.addEventListener('click', () => {
+      const nextExpanded = !state.actionHistoryExpandedSeqs.has(seq);
+      if (nextExpanded) {
+        state.actionHistoryExpandedSeqs.add(seq);
+      } else {
+        state.actionHistoryExpandedSeqs.delete(seq);
+      }
+      row.classList.toggle('is-expanded', nextExpanded);
+      toggleBtn.setAttribute('aria-expanded', String(nextExpanded));
+      toggleBtn.setAttribute(
+        'aria-label',
+        `${nextExpanded ? 'Hide' : 'Show'} details for action #${seq}`
+      );
+      toggleBtn.textContent = nextExpanded ? 'Hide' : 'Details';
+
+      const existingDrawer = row.querySelector('.action-history-row__details');
+      if (nextExpanded && !existingDrawer) {
+        row.appendChild(buildActionHistoryDetailsDrawer(item, seq, drawerId));
+      } else if (!nextExpanded && existingDrawer) {
+        existingDrawer.remove();
+      }
+    });
+
+    row.append(seqEl, timeEl, callerEl, statusEl, metaEl, summaryEl, toggleBtn);
+    if (isExpanded) {
+      row.appendChild(buildActionHistoryDetailsDrawer(item, seq, drawerId));
+    }
     listEl.appendChild(row);
   }
 }
@@ -7922,6 +8110,12 @@ async function fetchActionHistory() {
     }
     const data = await apiGet(`/api/action-history?${qs.toString()}`);
     state.actionHistoryItems = Array.isArray(data?.items) ? data.items : [];
+    const activeSeqs = new Set(state.actionHistoryItems.map((item) => Number(item?.seq) || 0));
+    for (const seq of Array.from(state.actionHistoryExpandedSeqs)) {
+      if (!activeSeqs.has(seq)) {
+        state.actionHistoryExpandedSeqs.delete(seq);
+      }
+    }
     state.actionHistoryMeta = {
       latest_seq: Number(data?.latest_seq) || 0,
       count: Number(data?.count) || 0,
@@ -9684,6 +9878,7 @@ function bindEvents() {
       toastStackEl: els.watchersToastStack,
       returnFocusKey: 'watchersModalReturnFocus',
       onBeforeFocusRestore: () => {
+        state.actionHistoryExpandedSeqs.clear();
         setButtonBusy(els.btnWatchersRefresh, false);
         setButtonBusy(els.btnWatchersDisarmDevice, false);
       },
