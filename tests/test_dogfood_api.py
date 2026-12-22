@@ -539,3 +539,193 @@ def test_dogfood_large_action_history_sanitized_and_responsive(
         assert raw_serial not in r_bj.text
         assert "/Users/alice" not in r_bj.text
 
+
+def test_dogfood_files_json_routes_sanitize_and_reject_invalid_without_raw_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import backend.api_server as api_server_mod
+
+    dogfood_root, client = _setup_dogfood_env(tmp_path, monkeypatch)
+    raw_serial = "MOCK-SECRET-UDID-7788"
+    bundle_id = "20261222_050000_sanitize_files"
+    _write_bundle(
+        dogfood_root,
+        bundle_id,
+        meta={
+            "task": "sanitize_files",
+            "platform": "ios",
+            "serial": raw_serial,
+            "output_dir": "/Users/bob/devicelab/audit_output/dogfood/x",
+            "note": "saved at /Users/bob/tmp/note.txt",
+        },
+        history={
+            "serial": raw_serial,
+            "count": 1,
+            "items": [
+                {
+                    "seq": 1,
+                    "serial": raw_serial,
+                    "summary": "path=/Users/bob/tmp/step1",
+                }
+            ],
+        },
+        mp4=b"0123456789mp4bytes",
+    )
+
+    corrupt_id = "20261222_050001_corrupt_files"
+    corrupt_dir = dogfood_root / corrupt_id
+    corrupt_dir.mkdir()
+    (corrupt_dir / "meta.json").write_text('{"serial":"LEAK-RAW-9999", broken', encoding="utf-8")
+    (corrupt_dir / "action_history.json").write_bytes(b"\xff\xfe{bad-utf8}")
+
+    oversize_id = "20261222_050002_oversize_files"
+    oversize_dir = dogfood_root / oversize_id
+    oversize_dir.mkdir()
+    monkeypatch.setattr(api_server_mod, "_DOGFOOD_MAX_JSON_BYTES", 64)
+    (oversize_dir / "meta.json").write_text(
+        json.dumps({"serial": raw_serial, "padding": "x" * 128}), encoding="utf-8"
+    )
+    (oversize_dir / "action_history.json").write_text(
+        json.dumps({"serial": raw_serial, "padding": "y" * 128}), encoding="utf-8"
+    )
+
+    with client:
+        # 1. Oversize JSON rejected with 413 (no raw leak)
+        r_big_meta = client.get(f"/api/dogfood/bundles/{oversize_id}/files/meta.json")
+        assert r_big_meta.status_code == 413
+        assert raw_serial not in r_big_meta.text
+        r_big_hist = client.get(f"/api/dogfood/bundles/{oversize_id}/files/action_history.json")
+        assert r_big_hist.status_code == 413
+        assert raw_serial not in r_big_hist.text
+
+        # Restore limit for normal/corrupt checks
+        monkeypatch.setattr(api_server_mod, "_DOGFOOD_MAX_JSON_BYTES", 16 * 1024 * 1024)
+
+        # 2. Valid JSON files are sanitized
+        r_meta = client.get(f"/api/dogfood/bundles/{bundle_id}/files/meta.json")
+        assert r_meta.status_code == 200
+        assert raw_serial not in r_meta.text
+        assert "/Users/bob" not in r_meta.text
+        meta_body = r_meta.json()
+        assert meta_body["serial_masked"] == "...7788"
+        assert "serial" not in meta_body
+        assert "output_dir" not in meta_body
+        assert "~/tmp/note.txt" in meta_body["note"]
+
+        r_hist = client.get(f"/api/dogfood/bundles/{bundle_id}/files/action_history.json")
+        assert r_hist.status_code == 200
+        assert raw_serial not in r_hist.text
+        assert "/Users/bob" not in r_hist.text
+        hist_body = r_hist.json()
+        assert hist_body["serial_masked"] == "...7788"
+        assert "serial" not in hist_body
+        assert hist_body["items"][0]["summary"] == "path=~/tmp/step1"
+
+        # 3. Corrupt / non-UTF-8 JSON returns 422 without raw body leak
+        r_bad_meta = client.get(f"/api/dogfood/bundles/{corrupt_id}/files/meta.json")
+        assert r_bad_meta.status_code == 422
+        assert "LEAK-RAW-9999" not in r_bad_meta.text
+        r_bad_hist = client.get(f"/api/dogfood/bundles/{corrupt_id}/files/action_history.json")
+        assert r_bad_hist.status_code == 422
+
+        # 4. Non-JSON recording.mp4 preserves binary FileResponse behavior
+        r_mp4 = client.get(f"/api/dogfood/bundles/{bundle_id}/files/recording.mp4")
+        assert r_mp4.status_code == 200
+        assert r_mp4.headers["content-type"].startswith("video/mp4")
+        assert r_mp4.content == b"0123456789mp4bytes"
+
+
+def test_dogfood_circular_symlinks_do_not_return_500(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dogfood_root, client = _setup_dogfood_env(tmp_path, monkeypatch)
+
+    _write_bundle(
+        dogfood_root,
+        "20261222_060000_valid_bundle",
+        meta={"task": "ok", "platform": "ios"},
+        history={"count": 0, "items": []},
+    )
+
+    # Circular directory symlinks
+    loop_a = dogfood_root / "20261222_060001_loop_a"
+    loop_b = dogfood_root / "20261222_060002_loop_b"
+    loop_a.symlink_to(loop_b, target_is_directory=True)
+    loop_b.symlink_to(loop_a, target_is_directory=True)
+
+    # Circular file symlink for meta.json inside a normal bundle dir
+    loop_meta_dir = dogfood_root / "20261222_060003_loop_meta"
+    loop_meta_dir.mkdir()
+    m1 = loop_meta_dir / "meta.json"
+    m2 = loop_meta_dir / "meta_alt.json"
+    m1.symlink_to(m2)
+    m2.symlink_to(m1)
+
+    # Circular .active_capture.json symlink
+    act_a = dogfood_root / ".active_capture.json"
+    act_b = dogfood_root / ".active_capture_alt.json"
+    act_a.symlink_to(act_b)
+    act_b.symlink_to(act_a)
+
+    with client:
+        r_status = client.get("/api/dogfood/status?limit=10")
+        assert r_status.status_code == 200
+        body = r_status.json()
+        assert body["state"] == "idle"
+        ids = {b["bundle_id"] for b in body["recent_bundles"]}
+        assert "20261222_060000_valid_bundle" in ids
+        assert "20261222_060001_loop_a" not in ids
+        assert "20261222_060002_loop_b" not in ids
+        assert "20261222_060003_loop_meta" in ids
+
+        assert (
+            client.get("/api/dogfood/bundles/20261222_060001_loop_a/bundle-json").status_code
+            == 404
+        )
+        assert (
+            client.get("/api/dogfood/bundles/20261222_060003_loop_meta/files/meta.json").status_code
+            == 404
+        )
+
+
+def test_dogfood_deeply_nested_json_bounded_without_recursion_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.api_server import _sanitize_dogfood_value
+
+    nested: dict = {"leaf": "ok"}
+    for _ in range(70):
+        nested = {"child": nested}
+
+    sanitized = _sanitize_dogfood_value(nested)
+    assert isinstance(sanitized, dict)
+    cur = sanitized
+    depth = 0
+    while isinstance(cur, dict) and "child" in cur:
+        cur = cur["child"]
+        depth += 1
+    assert cur == "<max_depth>"
+    assert depth <= 32
+
+    dogfood_root, client = _setup_dogfood_env(tmp_path, monkeypatch)
+    bundle_id = "20261222_070000_deep_json"
+    _write_bundle(
+        dogfood_root,
+        bundle_id,
+        meta={"task": "deep", "payload": nested},
+        history={"count": 0, "items": [], "deep": nested},
+    )
+
+    with client:
+        r_bj = client.get(f"/api/dogfood/bundles/{bundle_id}/bundle-json")
+        assert r_bj.status_code == 200
+        assert "<max_depth>" in r_bj.text
+
+        r_meta = client.get(f"/api/dogfood/bundles/{bundle_id}/files/meta.json")
+        assert r_meta.status_code == 200
+        assert "<max_depth>" in r_meta.text
+
+

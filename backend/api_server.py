@@ -30,7 +30,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel, Field, field_validator
@@ -326,8 +326,11 @@ def _sanitize_bundle_for_http(bundle: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _resolve_existing_bundle_path(output_root: Path, *parts: str) -> Path | None:
-    root = output_root.resolve()
-    target = root.joinpath(*parts).resolve()
+    try:
+        root = output_root.resolve()
+        target = root.joinpath(*parts).resolve()
+    except (OSError, RuntimeError):
+        return None
     if root not in target.parents or not target.is_file():
         return None
     return target
@@ -335,6 +338,9 @@ def _resolve_existing_bundle_path(output_root: Path, *parts: str) -> Path | None
 
 _DOGFOOD_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _DOGFOOD_ALLOWED_FILES = frozenset({"recording.mp4", "meta.json", "action_history.json"})
+_DOGFOOD_JSON_FILES = frozenset({"meta.json", "action_history.json"})
+_DOGFOOD_MAX_JSON_BYTES = 16 * 1024 * 1024
+_MAX_SANITIZE_DEPTH = 32
 _DOGFOOD_MEDIA_TYPES: dict[str, str] = {
     "recording.mp4": "video/mp4",
     "meta.json": "application/json",
@@ -361,12 +367,16 @@ def _mask_dogfood_serial(value: Any) -> str:
     return "..."
 
 
-def _sanitize_dogfood_value(value: Any) -> Any:
+def _sanitize_dogfood_value(value: Any, _depth: int = 0) -> Any:
     if isinstance(value, str):
         return _USER_HOME_ABS_RE.sub("~", value)
     if isinstance(value, list):
-        return [_sanitize_dogfood_value(item) for item in value]
+        if _depth >= _MAX_SANITIZE_DEPTH:
+            return "<max_depth>"
+        return [_sanitize_dogfood_value(item, _depth + 1) for item in value]
     if isinstance(value, dict):
+        if _depth >= _MAX_SANITIZE_DEPTH:
+            return "<max_depth>"
         has_masked = "serial_masked" in value
         out: dict[str, Any] = {}
         for k, v in value.items():
@@ -374,7 +384,7 @@ def _sanitize_dogfood_value(value: Any) -> Any:
                 if k == "serial" and not has_masked:
                     out["serial_masked"] = _mask_dogfood_serial(v)
                 continue
-            out[k] = _sanitize_dogfood_value(v)
+            out[k] = _sanitize_dogfood_value(v, _depth + 1)
         return out
     return value
 
@@ -397,10 +407,30 @@ def _read_json_file_safe(path: Path | None) -> dict[str, Any] | None:
     if path is None or not path.is_file():
         return None
     try:
+        if path.stat().st_size > _DOGFOOD_MAX_JSON_BYTES:
+            return None
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return raw if isinstance(raw, dict) else None
+
+
+def _read_dogfood_json_for_download(path: Path) -> tuple[dict[str, Any] | None, int | None]:
+    """Read and sanitize a dogfood JSON file for HTTP download, never falling back to raw bytes."""
+    try:
+        if not path.is_file():
+            return None, 404
+        if path.stat().st_size > _DOGFOOD_MAX_JSON_BYTES:
+            return None, 413
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, RuntimeError):
+        return None, 404
+    except (ValueError, RecursionError):
+        return None, 422
+    if not isinstance(raw, dict):
+        return None, 422
+    sanitized = _sanitize_dogfood_value(raw)
+    return (sanitized if isinstance(sanitized, dict) else None), None
 
 
 def _build_dogfood_status_sync(
@@ -460,13 +490,16 @@ def _build_dogfood_status_sync(
 
     recent_bundles: list[dict[str, Any]] = []
     if dogfood_root.exists() and dogfood_root.is_dir():
-        root_resolved = dogfood_root.resolve()
         candidates: list[Path] = []
-        with suppress(OSError):
+        with suppress(OSError, RuntimeError):
+            root_resolved = dogfood_root.resolve()
             for entry in dogfood_root.iterdir():
                 if entry.name.startswith(".") or not _DOGFOOD_BUNDLE_ID_RE.fullmatch(entry.name):
                     continue
-                resolved = entry.resolve()
+                try:
+                    resolved = entry.resolve()
+                except (OSError, RuntimeError):
+                    continue
                 if root_resolved not in resolved.parents or not resolved.is_dir():
                     continue
                 candidates.append(entry)
@@ -1801,7 +1834,7 @@ def create_app(
         }
 
     @app.get("/api/dogfood/bundles/{bundle_id}/files/{filename}")
-    async def get_dogfood_bundle_file(bundle_id: str, filename: str) -> FileResponse:
+    async def get_dogfood_bundle_file(bundle_id: str, filename: str) -> Response:
         if (
             not _DOGFOOD_BUNDLE_ID_RE.fullmatch(bundle_id)
             or filename not in _DOGFOOD_ALLOWED_FILES
@@ -1812,6 +1845,24 @@ def create_app(
         )
         if target is None:
             raise HTTPException(status_code=404, detail="Dogfood bundle file not found")
+        if filename in _DOGFOOD_JSON_FILES:
+            sanitized, err_status = await asyncio.to_thread(
+                _read_dogfood_json_for_download, target
+            )
+            if err_status is not None or sanitized is None:
+                code = err_status or 422
+                detail_map = {
+                    404: "Dogfood bundle file not found",
+                    413: "Dogfood JSON file exceeds size limit",
+                    422: "Dogfood JSON file is invalid",
+                }
+                raise HTTPException(status_code=code, detail=detail_map.get(code, "Invalid file"))
+            return JSONResponse(
+                content=sanitized,
+                headers={
+                    "Content-Disposition": f'attachment; filename="{bundle_id}_{filename}"',
+                },
+            )
         return FileResponse(
             target,
             media_type=_DOGFOOD_MEDIA_TYPES[filename],
