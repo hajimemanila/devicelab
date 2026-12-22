@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +14,8 @@ from fastapi.testclient import TestClient
 
 from backend.api_server import create_app
 from backend.core.action_history_store import (
+    MAX_LIST_LIMIT,
+    MIN_LIST_LIMIT,
     ActionHistoryStore,
     action_caller_scope,
     should_enable_action_history_disk,
@@ -219,3 +225,334 @@ def test_action_history_preserves_ios_udid_serial_for_filtering(tmp_path: Path) 
     # summary still masks numeric OTP-like codes
     assert "987654" not in item["summary"]
     assert "[REDACTED_CODE]" in item["summary"]
+
+
+def test_action_history_concurrent_writes_wal_mode_and_no_lost_rows(tmp_path: Path) -> None:
+    db_path = tmp_path / "concurrent_action_history.db"
+    num_threads = 4
+    writes_per_thread = 10
+    total_writes = num_threads * writes_per_thread
+    store = ActionHistoryStore(db_path, max_rows=total_writes + 10, enabled=True)
+    barrier = threading.Barrier(num_threads)
+
+    def _worker(worker_idx: int) -> list[dict[str, Any] | None]:
+        barrier.wait(timeout=5.0)
+        return [
+            store.record(
+                f"mock-and-0{worker_idx + 1}",
+                "tap_element",
+                ok=True,
+                elapsed_ms=worker_idx * 10 + i,
+                caller="mcp",
+                summary=f"worker-{worker_idx}-item-{i}",
+            )
+            for i in range(writes_per_thread)
+        ]
+
+    with ThreadPoolExecutor(max_workers=num_threads) as pool:
+        nested_results = list(pool.map(_worker, range(num_threads)))
+
+    results = [row for batch in nested_results for row in batch]
+    assert all(row is not None for row in results)
+    seqs = [int(row["seq"]) for row in results if row is not None]
+    assert len(seqs) == total_writes
+    assert len(set(seqs)) == total_writes
+    assert sorted(seqs) == list(range(1, total_writes + 1))
+
+    with sqlite3.connect(str(db_path)) as conn:
+        journal_mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+    assert str(journal_mode).lower() == "wal"
+
+    listed = store.list_actions(limit=MAX_LIST_LIMIT, order="asc")
+    assert listed["latest_seq"] == total_writes
+    assert listed["count"] == total_writes
+    assert [item["seq"] for item in listed["items"]] == list(range(1, total_writes + 1))
+
+
+def test_action_history_busy_timeout_waits_for_brief_lock(tmp_path: Path) -> None:
+    db_path = tmp_path / "busy_timeout_wait.db"
+    store = ActionHistoryStore(db_path, enabled=True)
+    seed = store.record("mock-ios-01", "open_app", ok=True, caller="api", summary="seed")
+    assert seed is not None
+
+    lock_acquired = threading.Event()
+    worker_errors: list[BaseException] = []
+
+    def _hold_brief_lock() -> None:
+        conn = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            lock_acquired.set()
+            time.sleep(0.15)
+            conn.execute("ROLLBACK;")
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            worker_errors.append(exc)
+            lock_acquired.set()
+        finally:
+            conn.close()
+
+    holder = threading.Thread(target=_hold_brief_lock, daemon=True)
+    holder.start()
+    try:
+        assert lock_acquired.wait(timeout=2.0)
+        row = store.record(
+            "mock-ios-01",
+            "swipe",
+            ok=True,
+            elapsed_ms=12,
+            caller="mcp",
+            summary="after brief lock",
+        )
+    finally:
+        holder.join(timeout=2.0)
+
+    assert not worker_errors
+    assert row is not None
+    assert row["seq"] == 2
+    listed = store.list_actions(limit=10, order="asc")
+    assert listed["latest_seq"] == 2
+    assert [item["seq"] for item in listed["items"]] == [1, 2]
+
+
+def test_action_history_write_contention_returns_none_fail_safe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "write_contention.db"
+    store = ActionHistoryStore(db_path, enabled=True)
+    seed = store.record("mock-ios-01", "open_app", ok=True, caller="api", summary="seed")
+    assert seed is not None
+
+    def _short_timeout_connect() -> sqlite3.Connection:
+        conn = sqlite3.connect(str(db_path), timeout=0.05)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=50;")
+        return conn
+
+    monkeypatch.setattr(store, "_connect", _short_timeout_connect)
+
+    blocker = sqlite3.connect(str(db_path), isolation_level=None)
+    try:
+        blocker.execute("BEGIN IMMEDIATE;")
+        failed = store.record(
+            "mock-ios-01",
+            "tap_element",
+            ok=True,
+            elapsed_ms=5,
+            caller="mcp",
+            summary="contended write",
+        )
+        assert failed is None
+    finally:
+        blocker.execute("ROLLBACK;")
+        blocker.close()
+
+    listed = store.list_actions(limit=10, order="asc")
+    assert listed["latest_seq"] == 1
+    assert listed["count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("filename", "payload"),
+    [
+        ("corrupt_garbage.db", b"not-a-valid-sqlite-database!" * 32),
+        (
+            "corrupt_truncated_header.db",
+            b"SQLite format 3\x00\x10\x00\x01\x01\x00\x40\x20\x20\x00\x00\x00\x01",
+        ),
+    ],
+)
+def test_action_history_corrupt_db_files_fail_safe(
+    tmp_path: Path,
+    filename: str,
+    payload: bytes,
+) -> None:
+    db_path = tmp_path / filename
+    db_path.write_bytes(payload)
+    store = ActionHistoryStore(db_path, enabled=True)
+
+    assert store.record("mock-ios-01", "open_app", ok=True, caller="api", summary="corrupt") is None
+    assert store.list_actions(limit=10) == {"items": [], "latest_seq": 0, "count": 0}
+
+
+def test_action_history_malformed_and_non_dict_details_json_fallback(tmp_path: Path) -> None:
+    db_path = tmp_path / "malformed_details.db"
+    store = ActionHistoryStore(db_path, enabled=True)
+    seed = store.record(
+        "mock-ios-01",
+        "tap_element",
+        ok=True,
+        elapsed_ms=10,
+        caller="mcp",
+        summary="valid details",
+        details={"text_length": 7, "matched_ref": "btn_ok"},
+    )
+    assert seed is not None
+
+    bad_payloads = [
+        "{not valid json",
+        "[1, 2, 3]",
+        '"plain-string"',
+        "42",
+        "null",
+        "",
+    ]
+    with sqlite3.connect(str(db_path)) as conn:
+        for idx, raw_json in enumerate(bad_payloads, start=1):
+            conn.execute(
+                """
+                INSERT INTO action_history
+                    (ts, serial, action, caller, ok, elapsed_ms, summary, details_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    1700000000.0 + idx,
+                    "mock-and-01",
+                    "swipe",
+                    "api",
+                    1,
+                    idx,
+                    f"bad-details-{idx}",
+                    raw_json,
+                ),
+            )
+        conn.commit()
+
+    listed = store.list_actions(limit=20, order="asc")
+    assert listed["latest_seq"] == 1 + len(bad_payloads)
+    assert listed["count"] == 1 + len(bad_payloads)
+    assert listed["items"][0]["details"] == {"text_length": 7, "matched_ref": "btn_ok"}
+    for item in listed["items"][1:]:
+        assert item["details"] == {}
+
+
+@pytest.mark.parametrize("raw_max_rows", [0, -5])
+def test_action_history_max_rows_clamps_non_positive_to_one(
+    tmp_path: Path,
+    raw_max_rows: int,
+) -> None:
+    db_path = tmp_path / f"max_rows_{raw_max_rows}.db"
+    store = ActionHistoryStore(db_path, max_rows=raw_max_rows, enabled=True)
+
+    r1 = store.record("mock-ios-01", "open_app", caller="api", summary="r1")
+    r2 = store.record("mock-ios-01", "swipe", caller="api", summary="r2")
+    r3 = store.record("mock-ios-01", "tap_element", caller="api", summary="r3")
+    assert r1 and r2 and r3
+
+    listed = store.list_actions(limit=10, order="asc")
+    assert listed["latest_seq"] == 3
+    assert listed["count"] == 1
+    assert [item["seq"] for item in listed["items"]] == [3]
+
+
+def test_action_history_max_rows_exact_threshold_and_single_row_rotation(tmp_path: Path) -> None:
+    single_store = ActionHistoryStore(tmp_path / "max_rows_1.db", max_rows=1, enabled=True)
+    assert single_store.record("mock-ios-01", "open_app", caller="api", summary="s1") is not None
+    assert [it["seq"] for it in single_store.list_actions(order="asc")["items"]] == [1]
+
+    assert single_store.record("mock-ios-01", "swipe", caller="api", summary="s2") is not None
+    after_second = single_store.list_actions(order="asc")
+    assert after_second["latest_seq"] == 2
+    assert [it["seq"] for it in after_second["items"]] == [2]
+
+    threshold_store = ActionHistoryStore(tmp_path / "max_rows_3.db", max_rows=3, enabled=True)
+    for i in range(1, 4):
+        assert threshold_store.record("mock-and-01", "swipe", caller="mcp", summary=f"m{i}")
+    # At seq == max_rows (cutoff_seq == 0), no rows are pruned.
+    at_threshold = threshold_store.list_actions(limit=10, order="asc")
+    assert at_threshold["latest_seq"] == 3
+    assert at_threshold["count"] == 3
+    assert [it["seq"] for it in at_threshold["items"]] == [1, 2, 3]
+
+    # At seq == max_rows + 1 (cutoff_seq == 1), seq <= 1 is pruned.
+    assert threshold_store.record("mock-and-01", "swipe", caller="mcp", summary="m4")
+    past_threshold = threshold_store.list_actions(limit=10, order="asc")
+    assert past_threshold["latest_seq"] == 4
+    assert past_threshold["count"] == 3
+    assert [it["seq"] for it in past_threshold["items"]] == [2, 3, 4]
+
+
+def test_action_history_list_limit_clamping(tmp_path: Path) -> None:
+    total_rows = MAX_LIST_LIMIT + 5
+    db_path = tmp_path / "limit_clamping.db"
+    store = ActionHistoryStore(db_path, max_rows=total_rows + 10, enabled=True)
+    assert store.record("mock-ios-01", "open_app", caller="api", summary="row-1") is not None
+
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executemany(
+            """
+            INSERT INTO action_history
+                (ts, serial, action, caller, ok, elapsed_ms, summary, details_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (1700000000.0 + i, "mock-ios-01", "swipe", "api", 1, i, f"row-{i}", "{}")
+                for i in range(2, total_rows + 1)
+            ],
+        )
+        conn.commit()
+
+    zero_limit = store.list_actions(limit=0, order="desc")
+    assert zero_limit["count"] == MIN_LIST_LIMIT
+    assert zero_limit["latest_seq"] == total_rows
+    assert zero_limit["items"][0]["seq"] == total_rows
+
+    neg_limit = store.list_actions(limit=-10, order="desc")
+    assert neg_limit["count"] == MIN_LIST_LIMIT
+    assert neg_limit["latest_seq"] == total_rows
+    assert neg_limit["items"][0]["seq"] == total_rows
+
+    huge_limit = store.list_actions(limit=999, order="desc")
+    assert huge_limit["count"] == MAX_LIST_LIMIT
+    assert huge_limit["latest_seq"] == total_rows
+    assert huge_limit["items"][0]["seq"] == total_rows
+    assert huge_limit["items"][-1]["seq"] == total_rows - MAX_LIST_LIMIT + 1
+
+
+def test_action_history_list_query_edge_cases(tmp_path: Path) -> None:
+    db_path = tmp_path / "query_edge_cases.db"
+    store = ActionHistoryStore(db_path, enabled=True)
+    store.record("mock-ios-01", "open_app", caller="mcp", summary="r1")
+    store.record("mock-and-01", "swipe", caller="api", summary="r2")
+    store.record("mock-ios-01", "tap_element", caller="cli", summary="r3")
+
+    since_zero = store.list_actions(since_seq=0, order="asc")
+    assert [it["seq"] for it in since_zero["items"]] == [1, 2, 3]
+
+    since_neg = store.list_actions(since_seq=-99, order="asc")
+    assert [it["seq"] for it in since_neg["items"]] == [1, 2, 3]
+
+    since_large = store.list_actions(since_seq=10**18, order="asc")
+    assert since_large == {"items": [], "latest_seq": 3, "count": 0}
+
+    ws_filters = store.list_actions(serial="   ", caller=" \t ", order="asc")
+    assert [it["seq"] for it in ws_filters["items"]] == [1, 2, 3]
+
+    padded_filters = store.list_actions(serial="  mock-ios-01  ", caller="  MCP  ", order="asc")
+    assert [it["seq"] for it in padded_filters["items"]] == [1]
+
+    with pytest.raises(ValueError, match="Invalid order"):
+        store.list_actions(order="invalid")
+
+
+def test_action_history_disabled_store_behavior(tmp_path: Path) -> None:
+    absent_db = tmp_path / "disabled_absent.db"
+    disabled_store = ActionHistoryStore(absent_db, enabled=False)
+    assert disabled_store.enabled is False
+    assert disabled_store.record("mock-ios-01", "open_app", caller="api", summary="skip") is None
+    assert not absent_db.exists()
+    assert disabled_store.list_actions(limit=10) == {"items": [], "latest_seq": 0, "count": 0}
+    assert not absent_db.exists()
+
+    existing_db = tmp_path / "disabled_existing.db"
+    writer = ActionHistoryStore(existing_db, enabled=True)
+    assert writer.record("mock-ios-01", "open_app", caller="api", summary="persisted") is not None
+
+    readonly_disabled = ActionHistoryStore(existing_db, enabled=False)
+    assert readonly_disabled.record("mock-ios-01", "swipe", caller="api", summary="ignored") is None
+    listed = readonly_disabled.list_actions(limit=10)
+    assert listed["latest_seq"] == 1
+    assert listed["count"] == 1
+    assert listed["items"][0]["action"] == "open_app"
+
