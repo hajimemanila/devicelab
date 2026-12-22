@@ -35,6 +35,7 @@ DEFAULT_FFPROBE_BIN = "/opt/homebrew/bin/ffprobe"
 DEFAULT_SCRCPY_BIN = "/opt/homebrew/bin/scrcpy"
 DEFAULT_MAX_SECONDS = 180
 MAX_SECONDS_LIMIT = 600
+MIN_VALID_VIDEO_BYTES = 1024
 FIRST_FRAME_WAIT_TIMEOUT_SEC = 3.0
 FIRST_FRAME_POLL_INTERVAL_SEC = 0.1
 ACTIVE_STATE_FILENAME = ".active_capture.json"
@@ -220,6 +221,7 @@ def build_recording_command(
             bin_path,
             "-s",
             serial,
+            "--no-window",
             "--no-playback",
             "--no-audio",
             "--max-size=720",
@@ -361,32 +363,47 @@ def _is_pid_alive(pid: int) -> bool:
     return True
 
 
+def _signal_popen(proc: subprocess.Popen[bytes], sig: signal.Signals) -> None:
+    """Signal process group for real session-leader Popen instances, else send_signal."""
+    if isinstance(proc, subprocess.Popen):
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    with contextlib.suppress(ProcessLookupError, OSError):
+        if sig == signal.SIGTERM:
+            proc.terminate()
+        elif sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.send_signal(sig)
+
+
 def _stop_popen(
     proc: subprocess.Popen[bytes],
     *,
     sigint_timeout: float = 8.0,
     sigterm_timeout: float = 3.0,
-) -> None:
-    if proc.poll() is not None:
-        return
-    with contextlib.suppress(ProcessLookupError, OSError):
-        proc.send_signal(signal.SIGINT)
-    try:
-        proc.wait(timeout=sigint_timeout)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    with contextlib.suppress(ProcessLookupError, OSError):
-        proc.terminate()
-    try:
-        proc.wait(timeout=sigterm_timeout)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    with contextlib.suppress(ProcessLookupError, OSError):
-        proc.kill()
-    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-        proc.wait(timeout=2.0)
+) -> int | None:
+    rc = proc.poll()
+    if rc is not None:
+        return int(rc)
+    for sig, wait_sec in (
+        (signal.SIGINT, sigint_timeout),
+        (signal.SIGTERM, sigterm_timeout),
+        (signal.SIGKILL, 2.0),
+    ):
+        _signal_popen(proc, sig)
+        try:
+            waited = proc.wait(timeout=wait_sec)
+            return int(waited) if isinstance(waited, int) else proc.poll()
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError:
+            break
+    final_rc = proc.poll()
+    return int(final_rc) if isinstance(final_rc, int) else None
 
 
 def _stop_pid(
@@ -398,20 +415,48 @@ def _stop_pid(
 ) -> None:
     if not _is_pid_alive(pid):
         return
+    use_pg = False
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        use_pg = os.getpgid(pid) == pid
     for sig, wait_sec in (
         (signal.SIGINT, sigint_timeout),
         (signal.SIGTERM, sigterm_timeout),
         (signal.SIGKILL, 2.0),
     ):
         try:
-            os.kill(pid, sig)
+            if use_pg:
+                os.killpg(pid, sig)
+            else:
+                os.kill(pid, sig)
         except ProcessLookupError:
             return
+        except (PermissionError, OSError):
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                return
         deadline = time.monotonic() + wait_sec
         while time.monotonic() < deadline:
             if not _is_pid_alive(pid):
                 return
             time.sleep(poll_interval)
+
+
+def evaluate_recording_health(
+    video_bytes: int,
+    video_duration_sec: float | None,
+) -> tuple[bool, str | None]:
+    """Return (recording_ok, error_message) verifying finalized video size and duration."""
+    if video_bytes <= MIN_VALID_VIDEO_BYTES:
+        return False, f"video_bytes={video_bytes} <= {MIN_VALID_VIDEO_BYTES}"
+    if (
+        video_duration_sec is None
+        or isinstance(video_duration_sec, bool)
+        or not math.isfinite(float(video_duration_sec))
+        or float(video_duration_sec) <= 0.0
+    ):
+        return False, f"invalid video_duration_sec={video_duration_sec!r}"
+    return True, None
 
 
 def _create_output_dir(output_root: Path, task: str) -> Path:
@@ -496,6 +541,7 @@ def _finalize_bundle(
     token: str | None,
     popen_at_epoch: float | None = None,
     recording_exited_at_epoch: float | None = None,
+    recorder_returncode: int | None = None,
     command_returncode: int | None = None,
 ) -> dict[str, Any]:
     ended_epoch = (
@@ -508,6 +554,7 @@ def _finalize_bundle(
 
     video_bytes = recording_path.stat().st_size if recording_path.exists() else 0
     video_duration_sec = probe_video_duration_sec(recording_path)
+    recording_ok, recording_error = evaluate_recording_health(video_bytes, video_duration_sec)
     popen_r, exited_r, rec_started_epoch, rec_started_source = compute_recording_sync_meta(
         start_epoch_fallback, ended_epoch, video_duration_sec
     )
@@ -537,6 +584,9 @@ def _finalize_bundle(
         "after_seq": int(history_payload["after_seq"]),
         "video_bytes": video_bytes,
         "video_duration_sec": video_duration_sec,
+        "recording_ok": recording_ok,
+        "recorder_returncode": recorder_returncode,
+        "recording_error": recording_error,
         "action_history_count": int(history_payload["count"]),
         "action_history_failed_count": int(history_payload["failed_count"]),
     }
@@ -637,7 +687,7 @@ def cmd_run(
         cmd_rc = 1
         print(f"Wrapped command failed: {exc}", file=sys.stderr)
     finally:
-        _stop_popen(rec_proc)
+        recorder_rc = _stop_popen(rec_proc)
         recording_exited_at_epoch = round(time.time(), 3)
         summary = _finalize_bundle(
             out_dir=out_dir,
@@ -652,9 +702,16 @@ def cmd_run(
             token=token,
             popen_at_epoch=popen_at_epoch,
             recording_exited_at_epoch=recording_exited_at_epoch,
+            recorder_returncode=recorder_rc,
             command_returncode=cmd_rc,
         )
-    return summary, cmd_rc
+    if not summary.get("recording_ok"):
+        print(
+            f"[dogfood_capture] ERROR: recording invalid ({summary.get('recording_error')})",
+            file=sys.stderr,
+        )
+    final_rc = cmd_rc if cmd_rc != 0 else (0 if summary.get("recording_ok") else 2)
+    return summary, final_rc
 
 
 def cmd_start(
@@ -855,6 +912,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.subcommand == "stop":
             summary = cmd_stop()
             print(json.dumps(summary, ensure_ascii=False))
+            if not summary.get("recording_ok"):
+                print(
+                    "[dogfood_capture] ERROR: recording invalid "
+                    f"({summary.get('recording_error')})",
+                    file=sys.stderr,
+                )
+                return 2
             return 0
         raise ValueError(f"Unsupported subcommand: {args.subcommand}")
     except Exception as exc:

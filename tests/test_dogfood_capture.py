@@ -60,6 +60,7 @@ def test_build_recording_command_ios_and_android(tmp_path: Path) -> None:
         max_seconds=90,
     )
     assert and_cmd[0] == "/opt/homebrew/bin/scrcpy"
+    assert "--no-window" in and_cmd
     assert "--no-playback" in and_cmd
     assert "--no-audio" in and_cmd
     assert "--max-size=720" in and_cmd
@@ -129,7 +130,7 @@ def test_run_mode_stops_recorder_on_nonzero_and_exception_and_masks_udid(
             return 0
 
     def _fake_launch(cmd: list[str], log_path: Path) -> _FakeRecorder:
-        Path(cmd[-1]).write_bytes(b"fake-mp4")
+        Path(cmd[-1]).write_bytes(b"f" * 2048)
         return _FakeRecorder()
 
     def _fake_subproc_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -205,7 +206,7 @@ def test_start_prevents_double_start_and_stop_cleans_state(
     def _fake_launch(cmd: list[str], log_path: Path) -> _FakeProc:
         alive_pids.add(51515)
         rec_arg = next(p for p in cmd if p.startswith("--record="))
-        Path(rec_arg.split("=", 1)[1]).write_bytes(b"android-mp4")
+        Path(rec_arg.split("=", 1)[1]).write_bytes(b"a" * 2048)
         return _FakeProc()
 
     def _fake_kill(pid: int, sig: int) -> None:
@@ -248,13 +249,15 @@ def test_start_prevents_double_start_and_stop_cleans_state(
     assert "already active" in err_out
 
     # Stop sends SIGINT, finalizes bundle, masks raw UDID, and deletes state file
-    assert dc.main(["stop"]) == 0
+    # (video_duration_sec is None here so recording_ok is False and exit code is 2)
+    assert dc.main(["stop"]) == 2
     stop_out = capsys.readouterr().out
     assert raw_serial not in stop_out
     stop_summary = json.loads(stop_out)
     assert (51515, signal.SIGINT) in sent_os_signals
     assert stop_summary["serial_masked"] == "...BBBB"
     assert stop_summary["video_duration_sec"] is None
+    assert stop_summary["recording_ok"] is False
     assert stop_summary["after_seq"] == 6
     assert not state_path.exists()
     assert raw_serial not in Path(stop_summary["meta_path"]).read_text(encoding="utf-8")
@@ -403,3 +406,85 @@ def test_wait_for_first_frame_ready_exit_and_timeout(tmp_path: Path) -> None:
         )
         is False
     )
+
+
+def test_run_mode_recording_ok_gate_valid_and_corrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class _FakeRecorder:
+        pid = 71717
+
+        def poll(self) -> int | None:
+            return 0
+
+        def send_signal(self, sig: signal.Signals) -> None:
+            pass
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(tmp_path / "dogfood"))
+    monkeypatch.setattr(dc, "fetch_ephemeral_token", lambda _u: None)
+    monkeypatch.setattr(dc, "fetch_devices", lambda _u, token=None: _sample_devices())
+    monkeypatch.setattr(dc, "fetch_latest_seq", lambda _u, _s, token=None: 0)
+    monkeypatch.setattr(
+        dc,
+        "fetch_action_history_since",
+        lambda _u, _s, before, token=None: {
+            "serial_masked": "...BBBB",
+            "before_seq": before,
+            "after_seq": 0,
+            "count": 0,
+            "failed_count": 0,
+            "max_elapsed_ms": 0,
+            "items": [],
+        },
+    )
+    monkeypatch.setattr(
+        dc.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(args=cmd, returncode=0),
+    )
+
+    # Case 1: 48-byte corrupt MP4 -> recording_ok=False, exit code 2
+    def _launch_corrupt(cmd: list[str], log_path: Path) -> _FakeRecorder:
+        rec_arg = next(p for p in cmd if p.startswith("--record="))
+        Path(rec_arg.split("=", 1)[1]).write_bytes(b"x" * 48)
+        return _FakeRecorder()
+
+    monkeypatch.setattr(dc, "_launch_recorder", _launch_corrupt)
+    monkeypatch.setattr(dc, "probe_video_duration_sec", lambda _p: None)
+    rc_bad = dc.main(["run", "--device", "BBBB", "--task", "bad-rec", "--", "true"])
+    assert rc_bad == 2
+    captured_bad = capsys.readouterr()
+    assert "ERROR: recording invalid" in captured_bad.err
+    meta_bad = json.loads(
+        Path(json.loads(captured_bad.out)["meta_path"]).read_text(encoding="utf-8")
+    )
+    assert meta_bad["recording_ok"] is False
+    assert meta_bad["recorder_returncode"] == 0
+    assert meta_bad["recording_error"] is not None
+
+    # Case 2: valid MP4 (>1024 bytes, positive duration) -> recording_ok=True, exit code 0
+    def _launch_valid(cmd: list[str], log_path: Path) -> _FakeRecorder:
+        rec_arg = next(p for p in cmd if p.startswith("--record="))
+        Path(rec_arg.split("=", 1)[1]).write_bytes(b"v" * 4096)
+        return _FakeRecorder()
+
+    monkeypatch.setattr(dc, "_launch_recorder", _launch_valid)
+    monkeypatch.setattr(dc, "probe_video_duration_sec", lambda _p: 4.2)
+    rc_ok = dc.main(["run", "--device", "BBBB", "--task", "ok-rec", "--", "true"])
+    assert rc_ok == 0
+    meta_ok = json.loads(
+        Path(json.loads(capsys.readouterr().out)["meta_path"]).read_text(encoding="utf-8")
+    )
+    assert meta_ok["recording_ok"] is True
+    assert meta_ok["recording_error"] is None
