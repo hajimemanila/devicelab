@@ -1206,6 +1206,438 @@ def test_watchers_modal_escape_does_not_exit_overview_tap_aim_mode(
         _expect(aim_btn).to_have_attribute("aria-pressed", "true")
 
 
+def _trigger_live_monitor_tick(page: Any, *, jump_ms: int = 10_500) -> None:
+    """Advance virtual clock past the 10s throttle and let a live-monitor sweep complete."""
+    if jump_ms > 0:
+        page.clock.fast_forward(jump_ms)
+        page.wait_for_timeout(250)
+    page.clock.run_for(1_600)
+    page.wait_for_timeout(250)
+
+
+def test_automations_fetch_deduplicates_concurrent_and_retries_after_error(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Concurrent non-forced fetches share one request; transient errors do not lock out retries."""
+    with browser_page(1440, 900) as page:
+        page.clock.install()
+        page.add_init_script(
+            """
+            (() => {
+              const origFetch = window.fetch.bind(window);
+              window.__autoCtrl = {
+                calls: 0,
+                holdNext: false,
+                failNext: false,
+                resolvers: [],
+              };
+              window.fetch = (input, init) => {
+                const url = typeof input === 'string' ? input : input?.url || '';
+                if (url.endsWith('/api/automations')) {
+                  const ctrl = window.__autoCtrl;
+                  ctrl.calls += 1;
+                  if (ctrl.failNext) {
+                    ctrl.failNext = false;
+                    return Promise.resolve(
+                      new Response(JSON.stringify({ detail: 'transient error' }), {
+                        status: 500,
+                        headers: { 'Content-Type': 'application/json' },
+                      })
+                    );
+                  }
+                  if (ctrl.holdNext) {
+                    ctrl.holdNext = false;
+                    return new Promise((resolve) => {
+                      ctrl.resolvers.push(() =>
+                        resolve(
+                          new Response(
+                            JSON.stringify({
+                              scripts: [],
+                              devices: {},
+                              metric_by_serial: {},
+                              latest_event_seq: 1,
+                              skip_by_serial: {},
+                              watchers: [],
+                              active_watcher_count: 0,
+                            }),
+                            {
+                              status: 200,
+                              headers: { 'Content-Type': 'application/json' },
+                            }
+                          )
+                        )
+                      );
+                    });
+                  }
+                }
+                return origFetch(input, init);
+              };
+            })();
+            """
+        )
+        page.goto(live_server_url, wait_until="networkidle")
+        _expect(page.locator('.device-card[data-serial="mock-android-01"]')).to_be_visible()
+
+        # Open Automation accordion so live monitor is eligible to poll /api/automations.
+        _ensure_automation_accordion_open(page)
+        page.wait_for_timeout(150)
+
+        # Hold the next poll in flight and advance clock past 10s.
+        page.evaluate(
+            """
+            () => {
+              window.__autoCtrl.calls = 0;
+              window.__autoCtrl.holdNext = true;
+            }
+            """
+        )
+        _trigger_live_monitor_tick(page, jump_ms=10_500)
+        assert page.evaluate("() => window.__autoCtrl.calls") == 1
+        assert page.evaluate("() => window.__autoCtrl.resolvers.length") == 1
+
+        # Subsequent live-monitor ticks while still in flight must deduplicate (0 new requests).
+        _trigger_live_monitor_tick(page, jump_ms=10_500)
+        assert page.evaluate("() => window.__autoCtrl.calls") == 1
+
+        # Release the in-flight request.
+        page.evaluate("() => { window.__autoCtrl.resolvers.shift()(); }")
+        page.wait_for_timeout(150)
+
+        # Transient error must NOT set a 10-second lockout: next tick (~1.5s) retries immediately.
+        page.evaluate(
+            """
+            () => {
+              window.__autoCtrl.calls = 0;
+              window.__autoCtrl.failNext = true;
+            }
+            """
+        )
+        page.clock.fast_forward(10_500)
+        page.wait_for_timeout(250)
+        assert page.evaluate("() => window.__autoCtrl.calls") == 1
+
+        # Only ~1.6s later (well under 10s), the retry fires and succeeds.
+        page.clock.run_for(1_600)
+        page.wait_for_timeout(250)
+        assert page.evaluate("() => window.__autoCtrl.calls") == 2
+
+
+def test_automations_fetch_sequence_guard_and_skip_unchanged_render(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Out-of-order older responses are ignored and unchanged snapshots skip DOM re-renders."""
+    with run_mock_server(tmp_path) as handle, browser_page(1440, 900) as page:
+        page.clock.install()
+        page.add_init_script(
+            """
+            (() => {
+              const OrigWS = window.WebSocket;
+              window.__testWs = null;
+              window.WebSocket = function (...args) {
+                const ws = new OrigWS(...args);
+                window.__testWs = ws;
+                return ws;
+              };
+              window.WebSocket.prototype = OrigWS.prototype;
+              window.WebSocket.CONNECTING = OrigWS.CONNECTING;
+              window.WebSocket.OPEN = OrigWS.OPEN;
+              window.WebSocket.CLOSING = OrigWS.CLOSING;
+              window.WebSocket.CLOSED = OrigWS.CLOSED;
+
+              const origFetch = window.fetch.bind(window);
+              window.__seqCtrl = {
+                mode: 'passthrough',
+                deferred: [],
+                staticPayload: null,
+                calls: 0,
+              };
+              window.fetch = (input, init) => {
+                const url = typeof input === 'string' ? input : input?.url || '';
+                if (url.endsWith('/api/automations')) {
+                  const ctrl = window.__seqCtrl;
+                  ctrl.calls += 1;
+                  if (ctrl.mode === 'deferred') {
+                    return new Promise((resolve) => {
+                      ctrl.deferred.push((payload) =>
+                        resolve(
+                          new Response(JSON.stringify(payload), {
+                            status: 200,
+                            headers: { 'Content-Type': 'application/json' },
+                          })
+                        )
+                      );
+                    });
+                  }
+                  if (ctrl.mode === 'static') {
+                    return Promise.resolve(
+                      new Response(JSON.stringify(ctrl.staticPayload), {
+                        status: 200,
+                        headers: { 'Content-Type': 'application/json' },
+                      })
+                    );
+                  }
+                }
+                return origFetch(input, init);
+              };
+            })();
+            """
+        )
+        page.goto(handle.url, wait_until="networkidle")
+        _expect(page.locator('.device-card[data-serial="mock-android-01"]')).to_be_visible()
+        _ensure_automation_accordion_open(page)
+        page.wait_for_timeout(150)
+
+        # Switch to deferred mode: start a slow non-forced poll, then a faster forced refresh.
+        page.evaluate(
+            """
+            () => {
+              window.__seqCtrl.mode = 'deferred';
+              window.__seqCtrl.deferred = [];
+            }
+            """
+        )
+        _trigger_live_monitor_tick(page, jump_ms=10_500)
+        assert page.evaluate("() => window.__seqCtrl.deferred.length") == 1
+
+        # Trigger a forced refresh via WS automation_updated while the first poll is in flight.
+        page.evaluate(
+            """
+            () => {
+              window.__testWs?.dispatchEvent(
+                new MessageEvent('message', {
+                  data: JSON.stringify({
+                    type: 'automation_updated',
+                    payload: { active_watcher_count: 2 },
+                  }),
+                })
+              );
+            }
+            """
+        )
+        page.clock.run_for(400)
+        page.wait_for_timeout(150)
+        assert page.evaluate("() => window.__seqCtrl.deferred.length") == 2
+
+        # Resolve the newer forced response first, then the stale non-forced response.
+        page.evaluate(
+            """
+            () => {
+              const makeSnap = (seq, ids) => ({
+                scripts: [],
+                devices: {},
+                metric_by_serial: {},
+                latest_event_seq: seq,
+                skip_by_serial: {},
+                watchers: ids.map((id) => ({
+                  watcher_id: id,
+                  name: id,
+                  serials: ['mock-android-01'],
+                })),
+                active_watcher_count: ids.length,
+              });
+              window.__newerSnap = makeSnap(20, ['w_new_1', 'w_new_2']);
+              window.__staleSnap = makeSnap(10, ['w_stale']);
+              window.__seqCtrl.deferred[1](window.__newerSnap);
+            }
+            """
+        )
+        badge = page.locator(
+            '.device-card[data-serial="mock-android-01"] .watcher-tile-badge'
+        )
+        _expect(badge).to_have_text("W:2")
+
+        # Now settle the older request; sequence guard must discard it so W:2 remains.
+        page.evaluate("() => { window.__seqCtrl.deferred[0](window.__staleSnap); }")
+        page.wait_for_timeout(150)
+        _expect(badge).to_have_text("W:2")
+
+        # Observe DOM mutations on #gridView to verify unchanged snapshots skip re-renders.
+        page.evaluate(
+            """
+            () => {
+              window.__seqCtrl.mode = 'static';
+              window.__seqCtrl.staticPayload = window.__newerSnap;
+              window.__gridMutations = 0;
+              const grid = document.getElementById('gridView');
+              window.__gridObserver = new MutationObserver(() => {
+                window.__gridMutations += 1;
+              });
+              window.__gridObserver.observe(grid, { childList: true, subtree: true });
+            }
+            """
+        )
+        page.evaluate(
+            """
+            () => {
+              window.__testWs?.dispatchEvent(
+                new MessageEvent('message', {
+                  data: JSON.stringify({
+                    type: 'automation_updated',
+                    payload: { active_watcher_count: 2 },
+                  }),
+                })
+              );
+            }
+            """
+        )
+        page.clock.run_for(450)
+        page.wait_for_timeout(150)
+        assert page.evaluate("() => window.__gridMutations") == 0
+
+        # Sending a changed snapshot must re-render #deviceGrid and update the badge.
+        page.evaluate(
+            """
+            () => {
+              window.__seqCtrl.staticPayload = {
+                ...window.__newerSnap,
+                latest_event_seq: 21,
+                watchers: [window.__newerSnap.watchers[0]],
+                active_watcher_count: 1,
+              };
+              window.__testWs?.dispatchEvent(
+                new MessageEvent('message', {
+                  data: JSON.stringify({
+                    type: 'automation_updated',
+                    payload: { active_watcher_count: 1 },
+                  }),
+                })
+              );
+            }
+            """
+        )
+        page.clock.run_for(450)
+        _expect(badge).to_have_text("W:1")
+        assert page.evaluate("() => window.__gridMutations") > 0
+
+
+def test_automations_live_monitor_gates_idle_and_resumes_when_active(
+    tmp_path: Path,
+    browser_page: BrowserPageFactory,
+) -> None:
+    """Idle connected dashboard skips follow-up polls and resumes when active or disconnected."""
+    with run_mock_server(tmp_path) as handle:
+        automations_requests: list[str] = []
+        with browser_page(1440, 900) as page:
+            page.clock.install()
+            page.add_init_script(
+                """
+                (() => {
+                  const OrigWS = window.WebSocket;
+                  window.__testWsInstances = [];
+                  window.WebSocket = function (...args) {
+                    const ws = new OrigWS(...args);
+                    window.__testWsInstances.push(ws);
+                    return ws;
+                  };
+                  window.WebSocket.prototype = OrigWS.prototype;
+                  window.WebSocket.CONNECTING = OrigWS.CONNECTING;
+                  window.WebSocket.OPEN = OrigWS.OPEN;
+                  window.WebSocket.CLOSING = OrigWS.CLOSING;
+                  window.WebSocket.CLOSED = OrigWS.CLOSED;
+                })();
+                """
+            )
+            page.on(
+                "request",
+                lambda req: automations_requests.append(req.url)
+                if req.url.rstrip("/").endswith("/api/automations")
+                else None,
+            )
+            page.goto(handle.url, wait_until="networkidle")
+            _expect(page.locator('.device-card[data-serial="mock-android-01"]')).to_be_visible()
+            page.wait_for_function(
+                "() => window.__testWsInstances.some((ws) => ws.readyState === WebSocket.OPEN)"
+            )
+
+            # Idle connected dashboard with Automation accordion closed emits 0 follow-up polls.
+            automations_requests.clear()
+            _trigger_live_monitor_tick(page, jump_ms=11_000)
+            assert automations_requests == []
+
+            # 1) Opening Automation accordion (drawer expanded) resumes polling.
+            _ensure_automation_accordion_open(page)
+            page.wait_for_timeout(150)
+            automations_requests.clear()
+            _trigger_live_monitor_tick(page, jump_ms=10_500)
+            assert len(automations_requests) >= 1
+
+            # Collapsing the drawer suppresses polling even when Automation accordion is open.
+            page.click("#btnToggleDrawer")
+            automations_requests.clear()
+            _trigger_live_monitor_tick(page, jump_ms=10_500)
+            assert automations_requests == []
+
+            # Re-expand drawer and close Automation accordion to return to idle state.
+            page.click("#btnToggleDrawer")
+            page.click('[data-accordion-toggle="automation"]')
+            automations_requests.clear()
+            _trigger_live_monitor_tick(page, jump_ms=10_500)
+            assert automations_requests == []
+
+            # 2) Active watcher resumes polling even with Automation accordion closed.
+            runner = handle.app.state.automation_runner
+            runner.arm_watcher(
+                watcher_id="w_poll_resume",
+                name="Poll Resume Watcher",
+                serials=["mock-android-01"],
+                trigger={"type": "ui_element", "contains_any": ["Continue"]},
+                action={"type": "emit_only"},
+            )
+            page.wait_for_timeout(150)
+            page.clock.run_for(450)
+            _expect(
+                page.locator('.device-card[data-serial="mock-android-01"] .watcher-tile-badge')
+            ).to_have_text("W:1")
+            automations_requests.clear()
+            _trigger_live_monitor_tick(page, jump_ms=10_500)
+            assert len(automations_requests) >= 1
+
+            # Disarm watcher and sync back to 0 -> idle gating resumes.
+            runner.disarm_watcher(watcher_id="w_poll_resume")
+            page.wait_for_timeout(150)
+            page.clock.run_for(450)
+            _expect(
+                page.locator('.device-card[data-serial="mock-android-01"] .watcher-tile-badge')
+            ).to_have_count(0)
+            automations_requests.clear()
+            _trigger_live_monitor_tick(page, jump_ms=10_500)
+            assert automations_requests == []
+
+            # 3) Enabled device script resumes polling even with Automation accordion closed.
+            script_id = next(iter(runner._scripts_by_id))
+            runner.set_enabled("mock-android-01", script_id, True)
+            page.wait_for_timeout(150)
+            page.clock.run_for(450)
+            page.wait_for_timeout(150)
+            automations_requests.clear()
+            _trigger_live_monitor_tick(page, jump_ms=10_500)
+            assert len(automations_requests) >= 1
+
+            # Disable script and sync back to idle.
+            runner.set_enabled("mock-android-01", script_id, False)
+            page.wait_for_timeout(150)
+            page.clock.run_for(450)
+            page.wait_for_timeout(150)
+            automations_requests.clear()
+            _trigger_live_monitor_tick(page, jump_ms=10_500)
+            assert automations_requests == []
+
+            # 4) WebSocket disconnect falls back to polling; reconnect triggers forced refresh.
+            automations_requests.clear()
+            page.evaluate("() => { window.__testWsInstances.at(-1)?.close(); }")
+            page.clock.run_for(2_500)
+            page.wait_for_function(
+                "() => window.__testWsInstances.length >= 2 && "
+                "window.__testWsInstances.at(-1).readyState === WebSocket.OPEN",
+                timeout=10_000,
+            )
+            page.wait_for_timeout(200)
+            assert len(automations_requests) >= 1
+
+
+
 
 
 
