@@ -377,3 +377,76 @@ async def test_android_tap_element_survives_el_info_exception(
     res = await drv.tap_element("mock-android-01", text="OK")
     assert el.clicked is True
     assert res == {"status": "ok", "selector": {"text": "OK"}}
+
+
+def test_action_pulse_store_recovers_after_db_unlink_and_replace(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "recoverable_pulses.db"
+    store = ActionPulseStore(db_path, max_rows=10)
+    now = time.time()
+
+    seq1 = store.append(
+        {
+            "serial": "mock-ios-01",
+            "kind": "tap",
+            "source": "tap_coordinates",
+            "x_pct": 12.0,
+            "y_pct": 34.0,
+            "ts": now,
+        }
+    )
+    assert seq1 == 1
+
+    # Unlink DB + sidecars and verify same instance recovers without wedging
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        if p.exists():
+            p.unlink()
+
+    assert store.latest_seq() == 0
+    seq2 = store.append(
+        {
+            "serial": "mock-ios-01",
+            "kind": "tap",
+            "source": "tap_element",
+            "x_pct": 55.0,
+            "y_pct": 66.0,
+            "ts": now,
+        }
+    )
+    assert seq2 == 1
+    pulses, last_seq = store.fetch_since(0, now=now)
+    assert last_seq == 1
+    assert len(pulses) == 1
+    assert set(pulses[0].keys()) == _ALLOWED_PULSE_KEYS
+    assert pulses[0]["source"] == "tap_element"
+
+    # Replace DB file with a brand-new empty SQLite DB (new inode)
+    replacement = tmp_path / "replacement_pulses.db"
+    with sqlite3.connect(str(replacement)) as conn:
+        conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        if p.exists():
+            p.unlink()
+    replacement.replace(db_path)
+
+    seq3 = store.append(
+        {
+            "serial": "mock-and-01",
+            "kind": "picker",
+            "source": "set_picker_value",
+            "x_pct": 40.0,
+            "y_pct": 50.0,
+            "ts": now,
+        }
+    )
+    assert seq3 == 1
+    pulses_r, last_seq_r = store.fetch_since(0, now=now)
+    assert last_seq_r == 1
+    assert len(pulses_r) == 1
+    assert set(pulses_r[0].keys()) == _ALLOWED_PULSE_KEYS
+    assert pulses_r[0]["source"] == "set_picker_value"
+

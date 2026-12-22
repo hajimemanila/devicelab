@@ -556,3 +556,57 @@ def test_action_history_disabled_store_behavior(tmp_path: Path) -> None:
     assert listed["count"] == 1
     assert listed["items"][0]["action"] == "open_app"
 
+
+def _unlink_sqlite_files(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        target = Path(f"{db_path}{suffix}")
+        if target.exists():
+            target.unlink()
+
+
+def test_action_history_recovers_after_db_unlink_and_replace(tmp_path: Path) -> None:
+    db_path = tmp_path / "recoverable_history.db"
+    store = ActionHistoryStore(db_path, enabled=True)
+
+    r1 = store.record("mock-ios-01", "open_app", caller="api", summary="before unlink")
+    assert r1 is not None and r1["seq"] == 1
+
+    # Unlink DB + sidecars, then verify same instance recovers schema on write & read
+    _unlink_sqlite_files(db_path)
+    empty_after_unlink = store.list_actions(limit=10)
+    assert empty_after_unlink == {"items": [], "latest_seq": 0, "count": 0}
+
+    r2 = store.record("mock-ios-01", "swipe", caller="mcp", summary="after unlink")
+    assert r2 is not None and r2["seq"] == 1
+    listed = store.list_actions(limit=10)
+    assert listed["latest_seq"] == 1
+    assert listed["count"] == 1
+    assert listed["items"][0]["action"] == "swipe"
+
+    # Replace DB file with a brand-new empty SQLite DB (new inode)
+    replacement = tmp_path / "replacement_empty.db"
+    with sqlite3.connect(str(replacement)) as conn:
+        conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    _unlink_sqlite_files(db_path)
+    replacement.replace(db_path)
+
+    r3 = store.record("mock-and-01", "tap_element", caller="api", summary="after replace")
+    assert r3 is not None and r3["seq"] == 1
+    listed_replaced = store.list_actions(limit=10)
+    assert listed_replaced["latest_seq"] == 1
+    assert listed_replaced["count"] == 1
+    assert listed_replaced["items"][0]["action"] == "tap_element"
+
+
+def test_action_history_since_seq_int64_overflow_preserves_latest_seq(tmp_path: Path) -> None:
+    db_path = tmp_path / "since_seq_overflow.db"
+    store = ActionHistoryStore(db_path, enabled=True)
+    assert store.record("mock-ios-01", "open_app", caller="mcp", summary="s1") is not None
+    assert store.record("mock-and-01", "swipe", caller="api", summary="s2") is not None
+
+    for huge_seq in (2**63, 10**25):
+        res = store.list_actions(since_seq=huge_seq, order="asc")
+        assert res == {"items": [], "latest_seq": 2, "count": 0}
+
+

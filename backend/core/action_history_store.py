@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_ROWS = 500
 MIN_LIST_LIMIT = 1
 MAX_LIST_LIMIT = 200
+SQLITE_MAX_INT64 = (1 << 63) - 1
 _ALLOWED_CALLERS = frozenset({"api", "mcp", "automation", "cli"})
 _ALLOWLIST_DETAIL_KEYS = frozenset(
     {
@@ -171,6 +172,16 @@ class ActionHistoryStore:
         self._enabled = bool(enabled)
         self._lock = threading.Lock()
         self._initialized = False
+        self._db_file_id: tuple[int, int] | None = None
+
+    def _current_db_file_id(self) -> tuple[int, int] | None:
+        if str(self._db_path) == ":memory:":
+            return None
+        try:
+            st = os.stat(self._db_path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino)
 
     @property
     def db_path(self) -> Path:
@@ -190,7 +201,11 @@ class ActionHistoryStore:
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         if self._initialized:
-            return
+            if str(self._db_path) == ":memory:":
+                return
+            current_id = self._current_db_file_id()
+            if current_id is not None and current_id == self._db_file_id:
+                return
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS action_history (
@@ -215,6 +230,7 @@ class ActionHistoryStore:
             "ON action_history(caller, seq DESC)"
         )
         conn.commit()
+        self._db_file_id = self._current_db_file_id()
         self._initialized = True
 
     def record(
@@ -316,9 +332,14 @@ class ActionHistoryStore:
         if caller is not None and caller.strip():
             clauses.append("caller = ?")
             params.append(caller.strip().lower())
-        if since_seq is not None and int(since_seq) > 0:
-            clauses.append("seq > ?")
-            params.append(int(since_seq))
+        since_seq_overflow = False
+        if since_seq is not None:
+            int_since = int(since_seq)
+            if int_since > SQLITE_MAX_INT64:
+                since_seq_overflow = True
+            elif int_since > 0:
+                clauses.append("seq > ?")
+                params.append(int_since)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         order_sql = "ASC" if clean_order == "asc" else "DESC"
@@ -330,6 +351,8 @@ class ActionHistoryStore:
                     self._ensure_schema(conn)
                     max_row = conn.execute("SELECT MAX(seq) FROM action_history").fetchone()
                     latest_seq = int(max_row[0] or 0) if max_row else 0
+                    if since_seq_overflow:
+                        return {"items": [], "latest_seq": latest_seq, "count": 0}
                     rows = conn.execute(
                         f"""
                         SELECT seq, ts, serial, action, caller, ok,

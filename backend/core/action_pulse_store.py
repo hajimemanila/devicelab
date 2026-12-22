@@ -102,6 +102,16 @@ class ActionPulseStore:
         self._max_rows = max(1, int(max_rows))
         self._lock = threading.Lock()
         self._initialized = False
+        self._db_file_id: tuple[int, int] | None = None
+
+    def _current_db_file_id(self) -> tuple[int, int] | None:
+        if str(self._db_path) == ":memory:":
+            return None
+        try:
+            st = os.stat(self._db_path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino)
 
     @property
     def db_path(self) -> Path:
@@ -117,7 +127,11 @@ class ActionPulseStore:
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         if self._initialized:
-            return
+            if str(self._db_path) == ":memory:":
+                return
+            current_id = self._current_db_file_id()
+            if current_id is not None and current_id == self._db_file_id:
+                return
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS action_pulses (
@@ -136,6 +150,7 @@ class ActionPulseStore:
             """
         )
         conn.commit()
+        self._db_file_id = self._current_db_file_id()
         self._initialized = True
 
     def append(self, payload: dict[str, Any]) -> int | None:
