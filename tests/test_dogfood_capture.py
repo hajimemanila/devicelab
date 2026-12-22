@@ -264,9 +264,9 @@ def test_start_prevents_double_start_and_stop_cleans_state(
 
 
 def test_compute_recording_sync_meta_and_signed_offsets() -> None:
-    # Normal duration_backcalc
+    # iOS (CFR ffmpeg): normal duration_backcalc
     popen_r, exited_r, started_epoch, source = dc.compute_recording_sync_meta(
-        1000.0, 1010.0, 7.6
+        1000.0, 1010.0, 7.6, platform="ios"
     )
     assert popen_r == 1000.0
     assert exited_r == 1010.0
@@ -275,17 +275,28 @@ def test_compute_recording_sync_meta_and_signed_offsets() -> None:
 
     # Clamped when duration exceeds elapsed window
     _, _, clamped_epoch, clamped_src = dc.compute_recording_sync_meta(
-        1000.0, 1005.0, 12.0
+        1000.0, 1005.0, 12.0, platform="ios"
     )
     assert clamped_epoch == 1000.0
     assert clamped_src == "duration_backcalc"
 
     # Fallback when video_duration_sec unavailable
     _, _, fallback_epoch, fallback_src = dc.compute_recording_sync_meta(
-        1000.0, 1010.0, None
+        1000.0, 1010.0, None, platform="ios"
     )
     assert fallback_epoch == 1000.0
     assert fallback_src == "popen_fallback"
+
+    # Android (VFR scrcpy): never uses duration_backcalc even when duration is positive
+    _, _, and_fallback_epoch, and_fallback_src = dc.compute_recording_sync_meta(
+        1000.0, 1004.5, 1.1, platform="android"
+    )
+    assert and_fallback_epoch == 1000.0
+    assert and_fallback_src == "popen_fallback"
+
+    and_payload = {"items": [{"seq": 1, "ts": 1001.4}]}
+    dc.annotate_action_history_offsets(and_payload, and_fallback_epoch)
+    assert and_payload["items"][0]["video_offset_sec"] == 1.4
 
     # Signed video_offset_sec (negative before start preserved, never clamped to 0.0)
     payload = {
@@ -311,19 +322,26 @@ def test_start_stop_bundle_includes_sync_metadata(
     class _FakeProc:
         pid = 61616
 
-    def _fake_launch(cmd: list[str], log_path: Path) -> _FakeProc:
+    def _fake_launch_ios(cmd: list[str], log_path: Path) -> _FakeProc:
+        alive_pids.add(61616)
+        Path(cmd[-1]).write_bytes(b"m" * 2048)
+        return _FakeProc()
+
+    def _fake_launch_android(cmd: list[str], log_path: Path) -> _FakeProc:
         alive_pids.add(61616)
         rec_arg = next(p for p in cmd if p.startswith("--record="))
-        Path(rec_arg.split("=", 1)[1]).write_bytes(b"mp4-data")
+        Path(rec_arg.split("=", 1)[1]).write_bytes(b"m" * 2048)
+        log_path.write_text("INFO: Recording started to mp4 file: dummy.mp4\n", encoding="utf-8")
         return _FakeProc()
 
     def _fake_kill(pid: int, sig: int) -> None:
         if sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
             alive_pids.discard(pid)
 
-    clock_values = iter([2000.0, 2010.0])
+    # Part A: iOS keeps duration_backcalc
+    clock_ios = iter([2000.0, 2010.0])
     monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(dogfood_dir))
-    monkeypatch.setattr(dc.time, "time", lambda: next(clock_values))
+    monkeypatch.setattr(dc.time, "time", lambda: next(clock_ios))
     monkeypatch.setattr(dc, "fetch_ephemeral_token", lambda _u: None)
     monkeypatch.setattr(dc, "fetch_devices", lambda _u, token=None: _sample_devices())
     monkeypatch.setattr(dc, "fetch_latest_seq", lambda _u, _s, token=None: 2)
@@ -331,35 +349,63 @@ def test_start_stop_bundle_includes_sync_metadata(
         dc,
         "fetch_action_history_since",
         lambda _u, _s, before, token=None: {
-            "serial_masked": "...BBBB",
+            "serial_masked": "...AAAA",
             "before_seq": before,
             "after_seq": 3,
             "count": 1,
             "failed_count": 0,
             "max_elapsed_ms": 100,
-            "items": [{"seq": 3, "ts": 2003.5, "serial": "...BBBB", "ok": True}],
+            "items": [{"seq": 3, "ts": 2003.5, "serial": "...AAAA", "ok": True}],
         },
     )
     monkeypatch.setattr(dc, "probe_video_duration_sec", lambda _p: 8.0)
-    monkeypatch.setattr(dc, "_launch_recorder", _fake_launch)
+    monkeypatch.setattr(dc, "FIRST_FRAME_WAIT_TIMEOUT_SEC", 0.0)
+    monkeypatch.setattr(dc, "_launch_recorder", _fake_launch_ios)
     monkeypatch.setattr(dc, "_is_pid_alive", lambda pid: pid in alive_pids)
     monkeypatch.setattr(dc.os, "kill", _fake_kill)
 
-    dc.cmd_start(device_query="BBBB", task="sync-meta", max_seconds=60)
+    dc.cmd_start(device_query="AAAA", task="sync-meta-ios", max_seconds=60)
     state_json = json.loads((dogfood_dir / ".active_capture.json").read_text(encoding="utf-8"))
     assert state_json["popen_at_epoch"] == 2000.0
 
-    summary = dc.cmd_stop()
-    assert summary["popen_at_epoch"] == 2000.0
-    assert summary["recording_exited_at_epoch"] == 2010.0
-    assert summary["recording_started_at_epoch"] == 2002.0
-    assert summary["recording_started_at_source"] == "duration_backcalc"
+    summary_ios = dc.cmd_stop()
+    assert summary_ios["popen_at_epoch"] == 2000.0
+    assert summary_ios["recording_exited_at_epoch"] == 2010.0
+    assert summary_ios["recording_started_at_epoch"] == 2002.0
+    assert summary_ios["recording_started_at_source"] == "duration_backcalc"
+    hist_ios = json.loads(Path(summary_ios["action_history_path"]).read_text(encoding="utf-8"))
+    assert hist_ios["items"][0]["video_offset_sec"] == 1.5
 
-    meta = json.loads(Path(summary["meta_path"]).read_text(encoding="utf-8"))
-    hist = json.loads(Path(summary["action_history_path"]).read_text(encoding="utf-8"))
-    assert meta["recording_started_at_source"] == "duration_backcalc"
-    assert hist["recording_started_at_epoch"] == 2002.0
-    assert hist["items"][0]["video_offset_sec"] == 1.5
+    # Part B: Android (VFR scrcpy) goes straight to popen_fallback (never duration_backcalc)
+    clock_and = iter([3000.0, 3004.5])
+    monkeypatch.setattr(dc.time, "time", lambda: next(clock_and))
+    monkeypatch.setattr(dc, "probe_video_duration_sec", lambda _p: 1.1)
+    monkeypatch.setattr(dc, "_launch_recorder", _fake_launch_android)
+    monkeypatch.setattr(
+        dc,
+        "fetch_action_history_since",
+        lambda _u, _s, before, token=None: {
+            "serial_masked": "...BBBB",
+            "before_seq": before,
+            "after_seq": 4,
+            "count": 1,
+            "failed_count": 0,
+            "max_elapsed_ms": 100,
+            "items": [{"seq": 4, "ts": 3001.4, "serial": "...BBBB", "ok": True}],
+        },
+    )
+
+    dc.cmd_start(device_query="BBBB", task="sync-meta-android", max_seconds=60)
+    state_and = json.loads((dogfood_dir / ".active_capture.json").read_text(encoding="utf-8"))
+    assert state_and["popen_at_epoch"] == 3000.0
+
+    summary_and = dc.cmd_stop()
+    assert summary_and["recording_started_at_epoch"] == 3000.0
+    assert summary_and["recording_started_at_source"] == "popen_fallback"
+    meta_and = json.loads(Path(summary_and["meta_path"]).read_text(encoding="utf-8"))
+    hist_and = json.loads(Path(summary_and["action_history_path"]).read_text(encoding="utf-8"))
+    assert meta_and["recording_started_at_source"] == "popen_fallback"
+    assert hist_and["items"][0]["video_offset_sec"] == 1.4
 
 
 def test_wait_for_first_frame_ready_exit_and_timeout(tmp_path: Path) -> None:

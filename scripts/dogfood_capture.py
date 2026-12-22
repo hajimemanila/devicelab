@@ -483,10 +483,20 @@ def compute_recording_sync_meta(
     popen_at_epoch: float,
     recording_exited_at_epoch: float,
     video_duration_sec: float | None,
+    *,
+    platform: str = "ios",
 ) -> tuple[float, float, float, str]:
-    """Compute recording start epoch and source label from exit time minus duration."""
+    """Compute recording start epoch and source label.
+
+    iOS (CFR ffmpeg) uses exit time minus probed duration (duration_backcalc).
+    Android (VFR scrcpy) never uses duration_backcalc because static trailing
+    intervals compress video_duration_sec, and scrcpy buffers stdout when
+    redirected to a file so it goes straight to popen_fallback.
+    """
     popen_r = round(float(popen_at_epoch), 3)
     exited_r = round(max(popen_r, float(recording_exited_at_epoch)), 3)
+    if platform == "android":
+        return popen_r, exited_r, popen_r, "popen_fallback"
     if (
         video_duration_sec is not None
         and not isinstance(video_duration_sec, bool)
@@ -556,7 +566,10 @@ def _finalize_bundle(
     video_duration_sec = probe_video_duration_sec(recording_path)
     recording_ok, recording_error = evaluate_recording_health(video_bytes, video_duration_sec)
     popen_r, exited_r, rec_started_epoch, rec_started_source = compute_recording_sync_meta(
-        start_epoch_fallback, ended_epoch, video_duration_sec
+        start_epoch_fallback,
+        ended_epoch,
+        video_duration_sec,
+        platform=platform,
     )
 
     history_payload = fetch_action_history_since(
