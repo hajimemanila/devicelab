@@ -534,3 +534,313 @@ def test_run_mode_recording_ok_gate_valid_and_corrupt(
     )
     assert meta_ok["recording_ok"] is True
     assert meta_ok["recording_error"] is None
+
+
+def test_stop_fails_when_active_state_deleted_between_start_and_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dogfood_dir = tmp_path / "dogfood"
+    alive_pids: set[int] = set()
+
+    class _FakeProc:
+        pid = 62626
+
+    def _fake_launch(cmd: list[str], log_path: Path) -> _FakeProc:
+        alive_pids.add(62626)
+        rec_arg = next(p for p in cmd if p.startswith("--record="))
+        Path(rec_arg.split("=", 1)[1]).write_bytes(b"v" * 2048)
+        return _FakeProc()
+
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(dogfood_dir))
+    monkeypatch.setattr(dc, "fetch_ephemeral_token", lambda _u: None)
+    monkeypatch.setattr(dc, "fetch_devices", lambda _u, token=None: _sample_devices())
+    monkeypatch.setattr(dc, "fetch_latest_seq", lambda _u, _s, token=None: 1)
+    monkeypatch.setattr(dc, "_launch_recorder", _fake_launch)
+    monkeypatch.setattr(dc, "_is_pid_alive", lambda pid: pid in alive_pids)
+    monkeypatch.setattr(dc.os, "kill", lambda _pid, _sig: None)
+
+    assert dc.main(["start", "--device", "BBBB", "--task", "deleted-state"]) == 0
+    capsys.readouterr()
+
+    state_path = dogfood_dir / ".active_capture.json"
+    assert state_path.exists()
+    state_path.unlink()
+
+    rc = dc.main(["stop"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    err_payload = json.loads(captured.err)
+    assert err_payload["ok"] is False
+    assert ".active_capture.json missing" in err_payload["error"]
+
+
+@pytest.mark.parametrize(
+    ("case_name", "raw_payload"),
+    [
+        ("invalid_json", "{not valid json"),
+        ("non_dict_json", "[]"),
+        (
+            "non_int_pid",
+            json.dumps(
+                {
+                    "pid": "not-an-int",
+                    "output_dir": "/tmp/unused-out",
+                    "recording_path": "/tmp/unused-out/recording.mp4",
+                }
+            ),
+        ),
+        (
+            "missing_output_dir",
+            json.dumps(
+                {
+                    "pid": 63636,
+                    "recording_path": "/tmp/unused-out/recording.mp4",
+                }
+            ),
+        ),
+        (
+            "missing_recording_path",
+            json.dumps(
+                {
+                    "pid": 63636,
+                    "output_dir": "/tmp/unused-out",
+                }
+            ),
+        ),
+    ],
+)
+def test_stop_corrupt_state_before_try_finally_leaves_state_file(
+    case_name: str,
+    raw_payload: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dogfood_dir = tmp_path / f"dogfood-{case_name}"
+    dogfood_dir.mkdir(parents=True, exist_ok=True)
+    state_path = dogfood_dir / ".active_capture.json"
+    state_path.write_text(raw_payload, encoding="utf-8")
+
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(dogfood_dir))
+    monkeypatch.setattr(dc, "fetch_ephemeral_token", lambda _u: None)
+    monkeypatch.setattr(dc, "_is_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(dc.os, "kill", lambda _pid, _sig: None)
+
+    rc = dc.main(["stop"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    err_payload = json.loads(captured.err)
+    assert err_payload["ok"] is False
+    assert err_payload["error"]
+    assert state_path.exists()
+
+
+def test_stop_non_int_before_seq_unlinks_state_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dogfood_dir = tmp_path / "dogfood"
+    out_dir = dogfood_dir / "20260101_000000_bad-seq"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    recording_path = out_dir / "recording.mp4"
+    state_path = dogfood_dir / ".active_capture.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "pid": 64646,
+                "task": "bad-seq",
+                "platform": "android",
+                "device_name": "TestDroid",
+                "serial": "MOCK-AND-SER-9999-BBBB",
+                "serial_masked": "...BBBB",
+                "started_at": "2026-01-01T00:00:00+00:00",
+                "popen_at_epoch": 1000.0,
+                "before_seq": "not-an-int",
+                "output_dir": str(out_dir),
+                "recording_path": str(recording_path),
+                "base_url": "http://127.0.0.1:8801",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(dogfood_dir))
+    monkeypatch.setattr(dc, "fetch_ephemeral_token", lambda _u: None)
+    monkeypatch.setattr(dc, "_is_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(dc.os, "kill", lambda _pid, _sig: None)
+
+    rc = dc.main(["stop"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    err_payload = json.loads(captured.err)
+    assert err_payload["ok"] is False
+    assert "not-an-int" in err_payload["error"]
+    assert not state_path.exists()
+
+
+def test_stop_exit_codes_for_missing_and_valid_recording(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dogfood_dir = tmp_path / "dogfood"
+    alive_pids: set[int] = set()
+    sent_signals: list[tuple[int, int]] = []
+
+    class _FakeProc:
+        pid = 65656
+
+    def _fake_launch(cmd: list[str], log_path: Path) -> _FakeProc:
+        alive_pids.add(65656)
+        rec_arg = next(p for p in cmd if p.startswith("--record="))
+        Path(rec_arg.split("=", 1)[1]).write_bytes(b"v" * 4096)
+        return _FakeProc()
+
+    def _fake_kill(pid: int, sig: int) -> None:
+        sent_signals.append((pid, sig))
+        if sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+            alive_pids.discard(pid)
+
+    def _fake_getpgid(_pid: int) -> int:
+        raise ProcessLookupError
+
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(dogfood_dir))
+    monkeypatch.setattr(dc, "fetch_ephemeral_token", lambda _u: None)
+    monkeypatch.setattr(dc, "fetch_devices", lambda _u, token=None: _sample_devices())
+    monkeypatch.setattr(dc, "fetch_latest_seq", lambda _u, _s, token=None: 10)
+    monkeypatch.setattr(
+        dc,
+        "fetch_action_history_since",
+        lambda _u, _s, before, token=None: {
+            "serial_masked": "...BBBB",
+            "before_seq": before,
+            "after_seq": before,
+            "count": 0,
+            "failed_count": 0,
+            "max_elapsed_ms": 0,
+            "items": [],
+        },
+    )
+    monkeypatch.setattr(dc, "_launch_recorder", _fake_launch)
+    monkeypatch.setattr(dc, "_is_pid_alive", lambda pid: pid in alive_pids)
+    monkeypatch.setattr(dc.os, "getpgid", _fake_getpgid)
+    monkeypatch.setattr(dc.os, "kill", _fake_kill)
+    monkeypatch.setattr(
+        dc,
+        "probe_video_duration_sec",
+        lambda path: 5.25 if path.exists() and path.stat().st_size > 0 else None,
+    )
+
+    state_path = dogfood_dir / ".active_capture.json"
+
+    # Case 1: missing recording.mp4 -> video_bytes=0, recording_ok=False, state unlinked, exit 2
+    assert dc.main(["start", "--device", "BBBB", "--task", "missing-mp4"]) == 0
+    start_missing = json.loads(capsys.readouterr().out)
+    missing_rec_path = Path(start_missing["recording_path"])
+    assert missing_rec_path.exists()
+    missing_rec_path.unlink()
+
+    rc_missing = dc.main(["stop"])
+    captured_missing = capsys.readouterr()
+    assert rc_missing == 2
+    assert "ERROR: recording invalid" in captured_missing.err
+    summary_missing = json.loads(captured_missing.out)
+    assert summary_missing["recording_ok"] is False
+    assert summary_missing["video_bytes"] == 0
+    assert summary_missing["video_duration_sec"] is None
+    assert not state_path.exists()
+    meta_missing = json.loads(Path(summary_missing["meta_path"]).read_text(encoding="utf-8"))
+    assert meta_missing["recording_ok"] is False
+    assert meta_missing["video_bytes"] == 0
+
+    # Case 2: valid recording.mp4 with positive size and duration -> recording_ok=True, exit 0
+    assert dc.main(["start", "--device", "BBBB", "--task", "valid-mp4"]) == 0
+    start_valid = json.loads(capsys.readouterr().out)
+    assert Path(start_valid["recording_path"]).stat().st_size == 4096
+
+    rc_valid = dc.main(["stop"])
+    captured_valid = capsys.readouterr()
+    assert rc_valid == 0
+    assert captured_valid.err == ""
+    summary_valid = json.loads(captured_valid.out)
+    assert summary_valid["recording_ok"] is True
+    assert summary_valid["video_bytes"] == 4096
+    assert summary_valid["video_duration_sec"] == 5.25
+    assert summary_valid["recording_error"] is None
+    assert not state_path.exists()
+    assert (65656, signal.SIGINT) in sent_signals
+    meta_valid = json.loads(Path(summary_valid["meta_path"]).read_text(encoding="utf-8"))
+    assert meta_valid["recording_ok"] is True
+    assert meta_valid["recording_error"] is None
+
+
+def test_cli_argument_error_exit_codes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(tmp_path / "dogfood"))
+    monkeypatch.setattr(
+        dc,
+        "fetch_ephemeral_token",
+        lambda _u: pytest.fail("unexpected network call"),
+    )
+    monkeypatch.setattr(
+        dc,
+        "fetch_devices",
+        lambda _u, token=None: pytest.fail("unexpected network call"),
+    )
+    monkeypatch.setattr(
+        dc,
+        "_launch_recorder",
+        lambda _cmd, _log: pytest.fail("unexpected recorder launch"),
+    )
+    monkeypatch.setattr(
+        dc.subprocess,
+        "run",
+        lambda *args, **kwargs: pytest.fail("unexpected subprocess run"),
+    )
+
+    # run without '-- <cmd>' returns 1 with JSON error on stderr
+    rc_missing_cmd = dc.main(["run", "--device", "AAAA", "--task", "missing-cmd"])
+    captured_missing_cmd = capsys.readouterr()
+    assert rc_missing_cmd == 1
+    assert captured_missing_cmd.out == ""
+    err_missing_cmd = json.loads(captured_missing_cmd.err)
+    assert err_missing_cmd["ok"] is False
+    assert "--" in err_missing_cmd["error"]
+
+    # run with --max-seconds 0 returns 1 with JSON error on stderr
+    rc_run_zero = dc.main(
+        ["run", "--device", "AAAA", "--task", "zero-sec", "--max-seconds", "0", "--", "true"]
+    )
+    captured_run_zero = capsys.readouterr()
+    assert rc_run_zero == 1
+    assert captured_run_zero.out == ""
+    err_run_zero = json.loads(captured_run_zero.err)
+    assert err_run_zero["ok"] is False
+    assert "max_seconds" in err_run_zero["error"]
+
+    # start with --max-seconds 0 returns 1 with JSON error on stderr
+    rc_start_zero = dc.main(
+        ["start", "--device", "AAAA", "--task", "zero-sec", "--max-seconds", "0"]
+    )
+    captured_start_zero = capsys.readouterr()
+    assert rc_start_zero == 1
+    assert captured_start_zero.out == ""
+    err_start_zero = json.loads(captured_start_zero.err)
+    assert err_start_zero["ok"] is False
+    assert "max_seconds" in err_start_zero["error"]
+
+    # start without required flags raises SystemExit(2) from argparse
+    with pytest.raises(SystemExit) as exc_info:
+        dc.main(["start"])
+    assert exc_info.value.code == 2
+    assert capsys.readouterr().err
+
