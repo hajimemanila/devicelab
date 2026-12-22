@@ -1001,21 +1001,39 @@ class AndroidAdbDriver:
             clean, width, height, x1_pct, y1_pct, x2_pct, y2_pct, duration_ms=duration_ms
         )
 
-    async def _read_foreground_package(self, serial: str) -> str | None:
+    async def _read_foreground_package(
+        self,
+        serial: str,
+        *,
+        raise_on_error: bool = False,
+    ) -> str | None:
         clean = validate_serial(serial)
+        succeeded_any = False
+        last_error: str | None = None
+        last_exc: Exception | None = None
         for cmd in (
             ("shell", "dumpsys", "window"),
             ("shell", "dumpsys", "activity", "activities"),
         ):
             try:
                 res = await self._adb(clean, *cmd, timeout=5.0)
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                last_exc = exc
                 continue
             if res.returncode != 0:
+                last_error = f"adb exited {res.returncode}"
+                last_exc = None
                 continue
+            succeeded_any = True
             pkg = _parse_foreground_package(res.stdout)
             if pkg:
                 return pkg
+        if raise_on_error and not succeeded_any and last_error is not None:
+            msg = f"Failed to read foreground package: {last_error}"
+            if last_exc is not None:
+                raise RuntimeError(msg) from last_exc
+            raise RuntimeError(msg)
         return None
 
     async def handle_system_alert(
@@ -1036,7 +1054,7 @@ class AndroidAdbDriver:
                 "com.google.android.permissioncontroller",
             }
         )
-        fg_pkg = await self._read_foreground_package(clean)
+        fg_pkg = await self._read_foreground_package(clean, raise_on_error=True)
         if fg_pkg not in perm_pkgs:
             return {
                 "ok": False,

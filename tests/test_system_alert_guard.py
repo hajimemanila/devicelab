@@ -210,7 +210,7 @@ async def test_android_permission_controller_accept_dismiss_and_no_alert(
 
     # Normal app in foreground -> no_alert
     monkeypatch.setattr(
-        driver, "_read_foreground_package", lambda _s: _async_val("com.example.normal")
+        driver, "_read_foreground_package", lambda _s, **_kw: _async_val("com.example.normal")
     )
     assert (await driver.handle_system_alert("mock-android-01", "accept"))["status"] == "no_alert"
 
@@ -218,7 +218,7 @@ async def test_android_permission_controller_accept_dismiss_and_no_alert(
     monkeypatch.setattr(
         driver,
         "_read_foreground_package",
-        lambda _s: _async_val("com.google.android.permissioncontroller"),
+        lambda _s, **_kw: _async_val("com.google.android.permissioncontroller"),
     )
     inspect_res = await driver.handle_system_alert("mock-android-01", "inspect")
     assert inspect_res["ok"] is True
@@ -317,3 +317,95 @@ async def test_batch_actions_and_workflow_handle_alert_optional_and_required(
         _parse_and_validate_batch_steps([{"action": "handle_alert", "optional": "yes"}])
     with pytest.raises(ValueError, match="alert_action"):
         validate_native_workflow_steps([{"action": "handle_alert", "alert_action": "inspect"}])
+
+
+@pytest.mark.asyncio
+async def test_android_handle_system_alert_disconnect_oem_and_invalid_action(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    driver = AndroidAdbDriver()
+
+    # 1. Invalid action raises ValueError
+    with pytest.raises(ValueError, match="Invalid alert action"):
+        await driver.handle_system_alert("mock-android-01", "invalid_action")  # type: ignore[arg-type]
+
+    # 2. All dumpsys attempts fail (OSError / TimeoutExpired / nonzero) -> RuntimeError
+    async def _adb_oserror(_serial: str, *_args: str, **_kw: Any) -> Any:
+        raise OSError("adb not reachable")
+
+    monkeypatch.setattr(driver, "_adb", _adb_oserror)
+    # Default raise_on_error=False stays backward compatible (returns None)
+    assert await driver._read_foreground_package("mock-android-01") is None
+    with pytest.raises(RuntimeError, match="Failed to read foreground package"):
+        await driver.handle_system_alert("mock-android-01", "dismiss")
+
+    async def _adb_timeout(_serial: str, *_args: str, **_kw: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd=["adb"], timeout=5.0)
+
+    monkeypatch.setattr(driver, "_adb", _adb_timeout)
+    with pytest.raises(RuntimeError, match="Failed to read foreground package"):
+        await driver.handle_system_alert("mock-android-01", "accept")
+
+    async def _adb_nonzero(_serial: str, *_args: str, **_kw: Any) -> Any:
+        return subprocess.CompletedProcess(args=["adb"], returncode=1, stdout="", stderr="offline")
+
+    monkeypatch.setattr(driver, "_adb", _adb_nonzero)
+    assert await driver._read_foreground_package("mock-android-01") is None
+    with pytest.raises(RuntimeError, match="adb exited 1"):
+        await driver.handle_system_alert("mock-android-01", "accept")
+
+    # 3. First dumpsys fails, second succeeds with permissioncontroller -> proceeds normally
+    calls = 0
+
+    async def _adb_second_succeeds(_serial: str, *_args: str, **_kw: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return subprocess.CompletedProcess(args=["adb"], returncode=1, stdout="", stderr="err")
+        return subprocess.CompletedProcess(
+            args=["adb"],
+            returncode=0,
+            stdout=(
+                "mResumedActivity: ActivityRecord{abc u0 com.android.permissioncontroller/.Main}"
+            ),
+            stderr="",
+        )
+
+    perm_nodes = [
+        UiNode(
+            ref="d1",
+            **{"class": "android.widget.Button"},
+            text="Deny",
+            resource_id="com.android.permissioncontroller:id/permission_deny_button",
+            bounds="[10,100][200,180]",
+            clickable=True,
+        )
+    ]
+    monkeypatch.setattr(driver, "_adb", _adb_second_succeeds)
+    monkeypatch.setattr(driver, "get_ui_tree", lambda _s: _async_val(perm_nodes))
+    monkeypatch.setattr(driver, "tap_element", lambda *_a, **_kw: _async_val({"ok": True}))
+    res_ok = await driver.handle_system_alert("mock-android-01", "dismiss")
+    assert res_ok["ok"] is True
+
+    # 4. returncode == 0 with empty stdout -> no_alert (not RuntimeError)
+    async def _adb_empty_ok(_serial: str, *_args: str, **_kw: Any) -> Any:
+        return subprocess.CompletedProcess(args=["adb"], returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(driver, "_adb", _adb_empty_ok)
+    res_empty = await driver.handle_system_alert("mock-android-01", "dismiss")
+    assert res_empty["status"] == "no_alert"
+
+    # 5. OEM dialog package outside permissioncontroller -> no_alert
+    async def _adb_oem_pkg(_serial: str, *_args: str, **_kw: Any) -> Any:
+        return subprocess.CompletedProcess(
+            args=["adb"],
+            returncode=0,
+            stdout="mResumedActivity: ActivityRecord{abc u0 com.miui.securitycenter/.Main}",
+            stderr="",
+        )
+
+    monkeypatch.setattr(driver, "_adb", _adb_oem_pkg)
+    res_oem = await driver.handle_system_alert("mock-android-01", "accept")
+    assert res_oem["status"] == "no_alert"
