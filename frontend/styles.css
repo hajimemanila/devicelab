@@ -24,6 +24,7 @@
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --sticky-top-offset: 0px;
+  --cockpit-header-h: 52px;
   --sat: env(safe-area-inset-top, 0px);
   --sar: env(safe-area-inset-right, 0px);
   --sab: env(safe-area-inset-bottom, 0px);
@@ -536,8 +537,8 @@ body {
 .workspace-shell {
   display: flex;
   align-items: stretch;
-  min-height: calc(100vh - 96px);
-  min-height: calc(100dvh - 96px);
+  min-height: calc(100vh - var(--cockpit-header-h, 52px));
+  min-height: calc(100dvh - var(--cockpit-header-h, 52px));
 }
 
 .workspace {
@@ -2243,9 +2244,9 @@ body:not([data-cockpit-mode="qa"]) .preview-overlay-layer {
 /* Right-Side Docked Device Inspector Panel */
 .inspector-drawer {
   position: sticky;
-  top: 96px;
-  height: calc(100vh - 96px);
-  height: calc(100dvh - 96px);
+  top: var(--cockpit-header-h, 52px);
+  height: calc(100vh - var(--cockpit-header-h, 52px));
+  height: calc(100dvh - var(--cockpit-header-h, 52px));
   flex: 0 0 clamp(360px, 30vw, 420px);
   width: clamp(360px, 30vw, 420px);
   z-index: 20;
@@ -4626,6 +4627,106 @@ dialog.live-touch-modal::backdrop {
 .automation-watchers-bar__summary {
   font-size: 11px;
   color: var(--text-muted);
+}
+
+/* Standalone Inspector Action History Module */
+.inspector-history-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  flex-wrap: wrap;
+}
+
+.inspector-history-bar__meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  min-width: 0;
+}
+
+.inspector-history-bar__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.inspector-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.inspector-history-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  min-width: 0;
+}
+
+.inspector-history-row.is-error {
+  border-color: var(--fail);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.inspector-history-row__top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.inspector-history-row__time {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.inspector-history-row__elapsed {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.inspector-history-row__action {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.inspector-history-row__summary {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.inspector-history-empty {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 8px 4px;
+}
+
+@media (max-width: 1024px) {
+  .inspector-history-bar .btn {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
 }
 
 .watcher-tile-badge-group {

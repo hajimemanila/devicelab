@@ -131,13 +131,19 @@ def test_styles_css_safe_area_tokens_dvh_fallbacks_and_standalone_mode(
     # Progressive dvh fallback declarations immediately following vh rules
     for vh_decl, dvh_decl in (
         ("min-height: 100vh;", "min-height: 100dvh;"),
-        ("min-height: calc(100vh - 96px);", "min-height: calc(100dvh - 96px);"),
+        (
+            "min-height: calc(100vh - var(--cockpit-header-h, 52px));",
+            "min-height: calc(100dvh - var(--cockpit-header-h, 52px));",
+        ),
         ("height: 100vh;", "height: 100dvh;"),
         (
             "height: clamp(220px, calc(100vh - 355px), 420px);",
             "height: clamp(220px, calc(100dvh - 355px), 420px);",
         ),
-        ("height: calc(100vh - 96px);", "height: calc(100dvh - 96px);"),
+        (
+            "height: calc(100vh - var(--cockpit-header-h, 52px));",
+            "height: calc(100dvh - var(--cockpit-header-h, 52px));",
+        ),
         ("max-height: 88vh;", "max-height: 88dvh;"),
         ("height: 90vh;", "height: 90dvh;"),
         ("max-height: 90vh;", "max-height: 90dvh;"),
