@@ -419,6 +419,7 @@ async def test_batch_actions_v2_mid_sequence_soft_failure_aborts_and_releases(
     driver_response: dict[str, Any],
 ) -> None:
     driver, fleet, store = _make_isolated_fleet(tmp_path, monkeypatch)
+    events = fleet.subscribe()
     middle_step, driver_method = _step_for_action(action_name)
 
     async def _soft_fail(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
@@ -440,6 +441,13 @@ async def test_batch_actions_v2_mid_sequence_soft_failure_aborts_and_releases(
     assert out["results"][1]["action"] == action_name
     assert driver._inputs["mock-android-01"]["com.devicelab.app:id/before"] == "Before"
     assert "com.devicelab.app:id/after" not in driver._inputs["mock-android-01"]
+
+    emitted_types: list[str] = []
+    while not events.empty():
+        ev = events.get_nowait()
+        if isinstance(ev, dict) and isinstance(ev.get("type"), str):
+            emitted_types.append(ev["type"])
+    assert "soft_keyboard_changed" not in emitted_types
 
     _assert_locks_and_history_released(fleet)
 
@@ -530,12 +538,14 @@ async def test_batch_actions_v2_mid_sequence_task_cancel_cleans_up(
 
     _assert_locks_and_history_released(fleet)
 
-    # Production currently records ok=True on asyncio.CancelledError; assert single-row logging.
+    # Verify single-row cancelled failure logging with ok=False.
     data = store.list_actions(limit=20, order="desc")
     assert data["count"] == 1
     rows = data["items"]
     assert len(rows) == 1
     assert rows[0]["action"] == "batch_actions"
+    assert rows[0]["ok"] is False
+    assert rows[0]["details"]["error"] == "cancelled"
 
 
 @pytest.mark.asyncio
@@ -573,12 +583,14 @@ async def test_batch_actions_v2_mid_sequence_wait_for_timeout_cleans_up(
 
     _assert_locks_and_history_released(fleet)
 
-    # Production currently records ok=True on asyncio.CancelledError; assert single-row logging.
+    # Verify single-row cancelled failure logging with ok=False.
     data = store.list_actions(limit=20, order="desc")
     assert data["count"] == 1
     rows = data["items"]
     assert len(rows) == 1
     assert rows[0]["action"] == "batch_actions"
+    assert rows[0]["ok"] is False
+    assert rows[0]["details"]["error"] == "cancelled"
 
 
 async def _async_val[T](value: T) -> T:

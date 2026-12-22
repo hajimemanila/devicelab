@@ -800,6 +800,11 @@ class Fleet:
                     merged_details["error"] = reason
             summary = self._build_action_history_summary(action, merged_details, ok=ok)
             return res
+        except asyncio.CancelledError:
+            ok = False
+            merged_details["error"] = "cancelled"
+            summary = self._build_action_history_summary(action, merged_details, ok=False)
+            raise
         except Exception as exc:
             ok = False
             merged_details["error"] = str(exc)
@@ -2842,7 +2847,14 @@ class Fleet:
                     out = {"status": "ok", "waited_sec": step.seconds}
                 elif step.action == "dismiss_keyboard":
                     out = await self.sess_dismiss_keyboard(sess)
-                    pending_kbd_broadcasts.append(out)
+                    if not (
+                        isinstance(out, dict)
+                        and (
+                            out.get("status") in {"not_found", "failed", "error"}
+                            or out.get("ok") is False
+                        )
+                    ):
+                        pending_kbd_broadcasts.append(out)
                 elif step.action == "set_picker":
                     target_val = (
                         step.target_value if step.target_value is not None else (step.text or "")
