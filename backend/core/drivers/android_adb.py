@@ -1127,8 +1127,10 @@ class AndroidAdbDriver:
         if target is None:
             for cand in text_candidates:
                 for node in nodes:
+                    if not node.clickable:
+                        continue
                     txt = str(node.text or node.desc or "").strip().lower()
-                    if txt == cand or (len(cand) >= 4 and cand in txt):
+                    if txt == cand:
                         target = node
                         break
                 if target is not None:

@@ -791,3 +791,114 @@ async def test_android_handle_system_alert_validation_errors() -> None:
         with pytest.raises(ValueError, match="Invalid alert action"):
             await driver.handle_system_alert("mock-android-01", bad_action)  # type: ignore[arg-type]
 
+
+@pytest.mark.asyncio
+async def test_android_handle_system_alert_text_fallback_requires_clickable_exact_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = AndroidAdbDriver()
+    monkeypatch.setattr(
+        driver,
+        "_read_foreground_package",
+        lambda _s, **_kw: _async_val("com.google.android.permissioncontroller"),
+    )
+
+    tap_calls: list[dict[str, Any]] = []
+
+    async def _record_tap(_serial: str, **kwargs: Any) -> dict[str, Any]:
+        tap_calls.append(kwargs)
+        return {"status": "ok", "ok": True}
+
+    monkeypatch.setattr(driver, "tap_element", _record_tap)
+
+    # 1. accept must ignore non-clickable title/text and clickable deny buttons ("Don't allow")
+    accept_traps = [
+        UiNode(
+            ref="t1",
+            **{"class": "android.widget.TextView"},
+            text="Allow Camera access?",
+            bounds="[40,300][1040,380]",
+            clickable=False,
+        ),
+        UiNode(
+            ref="t2",
+            **{"class": "android.widget.TextView"},
+            text="Allow",
+            bounds="[40,400][1040,460]",
+            clickable=False,
+        ),
+        UiNode(
+            ref="d1",
+            **{"class": "android.widget.Button"},
+            text="Don't allow",
+            bounds="[100,900][980,1020]",
+            clickable=True,
+        ),
+        UiNode(
+            ref="d2",
+            **{"class": "android.widget.Button"},
+            text="Don\u2019t allow",
+            bounds="[100,1040][980,1160]",
+            clickable=True,
+        ),
+    ]
+    monkeypatch.setattr(driver, "get_ui_tree", lambda _s: _async_val(accept_traps))
+    res_accept_none = await driver.handle_system_alert("mock-android-01", "accept")
+    assert res_accept_none["ok"] is False
+    assert res_accept_none["status"] == "not_found"
+    assert tap_calls == []
+
+    # 2. dismiss must ignore non-clickable text and clickable substring-only text
+    dismiss_traps = [
+        UiNode(
+            ref="t3",
+            **{"class": "android.widget.TextView"},
+            text="Don't allow notifications?",
+            bounds="[40,300][1040,380]",
+            clickable=False,
+        ),
+        UiNode(
+            ref="t4",
+            **{"class": "android.widget.TextView"},
+            text="Deny access?",
+            bounds="[40,400][1040,460]",
+            clickable=False,
+        ),
+        UiNode(
+            ref="b1",
+            **{"class": "android.widget.Button"},
+            text="Do not deny this",
+            bounds="[100,900][980,1020]",
+            clickable=True,
+        ),
+    ]
+    monkeypatch.setattr(driver, "get_ui_tree", lambda _s: _async_val(dismiss_traps))
+    res_dismiss_none = await driver.handle_system_alert("mock-android-01", "dismiss")
+    assert res_dismiss_none["ok"] is False
+    assert res_dismiss_none["status"] == "not_found"
+    assert tap_calls == []
+
+    # 3. Clickable exact matches continue to work for "Allow", "Don't allow", and curly apostrophe
+    for action, label in (
+        ("accept", "Allow"),
+        ("dismiss", "Don't allow"),
+        ("dismiss", "Don\u2019t allow"),
+    ):
+        tap_calls.clear()
+        nodes = [
+            UiNode(
+                ref="ok1",
+                **{"class": "android.widget.Button"},
+                text=label,
+                bounds="[100,900][980,1020]",
+                clickable=True,
+            )
+        ]
+        monkeypatch.setattr(driver, "get_ui_tree", lambda _s, _n=nodes: _async_val(_n))
+        res = await driver.handle_system_alert("mock-android-01", action)  # type: ignore[arg-type]
+        assert res["ok"] is True
+        assert res["matched_ref"] == "ok1"
+        assert len(tap_calls) == 1
+        assert tap_calls[0]["text"] == label
+
+
