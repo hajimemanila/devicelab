@@ -15,6 +15,48 @@
 | **Guardrails（安全境界・機密隔離）** | OTP や破壊的操作・危険入力の境界が曖昧 | `{{otp}}` のローカル展開による AI 非露出、`Authorization: Bearer <token>`、`DEVICELAB_ALLOW_WRITE` / `DEVICELAB_ALLOW_SHELL` ゲート、失敗時の単一 HITL 発火 |
 | **Lifecycle（物理層の隠蔽）** | ケーブル瞬断・WDA 競合・再起動を AI が対処不能 | `scripts/start_wda.sh` の 5 秒 USB ホットプラグ監視、端末別 DerivedData 分離、WDA マップのアトミック更新と無再起動ホットリロード |
 
+## Self-Evolving Loop (Dogfooding -> Tests-Only PR -> Surgical Fix)
+
+実機ドッグフーディングと自動トリアージで弱点を切り分け、**Tests-Only PR で潜在欠陥を顕在化させてから最小差分の外科的修正へ繋ぐ** 自己進化サイクルで品質を維持しています。
+
+```mermaid
+flowchart TB
+  subgraph CYCLE["自己進化ループ（Dogfooding x Stitch Loop x CI）"]
+    direction LR
+    S1["1. 実機ドッグフーディング<br/>& Read-Only 監査"]
+    S2["2. 直列トリアージ<br/>(同一ファイル衝突を排除)"]
+    S3["3. Tests-Only PR<br/>(Stitch Loop 自動生成)"]
+    S4["4. 潜在欠陥の顕在化<br/>(テストが実バグを検知)"]
+    S5["5. 外科的 Hotfix<br/>(最小差分・非接触保護)"]
+    S6["6. CI / 本番反映<br/>& 次ループ基準更新"]
+
+    S1 --> S2 --> S3 --> S4 --> S5 --> S6
+    S6 -->|"新ベースラインで再監査"| S1
+  end
+
+  subgraph TH["Phase 11-12 実証ログ（TH-01 ~ TH-08）"]
+    direction TB
+    T1["Tests-Only PR #174 ~ #181<br/>TH-04 #174: ActionHistoryStore<br/>TH-03 #175: Native Workflow (+395 lines)<br/>TH-02 #176: WDA Proxy<br/>TH-01 #177: Fleet Batch v2<br/>TH-06 #178: Dogfood API<br/>TH-05 #179: Dogfood Capture<br/>TH-07 #180: Android Alert<br/>TH-08 #181: ActionPulseStore"]
+    T2["顕在化した実欠陥 10 件の修正（Batch 1-4）<br/>Batch 1 (f692d96 / 270e973): Store 2件<br/>Batch 2 (b7dcd0c): WDA Proxy 3件<br/>Batch 3 (2b96130): Fleet 2件<br/>Batch 4 (e9d8f46): API Server 3件"]
+    T1 --> T2
+  end
+
+  S3 -.-> T1
+  S5 -.-> T2
+  T2 -->|"Loop 3 へ接続<br/>PR #182 (LP-04) / PR #183 (LP-01)"| S6
+```
+
+| ID | 対象（弱点仮説） | 状態 | Tests-Only PR | 顕在化・関連修正 |
+| --- | --- | --- | --- | --- |
+| TH-01 | Fleet batch actions v2 failure tests | Merged (P1) | PR #177 | Batch 3 (`2b96130`): fleet 欠陥 2 件修正 |
+| TH-02 | WDA proxy alert / snapshot paths | Merged (P1) | PR #176 | Batch 2 (`b7dcd0c`): wda_proxy 欠陥 3 件修正 |
+| TH-03 | Native workflow validation & contracts | Merged (P1) | PR #175 | +3 テスト関数 / +395 行（Tests Only 遵守） |
+| TH-04 | ActionHistoryStore edge-case coverage | Merged (P1) | PR #174 | Batch 1 (`f692d96` / `270e973`): store 欠陥 2 件修正 |
+| TH-05 | Dogfood capture corrupt state handling | Merged (P2) | PR #179 | `tests/test_dogfood_capture.py` 決定論契約追加 |
+| TH-06 | Dogfood API security & malformed inputs | Merged (P2) | PR #178 | Batch 4 (`e9d8f46`): api_server 欠陥 3 件修正 |
+| TH-07 | Android alert handler edge cases | Merged | PR #180 | `tests/test_system_alert_guard.py` 境界テスト追加 |
+| TH-08 | ActionPulseStore edge cases & deletion | Merged | PR #181 | Batch 1 (`f692d96` / `270e973`) 済＋単体テスト拡充 |
+
 ## Quickstart (Mock Mode / No Physical Device Required)
 
 ```bash
