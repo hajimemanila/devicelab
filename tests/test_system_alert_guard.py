@@ -333,20 +333,25 @@ async def test_android_handle_system_alert_disconnect_oem_and_invalid_action(
 
     # 2. All dumpsys attempts fail (OSError / TimeoutExpired / nonzero) -> RuntimeError
     async def _adb_oserror(_serial: str, *_args: str, **_kw: Any) -> Any:
-        raise OSError("adb not reachable")
+        raise OSError(2, "No such file", "FAKE_SERIAL_9999")
 
     monkeypatch.setattr(driver, "_adb", _adb_oserror)
     # Default raise_on_error=False stays backward compatible (returns None)
     assert await driver._read_foreground_package("mock-android-01") is None
-    with pytest.raises(RuntimeError, match="Failed to read foreground package"):
+    with pytest.raises(RuntimeError, match=r"FileNotFoundError \(errno=2\)") as os_exc:
         await driver.handle_system_alert("mock-android-01", "dismiss")
+    assert "FAKE_SERIAL_9999" not in str(os_exc.value)
 
     async def _adb_timeout(_serial: str, *_args: str, **_kw: Any) -> Any:
-        raise subprocess.TimeoutExpired(cmd=["adb"], timeout=5.0)
+        raise subprocess.TimeoutExpired(
+            cmd=["adb", "-s", "FAKE_SERIAL_9999", "shell", "dumpsys", "window"],
+            timeout=5.0,
+        )
 
     monkeypatch.setattr(driver, "_adb", _adb_timeout)
-    with pytest.raises(RuntimeError, match="Failed to read foreground package"):
+    with pytest.raises(RuntimeError, match="TimeoutExpired") as to_exc:
         await driver.handle_system_alert("mock-android-01", "accept")
+    assert "FAKE_SERIAL_9999" not in str(to_exc.value)
 
     async def _adb_nonzero(_serial: str, *_args: str, **_kw: Any) -> Any:
         return subprocess.CompletedProcess(args=["adb"], returncode=1, stdout="", stderr="offline")

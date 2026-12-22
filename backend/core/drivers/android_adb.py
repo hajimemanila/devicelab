@@ -1018,7 +1018,12 @@ class AndroidAdbDriver:
             try:
                 res = await self._adb(clean, *cmd, timeout=5.0)
             except (OSError, subprocess.SubprocessError) as exc:
-                last_error = f"{type(exc).__name__}: {exc}"
+                if isinstance(exc, subprocess.TimeoutExpired) and exc.timeout is not None:
+                    last_error = f"TimeoutExpired ({exc.timeout}s)"
+                elif isinstance(getattr(exc, "errno", None), int):
+                    last_error = f"{type(exc).__name__} (errno={exc.errno})"
+                else:
+                    last_error = type(exc).__name__
                 last_exc = exc
                 continue
             if res.returncode != 0:
