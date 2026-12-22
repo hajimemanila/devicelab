@@ -1,6 +1,6 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（Phase 12 完了：`e3bad50` セッションスコープ共通化・`batch_actions` v2 拡張、`22a691b` アンカー基準 `swipe_row`、`94b1fc3` iOS Zero-RTT `post_hint.system_alert` ＆ WDA/ADB `handle_alert`［`batch_actions` 11 アクション / `run_native_workflow` 13 アクション・MCP `32` ツール不変］、Phase 11 完了：`de12df8` クロスプロセス Action History SQLite WAL ストア・`GET /api/action-history`・`#watchersModal` `Action History` サブタブ、Phase 10 完了：`ca49ff9` / `55088a9` `near_text` 空間アンカー・自己一致許容・最小面積優先・`post_hint` 透過・Safe-Area スワイプクランプ・iOS `post_hint.active_app` 修正、Phase 9 Batch 1–17：`e413212` Self-Attesting Return `all_wheels` / `include_post_hint`、`2e0b945` `compute_dhash` 疎ページフォールバック・`scroll_to_ocr_anchor` 上部スワイプ帯、`55002e2` `tap_element` 空セレクタ拒否、iOS `set_soft_keyboard` 結線・MCP `dismiss_keyboard` 公開 `32` ツール・`b8827da` / `5481713` ツールバー退避フォールバック、Phase 8.3 `817cead` MCP `list_devices` `WDA_IOS_CAPABILITIES` 共通反映・`set_picker_value` 数値単体候補先頭化、Phase 8.2 `39c0b68` / `af8b187` / `8266e19`、Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`、Phase 7.5 Watchers & Events UI / API / WS、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。  
+> 本ドキュメントは `main`（`a9c0fb7`・Phase 11–12 Hardening Batch 1–7 反映済み：CI run `51069581354` 全 7 ジョブ `success`／Phase 12 完了：`e3bad50`・`22a691b`・`94b1fc3`［`batch_actions` 11 アクション / `run_native_workflow` 13 アクション・MCP `32` ツール不変］、Phase 11 完了：`de12df8` Action History SQLite WAL・`GET /api/action-history`・`#watchersModal` `Action History` サブタブ、Phase 10 完了：`ca49ff9` / `55088a9`、Phase 9 Batch 1–17、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
@@ -151,7 +151,11 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
     - `WS /ws/events` へ `automation_updated`（最小メタデータ 6 キー：`reason`, `serial`, `source_id`, `event_type`, `latest_event_seq`, `active_watcher_count`、生テキスト非含有）を配信。
   - **Phase 8 iOS WDA / 安全機構契約（`wda_proxy.py` / `ios_webkit.py` / `fleet.py`）**:
     - 再入可能 `tree_snapshot_scope()`：Live Touch 低レイテンシ既定（`snapshotMaxDepth=1`）を常時解除せず、ツリー／要素操作スコープ中のみ `50` へ一時昇格して `finally` で復元（ネスト時は最外殻入退室のみ送信）。
-    - 要素系 HTTP `404`（`no such element` / `stale element reference` 等）では `_is_invalid_session()` が `False` を返し、セッション再生成による UUID 消失を抑止。
+    - 要素系 HTTP `404`（`no such element` / `stale element reference` 等）では `_is_invalid_session()` が `False` を返し、セッション再生成による UUID 消失を抑止（`b7dcd0c` で `status == 27`・空／非 JSON 404 も `False` 化し、`_is_no_such_alert_payload()` は無条件 404=`True` を廃止、`tree_snapshot_scope()` 入場時例外/`CancelledError` は同期デクリメントでロールバック）。
+  - **Phase 11–12 Hardening 関連契約（`f692d96`〜`a9c0fb7`）**:
+    - Dogfood API（`api_server.py`）: `/api/dogfood/bundles/{id}/files/{filename}` の JSON（`meta.json`, `action_history.json`）はサニタイズ済み `JSONResponse`（`Content-Disposition: attachment`・上限 `16 MiB`・`404`/`413`/`422`、生 `FileResponse` フォールバックなし）、循環 symlink は `(OSError, RuntimeError)` 捕捉で安全スキップ、`_MAX_SANITIZE_DEPTH = 32` 超過は `"<max_depth>"` 置換（`recording.mp4` は `FileResponse` / Range `206` 維持）。
+    - Dogfood CLI（`scripts/dogfood_capture.py`）: 破損・非 `dict`・必須キー欠損の `.active_capture.json` は削除して固着を防止し、`bool` / 非 `int` PID は `_parse_state_pid` で `0` 化（有効 `dict`＋`bool`/非 `int` PID 単体破損時は `_stop_pid` をスキップして削除）。
+    - Android アラート（`android_adb.py`）: `_read_foreground_package()` は既定 `raise_on_error=False`（`KEYCODE_F5` 互換）、`handle_system_alert()` のみ `raise_on_error=True`（全 `dumpsys` 失敗時 `RuntimeError`・例外文言にシリアル非含有）とし、テキストフォールバックは `clickable` 必須＋完全一致のみ。
     - `Fleet` 汎用 Stall Circuit Breaker：連続無変化または同一操作無変化が `3` 回に達した時点で遮断（`escalate_on_stall=True` 時は `HITL_REQUIRED`＋`cockpit_focus` 発火、`open_app` / `open_deep_link` 成功や `screen_changed=True` でリセット）。
   - **Phase 8.2 `action_pulse` 視覚フィードバック契約（`action_pulse_store.py` / `fleet.py` / `api_server.py` / `frontend/`）**:
     - `WS /ws/events` へ固定 12 キー（`type`, `seq`, `serial`, `kind`, `source`, `x_pct`, `y_pct`, `x2_pct`, `y2_pct`, `duration_ms`, `ok`, `ts`、生テキスト・OCR 文言・OTP 非含有、`0..100` 座標）を配信。
@@ -270,7 +274,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 611 件パス
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 745 件パス（261 deselected）
 DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）

@@ -82,6 +82,10 @@
 10. **Phase 8.2（`action_pulse` 視覚パルス＆オーバーレイ隔離）**:
     - `action_pulse` ペイロードは固定 12 キー（`0..100` 座標）のみとし、生テキスト・OCR 文言・OTP を絶対に含めないこと。配信失敗は best-effort で握りつぶし、実機操作結果（`ok` / 戻り値）を壊さないこと。
     - UI オーバーレイ描画は既存の `[data-card-tap-overlay]` や Android `#liveTouchIframe` を破壊せず、独立 `.action-pulse-layer`（`pointer-events: none`、上限 6 件、自動破棄）へ隔離すること。
+11. **Phase 11–12 Hardening 不変条件（`f692d96`〜`a9c0fb7`）**:
+    - `ActionHistoryStore` / `ActionPulseStore`: `(st_dev, st_ino)` 追跡に加え `sqlite_master` で主テーブル存在を確認し（Linux `ext4` inode 再利用対策）、`list_actions(since_seq=...)` は `(1 << 63) - 1` 超で `OverflowError` 前に `latest_seq` 保持の空結果を返すこと。
+    - `wda_proxy.py` / `fleet.py`: `tree_snapshot_scope()` 入場時例外/`CancelledError` は同期デクリメントで refcount をロールバックし、`_is_no_such_alert_payload()` は無条件 HTTP `404=True` としないこと。`_run_with_action_history()` は `CancelledError` を `ok=False` / `error='cancelled'` 単一行記録し、`dismiss_keyboard` ソフト失敗時は `soft_keyboard_changed` を送信しないこと。
+    - `api_server.py` / `android_adb.py`: Dogfood `/files/*.json`（`meta.json`, `action_history.json`）はサニタイズ済み `JSONResponse`（`attachment`・`16 MiB` 上限・`404`/`413`/`422`）のみ返し生フォールバック禁止・循環 symlink `(OSError, RuntimeError)` 防御・`_MAX_SANITIZE_DEPTH = 32` を維持すること。`android_adb.py` の `_read_foreground_package()` は既定 `raise_on_error=False`（`KEYCODE_F5` 互換）で `handle_system_alert()` のみ `raise_on_error=True`・例外文言にシリアル非含有、テキストフォールバックは `clickable` 必須＋完全一致（`node.enabled` 非参照、OEM 権限ダイアログは現行仕様通り `no_alert`）を維持すること。
 
 ### 4.2 iOS / WDA ホットプラグハーネス不変条件（`scripts/start_wda.sh`）
 - macOS 標準 `/bin/bash`（**Bash 3.2 互換**）を維持し、`declare -A` 等の Bash 4+ 構文を使用しない。
@@ -97,7 +101,7 @@
 ```bash
 # バックエンド依存・静的解析・テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 611 件パス
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 745 件パス（261 deselected）
 pytest -q tests/test_vision_and_workflow.py   # Phase 5 Vision / Workflow 契約検証
 
 # ローカルサーバー起動（ポート 8801、モックモード例）
