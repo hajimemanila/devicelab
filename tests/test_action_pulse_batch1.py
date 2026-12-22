@@ -450,3 +450,50 @@ def test_action_pulse_store_recovers_after_db_unlink_and_replace(tmp_path: Path)
     assert set(pulses_r[0].keys()) == _ALLOWED_PULSE_KEYS
     assert pulses_r[0]["source"] == "set_picker_value"
 
+
+def test_action_pulse_store_recovers_on_inode_reuse_after_unlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "inode_reuse_pulses.db"
+    store = ActionPulseStore(db_path, max_rows=10)
+    monkeypatch.setattr(store, "_current_db_file_id", lambda: (1, 1))
+    now = time.time()
+
+    seq1 = store.append(
+        {
+            "serial": "mock-ios-01",
+            "kind": "tap",
+            "source": "tap_coordinates",
+            "x_pct": 10.0,
+            "y_pct": 20.0,
+            "ts": now,
+        }
+    )
+    assert seq1 == 1
+
+    # Simulate Linux ext4 inode reuse: unlink DB + sidecars while file_id stays (1, 1)
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        if p.exists():
+            p.unlink()
+
+    assert store.latest_seq() == 0
+    seq2 = store.append(
+        {
+            "serial": "mock-ios-01",
+            "kind": "tap",
+            "source": "tap_element",
+            "x_pct": 30.0,
+            "y_pct": 40.0,
+            "ts": now,
+        }
+    )
+    assert seq2 == 1
+    pulses, last_seq = store.fetch_since(0, now=now)
+    assert last_seq == 1
+    assert len(pulses) == 1
+    assert set(pulses[0].keys()) == _ALLOWED_PULSE_KEYS
+    assert pulses[0]["source"] == "tap_element"
+
+
