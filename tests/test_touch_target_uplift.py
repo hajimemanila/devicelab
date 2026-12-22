@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from tests.conftest import BrowserPageFactory
-from tests.helpers import set_mobile_chrome_expanded
+from tests.helpers import route_ios_wda, route_mock_embed, set_mobile_chrome_expanded
 
 pytestmark = [pytest.mark.ui, pytest.mark.ui_core]
 
@@ -349,24 +349,266 @@ def test_desktop_fine_pointer_preserves_compact_top_bar(
         assert metrics["visualBtnHeight"] < 40, metrics
         assert metrics["clearCacheWidth"] < 20, metrics
 
-        # Desktop Live Touch modal keeps compact single-row header and compact close button
+        # Desktop Live Touch modal keeps compact header, 48px toolbar/overlay, and popovers
         page.click(".device-card__footer .btn-open-fullscreen")
         page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        page.click('#liveTouchModal [data-lt-popover="shortcuts"]')
+        page.wait_for_selector("#liveTouchShortcutsPopover", state="visible", timeout=5_000)
         lt_desktop = page.evaluate(
             """() => {
                 const header = document.querySelector('.live-touch-modal__header');
                 const title = document.getElementById('liveTouchTitle');
                 const closeBtn = document.getElementById('btnCloseLiveTouch');
+                const toolbar = document.getElementById('liveTouchToolbar');
+                const overlay = document.getElementById('liveTouchEmbedOverlay');
+                const popClose = document.querySelector(
+                    '#liveTouchShortcutsPopover .lt-popover__close'
+                );
+                const shortcutItem = document.querySelector(
+                    '#liveTouchShortcutsPopover .lt-shortcut-item:not(.notify-touch-target)'
+                );
                 return {
                     headerHeight: header ? header.getBoundingClientRect().height : 0,
                     titleClientWidth: title ? title.clientWidth : 0,
                     closeWidth: closeBtn ? closeBtn.getBoundingClientRect().width : 0,
                     closeHeight: closeBtn ? closeBtn.getBoundingClientRect().height : 0,
+                    toolbarWidth: toolbar ? toolbar.getBoundingClientRect().width : 0,
+                    overlayRight: overlay ? getComputedStyle(overlay).right : null,
+                    popCloseHeight: popClose ? popClose.getBoundingClientRect().height : 0,
+                    shortcutItemHeight: shortcutItem
+                        ? shortcutItem.getBoundingClientRect().height
+                        : 0,
                 };
             }"""
         )
         assert lt_desktop["headerHeight"] <= 64, lt_desktop
         assert lt_desktop["titleClientWidth"] >= 70, lt_desktop
         assert lt_desktop["closeWidth"] < 40 and lt_desktop["closeHeight"] < 40, lt_desktop
+        assert abs(lt_desktop["toolbarWidth"] - 48) <= 1, lt_desktop
+        if lt_desktop["overlayRight"] is not None:
+            assert lt_desktop["overlayRight"] == "48px", lt_desktop
+        assert lt_desktop["popCloseHeight"] < 40, lt_desktop
+        assert lt_desktop["shortcutItemHeight"] < 40, lt_desktop
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+
+@pytest.mark.parametrize(
+    "width,height,expected_toolbar_px",
+    [
+        (390, 844, 56),
+        (844, 390, 148),
+    ],
+)
+def test_live_touch_mobile_overlay_targets_and_fade_clearance(
+    live_server_url: str,
+    browser_page: BrowserPageFactory,
+    width: int,
+    height: int,
+    expected_toolbar_px: int,
+) -> None:
+    """Verify Live Touch overlay alignment, 44x44px targets, and portrait fade clearance."""
+    with browser_page(width, height, has_touch=True, is_mobile=True) as page:
+        page.add_init_script(
+            """
+            (() => {
+              const origSetTimeout = window.setTimeout.bind(window);
+              window.setTimeout = (fn, delay, ...args) => {
+                if (delay === 10000) {
+                  return origSetTimeout(fn, 120, ...args);
+                }
+                return origSetTimeout(fn, delay, ...args);
+              };
+            })();
+            """
+        )
+        # Fulfill embed without trusted postMessage so #liveTouchEmbedOverlay reaches .is-error
+        route_mock_embed(page)
+        route_ios_wda(page, status_code=503)
+
+        page.goto(f"{live_server_url}/?mode=qa", wait_until="networkidle")
+        page.wait_for_selector('.device-card[data-serial="mock-android-01"]', timeout=10_000)
+
+        page.click('.device-card[data-serial="mock-android-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        page.wait_for_selector("#liveTouchEmbedOverlay.is-error", state="visible", timeout=5_000)
+
+        # 1. Overlay aligns flush with toolbar and does not intercept taps on toolbar buttons
+        overlay_metrics = page.evaluate(
+            """() => {
+                const overlay = document.getElementById('liveTouchEmbedOverlay');
+                const toolbar = document.getElementById('liveTouchToolbar');
+                const firstBtn = toolbar?.querySelector('.lt-tool-btn');
+                const oRect = overlay.getBoundingClientRect();
+                const tRect = toolbar.getBoundingClientRect();
+                const bRect = firstBtn.getBoundingClientRect();
+                const hit = document.elementFromPoint(
+                    bRect.left + bRect.width / 2,
+                    bRect.top + bRect.height / 2
+                );
+                return {
+                    overlayRightCss: getComputedStyle(overlay).right,
+                    overlayRight: oRect.right,
+                    toolbarLeft: tRect.left,
+                    toolbarWidth: tRect.width,
+                    firstBtnHitsToolbar: hit === firstBtn || firstBtn.contains(hit),
+                };
+            }"""
+        )
+        assert overlay_metrics["overlayRightCss"] == f"{expected_toolbar_px}px", overlay_metrics
+        assert abs(overlay_metrics["toolbarWidth"] - expected_toolbar_px) <= 1, overlay_metrics
+        assert overlay_metrics["overlayRight"] <= overlay_metrics["toolbarLeft"] + 1, (
+            overlay_metrics
+        )
+        assert overlay_metrics["firstBtnHitsToolbar"] is True, overlay_metrics
+
+        # 2. Header nav controls meet >= 44x44px in both portrait and landscape
+        header_btns = page.evaluate(
+            """() => ['#btnLiveTouchNativeBar', '#liveTouchExternalLink', '#btnCloseLiveTouch']
+                .map((sel) => {
+                    const el = document.querySelector(sel);
+                    const r = el.getBoundingClientRect();
+                    return { sel, width: r.width, height: r.height };
+                })"""
+        )
+        for btn in header_btns:
+            assert btn["width"] >= 44 and btn["height"] >= 44, (width, height, btn)
+
+        # 3. Portrait toolbar bottom padding clears the 18px scroll-fade mask for Hotkeys button
+        if height > 500:
+            fade_metrics = page.evaluate(
+                """() => {
+                    const toolbar = document.getElementById('liveTouchToolbar');
+                    toolbar.scrollTop = toolbar.scrollHeight;
+                    const hotkeysBtn = toolbar.querySelector('[data-lt-popover="hotkeys"]');
+                    const tRect = toolbar.getBoundingClientRect();
+                    const hRect = hotkeysBtn.getBoundingClientRect();
+                    return {
+                        paddingBottom: parseFloat(getComputedStyle(toolbar).paddingBottom) || 0,
+                        toolbarBottom: tRect.bottom,
+                        hotkeysBottom: hRect.bottom,
+                    };
+                }"""
+            )
+            assert fade_metrics["paddingBottom"] >= 24, fade_metrics
+            assert fade_metrics["hotkeysBottom"] <= fade_metrics["toolbarBottom"] - 18 + 1, (
+                fade_metrics
+            )
+
+        # 4. Text popover controls meet >= 44x44px (checkbox >= 20x20px)
+        page.click('#liveTouchModal [data-lt-popover="text"]')
+        page.wait_for_selector("#liveTouchTextPopover", state="visible", timeout=5_000)
+        text_pop = page.evaluate(
+            """() => {
+                const rectOf = (sel) => {
+                    const r = document.querySelector(sel).getBoundingClientRect();
+                    return { width: r.width, height: r.height };
+                };
+                return {
+                    closeBtn: rectOf('#liveTouchTextPopover .lt-popover__close'),
+                    checkboxRow: rectOf('#liveTouchTextPopover .lt-checkbox-row'),
+                    checkbox: rectOf('#liveTouchTextClear'),
+                    sendBtn: rectOf('#btnLiveTouchSendText'),
+                };
+            }"""
+        )
+        assert text_pop["closeBtn"]["width"] >= 44 and text_pop["closeBtn"]["height"] >= 44, (
+            width,
+            height,
+            text_pop,
+        )
+        assert text_pop["checkboxRow"]["height"] >= 44, (width, height, text_pop)
+        assert text_pop["checkbox"]["width"] >= 20 and text_pop["checkbox"]["height"] >= 20, (
+            width,
+            height,
+            text_pop,
+        )
+        assert text_pop["sendBtn"]["width"] >= 44 and text_pop["sendBtn"]["height"] >= 44, (
+            width,
+            height,
+            text_pop,
+        )
+
+        # 5. Shortcuts popover controls meet >= 44x44px and volume row has zero horizontal overflow
+        page.click('#liveTouchModal [data-lt-popover="shortcuts"]')
+        page.wait_for_selector("#liveTouchShortcutsPopover", state="visible", timeout=5_000)
+        shortcuts_pop = page.evaluate(
+            """() => {
+                const pop = document.getElementById('liveTouchShortcutsPopover');
+                const popRect = pop.getBoundingClientRect();
+                const closeRect = pop.querySelector('.lt-popover__close').getBoundingClientRect();
+                const row = pop.querySelector('.lt-shortcut-row');
+                const items = Array.from(pop.querySelectorAll('.lt-shortcut-item')).map((el) => {
+                    const r = el.getBoundingClientRect();
+                    return {
+                        text: el.textContent.trim(),
+                        width: r.width,
+                        height: r.height,
+                        right: r.right,
+                        scrollWidth: el.scrollWidth,
+                        clientWidth: el.clientWidth,
+                    };
+                });
+                return {
+                    popRight: popRect.right,
+                    closeBtn: { width: closeRect.width, height: closeRect.height },
+                    rowScrollWidth: row.scrollWidth,
+                    rowClientWidth: row.clientWidth,
+                    items,
+                };
+            }"""
+        )
+        assert (
+            shortcuts_pop["closeBtn"]["width"] >= 44 and shortcuts_pop["closeBtn"]["height"] >= 44
+        ), (width, height, shortcuts_pop)
+        assert len(shortcuts_pop["items"]) == 6, shortcuts_pop
+        assert shortcuts_pop["rowScrollWidth"] <= shortcuts_pop["rowClientWidth"] + 1, (
+            width,
+            height,
+            shortcuts_pop,
+        )
+        for item in shortcuts_pop["items"]:
+            assert item["width"] >= 44 and item["height"] >= 44, (width, height, item)
+            assert item["right"] <= shortcuts_pop["popRight"] + 1, (width, height, item)
+            assert item["scrollWidth"] <= item["clientWidth"] + 1, (width, height, item)
+
+        # 6. Hotkeys popover close button >= 44x44px and landscape body still overflows/scrolls
+        page.click('#liveTouchModal [data-lt-popover="hotkeys"]')
+        page.wait_for_selector("#liveTouchHotkeysPopover", state="visible", timeout=5_000)
+        hotkeys_pop = page.evaluate(
+            """() => {
+                const closeRect = document.querySelector(
+                    '#liveTouchHotkeysPopover .lt-popover__close'
+                ).getBoundingClientRect();
+                const body = document.querySelector('#liveTouchHotkeysPopover .lt-popover__body');
+                return {
+                    closeBtn: { width: closeRect.width, height: closeRect.height },
+                    scrollHeight: body.scrollHeight,
+                    clientHeight: body.clientHeight,
+                };
+            }"""
+        )
+        assert hotkeys_pop["closeBtn"]["width"] >= 44 and hotkeys_pop["closeBtn"]["height"] >= 44, (
+            width,
+            height,
+            hotkeys_pop,
+        )
+        if height <= 500:
+            assert hotkeys_pop["scrollHeight"] > hotkeys_pop["clientHeight"], hotkeys_pop
+
+        page.click("#btnCloseLiveTouch")
+        page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
+
+        # 7. iOS WDA retry button meets >= 44x44px
+        page.click('.device-card[data-serial="mock-ios-01"] .btn-open-fullscreen')
+        page.wait_for_selector("#liveTouchModal[open]", timeout=5_000)
+        page.wait_for_selector("#btnLiveTouchWdaRetry", state="visible", timeout=5_000)
+        wda_retry = page.evaluate(
+            """() => {
+                const r = document.getElementById('btnLiveTouchWdaRetry').getBoundingClientRect();
+                return { width: r.width, height: r.height };
+            }"""
+        )
+        assert wda_retry["width"] >= 44 and wda_retry["height"] >= 44, (width, height, wda_retry)
         page.click("#btnCloseLiveTouch")
         page.wait_for_selector("#liveTouchModal", state="hidden", timeout=5_000)
