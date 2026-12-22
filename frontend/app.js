@@ -336,6 +336,10 @@ const state = {
   },
   automationToggleInFlight: {},
   lastAutomationsFetchAt: 0,
+  automationsFetchInFlight: null,
+  automationsRequestSeq: 0,
+  lastAutomationsSignature: '',
+  wsConnected: false,
   watchersModalReturnFocus: null,
   watchersFilterSerial: '',
   watchersEvents: [],
@@ -5805,9 +5809,9 @@ function formatAutomationTimestamp(tsSec) {
 }
 
 function applyAutomationSnapshot(data) {
-  if (!data || typeof data !== 'object') return;
+  if (!data || typeof data !== 'object') return false;
   const watchers = Array.isArray(data.watchers) ? data.watchers : [];
-  state.automations = {
+  const nextSnapshot = {
     scripts: Array.isArray(data.scripts) ? data.scripts : [],
     devices: data.devices && typeof data.devices === 'object' ? data.devices : {},
     metric_by_serial:
@@ -5821,6 +5825,11 @@ function applyAutomationSnapshot(data) {
     active_watcher_count:
       typeof data.active_watcher_count === 'number' ? data.active_watcher_count : watchers.length,
   };
+  const signature = JSON.stringify(nextSnapshot);
+  const changed = signature !== state.lastAutomationsSignature;
+  state.automations = nextSnapshot;
+  state.lastAutomationsSignature = signature;
+  return changed;
 }
 
 function getWatchersForSerial(serial) {
@@ -5865,25 +5874,62 @@ function buildTileWatcherBadgesHtml(serial) {
   return parts.join('');
 }
 
-async function fetchAutomations({ force = false } = {}) {
+function hasAnyEnabledAutomationScript() {
+  const devicesMap = state.automations?.devices;
+  if (!devicesMap || typeof devicesMap !== 'object') return false;
+  return Object.values(devicesMap).some(
+    (scriptsById) =>
+      scriptsById &&
+      typeof scriptsById === 'object' &&
+      Object.values(scriptsById).some((entry) => Boolean(entry?.enabled))
+  );
+}
+
+function shouldPollAutomationsInLiveMonitor() {
+  if (!state.wsConnected) return true;
+  if ((Number(state.automations?.active_watcher_count) || 0) > 0) return true;
+  if (hasAnyEnabledAutomationScript()) return true;
+  if (Boolean(els.watchersModal?.open)) return true;
+  if (Boolean(state.openAccordions?.automation) && !state.drawerCollapsed) return true;
+  return false;
+}
+
+function fetchAutomations({ force = false } = {}) {
+  if (!force && state.automationsFetchInFlight) {
+    return state.automationsFetchInFlight;
+  }
   const now = Date.now();
   if (!force && now - state.lastAutomationsFetchAt < 10_000) {
-    return;
+    return Promise.resolve();
   }
-  state.lastAutomationsFetchAt = now;
-  try {
-    const data = await apiGet('/api/automations');
-    if (data && typeof data === 'object') {
-      applyAutomationSnapshot(data);
-      renderGrid();
-      renderInspector();
-      if (els.watchersModal?.open) {
-        renderWatchersModal();
+  const reqSeq = ++state.automationsRequestSeq;
+  const requestPromise = (async () => {
+    try {
+      const data = await apiGet('/api/automations');
+      if (reqSeq !== state.automationsRequestSeq) {
+        return;
+      }
+      if (data && typeof data === 'object') {
+        state.lastAutomationsFetchAt = Date.now();
+        const changed = applyAutomationSnapshot(data);
+        if (changed) {
+          renderGrid();
+          renderInspector();
+          if (els.watchersModal?.open) {
+            renderWatchersModal();
+          }
+        }
+      }
+    } catch {
+      // Keep last known automation snapshot on transient errors.
+    } finally {
+      if (state.automationsFetchInFlight === requestPromise) {
+        state.automationsFetchInFlight = null;
       }
     }
-  } catch {
-    // Keep last known automation snapshot on transient errors.
-  }
+  })();
+  state.automationsFetchInFlight = requestPromise;
+  return requestPromise;
 }
 
 async function toggleAutomationScript(serial, scriptId, nextEnabled) {
@@ -9329,7 +9375,9 @@ async function runLiveMonitorTick() {
     if (visibleSerials.length > 0) {
       await previewRequestPool.enqueueMany(visibleSerials, { scheduled: true });
     }
-    void fetchAutomations();
+    if (shouldPollAutomationsInLiveMonitor()) {
+      void fetchAutomations();
+    }
   } finally {
     state.liveMonitorSweepInFlight = false;
     if (
@@ -9932,6 +9980,7 @@ function setupWebSocket() {
 
   const handleUnload = () => {
     isUnloading = true;
+    state.wsConnected = false;
     clearReconnectTimer();
     const ws = activeWs;
     activeWs = null;
@@ -9975,12 +10024,14 @@ function setupWebSocket() {
 
     ws.addEventListener('open', () => {
       if (ws !== activeWs) return;
+      state.wsConnected = true;
       const isReconnect = hasOpenedOnce;
       hasOpenedOnce = true;
       reconnectAttempts = 0;
       clearReconnectTimer();
       if (isReconnect) {
         crossViewCoordinator.requestRefresh();
+        void fetchAutomations({ force: true });
       }
     });
 
@@ -9998,6 +10049,7 @@ function setupWebSocket() {
     ws.addEventListener('close', (evt) => {
       if (ws !== activeWs) return;
       activeWs = null;
+      state.wsConnected = false;
       if (isUnloading || evt.code === WS_POLICY_VIOLATION_CODE) {
         clearReconnectTimer();
         return;
