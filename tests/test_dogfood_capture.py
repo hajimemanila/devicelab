@@ -1028,3 +1028,322 @@ def test_start_and_stop_persist_prompt_and_agent_trace(
     assert "prompt" not in meta_plain
     assert "has_agent_trace" not in meta_plain
     assert not (Path(summary_plain["output_dir"]) / "agent_trace.json").exists()
+
+
+def test_build_agent_trace_payload_masks_all_eight_leak_vectors_and_nested_fields() -> None:
+    raw_udid = "00008110-0011223344556677"
+    legacy_udid = "a1b2c3d4e5f678901234567890abcdef12345678"
+    raw_serial = "MOCK-ANDROID-SER-8899"
+    bearer_val = "eyJhbGciOiJIUzI1NiJ9.synthetic_payload.sig123"
+    sk_val = "sk-proj-syntheticApiKey1234567890"
+    gh_tokens = [
+        "ghp_syntheticToken0001",
+        "gho_syntheticToken0002",
+        "ghu_syntheticToken0003",
+        "ghs_syntheticToken0004",
+        "ghr_syntheticToken0005",
+    ]
+    trace_obj = {
+        "serial": raw_serial,
+        "udid": raw_udid,
+        "free_text": (
+            f"Ran on {raw_serial} and {raw_udid} and {legacy_udid} "
+            f"with Authorization: Bearer {bearer_val} and key {sk_val}"
+        ),
+        "github_tokens": gh_tokens,
+        "nested": {
+            "secret": "top-secret-value",
+            "password": "hunter2-password",
+            "token": "raw-token-value",
+            "api_key": "raw-api-key-value",
+            "authorization": f"Bearer {bearer_val}",
+            "cookie": "session_id=abc123xyz",
+            "otp": "654321",
+            "access_token": "nested-access-token",
+            "prompt_tokens": 120,
+            "total_tokens": 250,
+            "paths": [
+                "/Users/alice/projects/devicelab/trace.json",
+                "/home/bob/work/app.py",
+                "/tmp/dogfood_run/out.txt",
+                "/private/tmp/dogfood_run/in.txt",
+                "/var/folders/ab/cdef123456/T/snap.png",
+            ],
+            "safe_url": "https://example.com/home/dashboard",
+        },
+    }
+
+    payload = dc._build_agent_trace_payload(
+        trace_json=json.dumps(trace_obj),
+        final_response=(
+            f"Done on {raw_udid} using Bearer {bearer_val} "
+            "saved to /Users/alice/out.png and /tmp/run.log"
+        ),
+        agent_status=f"ok-{raw_serial}",
+    )
+    assert payload is not None
+    serialized = json.dumps(payload)
+
+    # All 8 leak vectors + GitHub tokens must be absent from output
+    for leaked in (
+        raw_serial,
+        raw_udid,
+        legacy_udid,
+        bearer_val,
+        sk_val,
+        *gh_tokens,
+        "top-secret-value",
+        "hunter2-password",
+        "raw-token-value",
+        "raw-api-key-value",
+        "session_id=abc123xyz",
+        "654321",
+        "nested-access-token",
+        "/Users/alice",
+        "/home/bob",
+        "/tmp/",
+        "/private/tmp/",
+        "/var/folders/",
+    ):
+        assert leaked not in serialized, f"Leaked value remained in payload: {leaked}"
+
+    trace = payload["trace"]
+    assert trace["serial"] == "...8899"
+    assert trace["udid"] == "...6677"
+    assert "...8899" in trace["free_text"]
+    assert "...6677" in trace["free_text"]
+    assert "...5678" in trace["free_text"]
+    assert "Bearer [REDACTED]" in trace["free_text"]
+    assert trace["github_tokens"] == ["[REDACTED]"] * len(gh_tokens)
+
+    nested = trace["nested"]
+    for key in (
+        "secret",
+        "password",
+        "token",
+        "api_key",
+        "authorization",
+        "cookie",
+        "otp",
+        "access_token",
+    ):
+        assert nested[key] == "[REDACTED]"
+    assert nested["prompt_tokens"] == 120
+    assert nested["total_tokens"] == 250
+    assert nested["paths"] == [
+        "~/projects/devicelab/trace.json",
+        "~/work/app.py",
+        "<tmp>/dogfood_run/out.txt",
+        "<tmp>/dogfood_run/in.txt",
+        "<tmp>/snap.png",
+    ]
+    assert nested["safe_url"] == "https://example.com/home/dashboard"
+    assert payload["agent_status"] == "ok-...8899"
+    assert "...6677" in payload["final_response"]
+    assert "Bearer [REDACTED]" in payload["final_response"]
+    assert "~/out.png" in payload["final_response"]
+    assert "<tmp>/run.log" in payload["final_response"]
+
+
+def test_sanitizer_enforces_recursion_depth_bound_and_sanitizes_parse_errors() -> None:
+    deep: Any = {"leaf": "sk-syntheticDeepKey9999"}
+    for _ in range(40):
+        deep = {"child": deep}
+
+    sanitized = dc._sanitize_value(deep)
+    cursor: Any = sanitized
+    depth = 0
+    while isinstance(cursor, dict) and "child" in cursor:
+        cursor = cursor["child"]
+        depth += 1
+    assert depth <= dc._MAX_SANITIZE_DEPTH
+    assert cursor == "<max_depth>"
+
+    # Invalid inline JSON still returns a sanitized parse_error
+    payload = dc._build_agent_trace_payload(
+        trace_json='{"bad": "sk-syntheticParseErr1234"',
+        serial="MOCK-SERIAL-1234",
+    )
+    assert payload is not None
+    assert "parse_error" in payload["trace"]
+    assert "sk-syntheticParseErr1234" not in json.dumps(payload)
+
+
+def test_fetch_action_history_since_sanitizes_summary_and_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_serial = "MOCK-IOS-UDID-0001-AAAA"
+    other_udid = "00008110-AABBCCDDEEFF0011"
+    fake_response = {
+        "latest_seq": 5,
+        "items": [
+            {
+                "seq": 4,
+                "serial": raw_serial,
+                "action": "type_text",
+                "ok": True,
+                "elapsed_ms": 120,
+                "summary": (
+                    f"Typed into {raw_serial} with Bearer tok_secret_987654 "
+                    "from /Users/devuser/creds.json"
+                ),
+                "details": {
+                    "udid": other_udid,
+                    "api_key": "sk-syntheticActionKey12345",
+                    "headers": {"Authorization": "Bearer hdr_secret_token_999"},
+                    "note": "Saved to /home/ciuser/out.log and /private/tmp/cache.bin",
+                    "otp": "998877",
+                },
+            }
+        ],
+    }
+    monkeypatch.setattr(dc, "_http_get_json", lambda _url, token=None: fake_response)
+
+    history = dc.fetch_action_history_since("http://127.0.0.1:8801", raw_serial, before_seq=3)
+    assert history["count"] == 1
+    item = history["items"][0]
+    serialized = json.dumps(history)
+
+    for leaked in (
+        raw_serial,
+        other_udid,
+        "tok_secret_987654",
+        "/Users/devuser",
+        "sk-syntheticActionKey12345",
+        "hdr_secret_token_999",
+        "/home/ciuser",
+        "/private/tmp/",
+        "998877",
+    ):
+        assert leaked not in serialized, f"Leaked value in action_history: {leaked}"
+
+    assert item["serial"] == "...AAAA"
+    assert "...AAAA" in item["summary"]
+    assert "Bearer [REDACTED]" in item["summary"]
+    assert "~/creds.json" in item["summary"]
+    assert item["details"]["udid"] == "...0011"
+    assert item["details"]["api_key"] == "[REDACTED]"
+    assert item["details"]["headers"]["Authorization"] == "[REDACTED]"
+    assert "~/out.log" in item["details"]["note"]
+    assert "<tmp>/cache.bin" in item["details"]["note"]
+    assert item["details"]["otp"] == "[REDACTED]"
+
+
+def test_finalize_bundle_sanitizes_prompt_and_active_serial_in_meta_and_trace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_serial = "MOCK-IOS-UDID-0001-AAAA"
+    out_dir = tmp_path / "bundle"
+    out_dir.mkdir()
+    rec_path = out_dir / "recording.mp4"
+    rec_path.write_bytes(b"m" * 2048)
+
+    monkeypatch.setattr(dc, "probe_video_duration_sec", lambda _p: 2.5)
+    monkeypatch.setattr(
+        dc,
+        "fetch_action_history_since",
+        lambda _u, _s, before, token=None: {
+            "serial_masked": "...AAAA",
+            "before_seq": before,
+            "after_seq": before,
+            "count": 0,
+            "failed_count": 0,
+            "max_elapsed_ms": 0,
+            "items": [],
+        },
+    )
+
+    dc._finalize_bundle(
+        out_dir=out_dir,
+        recording_path=rec_path,
+        task="sanitize-prompt",
+        platform="ios",
+        device_name="TestPhone",
+        serial=raw_serial,
+        started_at="2026-01-01T00:00:00+00:00",
+        before_seq=0,
+        base_url="http://127.0.0.1:8801",
+        token=None,
+        prompt=(
+            f"Open app on {raw_serial} using Bearer prompt_secret_tok_123, "
+            "sk-syntheticPromptKey9876, and /Users/tester/file.txt"
+        ),
+        trace_json=json.dumps([{"msg": f"active device {raw_serial}"}]),
+        final_response=f"Completed for {raw_serial}",
+        agent_status="ok",
+    )
+
+    meta_text = (out_dir / "meta.json").read_text(encoding="utf-8")
+    meta = json.loads(meta_text)
+    for leaked in (
+        raw_serial,
+        "prompt_secret_tok_123",
+        "sk-syntheticPromptKey9876",
+        "/Users/tester",
+    ):
+        assert leaked not in meta_text
+    assert "...AAAA" in meta["prompt"]
+    assert "Bearer [REDACTED]" in meta["prompt"]
+    assert "[REDACTED]" in meta["prompt"]
+    assert "~/file.txt" in meta["prompt"]
+
+    trace_text = (out_dir / "agent_trace.json").read_text(encoding="utf-8")
+    assert raw_serial not in trace_text
+    trace_doc = json.loads(trace_text)
+    assert trace_doc["trace"] == [{"msg": "active device ...AAAA"}]
+    assert trace_doc["final_response"] == "Completed for ...AAAA"
+
+
+def test_build_agent_trace_payload_rejects_symlinks_without_reading_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_target = tmp_path / "secret_target.json"
+    secret_target.write_text('{"leaked": "MUST_NOT_BE_READ"}', encoding="utf-8")
+    symlink_path = tmp_path / "trace_link.json"
+    symlink_path.symlink_to(secret_target)
+
+    broken_symlink = tmp_path / "broken_link.json"
+    broken_symlink.symlink_to(tmp_path / "does_not_exist.json")
+
+    def _fail_open(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("os.open must not be called for symlinks")
+
+    monkeypatch.setattr(dc.os, "open", _fail_open)
+
+    payload = dc._build_agent_trace_payload(trace_json=str(symlink_path))
+    assert payload is not None
+    assert payload["trace"] == {"parse_error": "symlink_not_allowed"}
+    assert "MUST_NOT_BE_READ" not in json.dumps(payload)
+
+    broken_payload = dc._build_agent_trace_payload(trace_json=str(broken_symlink))
+    assert broken_payload is not None
+    assert broken_payload["trace"] == {"parse_error": "symlink_not_allowed"}
+
+
+def test_build_agent_trace_payload_rejects_oversized_and_non_regular_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    oversized = tmp_path / "huge_trace.json"
+    oversized.write_text(json.dumps({"data": "x" * 2048}), encoding="utf-8")
+
+    subdir = tmp_path / "trace_dir"
+    subdir.mkdir()
+
+    def _fail_open(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("os.open must not be called for oversized or non-regular files")
+
+    monkeypatch.setattr(dc.os, "open", _fail_open)
+
+    oversized_payload = dc._build_agent_trace_payload(trace_json=str(oversized), max_bytes=512)
+    assert oversized_payload is not None
+    assert oversized_payload["trace"]["parse_error"] == "trace_file_too_large"
+    assert oversized_payload["trace"]["max_bytes"] == 512
+    assert oversized_payload["trace"]["file_bytes"] > 512
+
+    dir_payload = dc._build_agent_trace_payload(trace_json=str(subdir), max_bytes=512)
+    assert dir_payload is not None
+    assert dir_payload["trace"] == {"parse_error": "not_a_regular_file"}
+
