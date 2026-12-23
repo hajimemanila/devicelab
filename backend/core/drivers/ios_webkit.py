@@ -121,11 +121,20 @@ def get_ios_screenshot_semaphore() -> asyncio.Semaphore:
 
 
 def resolve_pymobiledevice3_bin() -> str:
-    """Prefer pymobiledevice3 alongside sys.executable (.venv/bin), else PATH."""
-    sibling = Path(sys.executable).resolve().parent / "pymobiledevice3"
-    if sibling.is_file():
-        return str(sibling)
-    return shutil.which("pymobiledevice3") or "pymobiledevice3"
+    """Prefer pymobiledevice3 alongside sys.executable (.venv/bin), else PATH or Homebrew."""
+    for candidate in (
+        Path(sys.executable).parent / "pymobiledevice3",
+        Path(sys.executable).resolve().parent / "pymobiledevice3",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    found = shutil.which("pymobiledevice3")
+    if found:
+        return found
+    for fallback in ("/opt/homebrew/bin/pymobiledevice3", "/usr/local/bin/pymobiledevice3"):
+        if os.path.isfile(fallback) and os.access(fallback, os.X_OK):
+            return fallback
+    return "pymobiledevice3"
 
 _IOS_LOGICAL_VIEWPORTS: dict[str, tuple[int, int]] = {
     # iPhone models
