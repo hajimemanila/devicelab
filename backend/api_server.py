@@ -1932,11 +1932,19 @@ def create_app(
             raise HTTPException(status_code=404, detail="Dogfood bundle not found")
         meta_raw = await asyncio.to_thread(_read_json_file_safe, meta_path)
         hist_raw = await asyncio.to_thread(_read_json_file_safe, hist_path)
-        return {
+        trace_path = await asyncio.to_thread(
+            _resolve_existing_bundle_path, dogfood_root, bundle_id, "agent_trace.json"
+        )
+        payload: dict[str, Any] = {
             "bundle_id": bundle_id,
             "meta": _sanitize_dogfood_value(meta_raw) if meta_raw is not None else None,
             "action_history": _sanitize_dogfood_value(hist_raw) if hist_raw is not None else None,
         }
+        if trace_path is not None:
+            trace_raw = await asyncio.to_thread(_read_json_file_safe, trace_path)
+            if trace_raw is not None:
+                payload["agent_trace"] = _sanitize_dogfood_value(trace_raw)
+        return payload
 
     @app.get("/api/dogfood/bundles/{bundle_id}/files/{filename}")
     async def get_dogfood_bundle_file(bundle_id: str, filename: str) -> Response:

@@ -946,3 +946,85 @@ def test_cli_argument_error_exit_codes(
     assert exc_info.value.code == 2
     assert capsys.readouterr().err
 
+
+
+def test_start_and_stop_persist_prompt_and_agent_trace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dogfood_dir = tmp_path / "dogfood-trace"
+    trace_file = tmp_path / "trace.json"
+    trace_file.write_text(json.dumps([{"tool": "open_app", "ok": True}]), encoding="utf-8")
+
+    class _FakeProc:
+        pid = 81818
+
+    def _fake_launch(cmd: list[str], log_path: Path) -> _FakeProc:
+        rec_arg = next(p for p in cmd if p.startswith("--record="))
+        Path(rec_arg.split("=", 1)[1]).write_bytes(b"v" * 2048)
+        return _FakeProc()
+
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(dogfood_dir))
+    monkeypatch.setattr(dc, "fetch_ephemeral_token", lambda _u: None)
+    monkeypatch.setattr(dc, "fetch_devices", lambda _u, token=None: _sample_devices())
+    monkeypatch.setattr(dc, "fetch_latest_seq", lambda _u, _s, token=None: 0)
+    monkeypatch.setattr(
+        dc,
+        "fetch_action_history_since",
+        lambda _u, _s, before, token=None: {
+            "serial_masked": "...BBBB",
+            "before_seq": before,
+            "after_seq": before,
+            "count": 0,
+            "failed_count": 0,
+            "max_elapsed_ms": 0,
+            "items": [],
+        },
+    )
+    monkeypatch.setattr(dc, "_launch_recorder", _fake_launch)
+    monkeypatch.setattr(dc, "_stop_pid", lambda _pid: None)
+    monkeypatch.setattr(dc, "probe_video_duration_sec", lambda _p: 3.0)
+
+    # 1. File path trace + prompt
+    assert (
+        dc.main(["start", "--device", "BBBB", "--task", "with-trace", "--prompt", "open clock"])
+        == 0
+    )
+    capsys.readouterr()
+    assert dc.main([
+        "stop",
+        "--trace-json", str(trace_file),
+        "--final-response", "Clock opened",
+        "--agent-status", "ok",
+    ]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    meta = json.loads(Path(summary["meta_path"]).read_text(encoding="utf-8"))
+    assert meta["prompt"] == "open clock"
+    assert meta["has_agent_trace"] is True
+    trace_path = Path(summary["output_dir"]) / "agent_trace.json"
+    trace_out = json.loads(trace_path.read_text(encoding="utf-8"))
+    assert trace_out == {
+        "agent_status": "ok",
+        "final_response": "Clock opened",
+        "trace": [{"tool": "open_app", "ok": True}],
+    }
+
+    # 2. Invalid inline JSON falls back safely without failing stop
+    assert dc.main(["start", "--device", "BBBB", "--task", "bad-trace"]) == 0
+    capsys.readouterr()
+    assert dc.main(["stop", "--trace-json", "{invalid-json"]) == 0
+    summary_bad = json.loads(capsys.readouterr().out)
+    trace_bad_path = Path(summary_bad["output_dir"]) / "agent_trace.json"
+    trace_bad = json.loads(trace_bad_path.read_text(encoding="utf-8"))
+    assert "parse_error" in trace_bad["trace"]
+
+    # 3. Omitting new flags does not create agent_trace.json or prompt
+    assert dc.main(["start", "--device", "BBBB", "--task", "no-trace"]) == 0
+    capsys.readouterr()
+    assert dc.main(["stop"]) == 0
+    summary_plain = json.loads(capsys.readouterr().out)
+    meta_plain = json.loads(Path(summary_plain["meta_path"]).read_text(encoding="utf-8"))
+    assert "prompt" not in meta_plain
+    assert "has_agent_trace" not in meta_plain
+    assert not (Path(summary_plain["output_dir"]) / "agent_trace.json").exists()

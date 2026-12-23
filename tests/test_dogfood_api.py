@@ -729,3 +729,53 @@ def test_dogfood_deeply_nested_json_bounded_without_recursion_error(
         assert "<max_depth>" in r_meta.text
 
 
+
+
+def test_dogfood_bundle_json_includes_sanitized_agent_trace_when_present(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dogfood_root, client = _setup_dogfood_env(tmp_path, monkeypatch)
+    raw_serial = "MOCK-SECRET-UDID-4455"
+
+    with_trace_id = "20261222_080000_with_trace"
+    with_dir = _write_bundle(
+        dogfood_root,
+        with_trace_id,
+        meta={"task": "with_trace", "platform": "ios", "prompt": "check price"},
+        history={"count": 0, "items": []},
+    )
+    (with_dir / "agent_trace.json").write_text(
+        json.dumps(
+            {
+                "agent_status": "ok",
+                "final_response": "done for /Users/alice/tmp/out",
+                "trace": [{"serial": raw_serial, "tool": "get_screenshot"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    no_trace_id = "20261222_080001_no_trace"
+    _write_bundle(
+        dogfood_root,
+        no_trace_id,
+        meta={"task": "no_trace", "platform": "ios"},
+        history={"count": 0, "items": []},
+    )
+
+    with client:
+        r_with = client.get(f"/api/dogfood/bundles/{with_trace_id}/bundle-json")
+        assert r_with.status_code == 200
+        assert raw_serial not in r_with.text
+        assert "/Users/alice" not in r_with.text
+        body_with = r_with.json()
+        assert body_with["meta"]["prompt"] == "check price"
+        assert body_with["agent_trace"]["agent_status"] == "ok"
+        assert "~/tmp/out" in body_with["agent_trace"]["final_response"]
+        assert body_with["agent_trace"]["trace"][0]["serial_masked"] == "...4455"
+        assert "serial" not in body_with["agent_trace"]["trace"][0]
+
+        r_without = client.get(f"/api/dogfood/bundles/{no_trace_id}/bundle-json")
+        assert r_without.status_code == 200
+        assert "agent_trace" not in r_without.json()

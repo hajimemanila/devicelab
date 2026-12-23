@@ -537,6 +537,52 @@ def annotate_action_history_offsets(
     return history_payload
 
 
+def _truncate_text(value: str | None, *, max_len: int = 4000) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    return text[:max_len] if len(text) > max_len else text
+
+
+def _build_agent_trace_payload(
+    *,
+    trace_json: str | None = None,
+    final_response: str | None = None,
+    agent_status: str | None = None,
+    max_bytes: int = 256 * 1024,
+) -> dict[str, Any] | None:
+    """Build sanitized bounded agent_trace.json payload if any field is provided."""
+    if trace_json is None and final_response is None and agent_status is None:
+        return None
+    parsed_trace: Any = None
+    if trace_json is not None:
+        raw_text: str
+        candidate = Path(trace_json)
+        if len(trace_json) < 1024 and candidate.exists() and candidate.is_file():
+            try:
+                raw_text = candidate.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                parsed_trace = {"parse_error": f"read_failed: {type(exc).__name__}"}
+                raw_text = ""
+        else:
+            raw_text = trace_json
+        if parsed_trace is None:
+            try:
+                parsed_trace = json.loads(raw_text)
+            except ValueError as exc:
+                parsed_trace = {"parse_error": str(exc)[:200]}
+
+    payload: dict[str, Any] = {
+        "agent_status": _truncate_text(agent_status, max_len=64),
+        "final_response": _truncate_text(final_response, max_len=4000),
+        "trace": parsed_trace,
+    }
+    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if len(encoded) > max_bytes:
+        payload["trace"] = {"truncated": True, "original_bytes": len(encoded)}
+    return payload
+
+
 def _finalize_bundle(
     *,
     out_dir: Path,
@@ -553,6 +599,10 @@ def _finalize_bundle(
     recording_exited_at_epoch: float | None = None,
     recorder_returncode: int | None = None,
     command_returncode: int | None = None,
+    prompt: str | None = None,
+    trace_json: str | None = None,
+    final_response: str | None = None,
+    agent_status: str | None = None,
 ) -> dict[str, Any]:
     ended_epoch = (
         float(recording_exited_at_epoch)
@@ -605,15 +655,30 @@ def _finalize_bundle(
     }
     if command_returncode is not None:
         meta["command_returncode"] = int(command_returncode)
+    clean_prompt = _truncate_text(prompt, max_len=4000)
+    if clean_prompt is not None:
+        meta["prompt"] = clean_prompt
+
+    trace_payload = _build_agent_trace_payload(
+        trace_json=trace_json,
+        final_response=final_response,
+        agent_status=agent_status,
+    )
+    if trace_payload is not None:
+        _write_json(out_dir / "agent_trace.json", trace_payload)
+        meta["has_agent_trace"] = True
 
     _write_json(out_dir / "meta.json", meta)
-    return {
+    result: dict[str, Any] = {
         **meta,
         "output_dir": str(out_dir),
         "recording_path": str(recording_path),
         "action_history_path": str(out_dir / "action_history.json"),
         "meta_path": str(out_dir / "meta.json"),
     }
+    if trace_payload is not None:
+        result["agent_trace_path"] = str(out_dir / "agent_trace.json")
+    return result
 
 
 def _wait_for_first_frame(
@@ -667,6 +732,10 @@ def cmd_run(
     command: list[str],
     output_root: Path | None = None,
     base_url: str | None = None,
+    prompt: str | None = None,
+    trace_json: str | None = None,
+    final_response: str | None = None,
+    agent_status: str | None = None,
 ) -> tuple[dict[str, Any], int]:
     if not command:
         raise ValueError("run mode requires a command after '--'")
@@ -717,6 +786,10 @@ def cmd_run(
             recording_exited_at_epoch=recording_exited_at_epoch,
             recorder_returncode=recorder_rc,
             command_returncode=cmd_rc,
+            prompt=prompt,
+            trace_json=trace_json,
+            final_response=final_response,
+            agent_status=agent_status,
         )
     if not summary.get("recording_ok"):
         print(
@@ -741,6 +814,7 @@ def cmd_start(
     max_seconds: int,
     output_root: Path | None = None,
     base_url: str | None = None,
+    prompt: str | None = None,
 ) -> dict[str, Any]:
     bounded_sec = validate_max_seconds(max_seconds)
     root_url = (base_url or get_base_url()).rstrip("/")
@@ -796,6 +870,9 @@ def cmd_start(
         "recording_path": str(recording_path),
         "base_url": root_url,
     }
+    clean_prompt = _truncate_text(prompt, max_len=4000)
+    if clean_prompt is not None:
+        state_payload["prompt"] = clean_prompt
     _write_json(state_path, state_payload, private=True)
 
     return {
@@ -817,6 +894,9 @@ def cmd_stop(
     *,
     output_root: Path | None = None,
     base_url: str | None = None,
+    trace_json: str | None = None,
+    final_response: str | None = None,
+    agent_status: str | None = None,
 ) -> dict[str, Any]:
     out_root = output_root if output_root is not None else get_dogfood_root()
     state_path = get_active_state_path(out_root)
@@ -887,6 +967,10 @@ def cmd_stop(
             token=token,
             popen_at_epoch=popen_at_epoch,
             recording_exited_at_epoch=recording_exited_at_epoch,
+            prompt=state.get("prompt") if isinstance(state.get("prompt"), str) else None,
+            trace_json=trace_json,
+            final_response=final_response,
+            agent_status=agent_status,
         )
     finally:
         with contextlib.suppress(OSError):
@@ -917,6 +1001,16 @@ def _parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
             f"default {DEFAULT_MAX_SECONDS})."
         ),
     )
+    run_p.add_argument(
+        "--prompt", default=None, help="Optional original user prompt (max 4000 chars)."
+    )
+    run_p.add_argument(
+        "--trace-json", default=None, help="Optional agent trace JSON string or file path."
+    )
+    run_p.add_argument(
+        "--final-response", default=None, help="Optional agent final response summary."
+    )
+    run_p.add_argument("--agent-status", default=None, help="Optional agent self-reported status.")
 
     start_p = sub.add_parser("start", help="Start background recording.")
     start_p.add_argument("--device", required=True, help="Device name, full serial, or suffix.")
@@ -930,8 +1024,20 @@ def _parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
             f"default {DEFAULT_MAX_SECONDS})."
         ),
     )
+    start_p.add_argument(
+        "--prompt", default=None, help="Optional original user prompt (max 4000 chars)."
+    )
 
-    sub.add_parser("stop", help="Stop active background recording and bundle action_history.")
+    stop_p = sub.add_parser(
+        "stop", help="Stop active background recording and bundle action_history."
+    )
+    stop_p.add_argument(
+        "--trace-json", default=None, help="Optional agent trace JSON string or file path."
+    )
+    stop_p.add_argument(
+        "--final-response", default=None, help="Optional agent final response summary."
+    )
+    stop_p.add_argument("--agent-status", default=None, help="Optional agent self-reported status.")
     args = parser.parse_args(head)
     return args, tail
 
@@ -946,6 +1052,10 @@ def main(argv: list[str] | None = None) -> int:
                 task=args.task,
                 max_seconds=args.max_seconds,
                 command=cmd_tail,
+                prompt=args.prompt,
+                trace_json=args.trace_json,
+                final_response=args.final_response,
+                agent_status=args.agent_status,
             )
             print(json.dumps(summary, ensure_ascii=False))
             return rc
@@ -954,11 +1064,16 @@ def main(argv: list[str] | None = None) -> int:
                 device_query=args.device,
                 task=args.task,
                 max_seconds=args.max_seconds,
+                prompt=args.prompt,
             )
             print(json.dumps(summary, ensure_ascii=False))
             return 0
         if args.subcommand == "stop":
-            summary = cmd_stop()
+            summary = cmd_stop(
+                trace_json=args.trace_json,
+                final_response=args.final_response,
+                agent_status=args.agent_status,
+            )
             print(json.dumps(summary, ensure_ascii=False))
             if not summary.get("recording_ok"):
                 print(
