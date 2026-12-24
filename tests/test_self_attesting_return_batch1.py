@@ -300,6 +300,7 @@ async def test_fleet_and_mcp_forward_include_post_hint_via_composite_without_dou
         "element_count": 1,
         "element_count_delta": -1,
         "nav_title": "後",
+        "source": "ios_webkit",
     }
     assert len(pulses) == 1
     assert pulses[0]["source"] == "tap_element"
@@ -333,4 +334,139 @@ async def test_fleet_tap_element_rejects_empty_selector(
         assert res["retryable"] is False
         assert isinstance(res["recovery_hint"], str) and res["recovery_hint"]
     assert called["tap"] == 0
+
+
+async def test_fleet_tap_element_normalizes_post_hint_across_android_ios_and_mock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.core.drivers.mock_driver import MockFleetDriver
+
+    async def _fake_android_dev(serial: str) -> DeviceInfo:
+        return DeviceInfo(
+            serial=serial,
+            name="Mock Android",
+            os="Android 15",
+            browser="Chrome",
+            viewport="412x915",
+            width=412,
+            height=915,
+        )
+
+    async def _fake_ios_dev(serial: str) -> DeviceInfo:
+        return DeviceInfo(
+            serial=serial,
+            name="Mock iOS",
+            os="iOS 18",
+            browser="Safari",
+            viewport="390x844",
+            width=390,
+            height=844,
+        )
+
+    # 1. Android driver via Fleet -> preserves Android keys + adds source="android_adb"
+    el = _FakeU2El()
+    adb_drv = AndroidAdbDriver()
+    monkeypatch.setattr(adb_drv, "get_device", _fake_android_dev)
+    monkeypatch.setattr(adb_drv, "_connect_u2", lambda _serial: _FakeU2Dev(el))
+    monkeypatch.setattr(adb_drv, "_invalidate_qa_cache", lambda _serial: None)
+    adb_fleet = Fleet(adb_drv)
+    android_res = await adb_fleet.tap_element(
+        "mock-android-01", text="Toggle", include_post_hint=True
+    )
+    assert android_res["status"] == "ok"
+    assert android_res["post_hint"] == {
+        "active_app": "com.example.settings",
+        "element_still_present": True,
+        "checked": True,
+        "source": "android_adb",
+    }
+
+    # 2. iOS driver via Fleet -> preserves iOS keys + adds source="ios_webkit" without screenshots
+    wda = _FakeTapWda()
+    ios_drv = IosWebKitDriver(wda_client=None, wda_registry=_FakeRegistry({"mock-ios-01": wda}))
+    monkeypatch.setattr(ios_drv, "get_device", _fake_ios_dev)
+    pre_ios = [
+        UiNode(ref="n1", cls="XCUIElementTypeNavigationBar", text="前", bounds="[0,0][390,100]"),
+        UiNode(ref="n2", cls="XCUIElementTypeButton", text="保存", bounds="[300,50][380,90]"),
+    ]
+    post_ios = [
+        UiNode(ref="n1", cls="XCUIElementTypeNavigationBar", text="後", bounds="[0,0][390,100]"),
+    ]
+    ios_calls = {"n": 0, "screenshots": 0}
+
+    async def _ios_tree(_serial: str) -> list[UiNode]:
+        ios_calls["n"] += 1
+        return pre_ios if ios_calls["n"] == 1 else post_ios
+
+    async def _fail_screenshot(_serial: str) -> bytes:
+        ios_calls["screenshots"] += 1
+        raise AssertionError("tap_element must not take extra iOS screenshots")
+
+    monkeypatch.setattr(ios_drv, "get_ui_tree", _ios_tree)
+    monkeypatch.setattr(ios_drv, "take_screenshot", _fail_screenshot)
+    ios_fleet = Fleet(ios_drv)
+    ios_res = await ios_fleet.tap_element("mock-ios-01", text="保存", include_post_hint=True)
+    assert ios_res["ok"] is True
+    assert ios_res["post_hint"] == {
+        "active_app": "com.apple.mobiletimer",
+        "element_count": 1,
+        "element_count_delta": -1,
+        "nav_title": "後",
+        "source": "ios_webkit",
+    }
+    assert ios_calls["screenshots"] == 0
+
+    # 3. Mock driver (no native include_post_hint) -> Fleet UI-tree fallback with fleet_fallback
+    mock_drv = MockFleetDriver()
+    mock_fleet = Fleet(mock_drv)
+    pre_mock = [
+        UiNode(ref="r0", cls="XCUIElementTypeApplication", text="DemoApp", bounds="[0,0][390,844]"),
+        UiNode(ref="b1", cls="XCUIElementTypeButton", text="Pay Now", bounds="[50,500][340,560]"),
+    ]
+    post_mock = [
+        UiNode(ref="r0", cls="XCUIElementTypeApplication", text="DemoApp", bounds="[0,0][390,844]"),
+        UiNode(ref="n1", cls="XCUIElementTypeNavigationBar", text="Done", bounds="[0,0][390,100]"),
+        UiNode(
+            ref="t1",
+            cls="XCUIElementTypeStaticText",
+            text="Success",
+            bounds="[50,300][340,360]",
+        ),
+    ]
+    mock_tree_calls = {"n": 0}
+    orig_mock_tap = mock_drv.tap_element
+    tapped = {"done": False}
+
+    async def _mock_tree(_serial: str, xpath: str | None = None) -> list[UiNode]:
+        mock_tree_calls["n"] += 1
+        return post_mock if tapped["done"] else pre_mock
+
+    async def _wrapped_mock_tap(
+        serial: str,
+        *,
+        text: str | None = None,
+        resource_id: str | None = None,
+        desc: str | None = None,
+    ) -> dict[str, Any]:
+        res = await orig_mock_tap(serial, text=text, resource_id=resource_id, desc=desc)
+        tapped["done"] = True
+        return res
+
+    monkeypatch.setattr(mock_drv, "get_ui_tree", _mock_tree)
+    monkeypatch.setattr(mock_drv, "tap_element", _wrapped_mock_tap)
+    mock_res = await mock_fleet.tap_element(
+        "mock-android-01", text="Pay Now", include_post_hint=True
+    )
+    assert mock_res["status"] == "ok"
+    assert mock_tree_calls["n"] >= 2
+    assert mock_res["post_hint"] == {
+        "active_app": "DemoApp",
+        "element_count": 3,
+        "element_count_delta": 1,
+        "element_still_present": False,
+        "nav_title": "Done",
+        "source": "fleet_fallback",
+    }
+
 

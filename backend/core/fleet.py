@@ -429,6 +429,99 @@ def _parse_and_validate_batch_steps(
     return parsed_steps, validated_urls
 
 
+def _compact_settle_summary(settle_res: dict[str, Any]) -> dict[str, Any]:
+    """Extract compact settle telemetry for Vision tool responses."""
+    diff_ratio = settle_res.get("diff_ratio")
+    if diff_ratio is None and "last_diff_ratio" in settle_res:
+        diff_ratio = settle_res.get("last_diff_ratio")
+    return {
+        "settled": bool(settle_res.get("settled", False)),
+        "timed_out": bool(settle_res.get("timed_out", False)),
+        "diff_ratio": diff_ratio,
+        "attempts": settle_res.get("attempts"),
+        "elapsed_sec": settle_res.get("elapsed_sec"),
+    }
+
+
+def _infer_post_hint_source(driver: Any) -> str:
+    """Infer a canonical post_hint source tag from a resolved driver instance."""
+    name = type(driver).__name__.lower()
+    if "android" in name or "adb" in name:
+        return "android_adb"
+    if "ios" in name or "webkit" in name or "wda" in name:
+        return "ios_webkit"
+    return "driver"
+
+
+def _normalize_post_hint(
+    raw_hint: dict[str, Any] | None,
+    *,
+    source: str,
+) -> dict[str, Any]:
+    """Normalize driver or Fleet fallback post_hint with shared keys while preserving extras."""
+    normalized: dict[str, Any] = dict(raw_hint) if isinstance(raw_hint, dict) else {}
+    raw_app = normalized.get("active_app")
+    if isinstance(raw_app, str):
+        clean_app = raw_app.strip()
+        normalized["active_app"] = clean_app or None
+    elif "active_app" not in normalized:
+        normalized["active_app"] = None
+    raw_source = normalized.get("source")
+    if not isinstance(raw_source, str) or not raw_source.strip():
+        normalized["source"] = source
+    return normalized
+
+
+def _node_matches_tap_selector(
+    node: UiNode,
+    *,
+    text: str | None = None,
+    resource_id: str | None = None,
+    desc: str | None = None,
+) -> bool:
+    if text and text.lower() not in str(node.text or "").lower():
+        return False
+    if resource_id and resource_id.lower() not in str(node.resource_id or "").lower():
+        return False
+    if desc and desc.lower() not in str(node.desc or "").lower():
+        return False
+    return bool(text or resource_id or desc)
+
+
+def _build_fallback_post_hint(
+    pre_nodes: list[UiNode] | None,
+    post_nodes: list[UiNode] | None,
+    *,
+    text: str | None = None,
+    resource_id: str | None = None,
+    desc: str | None = None,
+) -> dict[str, Any]:
+    """Build a UI-tree fallback post_hint when a driver does not natively support it."""
+    hint: dict[str, Any] = {}
+    if post_nodes is not None:
+        hint["element_count"] = len(post_nodes)
+        if pre_nodes is not None:
+            hint["element_count_delta"] = len(post_nodes) - len(pre_nodes)
+        if text or resource_id or desc:
+            hint["element_still_present"] = any(
+                _node_matches_tap_selector(
+                    node, text=text, resource_id=resource_id, desc=desc
+                )
+                for node in post_nodes
+            )
+        if post_nodes:
+            root_text = str(post_nodes[0].text or "").strip()
+            if root_text and post_nodes[0].cls == "XCUIElementTypeApplication":
+                hint["active_app"] = root_text
+        for node in post_nodes:
+            if node.cls == "XCUIElementTypeNavigationBar" and node.text:
+                nav = str(node.text).strip()
+                if nav:
+                    hint["nav_title"] = nav[:40]
+                    break
+    return _normalize_post_hint(hint, source="fleet_fallback")
+
+
 @dataclass
 class LockState:
     locked: bool = False
@@ -478,15 +571,59 @@ class DeviceSession:
             resolver = getattr(target_drv, "_resolve_driver", None)
             if callable(resolver):
                 target_drv = await resolver(self.serial)
-            params = inspect.signature(target_drv.tap_element).parameters
+            try:
+                params = inspect.signature(target_drv.tap_element).parameters
+            except (TypeError, ValueError):
+                params = {}
             if "include_post_hint" in params:
-                return await target_drv.tap_element(
+                res = await target_drv.tap_element(
                     self.serial,
                     text=text,
                     resource_id=resource_id,
                     desc=desc,
                     include_post_hint=True,
                 )
+                if isinstance(res, dict):
+                    failed, _ = _is_driver_action_failed(res)
+                    if not failed and res.get("status") != "not_found":
+                        raw_hint = res.get("post_hint")
+                        source = _infer_post_hint_source(target_drv)
+                        res = {
+                            **res,
+                            "post_hint": _normalize_post_hint(
+                                raw_hint if isinstance(raw_hint, dict) else None,
+                                source=source,
+                            ),
+                        }
+                return res
+
+            pre_nodes: list[UiNode] | None = None
+            try:
+                pre_nodes = await self.get_ui_tree()
+            except Exception:
+                pre_nodes = None
+            res = await target_drv.tap_element(
+                self.serial, text=text, resource_id=resource_id, desc=desc
+            )
+            if isinstance(res, dict):
+                failed, _ = _is_driver_action_failed(res)
+                if not failed and res.get("status") != "not_found":
+                    post_nodes: list[UiNode] | None = None
+                    try:
+                        post_nodes = await self.get_ui_tree()
+                    except Exception:
+                        post_nodes = None
+                    res = {
+                        **res,
+                        "post_hint": _build_fallback_post_hint(
+                            pre_nodes,
+                            post_nodes,
+                            text=text,
+                            resource_id=resource_id,
+                            desc=desc,
+                        ),
+                    }
+            return res
         return await self.fleet.driver.tap_element(
             self.serial, text=text, resource_id=resource_id, desc=desc
         )
@@ -1536,6 +1673,16 @@ class Fleet:
                     )
             if failed or res.get("status") == "not_found":
                 return ensure_recovery_fields(res, tool_name="tap_element")
+            if include_post_hint:
+                raw_hint = res.get("post_hint")
+                if not isinstance(raw_hint, dict) or "source" not in raw_hint:
+                    res = {
+                        **res,
+                        "post_hint": self._normalize_post_hint(
+                            raw_hint if isinstance(raw_hint, dict) else None,
+                            source="fleet_fallback",
+                        ),
+                    }
         return res
 
     async def _tap_element_near_text(
@@ -1726,6 +1873,14 @@ class Fleet:
         async with self.session(serial, "tap_element") as sess:
             return await self._build_near_text_post_hint_with_session(sess, pre_element_count)
 
+    @staticmethod
+    def _normalize_post_hint(
+        raw_hint: dict[str, Any] | None,
+        *,
+        source: str,
+    ) -> dict[str, Any]:
+        return _normalize_post_hint(raw_hint, source=source)
+
     async def _build_near_text_post_hint_with_session(
         self,
         sess: DeviceSession,
@@ -1745,7 +1900,10 @@ class Fleet:
             try:
                 wda = wda_fn(serial)
                 if wda is not None:
-                    return await ios_hint_fn(serial, wda, pre_element_count)
+                    raw_hint = await ios_hint_fn(serial, wda, pre_element_count)
+                    return self._normalize_post_hint(
+                        raw_hint, source=_infer_post_hint_source(target_driver)
+                    )
             except Exception:
                 pass
         hint: dict[str, Any] = {}
@@ -1766,7 +1924,7 @@ class Fleet:
                         break
         except Exception:
             pass
-        return hint
+        return self._normalize_post_hint(hint, source="fleet_fallback")
 
     async def input_text_safe(
         self,
@@ -2268,9 +2426,25 @@ class Fleet:
         screen_changed: bool | None,
         action_ok: bool = True,
         escalate_on_stall: bool = False,
+        has_baseline: bool = True,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
-        if screen_changed is True:
+        if not has_baseline and action_ok:
+            existing = self._stall_state.get(clean)
+            if existing is None:
+                return {
+                    "circuit_breaker_tripped": False,
+                    "consecutive_no_change": 0,
+                    "same_action_no_change": 0,
+                    "last_reason": None,
+                }
+            return {
+                "circuit_breaker_tripped": bool(existing["tripped"]),
+                "consecutive_no_change": int(existing["consecutive_no_change"]),
+                "same_action_no_change": int(existing["same_action_no_change"]),
+                "last_reason": existing["last_reason"],
+            }
+        if has_baseline and screen_changed is True:
             self.reset_stall_tracker(clean)
             return {
                 "circuit_breaker_tripped": False,
@@ -2465,14 +2639,19 @@ class Fleet:
                 )
                 res = dict(res)
                 res["delta"] = delta_res
-                changed = bool(delta_res.get("screen_changed")) if delta_res.get("ok") else None
-                if changed is not None:
+                has_baseline = delta_res.get("has_baseline", True) is not False
+                raw_changed = delta_res.get("screen_changed") if delta_res.get("ok") else None
+                changed = (
+                    bool(raw_changed) if has_baseline and raw_changed is not None else None
+                )
+                if delta_res.get("ok"):
                     res["screen_changed"] = changed
                 stall = await self.record_action_outcome(
                     clean,
                     action_sig=f"set_picker:{clean_wheel}:{target}",
                     screen_changed=changed,
                     action_ok=not failed,
+                    has_baseline=has_baseline,
                 )
                 res["stall_state"] = stall
                 if stall.get("circuit_breaker_tripped"):
@@ -3469,6 +3648,7 @@ class Fleet:
 
         prev_img: Any = None
         last_diff: float | None = None
+        stable_frames = 0
 
         async def _attempt() -> bytes:
             return await self.take_screenshot(clean)
@@ -3478,13 +3658,21 @@ class Fleet:
             attempts: int,
             elapsed_fn: Callable[[], float],
         ) -> dict[str, Any] | None:
-            nonlocal prev_img, last_diff
+            nonlocal prev_img, last_diff, stable_frames
             if await asyncio.to_thread(is_black_screen, png_bytes):
                 self.mark_status(clean, DeviceStatus.HITL_REQUIRED)
+                rounded_diff = round(last_diff, 6) if last_diff is not None else None
                 return {
                     "ok": False,
+                    "serial": clean,
                     "settled": False,
+                    "timed_out": False,
                     "flag_secure": True,
+                    "diff_ratio": rounded_diff,
+                    "last_diff_ratio": rounded_diff,
+                    "stable_frames": stable_frames,
+                    "attempts": attempts,
+                    "elapsed_sec": round(elapsed_fn(), 3),
                     "error": "FLAG_SECURE or black screen detected",
                     **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
                 }
@@ -3496,21 +3684,34 @@ class Fleet:
             prev_img = curr_img
             last_diff = diff
             if diff <= clean_threshold:
+                stable_frames += 1
+                rounded_diff = round(diff, 6)
                 return {
                     "ok": True,
+                    "serial": clean,
                     "settled": True,
-                    "diff_ratio": round(diff, 6),
+                    "timed_out": False,
+                    "flag_secure": False,
+                    "diff_ratio": rounded_diff,
+                    "last_diff_ratio": rounded_diff,
+                    "stable_frames": stable_frames,
                     "attempts": attempts,
                     "elapsed_sec": round(elapsed_fn(), 3),
                 }
+            stable_frames = 0
             return None
 
         def _on_timeout(attempts: int, elapsed: float) -> dict[str, Any]:
+            rounded_diff = round(last_diff, 6) if last_diff is not None else None
             return {
-                "ok": True,
+                "ok": False,
+                "serial": clean,
                 "settled": False,
                 "timed_out": True,
-                "last_diff_ratio": round(last_diff, 6) if last_diff is not None else None,
+                "flag_secure": False,
+                "diff_ratio": rounded_diff,
+                "last_diff_ratio": rounded_diff,
+                "stable_frames": stable_frames,
                 "attempts": attempts,
                 "elapsed_sec": round(elapsed, 3),
                 **recovery_fields(ErrorCode.SCREEN_SETTLE_TIMEOUT),
@@ -3557,6 +3758,7 @@ class Fleet:
             "som_max_edge", som_max_edge, minimum=128, maximum=2048
         )
 
+        settle_summary: dict[str, Any] | None = None
         if settle_first:
             settle_res = await self.wait_for_screen_settled(
                 clean, timeout_sec=clean_settle
@@ -3574,6 +3776,7 @@ class Fleet:
                     "error": err,
                     **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
                 }
+            settle_summary = _compact_settle_summary(settle_res)
 
         png_bytes = await self.take_screenshot(clean)
         if await asyncio.to_thread(is_black_screen, png_bytes):
@@ -3596,7 +3799,10 @@ class Fleet:
             som_max_edge=clean_max_edge,
         )
         self._record_vision_snapshot(clean, semantics)
-        return {"ok": True, "serial": clean, **semantics}
+        payload: dict[str, Any] = {"ok": True, "serial": clean, **semantics}
+        if settle_summary is not None:
+            payload["settle"] = settle_summary
+        return payload
 
     async def get_screen_delta(
         self,
@@ -3619,6 +3825,7 @@ class Fleet:
             "dhash_threshold", dhash_threshold, minimum=0, maximum=64
         )
 
+        settle_summary: dict[str, Any] | None = None
         if settle_first:
             settle_res = await self.wait_for_screen_settled(clean, timeout_sec=clean_settle)
             if settle_res.get("flag_secure"):
@@ -3632,6 +3839,7 @@ class Fleet:
                     "error": err,
                     **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
                 }
+            settle_summary = _compact_settle_summary(settle_res)
 
         png_bytes = await self.take_screenshot(clean)
         if await asyncio.to_thread(is_black_screen, png_bytes):
@@ -3661,7 +3869,7 @@ class Fleet:
         )
         if update_baseline:
             self._record_vision_snapshot(clean, semantics)
-        return {
+        payload: dict[str, Any] = {
             "ok": True,
             "serial": clean,
             "width": semantics.get("width"),
@@ -3670,6 +3878,9 @@ class Fleet:
             "element_count": semantics.get("element_count"),
             **delta,
         }
+        if settle_summary is not None:
+            payload["settle"] = settle_summary
+        return payload
 
     async def _capture_ocr_frame(
         self,
@@ -3682,6 +3893,7 @@ class Fleet:
         trigger_hitl: bool = True,
         sess: DeviceSession | None = None,
     ) -> tuple[bool, list[OcrBox], str, int, dict[str, Any] | None]:
+        settle_summary: dict[str, Any] | None = None
         if settle_first and sess is None:
             settle_res = await self.wait_for_screen_settled(
                 serial, timeout_sec=settle_timeout_sec
@@ -3706,6 +3918,7 @@ class Fleet:
                         **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
                     },
                 )
+            settle_summary = _compact_settle_summary(settle_res)
 
         png_bytes = (
             await sess.take_screenshot()
@@ -3742,7 +3955,8 @@ class Fleet:
             return boxes, orient, dhash_val
 
         boxes, orientation, dhash_val = await asyncio.to_thread(_extract)
-        return True, boxes, orientation, dhash_val, None
+        meta_payload = {"settle": settle_summary} if settle_summary is not None else None
+        return True, boxes, orientation, dhash_val, meta_payload
 
     async def sess_tap_ocr_text(
         self,
@@ -3922,6 +4136,7 @@ class Fleet:
         should_check_delta = bool(observe_delta or dismiss_keyboard_on_stall)
 
         async def _capture_and_tap(*, run_settle: bool) -> dict[str, Any]:
+            settle_summary: dict[str, Any] | None = None
             if run_settle:
                 settle_res = await self.wait_for_screen_settled(clean, timeout_sec=3.0)
                 if settle_res.get("flag_secure"):
@@ -3938,6 +4153,7 @@ class Fleet:
                         "error": err,
                         **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
                     }
+                settle_summary = _compact_settle_summary(settle_res)
 
             not_found_boxes: list[OcrBox] | None = None
             async with self.session(clean, "tap_ocr_text") as sess:
@@ -3951,6 +4167,12 @@ class Fleet:
                 )
                 if not ok and err_payload is not None:
                     return err_payload
+                if (
+                    settle_summary is None
+                    and isinstance(err_payload, dict)
+                    and isinstance(err_payload.get("settle"), dict)
+                ):
+                    settle_summary = err_payload["settle"]
 
                 matched = match_ocr_pattern(
                     boxes, compiled, occurrence=occurrence, near_text=near_text
@@ -4001,7 +4223,7 @@ class Fleet:
                         extra={"pattern": pattern},
                     )
                 visible_candidates, candidate_count = summarize_ocr_candidates(not_found_boxes)
-                return {
+                not_found_payload: dict[str, Any] = {
                     "ok": False,
                     "serial": clean,
                     "error": err,
@@ -4010,6 +4232,9 @@ class Fleet:
                     "visible_candidates": visible_candidates,
                     "candidate_count": candidate_count,
                 }
+                if settle_summary is not None:
+                    not_found_payload["settle"] = settle_summary
+                return not_found_payload
 
             assert matched is not None
             if failed:
@@ -4019,7 +4244,7 @@ class Fleet:
                     if tap_status.startswith("unsupported")
                     else ErrorCode.DRIVER_ACTION_FAILED
                 )
-                return {
+                fail_payload: dict[str, Any] = {
                     "ok": False,
                     "serial": clean,
                     "error": reason,
@@ -4027,12 +4252,18 @@ class Fleet:
                     "tap": tap_res,
                     **recovery_fields(err_code),
                 }
-            return {
+                if settle_summary is not None:
+                    fail_payload["settle"] = settle_summary
+                return fail_payload
+            ok_payload: dict[str, Any] = {
                 "ok": True,
                 "serial": clean,
                 "matched": matched.to_dict(),
                 "tap": tap_res,
             }
+            if settle_summary is not None:
+                ok_payload["settle"] = settle_summary
+            return ok_payload
 
         result = await _capture_and_tap(run_settle=settle_first)
         if not result.get("ok"):
@@ -4050,7 +4281,8 @@ class Fleet:
             if (
                 dismiss_keyboard_on_stall
                 and delta_res.get("ok")
-                and not delta_res.get("screen_changed")
+                and delta_res.get("has_baseline", True) is not False
+                and delta_res.get("screen_changed") is False
             ):
                 keyboard_dismissed = True
                 prev_stall = self._stall_state.get(clean)
@@ -4063,7 +4295,10 @@ class Fleet:
                     if prev_stall_copy is not None:
                         self._stall_state[clean] = prev_stall_copy
 
+                initial_settle = result.get("settle")
                 retry_res = await _capture_and_tap(run_settle=False)
+                if initial_settle is not None and "settle" not in retry_res:
+                    retry_res["settle"] = initial_settle
                 retry_res["keyboard_dismissed"] = True
                 if not retry_res.get("ok"):
                     return retry_res
@@ -4081,17 +4316,23 @@ class Fleet:
             if observe_delta or keyboard_dismissed:
                 result["delta"] = delta_res
                 if delta_res.get("ok"):
-                    changed = bool(delta_res.get("screen_changed"))
-                    result["screen_changed"] = changed
-                    stall = await self.record_action_outcome(
-                        clean,
-                        action_sig=f"tap_ocr:{pattern}",
-                        screen_changed=changed,
-                        action_ok=True,
+                    has_baseline = delta_res.get("has_baseline", True) is not False
+                    raw_changed = delta_res.get("screen_changed")
+                    changed: bool | None = (
+                        bool(raw_changed) if has_baseline and raw_changed is not None else None
                     )
-                    result["stall_state"] = stall
-                    if stall.get("circuit_breaker_tripped"):
-                        result["circuit_breaker_tripped"] = True
+                    result["screen_changed"] = changed
+                    if has_baseline:
+                        stall = await self.record_action_outcome(
+                            clean,
+                            action_sig=f"tap_ocr:{pattern}",
+                            screen_changed=changed,
+                            action_ok=True,
+                            has_baseline=True,
+                        )
+                        result["stall_state"] = stall
+                        if stall.get("circuit_breaker_tripped"):
+                            result["circuit_breaker_tripped"] = True
         return result
 
     async def scroll_to_ocr_anchor(
@@ -4172,6 +4413,7 @@ class Fleet:
         prev_texts: set[str] | None = None
         last_boxes: list[OcrBox] = []
         initial_snapshot: dict[str, Any] | None = None
+        last_settle_summary: dict[str, Any] | None = None
         swipes_done = 0
         keyboard_dismissed = False
 
@@ -4184,6 +4426,8 @@ class Fleet:
             )
             if not ok and err_payload is not None:
                 return err_payload
+            if isinstance(err_payload, dict) and isinstance(err_payload.get("settle"), dict):
+                last_settle_summary = err_payload["settle"]
             last_boxes = boxes
 
             if observe_delta and initial_snapshot is None:
@@ -4241,6 +4485,8 @@ class Fleet:
                         }
                         if keyboard_dismissed:
                             fail_payload["keyboard_dismissed"] = True
+                        if last_settle_summary is not None:
+                            fail_payload["settle"] = last_settle_summary
                         return fail_payload
                 if observe_delta:
                     delta_res = await self.get_screen_delta(
@@ -4252,9 +4498,19 @@ class Fleet:
                     )
                     result["delta"] = delta_res
                     if delta_res.get("ok"):
-                        result["screen_changed"] = bool(delta_res.get("screen_changed"))
+                        has_baseline = delta_res.get("has_baseline", True) is not False
+                        raw_changed = delta_res.get("screen_changed")
+                        result["screen_changed"] = (
+                            bool(raw_changed)
+                            if has_baseline and raw_changed is not None
+                            else None
+                        )
+                    if isinstance(delta_res.get("settle"), dict):
+                        last_settle_summary = delta_res["settle"]
                 if keyboard_dismissed:
                     result["keyboard_dismissed"] = True
+                if last_settle_summary is not None:
+                    result["settle"] = last_settle_summary
                 return result
 
             curr_texts = {b.text for b in boxes}
@@ -4298,6 +4554,8 @@ class Fleet:
                     }
                     if keyboard_dismissed:
                         payload["keyboard_dismissed"] = True
+                    if last_settle_summary is not None:
+                        payload["settle"] = last_settle_summary
                     return payload
 
             if step >= clean_max_swipes:
@@ -4350,6 +4608,7 @@ class Fleet:
                     "error": err,
                     **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
                 }
+            last_settle_summary = _compact_settle_summary(settle_res)
 
         err = f"OCR pattern not found after {clean_max_swipes} swipes: {pattern!r}"
         if hitl_on_not_found:
@@ -4360,7 +4619,7 @@ class Fleet:
                 extra={"pattern": pattern, "reached_end": False},
             )
         visible_candidates, candidate_count = summarize_ocr_candidates(last_boxes)
-        return {
+        exhausted_payload: dict[str, Any] = {
             "ok": False,
             "found": False,
             "reached_end": False,
@@ -4372,3 +4631,6 @@ class Fleet:
             "visible_candidates": visible_candidates,
             "candidate_count": candidate_count,
         }
+        if last_settle_summary is not None:
+            exhausted_payload["settle"] = last_settle_summary
+        return exhausted_payload

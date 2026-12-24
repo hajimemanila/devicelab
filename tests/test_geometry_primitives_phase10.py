@@ -243,4 +243,5 @@ async def test_tap_element_near_text_ios_clock_overlap_prefers_switch_and_forwar
         "element_count": 4,
         "element_count_delta": 0,
         "active_app": "時計",
+        "source": "fleet_fallback",
     }

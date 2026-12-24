@@ -183,11 +183,18 @@ async def test_wait_for_screen_settled_releases_lock_and_handles_timeout(
         serial, timeout_sec=5.0, poll_interval_sec=0.5, diff_threshold=0.01
     )
     assert settled_res["ok"] is True
+    assert settled_res["serial"] == serial
     assert settled_res["settled"] is True
+    assert settled_res["timed_out"] is False
+    assert settled_res["flag_secure"] is False
+    assert settled_res["diff_ratio"] == 0.0
+    assert settled_res["last_diff_ratio"] == 0.0
+    assert settled_res["stable_frames"] == 1
     assert settled_res["attempts"] == 3
+    assert settled_res["elapsed_sec"] >= 0.0
     assert sleep_lock_states and all(locked is False for locked in sleep_lock_states)
 
-    # Timeout case: alternating frames never settle; returns timed_out=True without raising.
+    # Timeout case: alternating frames never settle; returns ok=False with recovery_hint.
     clock.now = 200.0
     toggle = {"i": 0}
     timeout_sleep_locks: list[bool] = []
@@ -207,9 +214,15 @@ async def test_wait_for_screen_settled_releases_lock_and_handles_timeout(
     timeout_res = await fleet.wait_for_screen_settled(
         serial, timeout_sec=1.0, poll_interval_sec=0.4, diff_threshold=0.01
     )
-    assert timeout_res["ok"] is True
+    assert timeout_res["ok"] is False
+    assert timeout_res["serial"] == serial
     assert timeout_res["settled"] is False
     assert timeout_res["timed_out"] is True
+    assert timeout_res["flag_secure"] is False
+    assert timeout_res["diff_ratio"] is not None
+    assert timeout_res["last_diff_ratio"] == timeout_res["diff_ratio"]
+    assert timeout_res["stable_frames"] == 0
+    assert isinstance(timeout_res["recovery_hint"], str) and timeout_res["recovery_hint"]
     assert timeout_sleep_locks and all(locked is False for locked in timeout_sleep_locks)
 
 
@@ -304,7 +317,14 @@ async def test_flag_secure_skips_ocr_and_marks_hitl(
     fleet._status_overrides.pop(serial, None)
     settle_res = await fleet.wait_for_screen_settled(serial, timeout_sec=1.0, poll_interval_sec=0.1)
     assert settle_res["ok"] is False
+    assert settle_res["serial"] == serial
+    assert settle_res["settled"] is False
+    assert settle_res["timed_out"] is False
     assert settle_res["flag_secure"] is True
+    assert settle_res["diff_ratio"] is None
+    assert settle_res["stable_frames"] == 0
+    assert settle_res["attempts"] == 1
+    assert settle_res["elapsed_sec"] >= 0.0
     assert fleet._status_overrides[serial] == DeviceStatus.HITL_REQUIRED
     assert ocr_calls == 0
 
@@ -517,10 +537,11 @@ def test_compute_semantic_delta_multiset_order_and_dhash() -> None:
     ]
     curr_snap = {"dhash": "0000000000000003", "boxes": curr_boxes}
 
-    # No baseline: everything is added and screen_changed is True.
+    # No baseline: baseline is initialized with screen_changed=None.
     first = vision_assist.compute_semantic_delta(None, curr_snap)
     assert first["has_baseline"] is False
-    assert first["screen_changed"] is True
+    assert first["baseline_status"] == "initialized"
+    assert first["screen_changed"] is None
     assert first["dhash_distance"] is None
     assert first["prev_dhash"] is None
     assert first["curr_dhash"] == "0000000000000003"
@@ -596,7 +617,8 @@ async def test_fleet_get_screen_delta_baseline_lifecycle_and_flag_secure(
     first = await fleet.get_screen_delta(serial)
     assert first["ok"] is True
     assert first["has_baseline"] is False
-    assert first["screen_changed"] is True
+    assert first["baseline_status"] == "initialized"
+    assert first["screen_changed"] is None
     base_dhash = first["curr_dhash"]
     assert serial in fleet._vision_snapshots
     assert "som_image_b64" not in fleet._vision_snapshots[serial]
@@ -764,5 +786,108 @@ async def test_scroll_to_ocr_anchor_swipes_above_keyboard_band(
     assert (x1, y1, x2, y2) == (50.0, expected_y_start, 50.0, expected_y_end)
     assert y1 < 58.0
     assert y2 < 58.0
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+async def test_vision_tools_attach_compact_settle_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timed_out: bool,
+) -> None:
+    _, fleet, _ = make_mcp_stack(tmp_path)
+    serial = "mock-android-01"
+    frame = _make_striped_frame()
+    expected_settle = {
+        "settled": not timed_out,
+        "timed_out": timed_out,
+        "diff_ratio": 0.42 if timed_out else 0.002,
+        "attempts": 4 if timed_out else 2,
+        "elapsed_sec": 1.25 if timed_out else 0.45,
+    }
+
+    async def _fake_settled(target: str, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "ok": not timed_out,
+            "serial": target,
+            "flag_secure": False,
+            "stable_frames": 0 if timed_out else 1,
+            "last_diff_ratio": expected_settle["diff_ratio"],
+            **expected_settle,
+        }
+
+    async def _fake_screenshot(target: str) -> bytes:
+        return frame
+
+    async def _fake_swipe(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True}
+
+    monkeypatch.setenv("DEVICELAB_DRIVER", "mock")
+    monkeypatch.setattr(fleet, "wait_for_screen_settled", _fake_settled)
+    monkeypatch.setattr(fleet, "take_screenshot", _fake_screenshot)
+    monkeypatch.setattr(fleet, "swipe", _fake_swipe)
+
+    sem_res = await fleet.get_semantic_view(serial, settle_first=True)
+    assert sem_res["ok"] is True
+    assert sem_res["settle"] == expected_settle
+
+    delta_res = await fleet.get_screen_delta(serial, settle_first=True)
+    assert delta_res["ok"] is True
+    assert delta_res["settle"] == expected_settle
+
+    ok, _boxes, _orient, _dhash, meta = await fleet._capture_ocr_frame(
+        serial, min_confidence=0.3, source="test", settle_first=True
+    )
+    assert ok is True
+    assert isinstance(meta, dict)
+    assert meta["settle"] == expected_settle
+
+    tap_res = await fleet.tap_ocr_text(serial, "Continue", settle_first=True)
+    assert tap_res["ok"] is True
+    assert tap_res["settle"] == expected_settle
+
+    scroll_res = await fleet.scroll_to_ocr_anchor(
+        serial, r"NeverAppears", max_swipes=2, hitl_on_not_found=False
+    )
+    assert scroll_res["ok"] is False
+    assert scroll_res["settle"] == expected_settle
+
+
+async def test_unbaselined_delta_does_not_reset_stall_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, fleet, _ = make_mcp_stack(tmp_path)
+    serial = "mock-android-01"
+    frame = _make_striped_frame()
+
+    async def _fake_screenshot(target: str) -> bytes:
+        return frame
+
+    monkeypatch.setenv("DEVICELAB_DRIVER", "mock")
+    monkeypatch.setattr(fleet, "take_screenshot", _fake_screenshot)
+
+    # Prime stall counter with 2 no-change outcomes.
+    await fleet.record_action_outcome(serial, action_sig="tap:a", screen_changed=False)
+    await fleet.record_action_outcome(serial, action_sig="tap:a", screen_changed=False)
+    assert fleet._stall_state[serial]["consecutive_no_change"] == 2
+
+    # Unbaselined get_screen_delta must return screen_changed=None and not reset stall state.
+    fleet._vision_snapshots.pop(serial, None)
+    delta_res = await fleet.get_screen_delta(serial)
+    assert delta_res["has_baseline"] is False
+    assert delta_res["baseline_status"] == "initialized"
+    assert delta_res["screen_changed"] is None
+    assert fleet._stall_state[serial]["consecutive_no_change"] == 2
+
+    # record_action_outcome with has_baseline=False must not reset stall tracker.
+    stall = await fleet.record_action_outcome(
+        serial,
+        action_sig="tap:a",
+        screen_changed=True,
+        action_ok=True,
+        has_baseline=False,
+    )
+    assert stall["consecutive_no_change"] == 2
+    assert fleet._stall_state[serial]["consecutive_no_change"] == 2
+
 
 
