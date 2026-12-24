@@ -1,0 +1,469 @@
+"""Unit tests for the shared structured recovery contract across Fleet, drivers, and MCP."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from backend.automations.ocr_vision import OcrBox
+from backend.core.drivers.base import is_black_screen
+from backend.core.drivers.ios_webkit import IosWebKitDriver, get_ios_screenshot_concurrency
+from backend.core.errors import (
+    DEFAULT_CANDIDATE_LIMIT,
+    DeviceLabDriverError,
+    DeviceLabDriverTimeoutError,
+    ErrorCode,
+    build_error_payload,
+    default_recovery_hint,
+    default_retryable,
+    normalize_mcp_result,
+    recovery_fields,
+    recovery_from_exception,
+)
+from backend.core.models import UiNode
+from backend.mcp_server import TOOL_TAGS, create_mcp_server
+from tests.helpers import black_png_bytes, make_mcp_stack, make_solid_png
+
+
+def _assert_recovery_contract(
+    payload: dict[str, Any],
+    *,
+    expected_code: str | None = None,
+    expected_retryable: bool | None = None,
+) -> None:
+    assert isinstance(payload.get("error_code"), str) and payload["error_code"].strip()
+    assert isinstance(payload.get("retryable"), bool)
+    assert isinstance(payload.get("recovery_hint"), str) and payload["recovery_hint"].strip()
+    if expected_code is not None:
+        assert payload["error_code"] == expected_code
+    if expected_retryable is not None:
+        assert payload["retryable"] is expected_retryable
+
+
+def test_all_canonical_error_codes_have_defaults() -> None:
+    for code in ErrorCode:
+        fields = recovery_fields(code)
+        _assert_recovery_contract(
+            fields,
+            expected_code=str(code),
+            expected_retryable=default_retryable(code),
+        )
+        assert fields["recovery_hint"] == default_recovery_hint(code)
+
+    err = build_error_payload("bad input", ErrorCode.INVALID_ARGUMENT, extra={"field": "x"})
+    assert err["ok"] is False
+    assert err["error"] == "bad input"
+    assert err["field"] == "x"
+    _assert_recovery_contract(
+        err, expected_code=ErrorCode.INVALID_ARGUMENT, expected_retryable=False
+    )
+
+
+def test_normalize_mcp_result_fallback_fills_missing_fields() -> None:
+    assert normalize_mcp_result({"ok": True, "value": 1}) == {"ok": True, "value": 1}
+
+    raw_fail = {"ok": False, "status": "not_found", "error": "missing"}
+    normalized = normalize_mcp_result(raw_fail, tool_name="tap_element")
+    _assert_recovery_contract(
+        normalized, expected_code=ErrorCode.ELEMENT_NOT_FOUND, expected_retryable=True
+    )
+    assert normalized["status"] == "not_found"
+    assert normalized["ok"] is False
+
+    # Existing structured fields are preserved.
+    custom = {
+        "ok": False,
+        "error": "custom",
+        "error_code": "custom_code",
+        "retryable": False,
+        "recovery_hint": "Do custom step.",
+    }
+    assert normalize_mcp_result(custom) == custom
+
+
+def test_is_black_screen_empty_bytes_is_not_flag_secure() -> None:
+    assert is_black_screen(b"") is False
+    assert is_black_screen(black_png_bytes(32, 32)) is True
+    assert is_black_screen(make_solid_png((40, 120, 200), width=32, height=32)) is False
+
+
+@pytest.mark.asyncio
+async def test_ios_driver_take_screenshot_raises_structured_errors_and_keeps_semaphore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", raising=False)
+    assert get_ios_screenshot_concurrency() == 2
+    driver = IosWebKitDriver()
+
+    def _raise_timeout(*_a: Any, **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+        raise subprocess.TimeoutExpired(cmd=["pymobiledevice3"], timeout=15.0)
+
+    monkeypatch.setattr("backend.core.drivers.ios_webkit.subprocess.run", _raise_timeout)
+    with pytest.raises(DeviceLabDriverTimeoutError) as exc_to:
+        await driver.take_screenshot("mock-ios-01")
+    assert isinstance(exc_to.value, TimeoutError)
+    assert exc_to.value.error_code == ErrorCode.DRIVER_SCREENSHOT_FAILED  # type: ignore[attr-defined]
+    assert exc_to.value.retryable is True  # type: ignore[attr-defined]
+    assert exc_to.value.recovery_hint  # type: ignore[attr-defined]
+
+    def _fail_rc(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"dvt channel closed")
+
+    monkeypatch.setattr("backend.core.drivers.ios_webkit.subprocess.run", _fail_rc)
+    with pytest.raises(DeviceLabDriverError, match="dvt channel closed") as exc_rc:
+        await driver.take_screenshot("mock-ios-01")
+    assert isinstance(exc_rc.value, RuntimeError)
+    assert exc_rc.value.error_code == ErrorCode.DRIVER_SCREENSHOT_FAILED  # type: ignore[attr-defined]
+    assert exc_rc.value.retryable is True  # type: ignore[attr-defined]
+
+    def _empty_file(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+        Path(cmd[-1]).write_bytes(b"")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr("backend.core.drivers.ios_webkit.subprocess.run", _empty_file)
+    with pytest.raises(DeviceLabDriverError, match="empty output") as exc_empty:
+        await driver.take_screenshot("mock-ios-01")
+    assert exc_empty.value.error_code == ErrorCode.DRIVER_SCREENSHOT_FAILED  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_ios_driver_get_ui_tree_distinguishes_wda_outage_from_unconfigured() -> None:
+    class _EmptyRegistry:
+        def get_client(self, _serial: str) -> Any:
+            return None
+
+    unconfigured = IosWebKitDriver(wda_client=None, wda_registry=_EmptyRegistry())  # type: ignore[arg-type]
+    assert await unconfigured.get_ui_tree("mock-ios-01") == []
+
+    class _FailingWda:
+        async def get_source(self) -> str:
+            raise ConnectionError("WDA connection refused")
+
+    failing_driver = IosWebKitDriver(wda_client=_FailingWda())  # type: ignore[arg-type]
+    with pytest.raises(DeviceLabDriverError, match="WDA get_source failed") as exc_wda:
+        await failing_driver.get_ui_tree("mock-ios-01")
+    assert exc_wda.value.error_code == ErrorCode.DRIVER_WDA_UNAVAILABLE  # type: ignore[attr-defined]
+    assert exc_wda.value.retryable is True  # type: ignore[attr-defined]
+    assert exc_wda.value.recovery_hint  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_near_text_and_tap_element_return_bounded_ui_candidates_without_extra_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, fleet, _mcp = make_mcp_stack(tmp_path)
+
+    # Missing selector -> invalid_argument
+    bad_sel = await fleet.tap_element("mock-android-01")
+    assert bad_sel["ok"] is False
+    _assert_recovery_contract(
+        bad_sel, expected_code=ErrorCode.INVALID_ARGUMENT, expected_retryable=False
+    )
+
+    # Build 20 visible nodes and verify get_ui_tree is called exactly once per lookup
+    many_nodes = [
+        UiNode(
+            ref=f"n{i}",
+            **{"class": "android.widget.Button"},
+            text=f"Item {i}",
+            desc=f"Desc {i}",
+            resource_id=f"id/item_{i}",
+            bounds=f"[0,{i * 40}][200,{(i + 1) * 40}]",
+            clickable=True,
+            editable=False,
+        )
+        for i in range(20)
+    ]
+    tree_calls = 0
+
+    async def _fake_tree(_serial: str, xpath: str | None = None) -> list[UiNode]:
+        nonlocal tree_calls
+        tree_calls += 1
+        return many_nodes
+
+    monkeypatch.setattr(driver, "get_ui_tree", _fake_tree)
+
+    # Missing anchor
+    anchor_miss = await fleet.tap_element(
+        "mock-android-01", text="Item 1", near_text="NonexistentAnchor"
+    )
+    assert tree_calls == 1
+    assert anchor_miss["ok"] is False
+    assert anchor_miss["status"] == "not_found"
+    _assert_recovery_contract(
+        anchor_miss, expected_code=ErrorCode.ANCHOR_NOT_FOUND, expected_retryable=True
+    )
+    assert anchor_miss["candidate_count"] == 20
+    assert len(anchor_miss["visible_candidates"]) == DEFAULT_CANDIDATE_LIMIT
+    assert anchor_miss["visible_candidates"][0]["text"] == "Item 0"
+
+    # Existing anchor, missing target selector
+    selector_miss = await fleet.tap_element(
+        "mock-android-01", text="MissingButton", near_text="Item 1"
+    )
+    assert tree_calls == 2
+    assert selector_miss["ok"] is False
+    assert selector_miss["status"] == "not_found"
+    _assert_recovery_contract(
+        selector_miss, expected_code=ErrorCode.ELEMENT_NOT_FOUND, expected_retryable=True
+    )
+    assert selector_miss["candidate_count"] == 20
+    assert len(selector_miss["visible_candidates"]) == DEFAULT_CANDIDATE_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_tap_ocr_text_returns_bounded_ocr_candidates_without_extra_ocr_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _driver, fleet, _mcp = make_mcp_stack(tmp_path)
+    many_boxes = [
+        OcrBox(
+            id=i,
+            text=f"OCR Label {i}",
+            confidence=0.95,
+            bbox_norm=(0.1, round(i * 0.04, 3), 0.4, round(i * 0.04 + 0.03, 3)),
+        )
+        for i in range(18)
+    ]
+    ocr_calls = 0
+
+    def _fake_ocr(_img: Any, *, min_confidence: float = 0.3) -> list[OcrBox]:
+        nonlocal ocr_calls
+        ocr_calls += 1
+        return many_boxes
+
+    monkeypatch.setattr("backend.core.fleet.ocr_boxes_from_image", _fake_ocr)
+
+    miss = await fleet.tap_ocr_text(
+        "mock-android-01", "DoesNotExist", hitl_on_not_found=False
+    )
+    assert ocr_calls == 1
+    assert miss["ok"] is False
+    _assert_recovery_contract(
+        miss, expected_code=ErrorCode.OCR_TARGET_NOT_FOUND, expected_retryable=True
+    )
+    assert miss["candidate_count"] == 18
+    assert len(miss["visible_candidates"]) == DEFAULT_CANDIDATE_LIMIT
+    assert miss["visible_candidates"][0]["text"] == "OCR Label 0"
+
+
+@pytest.mark.asyncio
+async def test_wait_and_list_apps_recovery_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, fleet, _mcp = make_mcp_stack(tmp_path)
+
+    # wait_for_element timeout
+    timeout_res = await fleet.wait_for_element(
+        "mock-android-01", text="NeverAppears", timeout_sec=0.1, poll_interval_sec=0.05
+    )
+    assert timeout_res["ok"] is False
+    assert timeout_res["found"] is False
+    assert timeout_res["timed_out"] is True
+    _assert_recovery_contract(
+        timeout_res, expected_code=ErrorCode.WAIT_TIMEOUT, expected_retryable=True
+    )
+    assert isinstance(timeout_res["visible_candidates"], list)
+    assert isinstance(timeout_res["candidate_count"], int)
+
+    # wait_for_screen_settled timeout (preserves ok=True best-effort contract)
+    frame_idx = 0
+
+    async def _changing_shot(_serial: str) -> bytes:
+        nonlocal frame_idx
+        frame_idx += 1
+        c = 40 if frame_idx % 2 == 0 else 200
+        return make_solid_png((c, c, c), width=32, height=32)
+
+    monkeypatch.setattr(driver, "take_screenshot", _changing_shot)
+    settle_timeout = await fleet.wait_for_screen_settled(
+        "mock-android-01", timeout_sec=0.1, poll_interval_sec=0.05, diff_threshold=0.001
+    )
+    assert settle_timeout["ok"] is True
+    assert settle_timeout["settled"] is False
+    assert settle_timeout["timed_out"] is True
+    _assert_recovery_contract(
+        settle_timeout,
+        expected_code=ErrorCode.SCREEN_SETTLE_TIMEOUT,
+        expected_retryable=True,
+    )
+
+    # wait_for_screen_settled FLAG_SECURE
+    async def _black_shot(_serial: str) -> bytes:
+        return black_png_bytes(32, 32)
+
+    monkeypatch.setattr(driver, "take_screenshot", _black_shot)
+    flag_res = await fleet.wait_for_screen_settled(
+        "mock-android-01", timeout_sec=0.2, poll_interval_sec=0.05
+    )
+    assert flag_res["ok"] is False
+    assert flag_res["flag_secure"] is True
+    _assert_recovery_contract(
+        flag_res, expected_code=ErrorCode.FLAG_SECURE_BLOCKED, expected_retryable=False
+    )
+
+    # list_apps unsupported on iOS
+    ios_apps = await fleet.list_apps("mock-ios-01")
+    assert ios_apps["supported"] is False
+    assert "known_system_apps" in ios_apps
+    _assert_recovery_contract(
+        ios_apps, expected_code=ErrorCode.UNSUPPORTED_OPERATION, expected_retryable=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_batch_actions_and_run_native_workflow_align_step_indices(
+    tmp_path: Path,
+) -> None:
+    _driver, fleet, _mcp = make_mcp_stack(tmp_path)
+
+    batch_res = await fleet.batch_actions(
+        "mock-android-01",
+        [
+            {"action": "wait", "seconds": 0.01},
+            {"action": "tap", "text": "NonexistentTarget"},
+            {"action": "wait", "seconds": 0.01},
+        ],
+        return_ui_tree=False,
+    )
+    assert batch_res["status"] == "failed"
+    assert batch_res["ok"] is False
+    assert batch_res["failed_step"] == 2
+    assert batch_res["failed_step_number"] == 2
+    assert batch_res["failed_step_index"] == 1
+    assert batch_res["remaining_steps"] == 1
+    _assert_recovery_contract(
+        batch_res, expected_code=ErrorCode.ELEMENT_NOT_FOUND, expected_retryable=True
+    )
+
+    wf_res = await fleet.run_native_workflow(
+        "mock-android-01",
+        [
+            {"action": "open_app", "package": "com.devicelab.app"},
+            {"action": "tap_element", "text": "NonexistentTarget"},
+            {"action": "keyevent", "key": "HOME"},
+        ],
+        hitl_on_failure=False,
+    )
+    assert wf_res["status"] == "failed"
+    assert wf_res["ok"] is False
+    assert wf_res["failed_step_index"] == 1
+    assert wf_res["failed_step_number"] == 2
+    assert wf_res["remaining_steps"] == 1
+    _assert_recovery_contract(
+        wf_res, expected_code=ErrorCode.ELEMENT_NOT_FOUND, expected_retryable=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_security_and_validation_exceptions_preserve_types_and_attach_recovery_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _driver, fleet, _mcp = make_mcp_stack(tmp_path)
+
+    monkeypatch.delenv("DEVICELAB_ALLOW_WRITE", raising=False)
+    with pytest.raises(PermissionError, match="DEVICELAB_ALLOW_WRITE") as exc_perm:
+        await fleet.hardware_vbus_cycle("mock-android-01", delay_sec=3)
+    rec_perm = recovery_from_exception(exc_perm.value)
+    _assert_recovery_contract(
+        rec_perm, expected_code=ErrorCode.PERMISSION_DENIED, expected_retryable=False
+    )
+
+    with pytest.raises(ValueError, match="package_or_bundle_id") as exc_val:
+        await fleet.open_app("mock-android-01", "com.app; rm -rf /")
+    rec_val = recovery_from_exception(exc_val.value)
+    _assert_recovery_contract(
+        rec_val, expected_code=ErrorCode.INVALID_ARGUMENT, expected_retryable=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_mcp_six_automation_handlers_return_structured_recovery_fields(
+    tmp_path: Path,
+) -> None:
+    assert len(TOOL_TAGS) == 32
+    _driver, fleet, _mcp = make_mcp_stack(tmp_path)
+    from backend.core.audit_bundle import AuditBundleGenerator
+    from backend.core.orchestrator import FleetOrchestrator
+
+    mcp_no_runner = create_mcp_server(
+        fleet,
+        FleetOrchestrator(fleet),
+        AuditBundleGenerator(tmp_path),
+        automation_runner=None,
+    )
+
+    for tool_name, args in (
+        ("list_automations", {}),
+        (
+            "set_automation_enabled",
+            {"serial": "mock-android-01", "script_id": "demo", "enabled": True},
+        ),
+        ("run_automation_once", {"serial": "mock-android-01", "script_id": "demo"}),
+        (
+            "arm_watcher",
+            {
+                "serials": ["mock-android-01"],
+                "trigger": {"type": "ocr_match", "contains_any": ["OTP"]},
+            },
+        ),
+        ("disarm_watcher", {"watcher_id": "w1"}),
+        ("poll_automation_events", {}),
+    ):
+        _, payload = await mcp_no_runner.call_tool(tool_name, args)
+        assert payload["ok"] is False
+        _assert_recovery_contract(
+            payload,
+            expected_code=ErrorCode.AUTOMATION_NOT_CONFIGURED,
+            expected_retryable=False,
+        )
+
+    class _ErrorRunner:
+        def snapshot(self) -> dict[str, Any]:
+            return {"scripts": []}
+
+        def set_enabled(self, _serial: str, _script_id: str, _enabled: bool) -> dict[str, Any]:
+            raise KeyError("unknown script")
+
+        async def run_script_for_device(self, _serial: str, _script_id: str) -> dict[str, Any]:
+            raise ValueError("invalid script")
+
+        def arm_watcher(self, **_kwargs: Any) -> dict[str, Any]:
+            raise ValueError("bad trigger")
+
+        def disarm_watcher(self, **_kwargs: Any) -> dict[str, Any]:
+            raise ValueError("watcher_id or serial required")
+
+        async def poll_events(self, **_kwargs: Any) -> dict[str, Any]:
+            raise ValueError("bad filter")
+
+    mcp_err_runner = create_mcp_server(
+        fleet,
+        FleetOrchestrator(fleet),
+        AuditBundleGenerator(tmp_path),
+        automation_runner=_ErrorRunner(),
+    )
+    for tool_name, args in (
+        (
+            "set_automation_enabled",
+            {"serial": "mock-android-01", "script_id": "bad", "enabled": True},
+        ),
+        ("run_automation_once", {"serial": "mock-android-01", "script_id": "bad"}),
+        (
+            "arm_watcher",
+            {
+                "serials": ["mock-android-01"],
+                "trigger": {"type": "ocr_match", "contains_any": ["OTP"]},
+            },
+        ),
+        ("disarm_watcher", {"watcher_id": "w1"}),
+        ("poll_automation_events", {}),
+    ):
+        _, payload = await mcp_err_runner.call_tool(tool_name, args)
+        assert payload["ok"] is False
+        _assert_recovery_contract(
+            payload, expected_code=ErrorCode.INVALID_ARGUMENT, expected_retryable=False
+        )

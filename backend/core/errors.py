@@ -1,0 +1,460 @@
+"""Shared structured recovery contract for Fleet, drivers, and MCP tools."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from enum import StrEnum
+from typing import Any
+
+DEFAULT_CANDIDATE_LIMIT = 12
+
+
+class ErrorCode(StrEnum):
+    """Canonical error codes emitted across Fleet, drivers, and MCP failure paths."""
+
+    INVALID_ARGUMENT = "invalid_argument"
+    PERMISSION_DENIED = "permission_denied"
+    AUTOMATION_NOT_CONFIGURED = "automation_not_configured"
+    UNSUPPORTED_OPERATION = "unsupported_operation"
+    ELEMENT_NOT_FOUND = "element_not_found"
+    ANCHOR_NOT_FOUND = "anchor_not_found"
+    OCR_TARGET_NOT_FOUND = "ocr_target_not_found"
+    SCROLL_END_REACHED = "scroll_end_reached"
+    WAIT_TIMEOUT = "wait_timeout"
+    SCREEN_SETTLE_TIMEOUT = "screen_settle_timeout"
+    FLAG_SECURE_BLOCKED = "flag_secure_blocked"
+    STALL_CIRCUIT_BREAKER = "stall_circuit_breaker"
+    WORKFLOW_STEP_FAILED = "workflow_step_failed"
+    BATCH_STEP_FAILED = "batch_step_failed"
+    DRIVER_SCREENSHOT_FAILED = "driver_screenshot_failed"
+    DRIVER_WDA_UNAVAILABLE = "driver_wda_unavailable"
+    DRIVER_ACTION_FAILED = "driver_action_failed"
+    DEVICE_NOT_FOUND = "device_not_found"
+    INTERNAL_ERROR = "internal_error"
+
+
+_DEFAULT_RETRYABLE: dict[str, bool] = {
+    ErrorCode.INVALID_ARGUMENT: False,
+    ErrorCode.PERMISSION_DENIED: False,
+    ErrorCode.AUTOMATION_NOT_CONFIGURED: False,
+    ErrorCode.UNSUPPORTED_OPERATION: False,
+    ErrorCode.ELEMENT_NOT_FOUND: True,
+    ErrorCode.ANCHOR_NOT_FOUND: True,
+    ErrorCode.OCR_TARGET_NOT_FOUND: True,
+    ErrorCode.SCROLL_END_REACHED: False,
+    ErrorCode.WAIT_TIMEOUT: True,
+    ErrorCode.SCREEN_SETTLE_TIMEOUT: True,
+    ErrorCode.FLAG_SECURE_BLOCKED: False,
+    ErrorCode.STALL_CIRCUIT_BREAKER: False,
+    ErrorCode.WORKFLOW_STEP_FAILED: True,
+    ErrorCode.BATCH_STEP_FAILED: True,
+    ErrorCode.DRIVER_SCREENSHOT_FAILED: True,
+    ErrorCode.DRIVER_WDA_UNAVAILABLE: True,
+    ErrorCode.DRIVER_ACTION_FAILED: True,
+    ErrorCode.DEVICE_NOT_FOUND: True,
+    ErrorCode.INTERNAL_ERROR: False,
+}
+
+_DEFAULT_HINTS: dict[str, str] = {
+    ErrorCode.INVALID_ARGUMENT: (
+        "Fix the invalid or missing tool argument according to the schema and retry."
+    ),
+    ErrorCode.PERMISSION_DENIED: (
+        "Set DEVICELAB_ALLOW_WRITE=1 on the server before invoking write or hardware power tools."
+    ),
+    ErrorCode.AUTOMATION_NOT_CONFIGURED: (
+        "Start the server with an AutomationRunner configured before calling automation tools."
+    ),
+    ErrorCode.UNSUPPORTED_OPERATION: (
+        "Use a supported platform alternative (such as OCR tap, deep link, or known bundle ID)."
+    ),
+    ErrorCode.ELEMENT_NOT_FOUND: (
+        "Inspect visible_candidates, scroll to reveal the target, or refine the selector and retry."
+    ),
+    ErrorCode.ANCHOR_NOT_FOUND: (
+        "Inspect visible_candidates for a visible anchor label or scroll before retrying near_text."
+    ),
+    ErrorCode.OCR_TARGET_NOT_FOUND: (
+        "Inspect visible_candidates, relax the OCR regex or min_confidence, or scroll and retry."
+    ),
+    ErrorCode.SCROLL_END_REACHED: (
+        "Target was not found before reaching the scroll boundary; verify the screen or reverse "
+        "direction."
+    ),
+    ErrorCode.WAIT_TIMEOUT: (
+        "Inspect visible_candidates or take a screenshot to verify screen state, then retry with "
+        "a longer timeout or updated selector."
+    ),
+    ErrorCode.SCREEN_SETTLE_TIMEOUT: (
+        "The screen kept animating past timeout; proceed best-effort or retry with a higher "
+        "timeout_sec or diff_threshold."
+    ),
+    ErrorCode.FLAG_SECURE_BLOCKED: (
+        "The app is showing a FLAG_SECURE protected screen; hand off to a human via HITL live "
+        "touch."
+    ),
+    ErrorCode.STALL_CIRCUIT_BREAKER: (
+        "Repeated actions produced no screen change; change strategy, dismiss overlays, or "
+        "escalate to HITL."
+    ),
+    ErrorCode.WORKFLOW_STEP_FAILED: (
+        "Inspect failed_step_index, failed_step_number, and remaining_steps to fix or resume the "
+        "workflow."
+    ),
+    ErrorCode.BATCH_STEP_FAILED: (
+        "Inspect failed_step_index, failed_step_number, and remaining_steps to fix or resume the "
+        "remaining batch actions."
+    ),
+    ErrorCode.DRIVER_SCREENSHOT_FAILED: (
+        "Check USB/device connectivity and screenshot tooling, then retry screenshot capture."
+    ),
+    ErrorCode.DRIVER_WDA_UNAVAILABLE: (
+        "Check that WebDriverAgent is running and reachable for this iOS device, then retry."
+    ),
+    ErrorCode.DRIVER_ACTION_FAILED: (
+        "Verify device connectivity and screen state, then retry the action or fall back to OCR."
+    ),
+    ErrorCode.DEVICE_NOT_FOUND: (
+        "Call list_devices to confirm connected serials and retry with an active device serial."
+    ),
+    ErrorCode.INTERNAL_ERROR: (
+        "Inspect the error message and server logs, correct the underlying issue, and retry."
+    ),
+}
+
+
+def default_retryable(error_code: str) -> bool:
+    """Return the canonical default retryable flag for an error code."""
+    return _DEFAULT_RETRYABLE.get(str(error_code), False)
+
+
+def default_recovery_hint(error_code: str) -> str:
+    """Return the canonical recovery hint for an error code."""
+    return _DEFAULT_HINTS.get(str(error_code), _DEFAULT_HINTS[ErrorCode.INTERNAL_ERROR])
+
+
+def recovery_fields(
+    error_code: str,
+    *,
+    retryable: bool | None = None,
+    recovery_hint: str | None = None,
+) -> dict[str, Any]:
+    """Build the canonical recovery contract fields."""
+    code = str(error_code)
+    resolved_retryable = default_retryable(code) if retryable is None else bool(retryable)
+    resolved_hint = (
+        recovery_hint.strip()
+        if isinstance(recovery_hint, str) and recovery_hint.strip()
+        else default_recovery_hint(code)
+    )
+    return {
+        "error_code": code,
+        "retryable": resolved_retryable,
+        "recovery_hint": resolved_hint,
+    }
+
+
+def build_error_payload(
+    error: str,
+    error_code: str,
+    *,
+    retryable: bool | None = None,
+    recovery_hint: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a structured failure dictionary with canonical recovery fields."""
+    payload: dict[str, Any] = {
+        "ok": False,
+        "error": error,
+        **recovery_fields(error_code, retryable=retryable, recovery_hint=recovery_hint),
+    }
+    if extra:
+        for key, value in extra.items():
+            if key not in payload:
+                payload[key] = value
+    return payload
+
+
+def attach_recovery_metadata[ExcT: BaseException](
+    exc: ExcT,
+    *,
+    error_code: str,
+    retryable: bool | None = None,
+    recovery_hint: str | None = None,
+) -> ExcT:
+    """Attach canonical recovery metadata attributes to an exception instance."""
+    fields = recovery_fields(error_code, retryable=retryable, recovery_hint=recovery_hint)
+    exc.error_code = fields["error_code"]  # type: ignore[attr-defined]
+    exc.retryable = fields["retryable"]  # type: ignore[attr-defined]
+    exc.recovery_hint = fields["recovery_hint"]  # type: ignore[attr-defined]
+    return exc
+
+
+class DeviceLabDriverError(RuntimeError):
+    """RuntimeError subclass carrying structured driver recovery metadata."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = ErrorCode.DRIVER_ACTION_FAILED,
+        retryable: bool | None = None,
+        recovery_hint: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        attach_recovery_metadata(
+            self,
+            error_code=error_code,
+            retryable=retryable,
+            recovery_hint=recovery_hint,
+        )
+
+
+class DeviceLabDriverTimeoutError(TimeoutError):
+    """TimeoutError subclass carrying structured driver recovery metadata."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = ErrorCode.DRIVER_SCREENSHOT_FAILED,
+        retryable: bool | None = None,
+        recovery_hint: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        attach_recovery_metadata(
+            self,
+            error_code=error_code,
+            retryable=retryable,
+            recovery_hint=recovery_hint,
+        )
+
+
+def recovery_from_exception(
+    exc: BaseException,
+    *,
+    default_error_code: str = ErrorCode.INTERNAL_ERROR,
+    default_retryable_flag: bool | None = None,
+    default_hint: str | None = None,
+) -> dict[str, Any]:
+    """Extract or infer structured recovery fields from an exception."""
+    existing_code = getattr(exc, "error_code", None)
+    existing_retryable = getattr(exc, "retryable", None)
+    existing_hint = getattr(exc, "recovery_hint", None)
+    if isinstance(existing_code, str) and existing_code.strip():
+        return recovery_fields(
+            existing_code.strip(),
+            retryable=existing_retryable if isinstance(existing_retryable, bool) else None,
+            recovery_hint=existing_hint if isinstance(existing_hint, str) else None,
+        )
+    if isinstance(exc, PermissionError):
+        return recovery_fields(
+            ErrorCode.PERMISSION_DENIED,
+            retryable=False,
+            recovery_hint=default_hint,
+        )
+    if isinstance(exc, ValueError):
+        return recovery_fields(
+            ErrorCode.INVALID_ARGUMENT,
+            retryable=False,
+            recovery_hint=default_hint,
+        )
+    if isinstance(exc, KeyError):
+        return recovery_fields(
+            ErrorCode.DEVICE_NOT_FOUND
+            if "device" in str(exc).lower() or "serial" in str(exc).lower()
+            else ErrorCode.INVALID_ARGUMENT,
+            retryable=default_retryable_flag,
+            recovery_hint=default_hint,
+        )
+    if isinstance(exc, TimeoutError):
+        return recovery_fields(
+            ErrorCode.WAIT_TIMEOUT,
+            retryable=True,
+            recovery_hint=default_hint,
+        )
+    return recovery_fields(
+        default_error_code,
+        retryable=default_retryable_flag,
+        recovery_hint=default_hint,
+    )
+
+
+def infer_error_code(payload: dict[str, Any], *, tool_name: str = "") -> str:
+    """Infer a canonical error code from a legacy failure dictionary."""
+    status = str(payload.get("status") or "").strip().lower()
+    err_text = str(payload.get("error") or payload.get("reason") or "").strip().lower()
+
+    if payload.get("flag_secure") is True or "flag_secure" in err_text:
+        return ErrorCode.FLAG_SECURE_BLOCKED
+    if payload.get("circuit_breaker_tripped") is True or status == "stalled":
+        return ErrorCode.STALL_CIRCUIT_BREAKER
+    if payload.get("supported") is False or status.startswith("unsupported"):
+        return ErrorCode.UNSUPPORTED_OPERATION
+    if payload.get("reached_end") is True:
+        return ErrorCode.SCROLL_END_REACHED
+    if payload.get("timed_out") is True or "timed out" in err_text:
+        if tool_name == "wait_for_screen_settled" or "settled" in payload:
+            return ErrorCode.SCREEN_SETTLE_TIMEOUT
+        return ErrorCode.WAIT_TIMEOUT
+    if "automation runner is not configured" in err_text:
+        return ErrorCode.AUTOMATION_NOT_CONFIGURED
+    if "near_text anchor not found" in err_text:
+        return ErrorCode.ANCHOR_NOT_FOUND
+    if "ocr" in err_text and "not found" in err_text:
+        return ErrorCode.OCR_TARGET_NOT_FOUND
+    if status == "not_found" or payload.get("found") is False:
+        if tool_name in {"tap_ocr_text", "scroll_to_ocr_anchor"}:
+            return ErrorCode.OCR_TARGET_NOT_FOUND
+        if tool_name == "wait_for_element":
+            return ErrorCode.WAIT_TIMEOUT
+        return ErrorCode.ELEMENT_NOT_FOUND
+    if "requires at least one" in err_text or "invalid" in err_text:
+        return ErrorCode.INVALID_ARGUMENT
+    if "failed_step" in payload or "failed_step_index" in payload:
+        if tool_name == "batch_actions" or "failed_step" in payload:
+            return ErrorCode.BATCH_STEP_FAILED
+        return ErrorCode.WORKFLOW_STEP_FAILED
+    return ErrorCode.DRIVER_ACTION_FAILED
+
+
+def is_failure_payload(payload: dict[str, Any]) -> bool:
+    """Return True if a response dictionary represents a failure or non-success outcome."""
+    if payload.get("ok") is False:
+        return True
+    if payload.get("supported") is False:
+        return True
+    if payload.get("flag_secure") is True:
+        return True
+    if payload.get("timed_out") is True:
+        return True
+    if payload.get("found") is False:
+        return True
+    status = str(payload.get("status") or "").strip().lower()
+    if status in {"error", "failed", "not_found", "hitl_required", "stalled"}:
+        return True
+    return status.startswith("unsupported")
+
+
+def ensure_recovery_fields(
+    payload: dict[str, Any],
+    *,
+    default_error_code: str | None = None,
+    default_retryable_flag: bool | None = None,
+    default_recovery_hint_text: str | None = None,
+    tool_name: str = "",
+) -> dict[str, Any]:
+    """Return a copy of payload with canonical recovery fields filled in if missing."""
+    has_code = isinstance(payload.get("error_code"), str) and bool(payload["error_code"].strip())
+    has_retryable = isinstance(payload.get("retryable"), bool)
+    has_hint = (
+        isinstance(payload.get("recovery_hint"), str) and bool(payload["recovery_hint"].strip())
+    )
+    if has_code and has_retryable and has_hint:
+        return payload
+
+    out = dict(payload)
+    code = (
+        str(out["error_code"]).strip()
+        if has_code
+        else (default_error_code or infer_error_code(out, tool_name=tool_name))
+    )
+    fields = recovery_fields(
+        code,
+        retryable=out["retryable"] if has_retryable else default_retryable_flag,
+        recovery_hint=(
+            out["recovery_hint"]
+            if has_hint
+            else (
+                default_recovery_hint_text
+                or (
+                    str(out["hint"]).strip()
+                    if isinstance(out.get("hint"), str) and out["hint"].strip()
+                    else None
+                )
+            )
+        ),
+    )
+    out.setdefault("error_code", fields["error_code"])
+    if not isinstance(out.get("retryable"), bool):
+        out["retryable"] = fields["retryable"]
+    if not (isinstance(out.get("recovery_hint"), str) and out["recovery_hint"].strip()):
+        out["recovery_hint"] = fields["recovery_hint"]
+    return out
+
+
+def normalize_mcp_result(result: Any, *, tool_name: str = "") -> Any:
+    """Light fallback normalizer for MCP tool results."""
+    if not isinstance(result, dict):
+        return result
+    if not is_failure_payload(result):
+        return result
+    return ensure_recovery_fields(result, tool_name=tool_name)
+
+
+def summarize_ui_candidates(
+    nodes: Sequence[Any],
+    *,
+    limit: int = DEFAULT_CANDIDATE_LIMIT,
+) -> tuple[list[dict[str, Any]], int]:
+    """Return bounded visible UI candidate summaries and total candidate count."""
+    candidates: list[dict[str, Any]] = []
+    total = 0
+    for node in nodes:
+        text = str(getattr(node, "text", "") or "").strip()
+        desc = str(getattr(node, "desc", "") or "").strip()
+        resource_id = str(getattr(node, "resource_id", "") or "").strip()
+        if not (text or desc or resource_id):
+            continue
+        total += 1
+        if len(candidates) >= limit:
+            continue
+        item: dict[str, Any] = {}
+        ref = str(getattr(node, "ref", "") or "").strip()
+        if ref:
+            item["ref"] = ref
+        if text:
+            item["text"] = text[:80]
+        if desc:
+            item["desc"] = desc[:80]
+        if resource_id:
+            item["resource_id"] = resource_id[:80]
+        bounds = str(getattr(node, "bounds", "") or "").strip()
+        if bounds:
+            item["bounds"] = bounds
+        clickable = getattr(node, "clickable", None)
+        if isinstance(clickable, bool):
+            item["clickable"] = clickable
+        candidates.append(item)
+    return candidates, total
+
+
+def summarize_ocr_candidates(
+    boxes: Sequence[Any],
+    *,
+    limit: int = DEFAULT_CANDIDATE_LIMIT,
+) -> tuple[list[dict[str, Any]], int]:
+    """Return bounded visible OCR candidate summaries and total candidate count."""
+    candidates: list[dict[str, Any]] = []
+    total = 0
+    for box in boxes:
+        if isinstance(box, dict):
+            text = str(box.get("text") or "").strip()
+            confidence = box.get("confidence")
+            center = box.get("center_pct")
+        else:
+            text = str(getattr(box, "text", "") or "").strip()
+            confidence = getattr(box, "confidence", None)
+            center = getattr(box, "center_pct", None)
+        if not text:
+            continue
+        total += 1
+        if len(candidates) >= limit:
+            continue
+        item: dict[str, Any] = {"text": text[:80]}
+        if isinstance(confidence, (int, float)):
+            item["confidence"] = round(float(confidence), 3)
+        if isinstance(center, (list, tuple)) and len(center) >= 2:
+            item["center_pct"] = [round(float(center[0]), 2), round(float(center[1]), 2)]
+        candidates.append(item)
+    return candidates, total

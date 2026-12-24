@@ -98,7 +98,22 @@ async def test_wait_for_element_timeout_paths_preserve_payload_contract(
     assert res_poll["element"] is None
     assert res_poll["attempts"] >= 1
     assert isinstance(res_poll["elapsed_sec"], float)
-    assert set(res_poll.keys()) == {"found", "serial", "attempts", "elapsed_sec", "element"}
+    expected_timeout_keys = {
+        "ok",
+        "found",
+        "timed_out",
+        "serial",
+        "attempts",
+        "elapsed_sec",
+        "element",
+        "error",
+        "error_code",
+        "retryable",
+        "recovery_hint",
+        "visible_candidates",
+        "candidate_count",
+    }
+    assert set(res_poll.keys()) == expected_timeout_keys
 
     # Path 2: Single attempt exceeds remaining deadline via asyncio.wait_for TimeoutError
     async def _slow_ui_tree(target_serial: str, xpath: str | None = None) -> list[Any]:
@@ -117,7 +132,7 @@ async def test_wait_for_element_timeout_paths_preserve_payload_contract(
     assert res_wait_for["element"] is None
     assert res_wait_for["attempts"] == 1
     assert isinstance(res_wait_for["elapsed_sec"], float)
-    assert set(res_wait_for.keys()) == {"found", "serial", "attempts", "elapsed_sec", "element"}
+    assert set(res_wait_for.keys()) == expected_timeout_keys
 
 
 async def test_wait_for_notification_timeout_and_unsupported_paths(

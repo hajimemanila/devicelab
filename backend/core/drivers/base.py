@@ -86,7 +86,7 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 def is_black_screen(png_bytes: bytes) -> bool:
     """Detect FLAG_SECURE / blank black screenshots via grayscale luminance statistics."""
     if not png_bytes:
-        return True
+        return False
     try:
         with Image.open(io.BytesIO(png_bytes)) as img:
             gray = img.convert("L")

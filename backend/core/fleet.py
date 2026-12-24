@@ -43,6 +43,15 @@ from backend.core.app_aliases import (
     resolve_app_alias,
 )
 from backend.core.drivers.base import PNG_MAGIC, DeviceDriver, PowerDriver, is_black_screen
+from backend.core.errors import (
+    ErrorCode,
+    attach_recovery_metadata,
+    ensure_recovery_fields,
+    recovery_fields,
+    recovery_from_exception,
+    summarize_ocr_candidates,
+    summarize_ui_candidates,
+)
 from backend.core.models import (
     ActionStep,
     DeviceInfo,
@@ -109,9 +118,13 @@ def _consume_discovery_task_exception(task: asyncio.Task[list[DeviceInfo]]) -> N
 
 def _validate_package_or_bundle_id(value: str) -> str:
     if not isinstance(value, str) or not PACKAGE_ID_RE.fullmatch(value):
-        raise ValueError(
-            f"Invalid package_or_bundle_id: {value!r} "
-            "(must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$)"
+        raise attach_recovery_metadata(
+            ValueError(
+                f"Invalid package_or_bundle_id: {value!r} "
+                "(must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$)"
+            ),
+            error_code=ErrorCode.INVALID_ARGUMENT,
+            retryable=False,
         )
     return value
 
@@ -1355,18 +1368,29 @@ class Fleet:
             "poll_interval_sec", poll_interval_sec, minimum=0.05, maximum=5.0
         )
 
+        last_nodes: list[UiNode] = []
+
         def _timeout_payload(attempts: int, elapsed: float) -> dict[str, Any]:
+            visible_candidates, candidate_count = summarize_ui_candidates(last_nodes)
             return {
+                "ok": False,
                 "found": False,
+                "timed_out": True,
                 "serial": clean,
                 "attempts": attempts,
                 "elapsed_sec": round(elapsed, 3),
                 "element": None,
+                "error": f"Timed out waiting for element after {clean_timeout}s",
+                **recovery_fields(ErrorCode.WAIT_TIMEOUT),
+                "visible_candidates": visible_candidates,
+                "candidate_count": candidate_count,
             }
 
         async def _evaluate_nodes(
             nodes: list[UiNode], attempts: int, elapsed_fn: Callable[[], float]
         ) -> dict[str, Any] | None:
+            nonlocal last_nodes
+            last_nodes = nodes
             for node in nodes:
                 if _matches_ui_node(
                     node,
@@ -1417,6 +1441,7 @@ class Fleet:
                     "ok": False,
                     "status": "error",
                     "error": "tap_element requires at least one of text, resource_id, or desc",
+                    **recovery_fields(ErrorCode.INVALID_ARGUMENT),
                 }
             clean_near = (
                 near_text.strip() if isinstance(near_text, str) and near_text.strip() else None
@@ -1463,6 +1488,7 @@ class Fleet:
                 "ok": False,
                 "status": "error",
                 "error": "tap_element requires at least one of text, resource_id, or desc",
+                **recovery_fields(ErrorCode.INVALID_ARGUMENT),
             }
         clean_near = (
             near_text.strip() if isinstance(near_text, str) and near_text.strip() else None
@@ -1489,18 +1515,21 @@ class Fleet:
         finally:
             _active_pulse_source.reset(src_tok)
             _pulse_emitted_in_scope.reset(em_tok)
-        if not already_emitted and isinstance(res, dict):
-            coords = await self._extract_tap_pct(serial, res)
-            if coords is not None:
-                failed, _ = _is_driver_action_failed(res)
-                await self._emit_action_pulse(
-                    serial,
-                    kind="tap",
-                    source="tap_element",
-                    x_pct=coords[0],
-                    y_pct=coords[1],
-                    ok=not failed,
-                )
+        if isinstance(res, dict):
+            failed, _ = _is_driver_action_failed(res)
+            if not already_emitted:
+                coords = await self._extract_tap_pct(serial, res)
+                if coords is not None:
+                    await self._emit_action_pulse(
+                        serial,
+                        kind="tap",
+                        source="tap_element",
+                        x_pct=coords[0],
+                        y_pct=coords[1],
+                        ok=not failed,
+                    )
+            if failed or res.get("status") == "not_found":
+                return ensure_recovery_fields(res, tool_name="tap_element")
         return res
 
     async def _tap_element_near_text(
@@ -1519,7 +1548,12 @@ class Fleet:
             nodes, text=text, resource_id=resource_id, desc=desc, near_text=near_text
         )
         if err is not None or resolved is None:
-            return err or {"ok": False, "status": "not_found", "error": "Element not found"}
+            return err or {
+                "ok": False,
+                "status": "not_found",
+                "error": "Element not found",
+                **recovery_fields(ErrorCode.ELEMENT_NOT_FOUND),
+            }
         x_pct, y_pct, selector, matched, anchor_node = resolved
         src_tok = _active_pulse_source.set("tap_element")
         em_tok = _pulse_emitted_in_scope.set(False)
@@ -1591,18 +1625,26 @@ class Fleet:
                 cand_items.append((node, b))
 
         if not anchor_items:
+            visible_candidates, candidate_count = summarize_ui_candidates(nodes)
             return None, {
                 "ok": False,
                 "status": "not_found",
                 "error": f"near_text anchor not found: {near_text!r}",
                 "selector": selector,
+                **recovery_fields(ErrorCode.ANCHOR_NOT_FOUND),
+                "visible_candidates": visible_candidates,
+                "candidate_count": candidate_count,
             }
         if not cand_items:
+            visible_candidates, candidate_count = summarize_ui_candidates(nodes)
             return None, {
                 "ok": False,
                 "status": "not_found",
                 "error": "No element matched selector",
                 "selector": selector,
+                **recovery_fields(ErrorCode.ELEMENT_NOT_FOUND),
+                "visible_candidates": visible_candidates,
+                "candidate_count": candidate_count,
             }
 
         anchor_node, anchor_bbox = min(
@@ -1625,11 +1667,15 @@ class Fleet:
         matched = min(cand_items, key=_cand_key)[0]
         mb = _parse_node_bounds(matched.bounds)
         if mb is None or max_x <= 0.0 or max_y <= 0.0:
+            visible_candidates, candidate_count = summarize_ui_candidates(nodes)
             return None, {
                 "ok": False,
                 "status": "not_found",
                 "error": "Matched element has invalid bounds",
                 "selector": selector,
+                **recovery_fields(ErrorCode.ELEMENT_NOT_FOUND),
+                "visible_candidates": visible_candidates,
+                "candidate_count": candidate_count,
             }
         x_pct = max(0.0, min(100.0, (((mb[0] + mb[2]) / 2.0) / max_x) * 100.0))
         y_pct = max(0.0, min(100.0, (((mb[1] + mb[3]) / 2.0) / max_y) * 100.0))
@@ -1651,7 +1697,12 @@ class Fleet:
             nodes, text=text, resource_id=resource_id, desc=desc, near_text=near_text
         )
         if err is not None or resolved is None:
-            return err or {"ok": False, "status": "not_found", "error": "Element not found"}
+            return err or {
+                "ok": False,
+                "status": "not_found",
+                "error": "Element not found",
+                **recovery_fields(ErrorCode.ELEMENT_NOT_FOUND),
+            }
         x_pct, y_pct, selector, matched, anchor_node = resolved
         src_tok = _active_pulse_source.set("tap_element")
         em_tok = _pulse_emitted_in_scope.set(False)
@@ -2113,11 +2164,19 @@ class Fleet:
             platform = "unknown"
             with suppress(KeyError):
                 platform = await self._resolve_device_platform(clean)
+            enriched = dict(res)
             if platform == "ios" or "ios" in str(res.get("reason", "")).lower():
-                enriched = dict(res)
                 enriched["known_system_apps"] = dict(IOS_KNOWN_SYSTEM_APPS)
                 enriched["hint"] = IOS_LIST_APPS_HINT
-                return enriched
+                enriched.update(
+                    recovery_fields(
+                        ErrorCode.UNSUPPORTED_OPERATION,
+                        recovery_hint=IOS_LIST_APPS_HINT,
+                    )
+                )
+            else:
+                enriched.update(recovery_fields(ErrorCode.UNSUPPORTED_OPERATION))
+            return enriched
         return res
 
     def reset_stall_tracker(self, serial: str) -> None:
@@ -2213,10 +2272,14 @@ class Fleet:
             platform = await self._resolve_device_platform(clean)
             resolved = resolve_app_alias(package_or_bundle_id, platform)
             if resolved is None:
-                raise ValueError(
-                    f"Invalid package_or_bundle_id: {package_or_bundle_id!r} "
-                    f"(alias not supported on platform {platform!r}; "
-                    "must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$)"
+                raise attach_recovery_metadata(
+                    ValueError(
+                        f"Invalid package_or_bundle_id: {package_or_bundle_id!r} "
+                        f"(alias not supported on platform {platform!r}; "
+                        "must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$)"
+                    ),
+                    error_code=ErrorCode.INVALID_ARGUMENT,
+                    retryable=False,
                 )
             clean_pkg = _validate_package_or_bundle_id(resolved)
             resolved_from = package_or_bundle_id.strip()
@@ -2529,8 +2592,33 @@ class Fleet:
         completed_steps = 0
         step_results: list[dict[str, Any]] = []
 
-        async def _fail_workflow(idx: int, action: str, error: str) -> dict[str, Any]:
+        async def _fail_workflow(
+            idx: int,
+            action: str,
+            error: str,
+            *,
+            step_res: dict[str, Any] | None = None,
+            exc: BaseException | None = None,
+        ) -> dict[str, Any]:
             safe_error = redact_otp_text(error, otp_secrets)
+            remaining_steps = max(0, len(normalized_steps) - (idx + 1))
+            if exc is not None:
+                rec = recovery_from_exception(
+                    exc, default_error_code=ErrorCode.WORKFLOW_STEP_FAILED
+                )
+            elif isinstance(step_res, dict):
+                enriched_step = ensure_recovery_fields(
+                    step_res,
+                    default_error_code=ErrorCode.WORKFLOW_STEP_FAILED,
+                    tool_name=action,
+                )
+                rec = recovery_fields(
+                    enriched_step["error_code"],
+                    retryable=enriched_step["retryable"],
+                    recovery_hint=enriched_step["recovery_hint"],
+                )
+            else:
+                rec = recovery_fields(ErrorCode.WORKFLOW_STEP_FAILED)
             step_results.append(
                 {
                     "step_index": idx,
@@ -2556,19 +2644,29 @@ class Fleet:
                     },
                 )
                 hitl_triggered = True
-            return {
+            fail_payload: dict[str, Any] = {
+                "ok": False,
                 "status": "hitl_required" if hitl_triggered else "failed",
                 "serial": clean,
                 "workflow_name": workflow_name,
                 "completed_steps": completed_steps,
                 "failed_step_index": idx,
+                "failed_step_number": idx + 1,
+                "remaining_steps": remaining_steps,
                 "failed_action": action,
                 "error": safe_error,
+                **rec,
                 "hitl_triggered": hitl_triggered,
                 "captured_otp": OTP_REDACTED_VALUE if captured_otp is not None else None,
                 "otp_captured": captured_otp is not None,
                 "step_results": redact_otp_payload(step_results, otp_secrets),
             }
+            if isinstance(step_res, dict):
+                if "visible_candidates" in step_res:
+                    fail_payload["visible_candidates"] = step_res["visible_candidates"]
+                if "candidate_count" in step_res:
+                    fail_payload["candidate_count"] = step_res["candidate_count"]
+            return fail_payload
 
         for idx, step in enumerate(normalized_steps):
             action = step["action"]
@@ -2581,7 +2679,7 @@ class Fleet:
                             or res.get("output")
                             or f"open_app failed for {step['package']}"
                         )
-                        return await _fail_workflow(idx, action, err)
+                        return await _fail_workflow(idx, action, err, step_res=res)
                 elif action == "wait_for_element":
                     res = await self.wait_for_element(
                         clean,
@@ -2596,6 +2694,7 @@ class Fleet:
                             idx,
                             action,
                             f"Timed out waiting for element after {step['timeout_s']}s",
+                            step_res=res,
                         )
                 elif action == "tap_element":
                     res = await self.tap_element(
@@ -2618,6 +2717,7 @@ class Fleet:
                                 or res.get("error")
                                 or "tap_element target not found"
                             ),
+                            step_res=res,
                         )
                 elif action == "dismiss_keyboard":
                     res = await self.set_soft_keyboard(clean, visible=False)
@@ -2626,6 +2726,7 @@ class Fleet:
                             idx,
                             action,
                             str(res.get("reason") or res.get("error") or "dismiss_keyboard failed"),
+                            step_res=res,
                         )
                 elif action == "input_text":
                     rendered = render_otp_template(step["text"], captured_otp)
@@ -2644,6 +2745,7 @@ class Fleet:
                             idx,
                             action,
                             str(res.get("reason") or "input_text failed"),
+                            step_res=res,
                         )
                 elif action == "wait_for_notification":
                     res = await self.wait_for_notification(
@@ -2660,7 +2762,7 @@ class Fleet:
                             res.get("reason")
                             or f"Timed out waiting for notification after {step['timeout_s']}s"
                         )
-                        return await _fail_workflow(idx, action, err)
+                        return await _fail_workflow(idx, action, err, step_res=res)
                     otp_codes = res.get("otp_codes") or []
                     for code in otp_codes:
                         if code:
@@ -2674,6 +2776,7 @@ class Fleet:
                             idx,
                             action,
                             str(res.get("reason") or f"keyevent {step['key']} failed"),
+                            step_res=res,
                         )
                 elif action == "wait_for_settled":
                     res = await self.wait_for_screen_settled(
@@ -2687,12 +2790,14 @@ class Fleet:
                             idx,
                             action,
                             str(res.get("error") or "FLAG_SECURE or black screen detected"),
+                            step_res=res,
                         )
                     if step["fail_on_timeout"] and not res.get("settled"):
                         return await _fail_workflow(
                             idx,
                             action,
                             f"Screen did not settle within {step['timeout_s']}s",
+                            step_res=res,
                         )
                 elif action == "tap_ocr":
                     res = await self.tap_ocr_text(
@@ -2708,6 +2813,7 @@ class Fleet:
                             idx,
                             action,
                             str(res.get("error") or "OCR target not found"),
+                            step_res=res,
                         )
                 elif action == "scroll_to_ocr":
                     res = await self.scroll_to_ocr_anchor(
@@ -2735,7 +2841,7 @@ class Fleet:
                                 res.get("error")
                                 or f"OCR pattern not found after {step['max_swipes']} swipes"
                             )
-                        return await _fail_workflow(idx, action, reason)
+                        return await _fail_workflow(idx, action, reason, step_res=res)
                 elif action == "set_picker":
                     res = await self.set_picker_value(
                         clean,
@@ -2749,6 +2855,7 @@ class Fleet:
                             idx,
                             action,
                             str(res.get("error") or "set_picker failed"),
+                            step_res=res,
                         )
                 elif action == "swipe_row":
                     async with self.session(clean, "swipe_row") as sess:
@@ -2767,6 +2874,7 @@ class Fleet:
                                 or res.get("reason")
                                 or f"swipe_row anchor not found: {step['anchor_text']!r}"
                             ),
+                            step_res=res,
                         )
                 elif action == "handle_alert":
                     async with self.session(clean, "handle_alert") as sess:
@@ -2780,11 +2888,12 @@ class Fleet:
                             idx,
                             action,
                             str(res.get("error") or res.get("reason") or "handle_alert failed"),
+                            step_res=res,
                         )
                 else:  # pragma: no cover
                     raise ValueError(f"Unsupported action: {action}")
             except Exception as exc:
-                return await _fail_workflow(idx, action, str(exc))
+                return await _fail_workflow(idx, action, str(exc), exc=exc)
 
             step_changed = res.get("screen_changed") if isinstance(res, dict) else None
             if isinstance(res, dict) and res.get("circuit_breaker_tripped"):
@@ -2796,8 +2905,11 @@ class Fleet:
                     "workflow_name": workflow_name,
                     "completed_steps": completed_steps,
                     "failed_step_index": idx,
+                    "failed_step_number": idx + 1,
+                    "remaining_steps": max(0, len(normalized_steps) - (idx + 1)),
                     "failed_action": action,
                     "error": stall_state.get("last_reason") or "Stall circuit breaker tripped",
+                    **recovery_fields(ErrorCode.STALL_CIRCUIT_BREAKER),
                     "circuit_breaker_tripped": True,
                     "stall_state": stall_state,
                     "recommended_action": "escalate_hitl_or_change_strategy",
@@ -2819,8 +2931,11 @@ class Fleet:
                         "workflow_name": workflow_name,
                         "completed_steps": completed_steps,
                         "failed_step_index": idx,
+                        "failed_step_number": idx + 1,
+                        "remaining_steps": max(0, len(normalized_steps) - (idx + 1)),
                         "failed_action": action,
                         "error": stall_state.get("last_reason") or "Stall circuit breaker tripped",
+                        **recovery_fields(ErrorCode.STALL_CIRCUIT_BREAKER),
                         "circuit_breaker_tripped": True,
                         "stall_state": stall_state,
                         "recommended_action": "escalate_hitl_or_change_strategy",
@@ -2877,6 +2992,8 @@ class Fleet:
         results: list[dict[str, Any]] = []
         pending_kbd_broadcasts: list[dict[str, Any]] = []
         failed_step: int | None = None
+        failed_step_index: int | None = None
+        failed_out: dict[str, Any] | None = None
         async with self.session(clean, "batch_actions") as sess:
             for idx, step in enumerate(parsed_steps):
                 if step.action == "tap":
@@ -2958,7 +3075,9 @@ class Fleet:
                     out.get("status") in {"not_found", "failed", "error"}
                     or out.get("ok") is False
                 ):
+                    failed_step_index = idx
                     failed_step = idx + 1
+                    failed_out = out
                     break
 
             ui_tree = (
@@ -2976,9 +3095,34 @@ class Fleet:
             "results": results,
             "ui_tree": ui_tree,
         }
-        if failed_step is not None:
+        if failed_step is not None and failed_step_index is not None:
+            enriched_step = ensure_recovery_fields(
+                failed_out or {},
+                default_error_code=ErrorCode.BATCH_STEP_FAILED,
+                tool_name="batch_actions",
+            )
             payload["ok"] = False
             payload["failed_step"] = failed_step
+            payload["failed_step_index"] = failed_step_index
+            payload["failed_step_number"] = failed_step
+            payload["remaining_steps"] = max(0, len(parsed_steps) - failed_step)
+            payload["error"] = str(
+                (failed_out or {}).get("error")
+                or (failed_out or {}).get("reason")
+                or f"Batch step {failed_step} failed"
+            )
+            payload.update(
+                recovery_fields(
+                    enriched_step["error_code"],
+                    retryable=enriched_step["retryable"],
+                    recovery_hint=enriched_step["recovery_hint"],
+                )
+            )
+            if isinstance(failed_out, dict):
+                if "visible_candidates" in failed_out:
+                    payload["visible_candidates"] = failed_out["visible_candidates"]
+                if "candidate_count" in failed_out:
+                    payload["candidate_count"] = failed_out["candidate_count"]
         return payload
 
     async def _gather_per_serial[T](
@@ -3151,7 +3295,11 @@ class Fleet:
 
     async def hardware_vbus_cycle(self, serial: str, delay_sec: int = 3) -> dict[str, Any]:
         if not allow_write():
-            raise PermissionError("DEVICELAB_ALLOW_WRITE=1 is required for hardware VBUS cycle")
+            raise attach_recovery_metadata(
+                PermissionError("DEVICELAB_ALLOW_WRITE=1 is required for hardware VBUS cycle"),
+                error_code=ErrorCode.PERMISSION_DENIED,
+                retryable=False,
+            )
         if self.power_driver is None:
             raise RuntimeError("No PowerDriver configured")
         clean = validate_serial(serial)
@@ -3164,7 +3312,11 @@ class Fleet:
 
     async def set_charge_limit(self, serial: str, enabled: bool) -> dict[str, Any]:
         if not allow_write():
-            raise PermissionError("DEVICELAB_ALLOW_WRITE=1 is required for charge limit changes")
+            raise attach_recovery_metadata(
+                PermissionError("DEVICELAB_ALLOW_WRITE=1 is required for charge limit changes"),
+                error_code=ErrorCode.PERMISSION_DENIED,
+                retryable=False,
+            )
         if self.power_driver is None:
             raise RuntimeError("No PowerDriver configured")
         async with self.session(serial, "set_charge_limit"):
@@ -3231,6 +3383,7 @@ class Fleet:
                     "settled": False,
                     "flag_secure": True,
                     "error": "FLAG_SECURE or black screen detected",
+                    **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
                 }
             curr_img = await asyncio.to_thread(decode_png_image, png_bytes)
             if prev_img is None:
@@ -3257,6 +3410,7 @@ class Fleet:
                 "last_diff_ratio": round(last_diff, 6) if last_diff is not None else None,
                 "attempts": attempts,
                 "elapsed_sec": round(elapsed, 3),
+                **recovery_fields(ErrorCode.SCREEN_SETTLE_TIMEOUT),
             }
 
         return await _poll_until_deadline(
@@ -3315,6 +3469,7 @@ class Fleet:
                     "flag_secure": True,
                     "hitl_triggered": True,
                     "error": err,
+                    **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
                 }
 
         png_bytes = await self.take_screenshot(clean)
@@ -3327,6 +3482,7 @@ class Fleet:
                 "flag_secure": True,
                 "hitl_triggered": True,
                 "error": err,
+                **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
             }
 
         semantics = await asyncio.to_thread(
@@ -3371,6 +3527,7 @@ class Fleet:
                     "flag_secure": True,
                     "hitl_triggered": True,
                     "error": err,
+                    **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
                 }
 
         png_bytes = await self.take_screenshot(clean)
@@ -3383,6 +3540,7 @@ class Fleet:
                 "flag_secure": True,
                 "hitl_triggered": True,
                 "error": err,
+                **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
             }
 
         semantics = await asyncio.to_thread(
@@ -3441,6 +3599,7 @@ class Fleet:
                         "flag_secure": True,
                         "hitl_triggered": bool(trigger_hitl),
                         "error": err,
+                        **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
                     },
                 )
 
@@ -3462,6 +3621,7 @@ class Fleet:
                     "flag_secure": True,
                     "hitl_triggered": bool(trigger_hitl),
                     "error": err,
+                    **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
                 },
             )
 
@@ -3500,6 +3660,7 @@ class Fleet:
                 "flag_secure": True,
                 "hitl_triggered": False,
                 "error": "FLAG_SECURE or black screen detected",
+                **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
             }
         semantics = await asyncio.to_thread(
             analyze_frame_semantics,
@@ -3514,12 +3675,16 @@ class Fleet:
         ]
         matched = matches[occurrence] if -len(matches) <= occurrence < len(matches) else None
         if matched is None:
+            visible_candidates, candidate_count = summarize_ocr_candidates(boxes)
             return {
                 "ok": False,
                 "status": "not_found",
                 "serial": serial,
                 "error": f"OCR pattern not found: {pattern!r} (occurrence={occurrence})",
                 "hitl_triggered": False,
+                **recovery_fields(ErrorCode.OCR_TARGET_NOT_FOUND),
+                "visible_candidates": visible_candidates,
+                "candidate_count": candidate_count,
             }
         center = matched.get("center_pct")
         if not isinstance(center, (list, tuple)) or len(center) < 2:
@@ -3529,6 +3694,7 @@ class Fleet:
                 "serial": serial,
                 "error": "Matched OCR box missing center_pct coordinates",
                 "matched": matched,
+                **recovery_fields(ErrorCode.DRIVER_ACTION_FAILED),
             }
         cx = max(0.0, min(100.0, float(center[0])))
         cy = max(0.0, min(100.0, float(center[1])))
@@ -3552,6 +3718,12 @@ class Fleet:
             _active_pulse_source.reset(src_tok)
             _pulse_emitted_in_scope.reset(em_tok)
         if failed:
+            tap_status = str((tap_res or {}).get("status") or "").lower()
+            err_code = (
+                ErrorCode.UNSUPPORTED_OPERATION
+                if tap_status.startswith("unsupported")
+                else ErrorCode.DRIVER_ACTION_FAILED
+            )
             return {
                 "ok": False,
                 "status": "error",
@@ -3559,6 +3731,7 @@ class Fleet:
                 "error": reason,
                 "matched": matched,
                 "tap": tap_res,
+                **recovery_fields(err_code),
             }
         return {
             "ok": True,
@@ -3652,11 +3825,15 @@ class Fleet:
                     reason=err,
                     extra={"pattern": pattern},
                 )
+            visible_candidates, candidate_count = summarize_ocr_candidates(boxes)
             return {
                 "ok": False,
                 "serial": clean,
                 "error": err,
                 "hitl_triggered": bool(hitl_on_not_found),
+                **recovery_fields(ErrorCode.OCR_TARGET_NOT_FOUND),
+                "visible_candidates": visible_candidates,
+                "candidate_count": candidate_count,
             }
 
         if observe_delta:
@@ -3691,12 +3868,19 @@ class Fleet:
                 ok=not failed,
             )
         if failed:
+            tap_status = str((tap_res or {}).get("status") or "").lower()
+            err_code = (
+                ErrorCode.UNSUPPORTED_OPERATION
+                if tap_status.startswith("unsupported")
+                else ErrorCode.DRIVER_ACTION_FAILED
+            )
             return {
                 "ok": False,
                 "serial": clean,
                 "error": reason,
                 "matched": matched.to_dict(),
                 "tap": tap_res,
+                **recovery_fields(err_code),
             }
         result: dict[str, Any] = {
             "ok": True,
@@ -3795,6 +3979,7 @@ class Fleet:
 
         prev_dhash: int | None = None
         prev_texts: set[str] | None = None
+        last_boxes: list[OcrBox] = []
         initial_snapshot: dict[str, Any] | None = None
         swipes_done = 0
         keyboard_dismissed = False
@@ -3808,6 +3993,7 @@ class Fleet:
             )
             if not ok and err_payload is not None:
                 return err_payload
+            last_boxes = boxes
 
             if observe_delta and initial_snapshot is None:
                 initial_snapshot = {
@@ -3884,6 +4070,7 @@ class Fleet:
                             reason=err,
                             extra={"pattern": pattern, "reached_end": True},
                         )
+                    visible_candidates, candidate_count = summarize_ocr_candidates(boxes)
                     payload: dict[str, Any] = {
                         "ok": False,
                         "found": False,
@@ -3892,6 +4079,9 @@ class Fleet:
                         "swipes": swipes_done,
                         "error": err,
                         "hitl_triggered": bool(hitl_on_not_found),
+                        **recovery_fields(ErrorCode.SCROLL_END_REACHED),
+                        "visible_candidates": visible_candidates,
+                        "candidate_count": candidate_count,
                     }
                     if keyboard_dismissed:
                         payload["keyboard_dismissed"] = True
@@ -3908,6 +4098,12 @@ class Fleet:
             swipe_res = await self.swipe(clean, 50.0, y_start, 50.0, y_end, duration_ms=650)
             failed, reason = _is_driver_action_failed(swipe_res)
             if failed:
+                swipe_status = str((swipe_res or {}).get("status") or "").lower()
+                err_code = (
+                    ErrorCode.UNSUPPORTED_OPERATION
+                    if swipe_status.startswith("unsupported")
+                    else ErrorCode.DRIVER_ACTION_FAILED
+                )
                 return {
                     "ok": False,
                     "found": False,
@@ -3916,6 +4112,7 @@ class Fleet:
                     "swipes": swipes_done,
                     "error": reason,
                     "swipe": swipe_res,
+                    **recovery_fields(err_code),
                 }
             swipes_done += 1
 
@@ -3938,6 +4135,7 @@ class Fleet:
                     "swipes": swipes_done,
                     "hitl_triggered": bool(hitl_on_not_found),
                     "error": err,
+                    **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
                 }
 
         err = f"OCR pattern not found after {clean_max_swipes} swipes: {pattern!r}"
@@ -3948,6 +4146,7 @@ class Fleet:
                 reason=err,
                 extra={"pattern": pattern, "reached_end": False},
             )
+        visible_candidates, candidate_count = summarize_ocr_candidates(last_boxes)
         return {
             "ok": False,
             "found": False,
@@ -3956,4 +4155,7 @@ class Fleet:
             "swipes": swipes_done,
             "error": err,
             "hitl_triggered": bool(hitl_on_not_found),
+            **recovery_fields(ErrorCode.OCR_TARGET_NOT_FOUND),
+            "visible_candidates": visible_candidates,
+            "candidate_count": candidate_count,
         }

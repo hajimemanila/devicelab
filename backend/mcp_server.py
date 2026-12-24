@@ -25,6 +25,12 @@ from backend.core.action_history_store import action_caller_scope
 from backend.core.audit_bundle import AuditBundleGenerator
 from backend.core.drivers.composite import CompositeDeviceDriver
 from backend.core.drivers.ios_webkit import IosWebKitDriver
+from backend.core.errors import (
+    ErrorCode,
+    build_error_payload,
+    normalize_mcp_result,
+    recovery_from_exception,
+)
 from backend.core.fleet import Fleet, enrich_ios_wda_capabilities
 from backend.core.models import (
     ActionStep,
@@ -936,7 +942,10 @@ def _register_automation_tools(
     )
     async def list_automations() -> dict[str, Any]:
         if automation_runner is None:
-            return {"ok": False, "error": "Automation runner is not configured"}
+            return build_error_payload(
+                "Automation runner is not configured",
+                ErrorCode.AUTOMATION_NOT_CONFIGURED,
+            )
         return {"ok": True, **automation_runner.snapshot()}
 
     @_register_tool(
@@ -951,13 +960,17 @@ def _register_automation_tools(
         ],
     ) -> dict[str, Any]:
         if automation_runner is None:
-            return {"ok": False, "error": "Automation runner is not configured"}
+            return build_error_payload(
+                "Automation runner is not configured",
+                ErrorCode.AUTOMATION_NOT_CONFIGURED,
+            )
         try:
             clean = validate_serial(serial)
             clean_script_id = script_id.strip()
             result = automation_runner.set_enabled(clean, clean_script_id, bool(enabled))
         except (KeyError, ValueError) as exc:
-            return {"ok": False, "error": str(exc)}
+            rec = recovery_from_exception(exc, default_error_code=ErrorCode.INVALID_ARGUMENT)
+            return {"ok": False, "error": str(exc), **rec}
         return {
             "ok": True,
             "serial": clean,
@@ -973,13 +986,17 @@ def _register_automation_tools(
         script_id: Annotated[str, Field(description="Registered automation plugin identifier.")],
     ) -> dict[str, Any]:
         if automation_runner is None:
-            return {"ok": False, "error": "Automation runner is not configured"}
+            return build_error_payload(
+                "Automation runner is not configured",
+                ErrorCode.AUTOMATION_NOT_CONFIGURED,
+            )
         try:
             clean = validate_serial(serial)
             clean_script_id = script_id.strip()
             result = await automation_runner.run_script_for_device(clean, clean_script_id)
         except (KeyError, ValueError) as exc:
-            return {"ok": False, "error": str(exc)}
+            rec = recovery_from_exception(exc, default_error_code=ErrorCode.INVALID_ARGUMENT)
+            return {"ok": False, "error": str(exc), **rec}
         return {
             "ok": True,
             "serial": clean,
@@ -1057,7 +1074,10 @@ def _register_automation_tools(
         ] = 10.0,
     ) -> dict[str, Any]:
         if automation_runner is None:
-            return {"ok": False, "error": "Automation runner is not configured"}
+            return build_error_payload(
+                "Automation runner is not configured",
+                ErrorCode.AUTOMATION_NOT_CONFIGURED,
+            )
         try:
             trigger_dict = trigger.model_dump(exclude_none=True)
             action_dict = action.model_dump(exclude_none=True) if action is not None else None
@@ -1074,7 +1094,8 @@ def _register_automation_tools(
                 cooldown_sec=cooldown_sec,
             )
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            rec = recovery_from_exception(exc, default_error_code=ErrorCode.INVALID_ARGUMENT)
+            return {"ok": False, "error": str(exc), **rec}
         return {"ok": True, "watcher": watcher}
 
     @_register_tool(
@@ -1091,7 +1112,10 @@ def _register_automation_tools(
         ] = None,
     ) -> dict[str, Any]:
         if automation_runner is None:
-            return {"ok": False, "error": "Automation runner is not configured"}
+            return build_error_payload(
+                "Automation runner is not configured",
+                ErrorCode.AUTOMATION_NOT_CONFIGURED,
+            )
         try:
             clean_serial = validate_serial(serial) if serial is not None else None
             result = automation_runner.disarm_watcher(
@@ -1099,7 +1123,8 @@ def _register_automation_tools(
                 serial=clean_serial,
             )
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            rec = recovery_from_exception(exc, default_error_code=ErrorCode.INVALID_ARGUMENT)
+            return {"ok": False, "error": str(exc), **rec}
         return {"ok": True, **result}
 
     @_register_tool(
@@ -1139,7 +1164,10 @@ def _register_automation_tools(
         ] = 0.0,
     ) -> dict[str, Any]:
         if automation_runner is None:
-            return {"ok": False, "error": "Automation runner is not configured"}
+            return build_error_payload(
+                "Automation runner is not configured",
+                ErrorCode.AUTOMATION_NOT_CONFIGURED,
+            )
         try:
             clean_serials = validate_serials(serials) if serials is not None else None
             result = await automation_runner.poll_events(
@@ -1150,7 +1178,8 @@ def _register_automation_tools(
                 wait_timeout_sec=wait_timeout_sec,
             )
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            rec = recovery_from_exception(exc, default_error_code=ErrorCode.INVALID_ARGUMENT)
+            return {"ok": False, "error": str(exc), **rec}
         return {"ok": True, **result}
 
 
@@ -1197,7 +1226,8 @@ def create_mcp_server(
                 @functools.wraps(fn)
                 async def _tagged_tool(*args: Any, **kwargs: Any) -> Any:
                     with action_caller_scope("mcp"):
-                        return await fn(*args, **kwargs)
+                        result = await fn(*args, **kwargs)
+                        return normalize_mcp_result(result, tool_name=tool_name)
 
                 mcp.tool(
                     name=tool_name,

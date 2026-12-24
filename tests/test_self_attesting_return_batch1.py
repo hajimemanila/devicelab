@@ -326,10 +326,11 @@ async def test_fleet_tap_element_rejects_empty_selector(
         {"text": "   ", "resource_id": None, "desc": ""},
     ):
         res = await fleet.tap_element("mock-ios-01", **kwargs)
-        assert res == {
-            "ok": False,
-            "status": "error",
-            "error": "tap_element requires at least one of text, resource_id, or desc",
-        }
+        assert res["ok"] is False
+        assert res["status"] == "error"
+        assert res["error"] == "tap_element requires at least one of text, resource_id, or desc"
+        assert res["error_code"] == "invalid_argument"
+        assert res["retryable"] is False
+        assert isinstance(res["recovery_hint"], str) and res["recovery_hint"]
     assert called["tap"] == 0
 

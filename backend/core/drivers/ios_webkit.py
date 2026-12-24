@@ -23,6 +23,7 @@ from typing import Any, Literal
 import websockets
 
 from backend.core.drivers.base import VISUAL_QA_JS, build_qa_issues, is_black_screen
+from backend.core.errors import DeviceLabDriverError, DeviceLabDriverTimeoutError, ErrorCode
 from backend.core.models import (
     BBox,
     DeviceFormFactor,
@@ -719,11 +720,34 @@ class IosWebKitDriver:
                         shell=False,
                         env=env,
                     )
-                except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-                    return b""
+                except subprocess.TimeoutExpired as exc:
+                    raise DeviceLabDriverTimeoutError(
+                        "iOS screenshot capture timed out",
+                        error_code=ErrorCode.DRIVER_SCREENSHOT_FAILED,
+                        retryable=True,
+                    ) from exc
+                except (FileNotFoundError, OSError) as exc:
+                    raise DeviceLabDriverError(
+                        f"iOS screenshot capture failed: {exc}",
+                        error_code=ErrorCode.DRIVER_SCREENSHOT_FAILED,
+                        retryable=True,
+                    ) from exc
                 if proc.returncode != 0 or not out_path.is_file():
-                    return b""
-                return out_path.read_bytes()
+                    stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
+                    detail = f": {stderr_text[:160]}" if stderr_text else ""
+                    raise DeviceLabDriverError(
+                        f"iOS screenshot capture failed (rc={proc.returncode}){detail}",
+                        error_code=ErrorCode.DRIVER_SCREENSHOT_FAILED,
+                        retryable=True,
+                    )
+                raw = out_path.read_bytes()
+                if not raw:
+                    raise DeviceLabDriverError(
+                        "iOS screenshot capture returned empty output",
+                        error_code=ErrorCode.DRIVER_SCREENSHOT_FAILED,
+                        retryable=True,
+                    )
+                return raw
 
         async with get_ios_screenshot_semaphore():
             return await asyncio.to_thread(_grab)
@@ -957,7 +981,11 @@ class IosWebKitDriver:
             xml_text = await wda.get_source()
         except Exception as exc:
             logger.warning("iOS WDA get_source failed for %s: %s", clean, exc)
-            return []
+            raise DeviceLabDriverError(
+                f"iOS WDA get_source failed: {exc}",
+                error_code=ErrorCode.DRIVER_WDA_UNAVAILABLE,
+                retryable=True,
+            ) from exc
         return parse_wda_source_xml(xml_text, xpath=xpath)
 
     async def tap_element(
