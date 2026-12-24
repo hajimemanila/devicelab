@@ -1096,7 +1096,7 @@ async def test_mcp_schema_descriptions_enums_bounds_and_typed_models(tmp_path: P
                 if not isinstance(desc, str) or not desc.strip():
                     missing_descriptions.append(f"{tool.name}.$defs.{def_name}.{field_name}")
 
-    assert total_params == 131
+    assert total_params == 138
     assert missing_descriptions == []
     assert untyped_dict_tools == []
     assert required_nullable_serials == []
@@ -1717,6 +1717,425 @@ def test_sanitize_error_message_and_recovery_from_exception_contracts() -> None:
     assert os_rec["error_code"] == ErrorCode.INTERNAL_ERROR
     assert os_rec["retryable"] is False
     assert os_rec["recovery_hint"].strip()
+
+
+async def test_mcp_reset_stall_clears_tripped_breaker_for_all_seven_guarded_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.core.fleet import STALL_NO_CHANGE_LIMIT
+
+    _, fleet, mcp = make_mcp_stack(tmp_path)
+    serial = "mock-ios-01"
+
+    expected_reset_tools = {
+        "tap_element",
+        "input_text_safe",
+        "set_picker_value",
+        "batch_actions",
+        "run_native_workflow",
+        "tap_ocr_text",
+        "scroll_to_ocr_anchor",
+    }
+    tools = await mcp.list_tools()
+    assert len(TOOL_TAGS) == 32
+    assert len(tools) == 32
+    tools_by_name = {t.name: t for t in tools}
+    for name in expected_reset_tools:
+        props = tools_by_name[name].inputSchema["properties"]
+        assert "reset_stall" in props
+        assert props["reset_stall"]["type"] == "boolean"
+        assert props["reset_stall"]["default"] is False
+
+    async def _trip() -> None:
+        for _ in range(STALL_NO_CHANGE_LIMIT):
+            await fleet.record_action_outcome(
+                serial, action_sig="tap_ocr:Continue", screen_changed=False
+            )
+        assert fleet.get_stall_state(serial)["tripped"] is True
+
+    # Ensure OCR tools find a deterministic box without relying on screen pixels.
+    from backend.automations.ocr_vision import OcrBox
+
+    async def _fake_capture(
+        target: str, **kwargs: Any
+    ) -> tuple[bool, list[OcrBox], str, int, dict[str, Any] | None]:
+        return (
+            True,
+            [OcrBox(id=1, text="Continue", confidence=0.99, bbox_norm=(0.4, 0.4, 0.6, 0.5))],
+            "portrait",
+            0x1234,
+            None,
+        )
+
+    monkeypatch.setattr(fleet, "_capture_ocr_frame", _fake_capture)
+
+    calls: list[tuple[str, dict[str, Any]]] = [
+        ("tap_element", {"serial": serial, "text": "Pay Now"}),
+        ("input_text_safe", {"serial": serial, "text": "hello"}),
+        ("set_picker_value", {"serial": serial, "target_value": "10"}),
+        ("batch_actions", {"serial": serial, "steps": [{"action": "tap", "text": "Pay Now"}]}),
+        (
+            "run_native_workflow",
+            {
+                "serial": serial,
+                "steps": [{"action": "tap_element", "text": "Pay Now"}],
+                "hitl_on_failure": False,
+            },
+        ),
+        ("tap_ocr_text", {"serial": serial, "pattern": "Continue", "hitl_on_not_found": False}),
+        (
+            "scroll_to_ocr_anchor",
+            {"serial": serial, "pattern": "Continue", "hitl_on_not_found": False},
+        ),
+    ]
+
+    for tool_name, base_args in calls:
+        await _trip()
+        _, blocked = await mcp.call_tool(tool_name, base_args)
+        assert blocked["status"] == "stalled", tool_name
+        assert blocked["error_code"] == ErrorCode.STALL_CIRCUIT_BREAKER, tool_name
+        assert fleet.get_stall_state(serial)["tripped"] is True
+
+        _, recovered = await mcp.call_tool(tool_name, {**base_args, "reset_stall": True})
+        assert recovered.get("status") != "stalled", tool_name
+        assert fleet.get_stall_state(serial)["tripped"] is False, tool_name
+
+
+async def test_mcp_recovery_only_batch_and_workflow_exempt_from_stall_breaker(
+    tmp_path: Path,
+) -> None:
+    from backend.core.fleet import STALL_NO_CHANGE_LIMIT
+
+    _, fleet, mcp = make_mcp_stack(tmp_path)
+    serial = "mock-ios-01"
+
+    async def _trip() -> None:
+        for _ in range(STALL_NO_CHANGE_LIMIT):
+            await fleet.record_action_outcome(
+                serial, action_sig="tap_ocr:Continue", screen_changed=False
+            )
+        assert fleet.get_stall_state(serial)["tripped"] is True
+
+    # Recovery-only batch_actions: handle_alert
+    await _trip()
+    _, batch_alert = await mcp.call_tool(
+        "batch_actions",
+        {"serial": serial, "steps": [{"action": "handle_alert", "optional": True}]},
+    )
+    assert batch_alert["status"] == "ok"
+    assert fleet.get_stall_state(serial)["tripped"] is False
+
+    # Recovery-only batch_actions: dismiss_keyboard
+    await _trip()
+    _, batch_kbd = await mcp.call_tool(
+        "batch_actions",
+        {"serial": serial, "steps": [{"action": "dismiss_keyboard"}]},
+    )
+    assert batch_kbd["status"] == "ok"
+    assert fleet.get_stall_state(serial)["tripped"] is False
+
+    # Recovery-only run_native_workflow: handle_alert
+    await _trip()
+    _, wf_alert = await mcp.call_tool(
+        "run_native_workflow",
+        {
+            "serial": serial,
+            "steps": [{"action": "handle_alert", "optional": True}],
+            "hitl_on_failure": False,
+        },
+    )
+    assert wf_alert["status"] == "completed"
+    assert fleet.get_stall_state(serial)["tripped"] is False
+
+    # Recovery-only run_native_workflow: dismiss_keyboard
+    await _trip()
+    _, wf_kbd = await mcp.call_tool(
+        "run_native_workflow",
+        {
+            "serial": serial,
+            "steps": [{"action": "dismiss_keyboard"}],
+            "hitl_on_failure": False,
+        },
+    )
+    assert wf_kbd["status"] == "completed"
+    assert fleet.get_stall_state(serial)["tripped"] is False
+
+    # Recovery-only run_native_workflow: open_app
+    await _trip()
+    _, wf_open = await mcp.call_tool(
+        "run_native_workflow",
+        {
+            "serial": serial,
+            "steps": [{"action": "open_app", "package": "com.apple.Preferences"}],
+            "hitl_on_failure": False,
+        },
+    )
+    assert wf_open["status"] == "completed"
+    assert fleet.get_stall_state(serial)["tripped"] is False
+
+    # Mixed recovery + non-recovery steps remain blocked when reset_stall=False.
+    await _trip()
+    _, mixed_batch = await mcp.call_tool(
+        "batch_actions",
+        {
+            "serial": serial,
+            "steps": [
+                {"action": "handle_alert", "optional": True},
+                {"action": "tap", "text": "Pay Now"},
+            ],
+        },
+    )
+    assert mixed_batch["status"] == "stalled"
+    assert mixed_batch["error_code"] == ErrorCode.STALL_CIRCUIT_BREAKER
+    assert fleet.get_stall_state(serial)["tripped"] is True
+
+    _, mixed_wf = await mcp.call_tool(
+        "run_native_workflow",
+        {
+            "serial": serial,
+            "steps": [
+                {"action": "handle_alert", "optional": True},
+                {"action": "tap_element", "text": "Pay Now"},
+            ],
+            "hitl_on_failure": False,
+        },
+    )
+    assert mixed_wf["status"] == "stalled"
+    assert mixed_wf["error_code"] == ErrorCode.STALL_CIRCUIT_BREAKER
+    assert fleet.get_stall_state(serial)["tripped"] is True
+
+
+async def test_fleet_guard_parity_input_text_keyevent_perform_action_set_scroll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.core.fleet import STALL_NO_CHANGE_LIMIT
+
+    driver, fleet, _ = make_mcp_stack(tmp_path)
+    serial = "mock-android-01"
+    driver_calls: list[str] = []
+
+    async def _record(name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        driver_calls.append(name)
+        return payload
+
+    monkeypatch.setattr(
+        driver,
+        "input_text_safe",
+        lambda *a, **kw: _record("input_text_safe", {"ok": True, "status": "ok"}),
+    )
+    monkeypatch.setattr(
+        driver,
+        "keyevent",
+        lambda *a, **kw: _record("keyevent", {"ok": True, "status": "ok"}),
+    )
+    monkeypatch.setattr(
+        driver,
+        "perform_action",
+        lambda *a, **kw: _record("perform_action", {"ok": True, "status": "ok"}),
+    )
+    monkeypatch.setattr(
+        driver,
+        "set_scroll",
+        lambda *a, **kw: _record("set_scroll", {"ok": True, "scroll_percent": 40}),
+    )
+
+    async def _trip() -> None:
+        for _ in range(STALL_NO_CHANGE_LIMIT):
+            await fleet.record_action_outcome(
+                serial, action_sig="tap_ocr:Continue", screen_changed=False
+            )
+        assert fleet.get_stall_state(serial)["tripped"] is True
+
+    await _trip()
+    blocked_results = [
+        await fleet.input_text_safe(serial, "abc"),
+        await fleet.keyevent(serial, "KEYCODE_HOME"),
+        await fleet.perform_action(serial, "back"),
+        await fleet.set_scroll(serial, 40),
+    ]
+    for res in blocked_results:
+        assert res["ok"] is False
+        assert res["status"] == "stalled"
+        assert res["error_code"] == ErrorCode.STALL_CIRCUIT_BREAKER
+    assert driver_calls == []
+
+    # Each method proceeds and clears stall state with reset_stall=True.
+    for fn, expected_call in (
+        (lambda: fleet.input_text_safe(serial, "abc", reset_stall=True), "input_text_safe"),
+        (lambda: fleet.keyevent(serial, "KEYCODE_HOME", reset_stall=True), "keyevent"),
+        (lambda: fleet.perform_action(serial, "back", reset_stall=True), "perform_action"),
+        (lambda: fleet.set_scroll(serial, 40, reset_stall=True), "set_scroll"),
+    ):
+        await _trip()
+        res = await fn()
+        assert res["ok"] is True
+        assert fleet.get_stall_state(serial)["tripped"] is False
+        assert driver_calls[-1] == expected_call
+
+    # Non-bool reset_stall is rejected.
+    with pytest.raises(ValueError, match="reset_stall"):
+        await fleet.input_text_safe(serial, "abc", reset_stall="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="reset_stall"):
+        await fleet.keyevent(serial, "KEYCODE_HOME", reset_stall=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="reset_stall"):
+        await fleet.perform_action(serial, "back", reset_stall=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="reset_stall"):
+        await fleet.set_scroll(serial, 40, reset_stall=1)  # type: ignore[arg-type]
+
+
+async def test_tap_ocr_early_failure_and_scroll_to_ocr_delta_and_keyboard_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.automations.ocr_vision import OcrBox
+    from backend.core.fleet import STALL_NO_CHANGE_LIMIT
+
+    _, fleet, _ = make_mcp_stack(tmp_path)
+    serial = "mock-ios-01"
+
+    async def _empty_capture(
+        target: str, **kwargs: Any
+    ) -> tuple[bool, list[OcrBox], str, int, dict[str, Any] | None]:
+        return True, [], "portrait", 0x1111, None
+
+    monkeypatch.setattr(fleet, "_capture_ocr_frame", _empty_capture)
+
+    for expected_count in range(1, STALL_NO_CHANGE_LIMIT + 1):
+        res = await fleet.tap_ocr_text(serial, "MissingLabel", hitl_on_not_found=False)
+        assert res["ok"] is False
+        assert res["stall_state"]["consecutive_no_change"] == expected_count
+        assert fleet.get_stall_state(serial)["consecutive_no_change"] == expected_count
+    assert fleet.get_stall_state(serial)["tripped"] is True
+
+    # Reset and test scroll_to_ocr_anchor observe_delta=True records outcome.
+    fleet.reset_stall_tracker(serial)
+
+    async def _match_capture(
+        target: str, **kwargs: Any
+    ) -> tuple[bool, list[OcrBox], str, int, dict[str, Any] | None]:
+        return (
+            True,
+            [OcrBox(id=1, text="TargetRow", confidence=0.95, bbox_norm=(0.2, 0.4, 0.8, 0.5))],
+            "portrait",
+            0x2222,
+            None,
+        )
+
+    async def _no_change_delta(target: str, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True, "has_baseline": True, "screen_changed": False}
+
+    monkeypatch.setattr(fleet, "_capture_ocr_frame", _match_capture)
+    monkeypatch.setattr(fleet, "get_screen_delta", _no_change_delta)
+
+    scroll_res = await fleet.scroll_to_ocr_anchor(
+        serial, "TargetRow", observe_delta=True, hitl_on_not_found=False
+    )
+    assert scroll_res["ok"] is True
+    assert scroll_res["found"] is True
+    assert scroll_res["screen_changed"] is False
+    assert scroll_res["stall_state"]["consecutive_no_change"] == 1
+    assert fleet.get_stall_state(serial)["consecutive_no_change"] == 1
+
+    # Verify scroll_to_ocr_anchor preserves _stall_state across internal keyboard dismissal.
+    await fleet.record_action_outcome(
+        serial, action_sig="tap_ocr:Other", screen_changed=False
+    )
+    assert fleet.get_stall_state(serial)["consecutive_no_change"] == 2
+    kbd_called = False
+    orig_set_soft_keyboard = fleet.set_soft_keyboard
+
+    async def _spy_kbd(target: str, visible: bool | None = None) -> dict[str, Any]:
+        nonlocal kbd_called
+        kbd_called = True
+        return await orig_set_soft_keyboard(target, visible=visible)
+
+    capture_calls = 0
+
+    async def _stalled_then_found_capture(
+        target: str, **kwargs: Any
+    ) -> tuple[bool, list[OcrBox], str, int, dict[str, Any] | None]:
+        nonlocal capture_calls
+        capture_calls += 1
+        if capture_calls <= 2:
+            # Same dHash and text triggers scroll stall -> dismiss_keyboard_on_stall.
+            return (
+                True,
+                [OcrBox(id=1, text="Other", confidence=0.9, bbox_norm=(0.1, 0.1, 0.5, 0.2))],
+                "portrait",
+                0x3333,
+                None,
+            )
+        return (
+            True,
+            [OcrBox(id=1, text="TargetRow", confidence=0.95, bbox_norm=(0.2, 0.4, 0.8, 0.5))],
+            "portrait",
+            0x4444,
+            None,
+        )
+
+    monkeypatch.setattr(fleet, "set_soft_keyboard", _spy_kbd)
+    monkeypatch.setattr(fleet, "_capture_ocr_frame", _stalled_then_found_capture)
+
+    res_kbd = await fleet.scroll_to_ocr_anchor(
+        serial,
+        "TargetRow",
+        max_swipes=3,
+        dismiss_keyboard_on_stall=True,
+        observe_delta=False,
+        hitl_on_not_found=False,
+    )
+    assert res_kbd["ok"] is True
+    assert res_kbd.get("keyboard_dismissed") is True
+    assert kbd_called is True
+    assert fleet.get_stall_state(serial)["consecutive_no_change"] == 2
+
+
+async def test_native_workflow_step_preserves_observe_delta_false_through_fastmcp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, fleet, mcp = make_mcp_stack(tmp_path)
+    serial = "mock-ios-01"
+    seen: list[tuple[str, bool]] = []
+
+    async def _spy_tap_ocr(
+        target: str, pattern: str, *, observe_delta: bool = False, **kwargs: Any
+    ) -> dict[str, Any]:
+        seen.append(("tap_ocr", observe_delta))
+        return {"ok": True}
+
+    async def _spy_set_picker(
+        target: str, target_value: str, *, observe_delta: bool = False, **kwargs: Any
+    ) -> dict[str, Any]:
+        seen.append(("set_picker", observe_delta))
+        return {"ok": True}
+
+    monkeypatch.setattr(fleet, "tap_ocr_text", _spy_tap_ocr)
+    monkeypatch.setattr(fleet, "set_picker_value", _spy_set_picker)
+
+    _, res = await mcp.call_tool(
+        "run_native_workflow",
+        {
+            "serial": serial,
+            "steps": [
+                {"action": "tap_ocr", "pattern": "Continue", "observe_delta": False},
+                {"action": "set_picker", "target_value": "10", "observe_delta": False},
+            ],
+            "hitl_on_failure": False,
+        },
+    )
+    assert res["status"] == "completed"
+    assert seen == [("tap_ocr", False), ("set_picker", False)]
+
+
+def test_stall_circuit_breaker_recovery_hint_mentions_reset_and_recovery_tools() -> None:
+    from backend.core.errors import recovery_fields
+
+    hint = recovery_fields(ErrorCode.STALL_CIRCUIT_BREAKER)["recovery_hint"]
+    assert "reset_stall=True" in hint
+    assert "open_app" in hint
+    assert "open_deep_link" in hint
+    assert "dismiss_keyboard" in hint
+    assert "handle_alert" in hint
+
 
 
 

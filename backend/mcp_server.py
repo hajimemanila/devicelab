@@ -181,8 +181,14 @@ def _register_device_tools(
             bool,
             Field(description="Include the compressed post-batch UI hierarchy in the response."),
         ] = True,
+        reset_stall: Annotated[
+            bool,
+            Field(description="Clear a tripped stall circuit breaker before executing the batch."),
+        ] = False,
     ) -> dict[str, Any]:
-        return await fleet.batch_actions(serial, steps, return_ui_tree=return_ui_tree)
+        return await fleet.batch_actions(
+            serial, steps, return_ui_tree=return_ui_tree, reset_stall=reset_stall
+        )
 
     @register_tool(
         "Capture a PNG screenshot from a device with dimensions, FLAG_SECURE "
@@ -288,6 +294,10 @@ def _register_device_tools(
             str | None,
             Field(description="Anchor text near the target element to disambiguate matches."),
         ] = None,
+        reset_stall: Annotated[
+            bool,
+            Field(description="Clear a tripped stall circuit breaker before tapping."),
+        ] = False,
     ) -> dict[str, Any]:
         return await fleet.tap_element(
             serial,
@@ -296,6 +306,7 @@ def _register_device_tools(
             desc=desc,
             include_post_hint=include_post_hint,
             near_text=near_text,
+            reset_stall=reset_stall,
         )
 
     @register_tool(
@@ -312,9 +323,17 @@ def _register_device_tools(
             bool,
             Field(description="Clear existing field text via KEYCODE_DEL chunks before typing."),
         ] = True,
+        reset_stall: Annotated[
+            bool,
+            Field(description="Clear a tripped stall circuit breaker before entering text."),
+        ] = False,
     ) -> dict[str, Any]:
         return await fleet.input_text_safe(
-            serial, text, resource_id=resource_id, clear_first=clear_first
+            serial,
+            text,
+            resource_id=resource_id,
+            clear_first=clear_first,
+            reset_stall=reset_stall,
         )
 
     @register_tool(
@@ -349,6 +368,10 @@ def _register_device_tools(
             bool,
             Field(description="Capture post-action screen delta and stall state after adjustment."),
         ] = False,
+        reset_stall: Annotated[
+            bool,
+            Field(description="Clear a tripped stall circuit breaker before adjusting the picker."),
+        ] = False,
     ) -> dict[str, Any]:
         return await fleet.set_picker_value(
             serial,
@@ -357,6 +380,7 @@ def _register_device_tools(
             max_steps=max_steps,
             order=order,
             observe_delta=observe_delta,
+            reset_stall=reset_stall,
         )
 
     @register_tool(
@@ -640,6 +664,10 @@ def _register_fleet_and_workflow_tools(
             str | None,
             Field(description="Optional human-readable label recorded in workflow results."),
         ] = None,
+        reset_stall: Annotated[
+            bool,
+            Field(description="Clear a tripped stall circuit breaker before running the workflow."),
+        ] = False,
     ) -> dict[str, Any]:
         step_dicts = [step.model_dump(exclude_none=True) for step in steps]
         return await fleet.run_native_workflow(
@@ -647,6 +675,7 @@ def _register_fleet_and_workflow_tools(
             step_dicts,
             hitl_on_failure=hitl_on_failure,
             workflow_name=workflow_name,
+            reset_stall=reset_stall,
         )
 
     @register_tool(
@@ -854,6 +883,10 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
             str | None,
             Field(description="Optional nearby anchor text to disambiguate duplicate OCR matches."),
         ] = None,
+        reset_stall: Annotated[
+            bool,
+            Field(description="Clear a tripped stall circuit breaker before tapping OCR text."),
+        ] = False,
     ) -> dict[str, Any]:
         return await fleet.tap_ocr_text(
             serial,
@@ -866,6 +899,7 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
             delta_settle_timeout_sec=delta_settle_timeout_sec,
             dismiss_keyboard_on_stall=dismiss_keyboard_on_stall,
             near_text=near_text,
+            reset_stall=reset_stall,
         )
 
     @_register_tool(
@@ -928,6 +962,10 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
             bool,
             Field(description="Attempt to dismiss the soft keyboard once if scrolling stalls."),
         ] = False,
+        reset_stall: Annotated[
+            bool,
+            Field(description="Clear a tripped stall circuit breaker before scrolling to OCR."),
+        ] = False,
     ) -> dict[str, Any]:
         return await fleet.scroll_to_ocr_anchor(
             serial,
@@ -941,6 +979,7 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
             observe_delta=observe_delta,
             delta_settle_timeout_sec=delta_settle_timeout_sec,
             dismiss_keyboard_on_stall=dismiss_keyboard_on_stall,
+            reset_stall=reset_stall,
         )
 
 
