@@ -47,18 +47,68 @@ FIRST_FRAME_RE = re.compile(r"frame=\s*[1-9]\d*")
 _MAX_SANITIZE_DEPTH = 32
 _REDACTED = "[REDACTED]"
 _IOS_UDID_RE = re.compile(r"\b(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9A-Fa-f]{40})\b")
+_WIFI_ADB_SERIAL_RE = re.compile(
+    r"(?i)(?<![0-9.])"
+    r"(?!127\.0\.0\.1(?::|%3A)(?!5555\b))"
+    r"(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
+    r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+    r"(?::|%3A)\d{2,5}\b"
+)
+_ANDROID_EMULATOR_SERIAL_RE = re.compile(r"\bemulator-\d{4,5}\b")
+_ANDROID_USB_SERIAL_RE = re.compile(
+    r"\b"
+    r"(?=[A-Z0-9]{8,20}\b)"
+    r"(?=[A-Z0-9]*[A-Z])"
+    r"(?=[A-Z0-9]*\d)"
+    r"[A-Z0-9]{8,20}\b"
+)
 _INLINE_SERIAL_RE = re.compile(
-    r"(?i)\b(serial|udid)(\s*[:=]\s*)([A-Za-z0-9._-]{6,64})\b"
+    r"(?i)\b(serial(?:_number)?|udid|device_id)(\s*[:=]\s*)([A-Za-z0-9._:%-]{6,64})\b"
+)
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@\"'`]+@)")
+_URL_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:access_token|refresh_token|id_token|auth_token|token|"
+    r"api_?key|secret|client_secret|password|passwd|pass|auth|authorization|"
+    r"session_?id|cookie|sig|signature|key|jwt)=)"
+    r"([^&#\s\"'`),;\]}]+)"
+)
+_AUTH_BASIC_RE = re.compile(r"(?i)\b(Authorization\s*[:=]\s*Basic\s+)([A-Za-z0-9._~+/=-]+)")
+_BASIC_AUTH_RE = re.compile(
+    r"\b(Basic\s+)"
+    r"(?=[A-Za-z0-9+/=]{8,}\b)"
+    r"(?:(?=[A-Za-z0-9+/=]*[A-Z])(?=[A-Za-z0-9+/=]*[a-z])"
+    r"|(?=[A-Za-z0-9+/=]*\d)|(?=[A-Za-z0-9+/=]*[+/=]))"
+    r"[A-Za-z0-9+/]+={0,2}"
 )
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_X_API_KEY_RE = re.compile(r"(?i)\b(x-api-key)(\s*[:=]\s*)([^\s,;\"'&]+)")
+_COOKIE_HEADER_RE = re.compile(r"(?i)\b((?:Set-)?Cookie)(\s*:\s*)([^\r\n\"']+)")
 _SK_API_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b")
 _GH_TOKEN_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{6,}\b")
+_GITHUB_PAT_RE = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{10,}\b")
+_GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b")
 _USER_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9._-])/(?:Users|home)/[^/\s\"'`),;\]}]+")
+_ROOT_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9._-])/root(?=/|(?![A-Za-z0-9._-]))")
+_WIN_USER_HOME_PATH_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9._-])[A-Z]:(?:\\+|/)Users(?:\\+|/)[^\\/\s\"'`),;\]}]+"
+)
 _VAR_FOLDERS_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9._-])(?:/private)?/var/folders(?:/[^/\s\"'`),;\]}]+){0,3}"
 )
+_PRIVATE_VAR_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9._-])/private/var(?=/|(?![A-Za-z0-9._-]))"
+)
 _TMP_PATH_RE = re.compile(r"(?<![A-Za-z0-9._-])(?:/private)?/tmp(?=/|(?![A-Za-z0-9._-]))")
+_SYSTEM_ROOT_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
 _KEY_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_SERIAL_KEY_EXACT = frozenset({"serial", "serials", "serial_number", "udid", "device_id"})
+_SERIAL_KEY_SUFFIXES = (
+    "_serial",
+    "_serials",
+    "_serial_number",
+    "_udid",
+    "_device_id",
+)
 _SENSITIVE_KEY_EXACT = frozenset(
     {
         "secret",
@@ -68,12 +118,20 @@ _SENSITIVE_KEY_EXACT = frozenset(
         "token",
         "api_key",
         "apikey",
+        "x_api_key",
         "authorization",
         "cookie",
         "cookies",
+        "set_cookie",
         "otp",
         "private_key",
         "access_key",
+        "dsn",
+        "sentry_dsn",
+        "database_url",
+        "credentials",
+        "credential",
+        "session_id",
     }
 )
 _SENSITIVE_KEY_PARTS = frozenset(
@@ -86,6 +144,9 @@ _SENSITIVE_KEY_PARTS = frozenset(
         "cookie",
         "cookies",
         "otp",
+        "dsn",
+        "credential",
+        "credentials",
     }
 )
 _SENSITIVE_KEY_SUFFIXES = (
@@ -94,6 +155,11 @@ _SENSITIVE_KEY_SUFFIXES = (
     "_apikey",
     "_private_key",
     "_access_key",
+    "_dsn",
+    "_database_url",
+    "_session_id",
+    "_credential",
+    "_credentials",
 )
 
 
@@ -132,7 +198,7 @@ def _is_serial_key(key: Any) -> bool:
     norm = _normalize_dict_key(key)
     if not norm or norm == "serial_masked" or norm.endswith("_masked"):
         return False
-    return norm in {"serial", "udid"} or norm.endswith(("_serial", "_udid"))
+    return norm in _SERIAL_KEY_EXACT or norm.endswith(_SERIAL_KEY_SUFFIXES)
 
 
 def _is_sensitive_key(key: Any) -> bool:
@@ -160,10 +226,19 @@ def _collect_known_serials(
         return tuple(sorted(found, key=len, reverse=True))
     if isinstance(value, dict):
         for k, v in value.items():
-            if _is_serial_key(k) and isinstance(v, str):
-                clean = v.strip()
-                if len(clean) >= 4 and not clean.startswith("..."):
-                    found.add(clean)
+            if _is_serial_key(k):
+                if isinstance(v, str):
+                    clean = v.strip()
+                    if len(clean) >= 4 and not clean.startswith("..."):
+                        found.add(clean)
+                elif isinstance(v, (list, tuple)):
+                    for item in v:
+                        if isinstance(item, str):
+                            clean = item.strip()
+                            if len(clean) >= 4 and not clean.startswith("..."):
+                                found.add(clean)
+                        elif isinstance(item, (dict, list, tuple)):
+                            _collect_known_serials(item, _depth=_depth + 1, _found=found)
             elif isinstance(v, (dict, list, tuple)):
                 _collect_known_serials(v, _depth=_depth + 1, _found=found)
     elif isinstance(value, (list, tuple)):
@@ -181,17 +256,40 @@ def _sanitize_text(text: str, *, known_serials: tuple[str, ...] = ()) -> str:
         if raw_serial in out:
             out = out.replace(raw_serial, mask_serial(raw_serial))
     out = _IOS_UDID_RE.sub(lambda m: mask_serial(m.group(0)), out)
+    out = _WIFI_ADB_SERIAL_RE.sub(lambda m: mask_serial(m.group(0)), out)
+    out = _ANDROID_EMULATOR_SERIAL_RE.sub(lambda m: mask_serial(m.group(0)), out)
     out = _INLINE_SERIAL_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}{mask_serial(m.group(3))}",
         out,
     )
+    out = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}@", out)
+    out = _URL_QUERY_SECRET_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", out)
+    out = _AUTH_BASIC_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", out)
+    out = _BASIC_AUTH_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", out)
     out = _BEARER_TOKEN_RE.sub(f"Bearer {_REDACTED}", out)
+    out = _X_API_KEY_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", out)
+    out = _COOKIE_HEADER_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", out)
     out = _SK_API_KEY_RE.sub(_REDACTED, out)
     out = _GH_TOKEN_RE.sub(_REDACTED, out)
+    out = _GITHUB_PAT_RE.sub(_REDACTED, out)
+    out = _GOOGLE_API_KEY_RE.sub(_REDACTED, out)
+    out = _ANDROID_USB_SERIAL_RE.sub(lambda m: mask_serial(m.group(0)), out)
     out = _USER_HOME_PATH_RE.sub("~", out)
+    out = _ROOT_HOME_PATH_RE.sub("~", out)
+    out = _WIN_USER_HOME_PATH_RE.sub("~", out)
     out = _VAR_FOLDERS_PATH_RE.sub("<tmp>", out)
+    out = _PRIVATE_VAR_PATH_RE.sub("<var>", out)
     out = _TMP_PATH_RE.sub("<tmp>", out)
     return out
+
+
+def _dedupe_sanitized_key(key: str, existing: dict[str, Any]) -> str:
+    if key not in existing:
+        return key
+    suffix = 2
+    while f"{key}#{suffix}" in existing:
+        suffix += 1
+    return f"{key}#{suffix}"
 
 
 def _sanitize_value(
@@ -220,19 +318,38 @@ def _sanitize_value(
             return "<max_depth>"
         out: dict[str, Any] = {}
         for k, v in value.items():
+            sanitized_k = _dedupe_sanitized_key(
+                _sanitize_text(str(k), known_serials=serials),
+                out,
+            )
             if _is_sensitive_key(k):
-                out[k] = None if v is None else _REDACTED
+                out[sanitized_k] = None if v is None else _REDACTED
                 continue
-            if _is_serial_key(k) and isinstance(v, str) and v.strip():
-                out[k] = mask_serial(v)
-                continue
-            out[k] = _sanitize_value(v, known_serials=serials, _depth=_depth + 1)
+            if _is_serial_key(k):
+                if isinstance(v, str) and v.strip():
+                    out[sanitized_k] = mask_serial(v)
+                    continue
+                if isinstance(v, (list, tuple)):
+                    out[sanitized_k] = [
+                        mask_serial(item)
+                        if isinstance(item, str) and item.strip()
+                        else _sanitize_value(item, known_serials=serials, _depth=_depth + 1)
+                        for item in v
+                    ]
+                    continue
+            out[sanitized_k] = _sanitize_value(v, known_serials=serials, _depth=_depth + 1)
         return out
     return value
 
 
-def sanitize_task_slug(task: str) -> str:
-    slug = SLUG_RE.sub("-", str(task or "").strip()).strip("-._")
+def sanitize_task_slug(task: str, *, serial: str | None = None) -> str:
+    known: tuple[str, ...] = ()
+    if serial:
+        clean_serial = str(serial).strip()
+        if len(clean_serial) >= 4 and not clean_serial.startswith("..."):
+            known = (clean_serial,)
+    cleaned = _sanitize_text(str(task or "").strip(), known_serials=known)
+    slug = SLUG_RE.sub("-", cleaned).strip("-._")
     return slug or "dogfood"
 
 
@@ -307,7 +424,7 @@ def resolve_device(devices: list[dict[str, Any]], query: str) -> dict[str, Any]:
         return _normalize_device(exact_name[0])
     if len(exact_name) > 1:
         masked = ", ".join(mask_serial(str(d.get("serial", ""))) for d in exact_name)
-        raise ValueError(f"Ambiguous device name {needle!r}; matches: {masked}")
+        raise ValueError(f"Ambiguous device name {mask_serial(needle)!r}; matches: {masked}")
 
     suffix_matches = [
         d for d in devices if str(d.get("serial", "")).lower().endswith(needle_low)
@@ -316,9 +433,9 @@ def resolve_device(devices: list[dict[str, Any]], query: str) -> dict[str, Any]:
         return _normalize_device(suffix_matches[0])
     if len(suffix_matches) > 1:
         masked = ", ".join(mask_serial(str(d.get("serial", ""))) for d in suffix_matches)
-        raise ValueError(f"Ambiguous device suffix {needle!r}; matches: {masked}")
+        raise ValueError(f"Ambiguous device suffix {mask_serial(needle)!r}; matches: {masked}")
 
-    raise ValueError(f"Device not found for selector {needle!r}")
+    raise ValueError(f"Device not found for selector {mask_serial(needle)!r}")
 
 
 def _normalize_device(raw: dict[str, Any]) -> dict[str, Any]:
@@ -621,9 +738,9 @@ def evaluate_recording_health(
     return True, None
 
 
-def _create_output_dir(output_root: Path, task: str) -> Path:
+def _create_output_dir(output_root: Path, task: str, *, serial: str | None = None) -> Path:
     stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-    slug = sanitize_task_slug(task)
+    slug = sanitize_task_slug(task, serial=serial)
     out_dir = output_root / f"{stamp}_{slug}"
     suffix = 1
     while out_dir.exists():
@@ -635,10 +752,25 @@ def _create_output_dir(output_root: Path, task: str) -> Path:
 
 def _write_json(path: Path, payload: dict[str, Any], *, private: bool = False) -> None:
     text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    path.write_text(text, encoding="utf-8")
-    if private:
-        with contextlib.suppress(OSError):
-            os.chmod(path, 0o600)
+    if not private:
+        path.write_text(text, encoding="utf-8")
+        return
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fd = -1
+            fp.write(text)
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def compute_recording_sync_meta(
@@ -706,6 +838,32 @@ def _truncate_text(value: str | None, *, max_len: int = 4000) -> str | None:
     return text[:max_len] if len(text) > max_len else text
 
 
+def _is_system_root_symlink(parent: Path) -> bool:
+    if str(parent) not in _SYSTEM_ROOT_SYMLINKS:
+        return False
+    try:
+        target = os.readlink(parent)
+    except OSError:
+        return False
+    expected = f"private/{parent.name}"
+    return target in (expected, f"/{expected}")
+
+
+def _has_symlinked_parent(path: Path) -> bool:
+    for parent in path.parents:
+        if not str(parent) or parent == Path(parent.anchor):
+            continue
+        try:
+            st = os.lstat(parent)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            if _is_system_root_symlink(parent):
+                continue
+            return True
+    return False
+
+
 def _read_bounded_trace_file(
     trace_json: str,
     *,
@@ -731,7 +889,7 @@ def _read_bounded_trace_file(
             return trace_json, None
         return None, {"parse_error": f"read_failed: {type(exc).__name__}"}
 
-    if stat.S_ISLNK(lstat_res.st_mode):
+    if stat.S_ISLNK(lstat_res.st_mode) or _has_symlinked_parent(candidate):
         return None, {"parse_error": "symlink_not_allowed"}
     if not stat.S_ISREG(lstat_res.st_mode):
         return None, {"parse_error": "not_a_regular_file"}
@@ -742,7 +900,11 @@ def _read_bounded_trace_file(
             "max_bytes": max_bytes,
         }
 
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(candidate, open_flags)
     except OSError as exc:
@@ -787,10 +949,19 @@ def _build_agent_trace_payload(
         if file_error is not None:
             parsed_trace = file_error
         else:
-            try:
-                parsed_trace = json.loads(raw_text or "")
-            except ValueError as exc:
-                parsed_trace = {"parse_error": str(exc)[:200]}
+            text_to_parse = raw_text or ""
+            raw_size = len(text_to_parse.encode("utf-8"))
+            if raw_size > max_bytes:
+                parsed_trace = {
+                    "parse_error": "trace_payload_too_large",
+                    "payload_bytes": raw_size,
+                    "max_bytes": max_bytes,
+                }
+            else:
+                try:
+                    parsed_trace = json.loads(text_to_parse)
+                except (ValueError, RecursionError) as exc:
+                    parsed_trace = {"parse_error": str(exc)[:200]}
 
     raw_payload: dict[str, Any] = {
         "agent_status": agent_status,
@@ -807,6 +978,29 @@ def _build_agent_trace_payload(
     if len(encoded) > max_bytes:
         payload["trace"] = {"truncated": True, "original_bytes": len(encoded)}
     return payload
+
+
+def _sanitize_recorder_log(log_path: Path, *, serial: str | None = None) -> None:
+    """Scrub sensitive serials, credentials, and host paths from recorder.log in place."""
+    try:
+        lstat_res = os.lstat(log_path)
+    except OSError:
+        return
+    if stat.S_ISLNK(lstat_res.st_mode) or not stat.S_ISREG(lstat_res.st_mode):
+        return
+    try:
+        raw = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    known = _collect_known_serials(None, serial=serial)
+    if serial:
+        quoted = urllib.parse.quote(str(serial).strip(), safe="")
+        if quoted and quoted not in known and len(quoted) >= 4:
+            known = tuple(sorted({*known, quoted}, key=len, reverse=True))
+    sanitized = _sanitize_text(raw, known_serials=known)
+    if sanitized != raw:
+        with contextlib.suppress(OSError):
+            log_path.write_text(sanitized, encoding="utf-8")
 
 
 def _finalize_bundle(
@@ -830,6 +1024,7 @@ def _finalize_bundle(
     final_response: str | None = None,
     agent_status: str | None = None,
 ) -> dict[str, Any]:
+    _sanitize_recorder_log(out_dir / "recorder.log", serial=serial)
     ended_epoch = (
         float(recording_exited_at_epoch)
         if recording_exited_at_epoch is not None
@@ -859,7 +1054,7 @@ def _finalize_bundle(
     _write_json(out_dir / "action_history.json", history_payload)
 
     meta: dict[str, Any] = {
-        "task": sanitize_task_slug(task),
+        "task": sanitize_task_slug(task, serial=serial),
         "platform": platform,
         "device_name": device_name,
         "serial_masked": mask_serial(serial),
@@ -976,7 +1171,7 @@ def cmd_run(
     dev = resolve_device(fetch_devices(root_url, token=token), device_query)
 
     before_seq = fetch_latest_seq(root_url, dev["serial"], token=token)
-    out_dir = _create_output_dir(out_root, task)
+    out_dir = _create_output_dir(out_root, task, serial=dev["serial"])
     recording_path = out_dir / "recording.mp4"
     log_path = out_dir / "recorder.log"
     rec_cmd = build_recording_command(
@@ -997,7 +1192,8 @@ def cmd_run(
         cmd_rc = int(completed.returncode)
     except Exception as exc:
         cmd_rc = 1
-        print(f"Wrapped command failed: {exc}", file=sys.stderr)
+        safe_err = _sanitize_text(str(exc), known_serials=(dev["serial"],))
+        print(f"Wrapped command failed: {safe_err}", file=sys.stderr)
     finally:
         recorder_rc = _stop_popen(rec_proc)
         recording_exited_at_epoch = round(time.time(), 3)
@@ -1069,7 +1265,7 @@ def cmd_start(
     token = fetch_ephemeral_token(root_url)
     dev = resolve_device(fetch_devices(root_url, token=token), device_query)
     before_seq = fetch_latest_seq(root_url, dev["serial"], token=token)
-    out_dir = _create_output_dir(out_root, task)
+    out_dir = _create_output_dir(out_root, task, serial=dev["serial"])
     recording_path = out_dir / "recording.mp4"
     log_path = out_dir / "recorder.log"
     rec_cmd = build_recording_command(
@@ -1087,7 +1283,7 @@ def cmd_start(
 
     state_payload: dict[str, Any] = {
         "pid": int(rec_proc.pid),
-        "task": sanitize_task_slug(task),
+        "task": sanitize_task_slug(task, serial=dev["serial"]),
         "platform": dev["platform"],
         "device_name": dev["name"],
         "serial": dev["serial"],
@@ -1318,7 +1514,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         raise ValueError(f"Unsupported subcommand: {args.subcommand}")
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        safe_err = _sanitize_text(str(exc))
+        print(json.dumps({"ok": False, "error": safe_err}, ensure_ascii=False), file=sys.stderr)
         return 1
 
 
