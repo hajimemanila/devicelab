@@ -269,7 +269,7 @@ async def test_wait_and_list_apps_recovery_contracts(
     assert isinstance(timeout_res["visible_candidates"], list)
     assert isinstance(timeout_res["candidate_count"], int)
 
-    # wait_for_screen_settled timeout (preserves ok=True best-effort contract)
+    # wait_for_screen_settled timeout (returns ok=False with uniform settle fields)
     frame_idx = 0
 
     async def _changing_shot(_serial: str) -> bytes:
@@ -282,9 +282,13 @@ async def test_wait_and_list_apps_recovery_contracts(
     settle_timeout = await fleet.wait_for_screen_settled(
         "mock-android-01", timeout_sec=0.1, poll_interval_sec=0.05, diff_threshold=0.001
     )
-    assert settle_timeout["ok"] is True
+    assert settle_timeout["ok"] is False
+    assert settle_timeout["serial"] == "mock-android-01"
     assert settle_timeout["settled"] is False
     assert settle_timeout["timed_out"] is True
+    assert settle_timeout["flag_secure"] is False
+    assert settle_timeout["diff_ratio"] == settle_timeout["last_diff_ratio"]
+    assert settle_timeout["stable_frames"] == 0
     _assert_recovery_contract(
         settle_timeout,
         expected_code=ErrorCode.SCREEN_SETTLE_TIMEOUT,

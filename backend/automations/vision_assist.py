@@ -211,7 +211,8 @@ def compute_semantic_delta(
     if prev_snapshot is None:
         return {
             "has_baseline": False,
-            "screen_changed": True,
+            "baseline_status": "initialized",
+            "screen_changed": None,
             "dhash_distance": None,
             "prev_dhash": None,
             "curr_dhash": curr_dhash,
