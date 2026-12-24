@@ -143,6 +143,10 @@ def _build_initial_devices() -> dict[str, DeviceInfo]:
             lcp_sec=0.9,
             current_url="http://localhost:3000/checkout",
             capabilities=list(_ANDROID_CAPABILITIES),
+            platform="android",
+            os_version="15",
+            product_type="Pixel 8 Pro",
+            aliases=["Pixel 8 Pro (Mock)", "Pixel 8 Pro", "phone", "android"],
         ),
         "mock-android-02": DeviceInfo(
             serial="mock-android-02",
@@ -166,6 +170,10 @@ def _build_initial_devices() -> dict[str, DeviceInfo]:
             lcp_sec=1.3,
             current_url="http://localhost:3000/checkout",
             capabilities=list(_ANDROID_CAPABILITIES),
+            platform="android",
+            os_version="17",
+            product_type="Xiaomi 15",
+            aliases=["Xiaomi 15 HyperOS (Mock)", "Xiaomi 15", "phone", "android"],
         ),
         "mock-ios-01": DeviceInfo(
             serial="mock-ios-01",
@@ -189,6 +197,10 @@ def _build_initial_devices() -> dict[str, DeviceInfo]:
             lcp_sec=1.1,
             current_url="http://localhost:3000/checkout",
             capabilities=list(_IOS_CAPABILITIES),
+            platform="ios",
+            os_version="18.4",
+            product_type="iPhone16,1",
+            aliases=["iPhone 15 Pro (Mock)", "iPhone16,1", "iPhone", "ios"],
         ),
         "mock-ipad-01": DeviceInfo(
             serial="mock-ipad-01",
@@ -212,6 +224,10 @@ def _build_initial_devices() -> dict[str, DeviceInfo]:
             lcp_sec=0.8,
             current_url="http://localhost:3000/checkout",
             capabilities=list(_IOS_CAPABILITIES),
+            platform="ios",
+            os_version="18.4",
+            product_type="iPad14,8",
+            aliases=["iPad Air 11 (Mock)", "iPad14,8", "iPad", "ios"],
         ),
     }
 

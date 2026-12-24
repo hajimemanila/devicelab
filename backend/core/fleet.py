@@ -36,6 +36,12 @@ from backend.core.action_pulse_store import (
     ActionPulseStore,
     build_action_pulse_payload,
 )
+from backend.core.app_aliases import (
+    IOS_KNOWN_SYSTEM_APPS,
+    IOS_LIST_APPS_HINT,
+    is_known_alias,
+    resolve_app_alias,
+)
 from backend.core.drivers.base import PNG_MAGIC, DeviceDriver, PowerDriver, is_black_screen
 from backend.core.models import (
     ActionStep,
@@ -108,6 +114,18 @@ def _validate_package_or_bundle_id(value: str) -> str:
             "(must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$)"
         )
     return value
+
+
+def _normalize_platform(platform: str | None, os_label: str) -> str:
+    cleaned = str(platform or "").strip().lower()
+    if cleaned in {"android", "ios"}:
+        return cleaned
+    os_lower = str(os_label or "").strip().lower()
+    if "ios" in os_lower or "ipados" in os_lower:
+        return "ios"
+    if "android" in os_lower:
+        return "android"
+    return cleaned or "unknown"
 
 
 def _b64_encode_ascii(data: bytes) -> str:
@@ -1196,16 +1214,37 @@ class Fleet:
             if released_state is not None:
                 await self.broadcast("lock_changed", released_state)
 
+    def _apply_runtime_metadata(self, dev: DeviceInfo) -> DeviceInfo:
+        copy = dev.model_copy(deep=True)
+        if copy.serial in self._status_overrides:
+            copy.status = self._status_overrides[copy.serial]
+        if copy.serial in self._job_titles:
+            copy.active_job = self._job_titles[copy.serial]
+        lock_state = self._lock_states.get(copy.serial)
+        if lock_state is not None and lock_state.locked:
+            copy.locked = True
+            copy.lock_holder = lock_state.holder_op
+        else:
+            copy.locked = False
+            copy.lock_holder = None
+        copy.platform = _normalize_platform(copy.platform, copy.os)
+        return copy
+
     def _materialize_devices(self, devices: list[DeviceInfo]) -> list[DeviceInfo]:
-        materialized: list[DeviceInfo] = []
-        for dev in devices:
-            copy = dev.model_copy(deep=True)
-            if copy.serial in self._status_overrides:
-                copy.status = self._status_overrides[copy.serial]
-            if copy.serial in self._job_titles:
-                copy.active_job = self._job_titles[copy.serial]
-            materialized.append(copy)
-        return materialized
+        return [self._apply_runtime_metadata(dev) for dev in devices]
+
+    async def _resolve_device_platform(self, clean_serial: str) -> str:
+        if (
+            self._discovery_cache is not None
+            and self._discovery_cache_updated_at is not None
+            and (time.monotonic() - self._discovery_cache_updated_at)
+            < self._discovery_cache_ttl_sec
+        ):
+            for cached in self._discovery_cache:
+                if cached.serial == clean_serial:
+                    return _normalize_platform(cached.platform, cached.os)
+        dev = await self.get_device(clean_serial)
+        return _normalize_platform(dev.platform, dev.os)
 
     async def _run_discovery_scan(self, generation: int) -> list[DeviceInfo]:
         current_task = asyncio.current_task()
@@ -1243,11 +1282,7 @@ class Fleet:
     async def get_device(self, serial: str) -> DeviceInfo:
         clean = validate_serial(serial)
         dev = await self.driver.get_device(clean)
-        if clean in self._status_overrides:
-            dev.status = self._status_overrides[clean]
-        if clean in self._job_titles:
-            dev.active_job = self._job_titles[clean]
-        return dev
+        return self._apply_runtime_metadata(dev)
 
     async def resolve_serials(self, serials: list[str] | None) -> list[str]:
         if serials:
@@ -2073,7 +2108,17 @@ class Fleet:
                 f"Invalid include_system: {include_system!r} (must be a boolean)"
             )
         async with self.session(clean, "list_apps") as sess:
-            return await sess.list_apps(include_system=include_system)
+            res = await sess.list_apps(include_system=include_system)
+        if res.get("supported") is False:
+            platform = "unknown"
+            with suppress(KeyError):
+                platform = await self._resolve_device_platform(clean)
+            if platform == "ios" or "ios" in str(res.get("reason", "")).lower():
+                enriched = dict(res)
+                enriched["known_system_apps"] = dict(IOS_KNOWN_SYSTEM_APPS)
+                enriched["hint"] = IOS_LIST_APPS_HINT
+                return enriched
+        return res
 
     def reset_stall_tracker(self, serial: str) -> None:
         clean = validate_serial(serial)
@@ -2163,7 +2208,20 @@ class Fleet:
 
     async def open_app(self, serial: str, package_or_bundle_id: str) -> dict[str, Any]:
         clean = validate_serial(serial)
-        clean_pkg = _validate_package_or_bundle_id(package_or_bundle_id)
+        resolved_from: str | None = None
+        if isinstance(package_or_bundle_id, str) and is_known_alias(package_or_bundle_id):
+            platform = await self._resolve_device_platform(clean)
+            resolved = resolve_app_alias(package_or_bundle_id, platform)
+            if resolved is None:
+                raise ValueError(
+                    f"Invalid package_or_bundle_id: {package_or_bundle_id!r} "
+                    f"(alias not supported on platform {platform!r}; "
+                    "must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$)"
+                )
+            clean_pkg = _validate_package_or_bundle_id(resolved)
+            resolved_from = package_or_bundle_id.strip()
+        else:
+            clean_pkg = _validate_package_or_bundle_id(package_or_bundle_id)
 
         async def _exec() -> dict[str, Any]:
             async with self.session(clean, "open_app") as sess:
@@ -2171,6 +2229,10 @@ class Fleet:
             if res.get("ok"):
                 self.clear_visual_qa_state(clean)
                 self.reset_stall_tracker(clean)
+            if resolved_from is not None:
+                enriched = dict(res)
+                enriched["resolved_from"] = resolved_from
+                return enriched
             return res
 
         return await self._run_with_action_history(

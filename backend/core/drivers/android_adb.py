@@ -658,11 +658,12 @@ class AndroidAdbDriver:
         client = adbutils.AdbClient(host="127.0.0.1", port=5037)
         return list(client.device_list())
 
-    def _read_device_props(self, dev: Any, serial: str) -> tuple[str, str, str]:
+    def _read_device_props(self, dev: Any, serial: str) -> tuple[str, str, str, str]:
         model = dev.prop.model or serial
         sdk = dev.prop.get("ro.build.version.sdk") or "35"
+        release = (dev.prop.get("ro.build.version.release") or "").strip()
         characteristics = dev.prop.get("ro.build.characteristics") or ""
-        return model, sdk, characteristics
+        return model, sdk, release, characteristics
 
     def _read_battery_pct(self, serial: str) -> int:
         res = self._run_adb(serial, "shell", "dumpsys", "battery")
@@ -704,7 +705,7 @@ class AndroidAdbDriver:
     async def _inspect_device(self, dev: Any) -> DeviceInfo:
         serial = validate_serial(dev.serial)
         (
-            (model, sdk, characteristics),
+            (model, sdk, release, characteristics),
             hw_serial,
             size_res,
             display_res,
@@ -728,14 +729,25 @@ class AndroidAdbDriver:
         form = classify_form_factor(
             width, height, density=density, characteristics=characteristics
         )
+        dpr = round(density / 160.0, 2) if density > 0 else 2.0
+        os_label = f"Android {release} (SDK {sdk})" if release else f"Android SDK {sdk}"
+        os_version = release or sdk
+        aliases: list[str] = []
+        seen_aliases: set[str] = set()
+        for candidate in (model, form.value, "android"):
+            clean_candidate = str(candidate or "").strip()
+            if clean_candidate and clean_candidate.lower() not in seen_aliases:
+                seen_aliases.add(clean_candidate.lower())
+                aliases.append(clean_candidate)
         return DeviceInfo(
             serial=serial,
             name=model,
-            os=f"Android SDK {sdk}",
+            os=os_label,
             browser="Chrome",
             viewport=f"{width}x{height}",
             width=width,
             height=height,
+            dpr=dpr,
             form_factor=form,
             protocol="Playwright CDP",
             battery_pct=_parse_battery_pct(battery_res.stdout),
@@ -751,9 +763,16 @@ class AndroidAdbDriver:
                 "rotation",
                 "wake",
                 "visual_qa",
+                "ui_tree",
+                "list_apps",
+                "open_app",
             ],
             connection_type="wifi" if is_wifi_serial(serial) else "usb",
             wifi_target=serial if is_wifi_serial(serial) else None,
+            platform="android",
+            os_version=os_version,
+            product_type=model,
+            aliases=aliases,
         )
 
     async def list_devices(self) -> list[DeviceInfo]:
@@ -767,7 +786,22 @@ class AndroidAdbDriver:
                 raw_devices = await asyncio.to_thread(self._list_adb_devices)
         if not raw_devices:
             return []
-        inspected = list(await asyncio.gather(*(self._inspect_device(dev) for dev in raw_devices)))
+        probe_results = await asyncio.gather(
+            *(self._inspect_device(dev) for dev in raw_devices),
+            return_exceptions=True,
+        )
+        inspected: list[DeviceInfo] = []
+        for dev, item in zip(raw_devices, probe_results, strict=True):
+            if isinstance(item, BaseException):
+                if isinstance(item, asyncio.CancelledError):
+                    raise item
+                logger.warning(
+                    "Skipping Android device %s due to probe failure: %s",
+                    getattr(dev, "serial", "<unknown>"),
+                    item,
+                )
+                continue
+            inspected.append(item)
         store_entries = self._wifi_store.load_entries()
         return deduplicate_usb_wifi_devices(
             inspected, self._hw_serial_cache, store_entries=store_entries
