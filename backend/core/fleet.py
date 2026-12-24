@@ -44,6 +44,8 @@ from backend.core.app_aliases import (
 )
 from backend.core.drivers.base import PNG_MAGIC, DeviceDriver, PowerDriver, is_black_screen
 from backend.core.errors import (
+    AmbiguousDeviceError,
+    DeviceNotFoundError,
     ErrorCode,
     attach_recovery_metadata,
     ensure_recovery_fields,
@@ -51,6 +53,7 @@ from backend.core.errors import (
     recovery_fields,
     recovery_from_exception,
     sanitize_error_message,
+    summarize_device_candidates,
     summarize_ocr_candidates,
     summarize_ui_candidates,
 )
@@ -65,11 +68,11 @@ from backend.core.models import (
 from backend.core.security import (
     MAX_BATCH_STEPS,
     MAX_BATCH_WAIT_SEC,
+    MAX_SERIALS_PER_REQUEST,
     allow_write,
     validate_deep_link,
     validate_keycode,
     validate_serial,
-    validate_serials,
     validate_url,
     validate_xpath,
 )
@@ -886,6 +889,9 @@ class Fleet:
         self._discovery_cache_updated_at: float | None = None
         self._discovery_inflight: asyncio.Task[list[DeviceInfo]] | None = None
         self._discovery_generation: int = 0
+        self._preverified_serial: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+            f"devicelab_preverified_serial_{id(self)}", default=None
+        )
         self._locks: dict[str, asyncio.Lock] = {}
         self._lock_states: dict[str, LockState] = {}
         self._lock_waiters: dict[str, int] = {}
@@ -1298,16 +1304,20 @@ class Fleet:
         self._discovery_cache_updated_at = None
         self._discovery_inflight = None
 
+    def _has_fresh_discovery_cache(self) -> bool:
+        return (
+            self._discovery_cache is not None
+            and self._discovery_cache_updated_at is not None
+            and (time.monotonic() - self._discovery_cache_updated_at)
+            < self._discovery_cache_ttl_sec
+        )
+
     def is_device_in_discovery_cache(self, serial: str) -> bool:
         """Return True if `serial` is present in a fresh 2.0s discovery cache snapshot."""
         clean = validate_serial(serial)
-        if (
-            self._discovery_cache is None
-            or self._discovery_cache_updated_at is None
-            or (time.monotonic() - self._discovery_cache_updated_at)
-            >= self._discovery_cache_ttl_sec
-        ):
+        if not self._has_fresh_discovery_cache():
             return False
+        assert self._discovery_cache is not None
         return any(dev.serial == clean for dev in self._discovery_cache)
 
     async def broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
@@ -1326,10 +1336,22 @@ class Fleet:
                 q.put_nowait(msg)
 
     @asynccontextmanager
-    async def session(self, serial: str, operation: str = "op") -> AsyncIterator[DeviceSession]:
+    async def session(
+        self,
+        serial: str,
+        operation: str = "op",
+        *,
+        allow_single_fallback: bool = False,
+    ) -> AsyncIterator[DeviceSession]:
         """Acquire exclusive lock for `serial` and yield a DeviceSession."""
-        clean = validate_serial(serial)
-        await self.driver.get_device(clean)
+        if self._preverified_serial.get() == serial:
+            clean = validate_serial(serial)
+        else:
+            clean, already_verified = await self._resolve_serial_with_device(
+                serial, allow_single_fallback=allow_single_fallback
+            )
+            if already_verified is None:
+                await self.driver.get_device(clean)
         lock = self._lock_for(clean)
         self._lock_waiters[clean] = self._lock_waiters.get(clean, 0) + 1
         acquired = False
@@ -1414,16 +1436,7 @@ class Fleet:
             if self._discovery_inflight is current_task:
                 self._discovery_inflight = None
 
-    async def list_devices(self, *, force_refresh: bool = False) -> list[DeviceInfo]:
-        if (
-            not force_refresh
-            and self._discovery_cache is not None
-            and self._discovery_cache_updated_at is not None
-            and (time.monotonic() - self._discovery_cache_updated_at)
-            < self._discovery_cache_ttl_sec
-        ):
-            return self._materialize_devices(self._discovery_cache)
-
+    async def _refresh_discovery_cache(self) -> list[DeviceInfo]:
         task = self._discovery_inflight
         if task is None or task.done():
             generation = self._discovery_generation
@@ -1434,15 +1447,187 @@ class Fleet:
         snapshot = await asyncio.shield(task)
         return self._materialize_devices(snapshot)
 
-    async def get_device(self, serial: str) -> DeviceInfo:
-        clean = validate_serial(serial)
-        dev = await self.driver.get_device(clean)
+    async def list_devices(self, *, force_refresh: bool = False) -> list[DeviceInfo]:
+        if not force_refresh and self._has_fresh_discovery_cache():
+            assert self._discovery_cache is not None
+            return self._materialize_devices(self._discovery_cache)
+
+        return await self._refresh_discovery_cache()
+
+    @staticmethod
+    def _validate_device_query(serial_or_query: Any) -> str:
+        """Validate a device serial or alias query before lookup to reject injection/traversal."""
+        if not isinstance(serial_or_query, str):
+            raise ValueError("Invalid device serial")
+        if len(serial_or_query) > 128:
+            raise ValueError("Invalid device serial")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in serial_or_query):
+            raise ValueError("Invalid device serial")
+        if ".." in serial_or_query or any(ch in ";&|`$<>\\\"/" for ch in serial_or_query):
+            raise ValueError("Invalid device serial")
+        return serial_or_query.strip()
+
+    @staticmethod
+    def _match_device_query(query: str, devices: list[DeviceInfo]) -> DeviceInfo | None:
+        """Match a device query deterministically against connected DeviceInfo records.
+
+        Precedence:
+        1. Exact ``serial`` match.
+        2. Case-insensitive exact match on ``name``, ``aliases``, or ``product_type``.
+        3. Unique case-insensitive ``serial`` prefix of at least 4 characters.
+        """
+        exact_serial = [d for d in devices if d.serial == query]
+        if len(exact_serial) == 1:
+            return exact_serial[0]
+        if len(exact_serial) > 1:
+            raise AmbiguousDeviceError(
+                query,
+                device_candidates=summarize_device_candidates(exact_serial),
+            )
+
+        q_lower = query.lower()
+        exact_meta = [
+            d
+            for d in devices
+            if (d.name or "").strip().lower() == q_lower
+            or (d.product_type or "").strip().lower() == q_lower
+            or any((a or "").strip().lower() == q_lower for a in d.aliases)
+        ]
+        if len(exact_meta) == 1:
+            return exact_meta[0]
+        if len(exact_meta) > 1:
+            raise AmbiguousDeviceError(
+                query,
+                device_candidates=summarize_device_candidates(exact_meta),
+            )
+
+        if len(query) >= 4:
+            prefix_matches = [d for d in devices if d.serial.lower().startswith(q_lower)]
+            if len(prefix_matches) == 1:
+                return prefix_matches[0]
+            if len(prefix_matches) > 1:
+                raise AmbiguousDeviceError(
+                    query,
+                    device_candidates=summarize_device_candidates(prefix_matches),
+                )
+
+        return None
+
+    async def _resolve_serial_with_device(
+        self,
+        serial_or_query: str | None,
+        *,
+        allow_single_fallback: bool = False,
+    ) -> tuple[str, DeviceInfo | None]:
+        """Resolve a serial or alias query to (canonical_serial, verified_device_or_none)."""
+        query = "" if serial_or_query is None else self._validate_device_query(serial_or_query)
+
+        if not query:
+            if not allow_single_fallback:
+                raise ValueError("Invalid device serial")
+            if self._has_fresh_discovery_cache():
+                assert self._discovery_cache is not None
+                devices = self._materialize_devices(self._discovery_cache)
+                if not devices:
+                    devices = await self._refresh_discovery_cache()
+            else:
+                devices = self._materialize_devices(await self.driver.list_devices())
+            if len(devices) == 1:
+                return validate_serial(devices[0].serial), None
+            if len(devices) > 1:
+                raise AmbiguousDeviceError(
+                    "",
+                    device_candidates=summarize_device_candidates(devices),
+                )
+            raise DeviceNotFoundError("", device_candidates=[])
+
+        if self._has_fresh_discovery_cache():
+            assert self._discovery_cache is not None
+            devices = self._materialize_devices(self._discovery_cache)
+            matched = self._match_device_query(query, devices)
+            if matched is not None:
+                return validate_serial(matched.serial), None
+            devices = await self._refresh_discovery_cache()
+            matched = self._match_device_query(query, devices)
+            if matched is not None:
+                return validate_serial(matched.serial), None
+            raise DeviceNotFoundError(
+                query,
+                device_candidates=summarize_device_candidates(devices),
+            )
+
+        # Discovery cache is cold: fast-path exact canonical serials via driver.get_device()
+        # without triggering a full driver.list_devices() scan or polluting the discovery cache.
+        is_valid_serial = False
+        try:
+            validate_serial(query)
+            is_valid_serial = True
+        except ValueError:
+            is_valid_serial = False
+
+        if is_valid_serial:
+            try:
+                dev = await self.driver.get_device(query)
+                return validate_serial(dev.serial), dev
+            except KeyError:
+                pass
+
+        try:
+            devices = self._materialize_devices(await self.driver.list_devices())
+        except ImportError:
+            if is_valid_serial:
+                raise DeviceNotFoundError(query, device_candidates=[]) from None
+            raise
+        matched = self._match_device_query(query, devices)
+        if matched is not None:
+            return validate_serial(matched.serial), None
+
+        raise DeviceNotFoundError(
+            query,
+            device_candidates=summarize_device_candidates(devices),
+        )
+
+    async def resolve_serial(
+        self,
+        serial_or_query: str | None,
+        *,
+        allow_single_fallback: bool = False,
+    ) -> str:
+        """Resolve a serial, friendly name, alias, or 4+ char prefix to a canonical serial."""
+        clean, _ = await self._resolve_serial_with_device(
+            serial_or_query, allow_single_fallback=allow_single_fallback
+        )
+        return clean
+
+    async def get_device(
+        self, serial: str, *, allow_single_fallback: bool = False
+    ) -> DeviceInfo:
+        clean, verified_dev = await self._resolve_serial_with_device(
+            serial, allow_single_fallback=allow_single_fallback
+        )
+        dev = verified_dev if verified_dev is not None else await self.driver.get_device(clean)
         return self._apply_runtime_metadata(dev)
 
     async def resolve_serials(self, serials: list[str] | None) -> list[str]:
-        if serials:
-            return validate_serials(serials)
-        return [d.serial for d in await self.list_devices()]
+        if not serials:
+            return [d.serial for d in await self.list_devices()]
+        if len(serials) > MAX_SERIALS_PER_REQUEST:
+            raise ValueError(
+                f"Too many serials: {len(serials)} exceeds maximum of {MAX_SERIALS_PER_REQUEST}"
+            )
+        resolved: list[str] = []
+        for raw in serials:
+            try:
+                resolved.append(await self.resolve_serial(raw))
+            except DeviceNotFoundError:
+                if len(serials) > 1:
+                    try:
+                        resolved.append(validate_serial(raw))
+                        continue
+                    except ValueError:
+                        pass
+                raise
+        return list(dict.fromkeys(resolved))
 
     async def take_screenshot(self, serial: str) -> bytes:
         async with self.session(serial, "take_screenshot") as sess:
@@ -1451,7 +1636,7 @@ class Fleet:
     async def get_screenshot_info(
         self, serial: str, *, include_base64: bool = True
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         if not isinstance(include_base64, bool):
             raise ValueError(
                 f"Invalid include_base64: {include_base64!r} (must be a boolean)"
@@ -1476,7 +1661,7 @@ class Fleet:
         }
 
     async def get_ui_tree(self, serial: str, xpath: str | None = None) -> list[UiNode]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         clean_xpath = validate_xpath(xpath)
         async with self.session(clean, "get_ui_tree") as sess:
             return await sess.get_ui_tree(xpath=clean_xpath)
@@ -1492,7 +1677,7 @@ class Fleet:
         timeout_sec: float = 10.0,
         poll_interval_sec: float = 0.5,
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         clean_text = validate_optional_str("text", text)
         clean_resource_id = validate_optional_str("resource_id", resource_id)
         clean_desc = validate_optional_str("desc", desc)
@@ -1568,7 +1753,7 @@ class Fleet:
         near_text: str | None = None,
         reset_stall: bool = False,
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        self._validate_device_query(serial)
         if not isinstance(reset_stall, bool):
             raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         selector = {
@@ -1576,6 +1761,14 @@ class Fleet:
             for k, v in (("text", text), ("resource_id", resource_id), ("desc", desc))
             if isinstance(v, str) and v.strip()
         }
+        if not selector:
+            return {
+                "ok": False,
+                "status": "error",
+                "error": "tap_element requires at least one of text, resource_id, or desc",
+                **recovery_fields(ErrorCode.INVALID_ARGUMENT),
+            }
+        clean = await self.resolve_serial(serial)
         details: dict[str, Any] = {"selector": selector}
         if isinstance(near_text, str) and near_text.strip():
             details["near_text"] = near_text.strip()
@@ -1940,7 +2133,7 @@ class Fleet:
         clear_first: bool = True,
         reset_stall: bool = False,
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean, verified_dev = await self._resolve_serial_with_device(serial)
         if not isinstance(reset_stall, bool):
             raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         details: dict[str, Any] = {
@@ -1954,10 +2147,19 @@ class Fleet:
             stalled = self._check_stall_guard(clean, "input_text_safe", reset_stall=reset_stall)
             if stalled is not None:
                 return stalled
-            async with self.session(clean, "input_text_safe") as sess:
-                return await sess.input_text_safe(
-                    text, resource_id=resource_id, clear_first=clear_first
-                )
+            tok = (
+                self._preverified_serial.set(clean)
+                if verified_dev is not None
+                else None
+            )
+            try:
+                async with self.session(clean, "input_text_safe") as sess:
+                    return await sess.input_text_safe(
+                        text, resource_id=resource_id, clear_first=clear_first
+                    )
+            finally:
+                if tok is not None:
+                    self._preverified_serial.reset(tok)
 
         return await self._run_with_action_history(clean, "input_text_safe", details, _exec)
 
@@ -1969,7 +2171,7 @@ class Fleet:
         *,
         reset_stall: bool = False,
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         if not isinstance(reset_stall, bool):
             raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         clean_x = validate_bounded_float("x_pct", x_pct, minimum=0.0, maximum=100.0)
@@ -2015,7 +2217,7 @@ class Fleet:
         safe_area: bool = True,
         reset_stall: bool = False,
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        self._validate_device_query(serial)
         if not isinstance(reset_stall, bool):
             raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         clean_x1 = validate_bounded_float("x1_pct", x1_pct, minimum=0.0, maximum=100.0)
@@ -2029,6 +2231,7 @@ class Fleet:
             clean_y2 = max(8.0, min(92.0, clean_y2))
         clean_duration = _validate_bounded_int("duration_ms", duration_ms, minimum=50, maximum=3000)
         _require_driver_method(self.driver, "swipe", "Driver does not support swipe gestures")
+        clean = await self.resolve_serial(serial)
         async def _exec() -> dict[str, Any]:
             stalled = self._check_stall_guard(clean, "swipe", reset_stall=reset_stall)
             if stalled is not None:
@@ -2241,7 +2444,7 @@ class Fleet:
         optional: bool = True,
     ) -> dict[str, Any]:
         """Handle an active system alert (allowed while stall breaker is tripped)."""
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         clean_action = str(action or "accept").strip().lower()
         if clean_action not in {"accept", "dismiss"}:
             raise ValueError(
@@ -2282,12 +2485,13 @@ class Fleet:
     async def set_soft_keyboard(
         self, serial: str, visible: bool | None = None
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        self._validate_device_query(serial)
         _require_driver_method(
             self.driver,
             "set_soft_keyboard",
             "Driver does not support soft-keyboard toggling",
         )
+        clean = await self.resolve_serial(serial)
 
         async def _exec() -> dict[str, Any]:
             async with self.session(clean, "set_soft_keyboard") as sess:
@@ -2317,7 +2521,7 @@ class Fleet:
     async def keyevent(
         self, serial: str, keycode: str | int, *, reset_stall: bool = False
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         if not isinstance(reset_stall, bool):
             raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         if isinstance(keycode, bool):
@@ -2339,7 +2543,7 @@ class Fleet:
         *,
         reset_stall: bool = False,
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        self._validate_device_query(serial)
         if not isinstance(reset_stall, bool):
             raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         if not isinstance(action, str) or not action.strip():
@@ -2350,11 +2554,17 @@ class Fleet:
             "perform_action",
             "Driver does not support unified device actions",
         )
+        clean, verified_dev = await self._resolve_serial_with_device(serial)
         stalled = self._check_stall_guard(clean, "perform_action", reset_stall=reset_stall)
         if stalled is not None:
             return stalled
-        async with self.session(clean, f"action:{clean_action}") as sess:
-            res = await sess.perform_action(clean_action, params=params)
+        tok = self._preverified_serial.set(clean) if verified_dev is not None else None
+        try:
+            async with self.session(clean, f"action:{clean_action}") as sess:
+                res = await sess.perform_action(clean_action, params=params)
+        finally:
+            if tok is not None:
+                self._preverified_serial.reset(tok)
         self.clear_visual_qa_state(clean)
         return res
 
@@ -2369,7 +2579,7 @@ class Fleet:
     async def set_scroll(
         self, serial: str, percent: int, *, reset_stall: bool = False
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         if not isinstance(reset_stall, bool):
             raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         clean_percent = _validate_bounded_int("percent", percent, minimum=0, maximum=100)
@@ -2383,7 +2593,7 @@ class Fleet:
             return res
 
     async def list_apps(self, serial: str, *, include_system: bool = False) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         if not isinstance(include_system, bool):
             raise ValueError(
                 f"Invalid include_system: {include_system!r} (must be a boolean)"
@@ -2540,7 +2750,7 @@ class Fleet:
         }
 
     async def open_app(self, serial: str, package_or_bundle_id: str) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         resolved_from: str | None = None
         if isinstance(package_or_bundle_id, str) and is_known_alias(package_or_bundle_id):
             platform = await self._resolve_device_platform(clean)
@@ -2577,7 +2787,7 @@ class Fleet:
         )
 
     async def open_deep_link(self, serial: str, uri: str) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         safe_uri = validate_deep_link(uri)
 
         async def _exec() -> dict[str, Any]:
@@ -2641,7 +2851,7 @@ class Fleet:
         observe_delta: bool = False,
         reset_stall: bool = False,
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         if not isinstance(reset_stall, bool):
             raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         target = str(target_value or "").strip()
@@ -2702,7 +2912,7 @@ class Fleet:
         )
 
     async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         clean_limit = _validate_bounded_int("limit", limit, minimum=1, maximum=100)
         async with self.session(clean, "get_notifications") as sess:
             return await sess.get_notifications(limit=clean_limit)
@@ -2717,7 +2927,7 @@ class Fleet:
         otp_only: bool = False,
         limit: int = 50,
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         _validate_notification_filter_args(
             package=package,
             query=query,
@@ -2760,7 +2970,7 @@ class Fleet:
         timeout_s: float = 10.0,
         poll_interval_s: float = 0.5,
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         _validate_notification_filter_args(
             package=package,
             query=query,
@@ -2839,7 +3049,7 @@ class Fleet:
         reset_stall: bool = False,
     ) -> dict[str, Any]:
         """Run validated native steps sequentially without holding a monolithic lock."""
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         if not isinstance(reset_stall, bool):
             raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         details: dict[str, Any] = {"steps_count": len(steps) if isinstance(steps, list) else 0}
@@ -3305,7 +3515,7 @@ class Fleet:
         reset_stall: bool = False,
     ) -> dict[str, Any]:
         """Execute multiple deterministic steps under a single Fleet.session(serial) lock."""
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         if not isinstance(reset_stall, bool):
             raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         details: dict[str, Any] = {"steps_count": len(steps) if isinstance(steps, list) else 0}
@@ -3533,7 +3743,13 @@ class Fleet:
         serials: list[str] | None = None,
     ) -> tuple[list[DeviceInfo], dict[str, WebInspectResult]]:
         clean_url = validate_url(url)
-        clean_serials = validate_serials(serials) if serials is not None else None
+        clean_serials: list[str] | None
+        if serials:
+            clean_serials = await self.resolve_serials(serials)
+        elif serials is not None:
+            clean_serials = []
+        else:
+            clean_serials = None
         devices = await self.list_devices()
         if clean_serials is not None:
             allowed = set(clean_serials)
@@ -3650,7 +3866,7 @@ class Fleet:
             )
         if self.power_driver is None:
             raise RuntimeError("No PowerDriver configured")
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         clean_delay = _validate_bounded_int("delay_sec", delay_sec, minimum=3, maximum=10)
         async with self.session(clean, "hardware_vbus_cycle"):
             res = await self.power_driver.vbus_cycle(clean, delay_sec=clean_delay)
@@ -3667,8 +3883,9 @@ class Fleet:
             )
         if self.power_driver is None:
             raise RuntimeError("No PowerDriver configured")
-        async with self.session(serial, "set_charge_limit"):
-            res = await self.power_driver.set_charge_limit(validate_serial(serial), enabled)
+        clean = await self.resolve_serial(serial)
+        async with self.session(clean, "set_charge_limit"):
+            res = await self.power_driver.set_charge_limit(clean, enabled)
         await self.broadcast("charge_limit_changed", res)
         return res
 
@@ -3701,7 +3918,7 @@ class Fleet:
         poll_interval_sec: float = 0.45,
         diff_threshold: float = 0.012,
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         clean_timeout = validate_bounded_float(
             "timeout_sec", timeout_sec, minimum=0.05, maximum=60.0
         )
@@ -3813,7 +4030,7 @@ class Fleet:
         include_som_image: bool = False,
         som_max_edge: int = 960,
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         clean_conf = validate_bounded_float(
             "min_confidence", min_confidence, minimum=0.0, maximum=1.0
         )
@@ -3880,7 +4097,7 @@ class Fleet:
         update_baseline: bool = True,
         dhash_threshold: int = 2,
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         clean_conf = validate_bounded_float(
             "min_confidence", min_confidence, minimum=0.0, maximum=1.0
         )
@@ -4144,7 +4361,7 @@ class Fleet:
         near_text: str | None = None,
         reset_stall: bool = False,
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         if not isinstance(reset_stall, bool):
             raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         details: dict[str, Any] = {"pattern": pattern}
@@ -4439,7 +4656,7 @@ class Fleet:
         dismiss_keyboard_on_stall: bool = False,
         reset_stall: bool = False,
     ) -> dict[str, Any]:
-        clean = validate_serial(serial)
+        clean = await self.resolve_serial(serial)
         if not isinstance(reset_stall, bool):
             raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         return await self._run_with_action_history(

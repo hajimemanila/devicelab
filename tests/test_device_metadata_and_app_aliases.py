@@ -32,6 +32,8 @@ class _StubProp:
     sdk: str = "35"
     release: str = "15"
     characteristics: str = ""
+    manufacturer: str = ""
+    device_name: str = ""
 
     def get(self, key: str) -> str:
         if key == "ro.build.version.sdk":
@@ -40,6 +42,10 @@ class _StubProp:
             return self.release
         if key == "ro.build.characteristics":
             return self.characteristics
+        if key == "ro.product.manufacturer":
+            return self.manufacturer
+        if key == "ro.product.device":
+            return self.device_name
         return ""
 
 
@@ -150,16 +156,27 @@ async def test_android_adb_inspect_metadata_and_probe_fault_isolation(
     raw_devices = [
         _StubAdbDevice(
             serial="mock-android-ok-01",
-            prop=_StubProp(model="Pixel 8 Pro", sdk="35", release="15"),
+            prop=_StubProp(
+                model="Pixel 8 Pro",
+                sdk="35",
+                release="15",
+                manufacturer="Google",
+                device_name="husky",
+            ),
         ),
         _StubAdbDevice(
             serial="mock-android-bad-02",
             prop=_StubProp(model="Broken Phone", sdk="34", release="14"),
         ),
         _StubAdbDevice(
-            serial="mock-android-tab-03",
+            serial="192.168.1.55:5555",
             prop=_StubProp(
-                model="Tab S9", sdk="34", release="14", characteristics="tablet"
+                model="Tab S9",
+                sdk="34",
+                release="14",
+                characteristics="tablet",
+                manufacturer="Samsung",
+                device_name="tab s9",  # intentional case-insensitive duplicate of model
             ),
         ),
     ]
@@ -176,12 +193,12 @@ async def test_android_adb_inspect_metadata_and_probe_fault_isolation(
         if "wm size" in joined:
             out = (
                 "Physical size: 2560x1600\n"
-                if serial == "mock-android-tab-03"
+                if serial == "192.168.1.55:5555"
                 else "Physical size: 1080x2400\n"
             )
             return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
         if "dumpsys window displays" in joined:
-            dpi = "320dpi" if serial == "mock-android-tab-03" else "480dpi"
+            dpi = "320dpi" if serial == "192.168.1.55:5555" else "480dpi"
             return subprocess.CompletedProcess(
                 args, 0, stdout=f"init=1080x2400 {dpi} cur=1080x2400\n", stderr=""
             )
@@ -198,7 +215,7 @@ async def test_android_adb_inspect_metadata_and_probe_fault_isolation(
     with caplog.at_level(logging.WARNING):
         devices = await driver.list_devices()
 
-    assert [d.serial for d in devices] == ["mock-android-ok-01", "mock-android-tab-03"]
+    assert [d.serial for d in devices] == ["mock-android-ok-01", "192.168.1.55:5555"]
     assert any("mock-android-bad-02" in rec.message for rec in caplog.records)
 
     phone = devices[0]
@@ -208,7 +225,8 @@ async def test_android_adb_inspect_metadata_and_probe_fault_isolation(
     assert phone.product_type == "Pixel 8 Pro"
     assert phone.dpr == 3.0
     assert phone.form_factor == DeviceFormFactor.PHONE
-    assert phone.aliases == ["Pixel 8 Pro", "phone", "android"]
+    assert phone.connection_type == "usb"
+    assert phone.aliases == ["Pixel 8 Pro", "Google", "husky", "phone", "usb", "android"]
     for cap in ("ui_tree", "list_apps", "open_app"):
         assert cap in phone.capabilities
 
@@ -217,7 +235,8 @@ async def test_android_adb_inspect_metadata_and_probe_fault_isolation(
     assert tablet.os_version == "14"
     assert tablet.dpr == 2.0
     assert tablet.form_factor == DeviceFormFactor.TABLET
-    assert tablet.aliases == ["Tab S9", "tablet", "android"]
+    assert tablet.connection_type == "wifi"
+    assert tablet.aliases == ["Tab S9", "Samsung", "tablet", "wifi", "android"]
 
 
 def test_parse_usbmux_devices_preserves_product_type_and_aliases_when_name_generic() -> None:

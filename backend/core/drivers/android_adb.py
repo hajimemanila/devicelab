@@ -735,12 +735,16 @@ class AndroidAdbDriver:
         client = adbutils.AdbClient(host="127.0.0.1", port=5037)
         return list(client.device_list())
 
-    def _read_device_props(self, dev: Any, serial: str) -> tuple[str, str, str, str]:
+    def _read_device_props(
+        self, dev: Any, serial: str
+    ) -> tuple[str, str, str, str, str, str]:
         model = dev.prop.model or serial
         sdk = dev.prop.get("ro.build.version.sdk") or "35"
         release = (dev.prop.get("ro.build.version.release") or "").strip()
         characteristics = dev.prop.get("ro.build.characteristics") or ""
-        return model, sdk, release, characteristics
+        manufacturer = (dev.prop.get("ro.product.manufacturer") or "").strip()
+        device_name = (dev.prop.get("ro.product.device") or "").strip()
+        return model, sdk, release, characteristics, manufacturer, device_name
 
     def _read_battery_pct(self, serial: str) -> int:
         res = self._run_adb(serial, "shell", "dumpsys", "battery")
@@ -782,7 +786,7 @@ class AndroidAdbDriver:
     async def _inspect_device(self, dev: Any) -> DeviceInfo:
         serial = validate_serial(dev.serial)
         (
-            (model, sdk, release, characteristics),
+            (model, sdk, release, characteristics, manufacturer, device_name),
             hw_serial,
             size_res,
             display_res,
@@ -809,9 +813,17 @@ class AndroidAdbDriver:
         dpr = round(density / 160.0, 2) if density > 0 else 2.0
         os_label = f"Android {release} (SDK {sdk})" if release else f"Android SDK {sdk}"
         os_version = release or sdk
+        connection_type: Literal["usb", "wifi"] = "wifi" if is_wifi_serial(serial) else "usb"
         aliases: list[str] = []
         seen_aliases: set[str] = set()
-        for candidate in (model, form.value, "android"):
+        for candidate in (
+            model,
+            manufacturer,
+            device_name,
+            form.value,
+            connection_type,
+            "android",
+        ):
             clean_candidate = str(candidate or "").strip()
             if clean_candidate and clean_candidate.lower() not in seen_aliases:
                 seen_aliases.add(clean_candidate.lower())
@@ -844,8 +856,8 @@ class AndroidAdbDriver:
                 "list_apps",
                 "open_app",
             ],
-            connection_type="wifi" if is_wifi_serial(serial) else "usb",
-            wifi_target=serial if is_wifi_serial(serial) else None,
+            connection_type=connection_type,
+            wifi_target=serial if connection_type == "wifi" else None,
             platform="android",
             os_version=os_version,
             product_type=model,
