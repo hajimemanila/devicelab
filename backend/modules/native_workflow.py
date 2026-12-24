@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from backend.core.app_aliases import is_known_alias
 from backend.core.security import validate_keycode
 from backend.core.validation import (
     PACKAGE_ID_RE,
@@ -95,11 +96,13 @@ def validate_native_workflow_steps(steps: list[dict[str, Any]]) -> list[dict[str
 
         if action == "open_app":
             package = raw.get("package")
-            if not isinstance(package, str) or not PACKAGE_ID_RE.fullmatch(package):
+            if not isinstance(package, str) or not (
+                PACKAGE_ID_RE.fullmatch(package) or is_known_alias(package)
+            ):
                 raise ValueError(
                     f"Step {idx} (open_app): invalid package {package!r}"
                 )
-            normalized.append({"action": "open_app", "package": package})
+            normalized.append({"action": "open_app", "package": package.strip()})
         elif action == "wait_for_element":
             text, resource_id, content_desc = _validate_element_selector(idx, action, raw)
             timeout_s = validate_bounded_float(

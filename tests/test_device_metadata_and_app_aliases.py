@@ -363,3 +363,127 @@ async def test_fleet_list_apps_ios_hints_preserve_driver_contract(
         "apps": [],
         "count": 0,
     }
+
+
+async def test_fleet_open_app_dynamic_android_webapk_and_segment_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.core.errors import DEFAULT_CANDIDATE_LIMIT, ErrorCode
+
+    driver, fleet, _ = make_mcp_stack(tmp_path)
+    webapk_x = "org.chromium.webapk.ae8820001_v2"
+    webapk_news = "org.chromium.webapk.bb9910002_v2"
+    installed = sorted(
+        [
+            "com.android.chrome",
+            "com.discord",
+            "com.devicelab.app",
+            "com.example.shop",
+            "com.example.alpha",
+            "com.example.beta",
+            webapk_x,
+            webapk_news,
+            *(f"com.extra.pkg{i:02d}" for i in range(12)),
+        ]
+    )
+    webapk_meta = {
+        webapk_x: {"host": "x.com", "source": "dumpsys_package"},
+        webapk_news: {"host": "news.ycombinator.com", "source": "dumpsys_package"},
+        "bad;pkg": {"host": "evil.example", "source": "dumpsys_package"},
+    }
+    launched: list[str] = []
+
+    async def _fake_list_apps(serial: str, *, include_system: bool = False) -> dict[str, object]:
+        return {
+            "serial": serial,
+            "ok": True,
+            "supported": True,
+            "include_system": include_system,
+            "apps": list(installed),
+            "count": len(installed),
+            "webapk_metadata": dict(webapk_meta),
+        }
+
+    async def _fake_open_app(serial: str, package_or_bundle_id: str) -> dict[str, object]:
+        launched.append(package_or_bundle_id)
+        if package_or_bundle_id == "com.missing.app":
+            return {
+                "serial": serial,
+                "ok": False,
+                "supported": True,
+                "package_or_bundle_id": package_or_bundle_id,
+                "returncode": 0,
+                "output": "adb monkey failed (rc=0)",
+                "error": "No launchable activity found for 'com.missing.app'",
+                "error_code": ErrorCode.DRIVER_ACTION_FAILED,
+                "retryable": True,
+                "recovery_hint": "Verify package ID and retry.",
+            }
+        return {
+            "serial": serial,
+            "ok": True,
+            "supported": True,
+            "package_or_bundle_id": package_or_bundle_id,
+        }
+
+    monkeypatch.setattr(driver, "list_apps", _fake_list_apps)
+    monkeypatch.setattr(driver, "open_app", _fake_open_app)
+
+    # 1. Exact WebAPK host match
+    x_res = await fleet.open_app("mock-android-01", "x.com")
+    assert x_res["ok"] is True
+    assert x_res["package_or_bundle_id"] == webapk_x
+    assert x_res["resolved_from"] == "x.com"
+    assert x_res["resolution_source"] == "webapk_host"
+    assert launched[-1] == webapk_x
+
+    # 2. Unique case-insensitive package segment match
+    discord_res = await fleet.open_app("mock-android-01", "Discord")
+    assert discord_res["ok"] is True
+    assert discord_res["package_or_bundle_id"] == "com.discord"
+    assert discord_res["resolved_from"] == "Discord"
+    assert discord_res["resolution_source"] == "package_segment"
+    assert launched[-1] == "com.discord"
+
+    # 3. Ambiguous token does not launch and returns bounded app_candidates
+    launched_before = len(launched)
+    ambig = await fleet.open_app("mock-android-01", "com")
+    assert len(launched) == launched_before
+    assert ambig["ok"] is False
+    assert ambig["error_code"] == ErrorCode.DRIVER_ACTION_FAILED
+    assert ambig["retryable"] is True
+    assert isinstance(ambig["recovery_hint"], str) and ambig["recovery_hint"]
+    assert isinstance(ambig["app_candidates"], list)
+    assert len(ambig["app_candidates"]) == DEFAULT_CANDIDATE_LIMIT
+    assert all("package" in c for c in ambig["app_candidates"])
+
+    # 4. Zero-match single token does not launch and returns bounded app_candidates
+    miss = await fleet.open_app("mock-android-01", "NonexistentApp")
+    assert len(launched) == launched_before
+    assert miss["ok"] is False
+    assert miss["error_code"] == ErrorCode.DRIVER_ACTION_FAILED
+    assert miss["retryable"] is True
+    assert isinstance(miss["recovery_hint"], str) and miss["recovery_hint"]
+    assert 0 < len(miss["app_candidates"]) <= DEFAULT_CANDIDATE_LIMIT
+
+    # WebAPK host label included when WebAPK is in candidates
+    x_miss = await fleet.open_app("mock-android-01", "ycombinator")
+    assert x_miss["ok"] is False
+    assert any(
+        c.get("package") == webapk_news and c.get("host") == "news.ycombinator.com"
+        for c in x_miss["app_candidates"]
+    )
+
+    # 5. Dotted missing package delegates to driver and enriches failure with app_candidates
+    missing_pkg = await fleet.open_app("mock-android-01", "com.missing.app")
+    assert missing_pkg["ok"] is False
+    assert missing_pkg["error_code"] == ErrorCode.DRIVER_ACTION_FAILED
+    assert isinstance(missing_pkg["app_candidates"], list)
+    assert 0 < len(missing_pkg["app_candidates"]) <= DEFAULT_CANDIDATE_LIMIT
+
+    # 6. Invalid package ID in webapk_metadata is ignored and never launched
+    launched_before_evil = len(launched)
+    await fleet.open_app("mock-android-01", "evil.example")
+    assert "bad;pkg" not in launched[launched_before_evil:]
+
