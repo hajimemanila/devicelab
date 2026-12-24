@@ -968,3 +968,68 @@ async def test_native_workflow_handle_alert_validation_and_runtime_contracts(
         assert fleet._locks == {}
 
 
+async def test_native_workflow_curated_multiword_aliases_and_app_candidates_forwarding(
+    tmp_path: Path,
+) -> None:
+    _, fleet, _ = make_mcp_stack(tmp_path)
+
+    # validate_native_workflow_steps accepts curated multi-word aliases
+    validated = validate_native_workflow_steps(
+        [
+            {"action": "open_app", "package": "App Store"},
+            {"action": "open_app", "package": "Play Store"},
+            {"action": "open_app", "package": "  Google Chrome  "},
+        ]
+    )
+    assert validated == [
+        {"action": "open_app", "package": "App Store"},
+        {"action": "open_app", "package": "Play Store"},
+        {"action": "open_app", "package": "Google Chrome"},
+    ]
+
+    # Unsupported or unsafe multi-word strings are still rejected pre-lock
+    for bad_pkg in ("com.app foo", "Unknown Friendly App", "App Store; id", "Play Store\n", ""):
+        with pytest.raises(ValueError, match="open_app"):
+            validate_native_workflow_steps([{"action": "open_app", "package": bad_pkg}])
+
+    # run_native_workflow succeeds with curated multi-word aliases per platform
+    ios_wf = await fleet.run_native_workflow(
+        "mock-ios-01",
+        [{"action": "open_app", "package": "App Store"}],
+        hitl_on_failure=False,
+        workflow_name="ios-app-store",
+    )
+    assert ios_wf["status"] == "completed"
+    assert ios_wf["step_results"][0]["result"]["package_or_bundle_id"] == "com.apple.AppStore"
+    assert ios_wf["step_results"][0]["result"]["resolved_from"] == "App Store"
+
+    android_wf = await fleet.run_native_workflow(
+        "mock-android-01",
+        [
+            {"action": "open_app", "package": "Play Store"},
+            {"action": "open_app", "package": "Google Chrome"},
+        ],
+        hitl_on_failure=False,
+        workflow_name="android-curated-aliases",
+    )
+    assert android_wf["status"] == "completed"
+    assert android_wf["step_results"][0]["result"]["package_or_bundle_id"] == "com.android.vending"
+    assert android_wf["step_results"][1]["result"]["package_or_bundle_id"] == "com.android.chrome"
+
+    # Failing Android open_app step forwards app_candidates and structured recovery fields
+    failed_wf = await fleet.run_native_workflow(
+        "mock-android-01",
+        [{"action": "open_app", "package": "NotInstalledApp"}],
+        hitl_on_failure=False,
+        workflow_name="android-missing-app",
+    )
+    assert failed_wf["ok"] is False
+    assert failed_wf["status"] == "failed"
+    assert failed_wf["failed_action"] == "open_app"
+    assert "NotInstalledApp" in failed_wf["error"]
+    assert isinstance(failed_wf.get("app_candidates"), list)
+    assert len(failed_wf["app_candidates"]) > 0
+    assert any(c["package"] == "com.devicelab.app" for c in failed_wf["app_candidates"])
+
+
+

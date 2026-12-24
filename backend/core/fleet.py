@@ -12,7 +12,7 @@ import math
 import os
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -44,6 +44,7 @@ from backend.core.app_aliases import (
 )
 from backend.core.drivers.base import PNG_MAGIC, DeviceDriver, PowerDriver, is_black_screen
 from backend.core.errors import (
+    DEFAULT_CANDIDATE_LIMIT,
     AmbiguousDeviceError,
     DeviceNotFoundError,
     ErrorCode,
@@ -2749,9 +2750,74 @@ class Fleet:
             "last_reason": cur["last_reason"],
         }
 
+    @staticmethod
+    def _extract_webapk_hosts(raw_meta: Any) -> dict[str, str]:
+        hosts: dict[str, str] = {}
+        if not isinstance(raw_meta, dict):
+            return hosts
+        for pkg, meta in raw_meta.items():
+            if not isinstance(pkg, str) or not PACKAGE_ID_RE.fullmatch(pkg):
+                continue
+            if isinstance(meta, dict):
+                host = str(meta.get("host") or "").strip().lower()
+                if host:
+                    hosts[pkg] = host
+        return hosts
+
+    @staticmethod
+    def _format_app_candidates(
+        packages: Sequence[str],
+        webapk_hosts: Mapping[str, str],
+        *,
+        limit: int = DEFAULT_CANDIDATE_LIMIT,
+    ) -> list[dict[str, str]]:
+        candidates: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for pkg in packages:
+            if not isinstance(pkg, str) or pkg in seen or not PACKAGE_ID_RE.fullmatch(pkg):
+                continue
+            seen.add(pkg)
+            item: dict[str, str] = {"package": pkg}
+            host = webapk_hosts.get(pkg)
+            if host:
+                item["host"] = host
+            candidates.append(item)
+            if len(candidates) >= limit:
+                break
+        return candidates
+
+    @staticmethod
+    def _matches_package_segment(pkg: str, query_lower: str) -> bool:
+        pkg_lower = pkg.lower()
+        if pkg_lower == query_lower:
+            return True
+        if "." in query_lower:
+            return pkg_lower.endswith(f".{query_lower}")
+        return query_lower in pkg_lower.split(".")
+
+    @staticmethod
+    def _prioritize_fallback_candidates(
+        query: str,
+        installed_apps: Sequence[str],
+        webapk_hosts: Mapping[str, str],
+    ) -> list[str]:
+        query_lower = query.strip().lower()
+        if not query_lower:
+            return list(installed_apps)
+        partial: list[str] = []
+        rest: list[str] = []
+        for pkg in installed_apps:
+            host = webapk_hosts.get(pkg, "")
+            if query_lower in pkg.lower() or (host and query_lower in host):
+                partial.append(pkg)
+            else:
+                rest.append(pkg)
+        return partial + rest
+
     async def open_app(self, serial: str, package_or_bundle_id: str) -> dict[str, Any]:
         clean = await self.resolve_serial(serial)
         resolved_from: str | None = None
+        platform = "unknown"
         if isinstance(package_or_bundle_id, str) and is_known_alias(package_or_bundle_id):
             platform = await self._resolve_device_platform(clean)
             resolved = resolve_app_alias(package_or_bundle_id, platform)
@@ -2769,16 +2835,176 @@ class Fleet:
             resolved_from = package_or_bundle_id.strip()
         else:
             clean_pkg = _validate_package_or_bundle_id(package_or_bundle_id)
+            with suppress(KeyError):
+                platform = await self._resolve_device_platform(clean)
 
         async def _exec() -> dict[str, Any]:
+            target_pkg = clean_pkg
+            dyn_resolved_from = resolved_from
+            resolution_source: str | None = None
+            installed_apps: list[str] | None = None
+            webapk_hosts: dict[str, str] = {}
+
             async with self.session(clean, "open_app") as sess:
-                res = await sess.open_app(clean_pkg)
+                if dyn_resolved_from is None and platform == "android":
+                    apps_res = await sess.list_apps(include_system=False)
+                    if (
+                        isinstance(apps_res, dict)
+                        and apps_res.get("supported") is not False
+                        and apps_res.get("ok") is not False
+                    ):
+                        raw_apps = apps_res.get("apps")
+                        installed_apps = (
+                            [
+                                pkg
+                                for pkg in raw_apps
+                                if isinstance(pkg, str) and PACKAGE_ID_RE.fullmatch(pkg)
+                            ]
+                            if isinstance(raw_apps, list)
+                            else []
+                        )
+                        webapk_hosts = self._extract_webapk_hosts(
+                            apps_res.get("webapk_metadata")
+                        )
+                        if clean_pkg not in installed_apps:
+                            query_lower = clean_pkg.lower()
+                            host_matches = sorted(
+                                pkg
+                                for pkg, host in webapk_hosts.items()
+                                if host == query_lower
+                            )
+                            if len(host_matches) == 1:
+                                target_pkg = _validate_package_or_bundle_id(host_matches[0])
+                                dyn_resolved_from = clean_pkg
+                                resolution_source = "webapk_host"
+                            elif len(host_matches) > 1:
+                                return ensure_recovery_fields(
+                                    {
+                                        "serial": clean,
+                                        "ok": False,
+                                        "supported": True,
+                                        "package_or_bundle_id": clean_pkg,
+                                        "error": (
+                                            f"Ambiguous Android WebAPK host {clean_pkg!r}: "
+                                            f"matched {len(host_matches)} installed WebAPKs"
+                                        ),
+                                        "app_candidates": self._format_app_candidates(
+                                            host_matches, webapk_hosts
+                                        ),
+                                    },
+                                    default_error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                                    default_retryable_flag=True,
+                                    default_recovery_hint_text=(
+                                        "Specify an exact package ID from app_candidates "
+                                        "and retry open_app."
+                                    ),
+                                    tool_name="open_app",
+                                )
+                            else:
+                                seg_matches = sorted(
+                                    pkg
+                                    for pkg in installed_apps
+                                    if self._matches_package_segment(pkg, query_lower)
+                                )
+                                if len(seg_matches) == 1:
+                                    target_pkg = _validate_package_or_bundle_id(seg_matches[0])
+                                    dyn_resolved_from = clean_pkg
+                                    resolution_source = "package_segment"
+                                elif len(seg_matches) > 1:
+                                    return ensure_recovery_fields(
+                                        {
+                                            "serial": clean,
+                                            "ok": False,
+                                            "supported": True,
+                                            "package_or_bundle_id": clean_pkg,
+                                            "error": (
+                                                f"Ambiguous Android app query {clean_pkg!r}: "
+                                                f"matched {len(seg_matches)} installed packages"
+                                            ),
+                                            "app_candidates": self._format_app_candidates(
+                                                seg_matches, webapk_hosts
+                                            ),
+                                        },
+                                        default_error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                                        default_retryable_flag=True,
+                                        default_recovery_hint_text=(
+                                            "Specify an exact package ID from app_candidates "
+                                            "and retry open_app."
+                                        ),
+                                        tool_name="open_app",
+                                    )
+                                elif "." not in clean_pkg:
+                                    fallback_pkgs = self._prioritize_fallback_candidates(
+                                        clean_pkg, installed_apps, webapk_hosts
+                                    )
+                                    return ensure_recovery_fields(
+                                        {
+                                            "serial": clean,
+                                            "ok": False,
+                                            "supported": True,
+                                            "package_or_bundle_id": clean_pkg,
+                                            "error": (
+                                                f"No installed Android app matched {clean_pkg!r}"
+                                            ),
+                                            "app_candidates": self._format_app_candidates(
+                                                fallback_pkgs, webapk_hosts
+                                            ),
+                                        },
+                                        default_error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                                        default_retryable_flag=True,
+                                        default_recovery_hint_text=(
+                                            "Inspect app_candidates or call list_apps to choose "
+                                            "an installed package ID and retry open_app."
+                                        ),
+                                        tool_name="open_app",
+                                    )
+
+                res = await sess.open_app(target_pkg)
+
+                if (
+                    platform == "android"
+                    and res.get("ok") is False
+                    and "app_candidates" not in res
+                ):
+                    if installed_apps is None:
+                        apps_res = await sess.list_apps(include_system=False)
+                        if (
+                            isinstance(apps_res, dict)
+                            and apps_res.get("supported") is not False
+                            and apps_res.get("ok") is not False
+                        ):
+                            raw_apps = apps_res.get("apps")
+                            installed_apps = (
+                                [
+                                    pkg
+                                    for pkg in raw_apps
+                                    if isinstance(pkg, str) and PACKAGE_ID_RE.fullmatch(pkg)
+                                ]
+                                if isinstance(raw_apps, list)
+                                else []
+                            )
+                            webapk_hosts = self._extract_webapk_hosts(
+                                apps_res.get("webapk_metadata")
+                            )
+                    if installed_apps is not None:
+                        fallback_pkgs = self._prioritize_fallback_candidates(
+                            dyn_resolved_from or clean_pkg, installed_apps, webapk_hosts
+                        )
+                        res = dict(res)
+                        res["app_candidates"] = self._format_app_candidates(
+                            fallback_pkgs, webapk_hosts
+                        )
+
             if res.get("ok"):
                 self.clear_visual_qa_state(clean)
                 self.reset_stall_tracker(clean)
-            if resolved_from is not None:
+            elif res.get("ok") is False:
+                res = ensure_recovery_fields(res, tool_name="open_app")
+            if dyn_resolved_from is not None:
                 enriched = dict(res)
-                enriched["resolved_from"] = resolved_from
+                enriched["resolved_from"] = dyn_resolved_from
+                if resolution_source is not None:
+                    enriched["resolution_source"] = resolution_source
                 return enriched
             return res
 
@@ -3191,6 +3417,8 @@ class Fleet:
                     fail_payload["visible_candidates"] = step_res["visible_candidates"]
                 if "candidate_count" in step_res:
                     fail_payload["candidate_count"] = step_res["candidate_count"]
+                if "app_candidates" in step_res:
+                    fail_payload["app_candidates"] = step_res["app_candidates"]
             return fail_payload
 
         for idx, step in enumerate(normalized_steps):
@@ -3200,7 +3428,8 @@ class Fleet:
                     res = await self.open_app(clean, step["package"])
                     if res.get("ok") is False:
                         err = str(
-                            res.get("reason")
+                            res.get("error")
+                            or res.get("reason")
                             or res.get("output")
                             or f"open_app failed for {step['package']}"
                         )

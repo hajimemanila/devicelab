@@ -663,3 +663,135 @@ async def test_android_adb_driver_sanitizes_screenshot_wifi_forward_and_nonzero_
         assert host_adb not in res[field]
         assert serial not in res[field]
         assert "secret-xyz" not in res[field]
+
+
+@pytest.mark.asyncio
+async def test_android_open_app_failure_returns_structured_recovery_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.core.errors import ErrorCode
+
+    driver = AndroidAdbDriver(adb_bin="/Users/tester/adb")
+    serial = "mock-android-01"
+
+    async def _no_activity_adb(
+        _clean_serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=list(args),
+            returncode=0,
+            stdout="** No activities found to run, monkey aborted.\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(driver, "_adb", _no_activity_adb)
+    no_act = await driver.open_app(serial, "com.missing.app")
+    assert no_act["serial"] == serial
+    assert no_act["ok"] is False
+    assert no_act["supported"] is True
+    assert no_act["package_or_bundle_id"] == "com.missing.app"
+    assert no_act["returncode"] == 0
+    assert no_act["output"] == "adb monkey failed (rc=0)"
+    assert "com.missing.app" in no_act["error"]
+    assert no_act["error_code"] == ErrorCode.DRIVER_ACTION_FAILED
+    assert no_act["retryable"] is True
+    assert isinstance(no_act["recovery_hint"], str) and no_act["recovery_hint"]
+
+    async def _timeout_adb(
+        _clean_serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=["/Users/tester/adb", *args], timeout=timeout)
+
+    monkeypatch.setattr(driver, "_adb", _timeout_adb)
+    timed = await driver.open_app(serial, "com.devicelab.app")
+    assert timed["ok"] is False
+    assert timed["returncode"] == -1
+    assert timed["output"] == "TimeoutExpired (15.0s)"
+    assert timed["error"] == "TimeoutExpired (15.0s)"
+    assert timed["error_code"] == ErrorCode.WAIT_TIMEOUT
+    assert timed["retryable"] is True
+    assert "/Users/tester/adb" not in timed["output"]
+    assert "/Users/tester/adb" not in timed["error"]
+
+    async def _oserror_adb(
+        _clean_serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError(2, "No such file", "/Users/tester/adb")
+
+    monkeypatch.setattr(driver, "_adb", _oserror_adb)
+    os_err = await driver.open_app(serial, "com.devicelab.app")
+    assert os_err["ok"] is False
+    assert os_err["returncode"] == -1
+    assert os_err["output"] == "FileNotFoundError (errno=2)"
+    assert os_err["error"] == "FileNotFoundError (errno=2)"
+    assert os_err["error_code"] == ErrorCode.DRIVER_ACTION_FAILED
+    assert os_err["retryable"] is True
+    assert isinstance(os_err["recovery_hint"], str) and os_err["recovery_hint"]
+
+
+@pytest.mark.asyncio
+async def test_webapk_scope_regex_removed_and_metadata_lookup_bounded_concurrency_and_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import time
+
+    import backend.core.drivers.android_adb as adb_mod
+
+    assert not hasattr(adb_mod, "_WEBAPK_SCOPE_URL_RE")
+
+    driver = AndroidAdbDriver()
+    pkgs = [f"org.chromium.webapk.pkg{i:02d}_v2" for i in range(10)]
+    in_flight = 0
+    max_in_flight = 0
+
+    async def _concurrent_adb(
+        _clean_serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.02)
+            pkg = args[-1]
+            return subprocess.CompletedProcess(
+                args=list(args),
+                returncode=0,
+                stdout=f'Authority: "{pkg}.example.com:wildcard"\n',
+                stderr="",
+            )
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(driver, "_adb", _concurrent_adb)
+    resolved = await driver._resolve_webapk_metadata("mock-android-01", pkgs)
+    assert len(resolved) == 10
+    assert 2 <= max_in_flight <= adb_mod._WEBAPK_LOOKUP_CONCURRENCY
+
+    # Verify total budget caps stalled lookups while preserving fast results.
+    monkeypatch.setattr(adb_mod, "_WEBAPK_TOTAL_BUDGET_SEC", 0.12)
+    monkeypatch.setattr(adb_mod, "_WEBAPK_LOOKUP_TIMEOUT_SEC", 2.5)
+    fast_pkg = "org.chromium.webapk.fast001_v2"
+    slow_pkgs = [f"org.chromium.webapk.slow{i:02d}_v2" for i in range(6)]
+
+    async def _budget_adb(
+        _clean_serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        pkg = args[-1]
+        if pkg == fast_pkg:
+            return subprocess.CompletedProcess(
+                args=list(args),
+                returncode=0,
+                stdout='Authority: "x.com:wildcard"\n',
+                stderr="",
+            )
+        await asyncio.sleep(2.0)
+        return subprocess.CompletedProcess(args=list(args), returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(driver, "_adb", _budget_adb)
+    t0 = time.monotonic()
+    partial = await driver._resolve_webapk_metadata("mock-android-01", [fast_pkg, *slow_pkgs])
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.8
+    assert partial == {fast_pkg: {"host": "x.com", "source": "dumpsys_package"}}
+

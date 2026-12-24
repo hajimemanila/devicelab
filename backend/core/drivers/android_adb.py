@@ -38,6 +38,7 @@ from backend.core.errors import (
     DeviceLabDriverError,
     DeviceLabDriverTimeoutError,
     ErrorCode,
+    ensure_recovery_fields,
     format_returncode_error,
     format_subprocess_error,
 )
@@ -310,12 +311,10 @@ _PACKAGE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
 _WEBAPK_PREFIX = "org.chromium.webapk."
 _WEBAPK_MAX_LOOKUPS = 16
 _WEBAPK_LOOKUP_TIMEOUT_SEC = 2.5
+_WEBAPK_LOOKUP_CONCURRENCY = 4
+_WEBAPK_TOTAL_BUDGET_SEC = 5.0
 _WEBAPK_AUTHORITY_RE = re.compile(r'\bAuthority:\s*"([^"\s]+)"')
 _WEBAPK_HOST_RE = re.compile(r'\bhost:\s*"([^"\s]+)"', re.IGNORECASE)
-_WEBAPK_SCOPE_URL_RE = re.compile(
-    r"(?:org\.chromium\.webapk\.shell_apk\.scope|https?://)[^\s\"']*?(https?://([A-Za-z0-9.-]+(?::\d+)?))",
-    re.IGNORECASE,
-)
 
 
 def parse_webapk_host(dumpsys_output: str) -> str | None:
@@ -1754,29 +1753,53 @@ class AndroidAdbDriver:
         ][:_WEBAPK_MAX_LOOKUPS]
         if not candidates:
             return {}
+        sem = asyncio.Semaphore(_WEBAPK_LOOKUP_CONCURRENCY)
+        deadline = time.monotonic() + _WEBAPK_TOTAL_BUDGET_SEC
         resolved: dict[str, dict[str, str]] = {}
-        for pkg in candidates:
-            try:
-                res = await self._adb(
-                    clean_serial,
-                    "shell",
-                    "dumpsys",
-                    "package",
-                    pkg,
-                    timeout=_WEBAPK_LOOKUP_TIMEOUT_SEC,
-                )
-            except (subprocess.TimeoutExpired, OSError) as exc:
-                logger.warning(
-                    "WebAPK dumpsys lookup skipped for %s: %s",
-                    pkg,
-                    format_subprocess_error(exc),
-                )
-                continue
-            if res.returncode != 0:
-                continue
-            host = parse_webapk_host(res.stdout)
-            if host:
-                resolved[pkg] = {"host": host, "source": "dumpsys_package"}
+
+        async def _lookup_one(pkg: str) -> None:
+            async with sem:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                per_call_timeout = min(_WEBAPK_LOOKUP_TIMEOUT_SEC, remaining)
+                try:
+                    res = await asyncio.wait_for(
+                        self._adb(
+                            clean_serial,
+                            "shell",
+                            "dumpsys",
+                            "package",
+                            pkg,
+                            timeout=per_call_timeout,
+                        ),
+                        timeout=per_call_timeout,
+                    )
+                except (subprocess.TimeoutExpired, TimeoutError, OSError) as exc:
+                    err_detail = (
+                        format_subprocess_error(exc)
+                        if isinstance(exc, (subprocess.TimeoutExpired, OSError))
+                        else f"TimeoutError ({per_call_timeout:.2f}s)"
+                    )
+                    logger.warning(
+                        "WebAPK dumpsys lookup skipped for %s: %s",
+                        pkg,
+                        err_detail,
+                    )
+                    return
+                if res.returncode != 0:
+                    return
+                host = parse_webapk_host(res.stdout)
+                if host:
+                    resolved[pkg] = {"host": host, "source": "dumpsys_package"}
+
+        tasks = [asyncio.create_task(_lookup_one(pkg)) for pkg in candidates]
+        remaining_total = max(0.0, deadline - time.monotonic())
+        _done, pending = await asyncio.wait(tasks, timeout=remaining_total)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         return resolved
 
     async def list_apps(self, serial: str, *, include_system: bool = False) -> dict[str, Any]:
@@ -1848,40 +1871,82 @@ class AndroidAdbDriver:
                 "1",
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
+            err_msg = format_subprocess_error(exc)
+            is_timeout = isinstance(exc, subprocess.TimeoutExpired)
+            return ensure_recovery_fields(
+                {
+                    "serial": clean,
+                    "ok": False,
+                    "supported": True,
+                    "package_or_bundle_id": package_or_bundle_id,
+                    "returncode": -1,
+                    "output": err_msg,
+                    "error": err_msg,
+                },
+                default_error_code=(
+                    ErrorCode.WAIT_TIMEOUT if is_timeout else ErrorCode.DRIVER_ACTION_FAILED
+                ),
+                default_retryable_flag=True,
+                default_recovery_hint_text=(
+                    "App launch timed out; verify device responsiveness or call "
+                    "list_apps and retry."
+                    if is_timeout
+                    else "Verify ADB connectivity and retry open_app."
+                ),
+                tool_name="open_app",
+            )
+        stdout = (res.stdout or "").strip()
+        stderr = (res.stderr or "").strip()
+        combined_lower = f"{stdout}\n{stderr}".lower()
+        no_activity = (
+            "no activities found to run" in combined_lower
+            or "monkey aborted" in combined_lower
+        )
+        ok = res.returncode == 0 and not no_activity
+        if ok:
+            self._invalidate_qa_cache(clean)
             return {
+                "serial": clean,
+                "ok": True,
+                "supported": True,
+                "package_or_bundle_id": package_or_bundle_id,
+                "returncode": res.returncode,
+                "output": "",
+            }
+        logger.warning(
+            "adb open_app failed for %s (%s, rc=%s): %s",
+            clean,
+            package_or_bundle_id,
+            res.returncode,
+            (stderr or stdout)[:300],
+        )
+        output_msg = format_returncode_error("adb monkey", res.returncode)
+        if no_activity:
+            error_msg = f"No launchable activity found for {package_or_bundle_id!r}"
+            hint = (
+                "Verify the package ID with list_apps (or inspect app_candidates) "
+                "and retry open_app with an installed package."
+            )
+        else:
+            error_msg = output_msg
+            hint = (
+                "Verify the package ID with list_apps and device ADB state, then retry open_app."
+            )
+        return ensure_recovery_fields(
+            {
                 "serial": clean,
                 "ok": False,
                 "supported": True,
                 "package_or_bundle_id": package_or_bundle_id,
-                "returncode": -1,
-                "output": format_subprocess_error(exc),
-            }
-        stdout = (res.stdout or "").strip()
-        stderr = (res.stderr or "").strip()
-        combined_lower = f"{stdout}\n{stderr}".lower()
-        ok = (
-            res.returncode == 0
-            and "no activities found to run" not in combined_lower
-            and "monkey aborted" not in combined_lower
+                "returncode": res.returncode,
+                "output": output_msg,
+                "error": error_msg,
+            },
+            default_error_code=ErrorCode.DRIVER_ACTION_FAILED,
+            default_retryable_flag=True,
+            default_recovery_hint_text=hint,
+            tool_name="open_app",
         )
-        if ok:
-            self._invalidate_qa_cache(clean)
-        else:
-            logger.warning(
-                "adb open_app failed for %s (%s, rc=%s): %s",
-                clean,
-                package_or_bundle_id,
-                res.returncode,
-                (stderr or stdout)[:300],
-            )
-        return {
-            "serial": clean,
-            "ok": ok,
-            "supported": True,
-            "package_or_bundle_id": package_or_bundle_id,
-            "returncode": res.returncode,
-            "output": "" if ok else format_returncode_error("adb monkey", res.returncode),
-        }
 
     async def open_deep_link(self, serial: str, uri: str) -> dict[str, Any]:
         clean = validate_serial(serial)
