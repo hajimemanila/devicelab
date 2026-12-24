@@ -108,8 +108,9 @@ _DEFAULT_HINTS: dict[str, str] = {
         "touch."
     ),
     ErrorCode.STALL_CIRCUIT_BREAKER: (
-        "Repeated actions produced no screen change; change strategy, dismiss overlays, or "
-        "escalate to HITL."
+        "Repeated actions produced no screen change; recover via open_app, open_deep_link, "
+        "dismiss_keyboard, or handle_alert steps, pass reset_stall=True to retry with a new "
+        "strategy, or escalate to HITL."
     ),
     ErrorCode.WORKFLOW_STEP_FAILED: (
         "Inspect failed_step_index, failed_step_number, and remaining_steps to fix or resume the "

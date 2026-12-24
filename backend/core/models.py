@@ -355,6 +355,13 @@ class NativeWorkflowStep(BaseModel):
         default=None,
         description="When true, handle_alert succeeds even if no alert is shown (default true).",
     )
+    observe_delta: bool | None = Field(
+        default=None,
+        description=(
+            "Capture post-action screen delta and update stall state for tap_ocr or set_picker "
+            "(defaults to true in workflows)."
+        ),
+    )
 
 
 class WatcherTrigger(BaseModel):
