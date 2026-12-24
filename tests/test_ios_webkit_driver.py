@@ -916,4 +916,142 @@ async def test_web_open_and_inspect_skips_qa_cache_on_black_screen_or_eval_failu
     assert "mock-ios-udid-01" in driver._recent_qa_cache
 
 
+@pytest.mark.asyncio
+async def test_ios_webkit_driver_sanitizes_errors_across_methods(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from backend.core.errors import DeviceLabDriverError, ErrorCode
+
+    serial = "mock-ios-secret-udid-01"
+    secret_path = "/Users/tester/.devicelab/wda.sock"
+    secret_detail = f"raw failure at {secret_path} for {serial} stderr=secret-blob"
+
+    # Keep global semaphore concurrency invariant at 2.
+    monkeypatch.delenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", raising=False)
+    assert get_ios_screenshot_concurrency() == 2
+
+    class _ExplodingWda:
+        async def get_source(self) -> str:
+            raise OSError(61, secret_detail)
+
+        async def tap(self, _x: float, _y: float) -> dict[str, Any]:
+            raise RuntimeError(secret_detail)
+
+        async def swipe(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            raise RuntimeError(secret_detail)
+
+        async def dismiss_keyboard(self) -> dict[str, Any]:
+            raise RuntimeError(secret_detail)
+
+        async def accept_alert(self) -> dict[str, Any]:
+            raise RuntimeError(secret_detail)
+
+        async def _request_with_session(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            raise RuntimeError(secret_detail)
+
+        async def open_url(self, _url: str) -> dict[str, Any]:
+            raise RuntimeError(secret_detail)
+
+        async def launch_app(self, _bundle_id: str) -> dict[str, Any]:
+            raise RuntimeError(secret_detail)
+
+    driver = IosWebKitDriver(wda_client=_ExplodingWda())  # type: ignore[arg-type]
+
+    # take_screenshot: OSError and non-zero returncode omit raw path/stderr/serial
+    def _raise_os(*_a: Any, **_kw: Any) -> Any:
+        raise FileNotFoundError(2, secret_detail, secret_path)
+
+    monkeypatch.setattr(ios_mod.subprocess, "run", _raise_os)
+    with caplog.at_level("WARNING"), pytest.raises(DeviceLabDriverError) as exc_shot_os:
+        await driver.take_screenshot(serial)
+    assert exc_shot_os.value.error_code == ErrorCode.DRIVER_SCREENSHOT_FAILED  # type: ignore[attr-defined]
+    assert secret_path not in str(exc_shot_os.value)
+    assert "secret-blob" not in str(exc_shot_os.value)
+    assert "FileNotFoundError (errno=2)" in str(exc_shot_os.value)
+
+    monkeypatch.setattr(
+        ios_mod.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 1, stdout=b"", stderr=secret_detail.encode()
+        ),
+    )
+    with pytest.raises(DeviceLabDriverError, match=r"iOS screenshot capture failed \(rc=1\)") as e:
+        await driver.take_screenshot(serial)
+    assert secret_path not in str(e.value)
+    assert "secret-blob" not in str(e.value)
+
+    # get_ui_tree
+    with pytest.raises(DeviceLabDriverError, match="iOS WDA get_source failed") as exc_tree:
+        await driver.get_ui_tree(serial)
+    assert secret_path not in str(exc_tree.value)
+    assert "secret-blob" not in str(exc_tree.value)
+    assert "OSError (errno=61)" in str(exc_tree.value)
+
+    # tap_coordinates, swipe, set_soft_keyboard, handle_system_alert
+    tap_res = await driver.tap_coordinates(serial, 50.0, 50.0)
+    assert tap_res["ok"] is False
+    assert tap_res["reason"] == "wda_tap_failed: RuntimeError"
+
+    swipe_res = await driver.swipe(serial, 50.0, 70.0, 50.0, 30.0)
+    assert swipe_res["ok"] is False
+    assert swipe_res["reason"] == "wda_swipe_failed: RuntimeError"
+
+    kb_res = await driver.set_soft_keyboard(serial, visible=False)
+    assert kb_res["ok"] is False
+    assert kb_res["reason"] == "wda_dismiss_keyboard_failed: RuntimeError"
+
+    alert_res = await driver.handle_system_alert(serial, "accept")
+    assert alert_res["ok"] is False
+    assert alert_res["error"] == "RuntimeError"
+
+    # keyevent (F5 and PAGE_DOWN)
+    async def _fail_ws(*_a: Any, **_kw: Any) -> str:
+        raise RuntimeError(secret_detail)
+
+    monkeypatch.setattr(driver, "_resolve_debugger_ws_url", _fail_ws)
+    f5_res = await driver.keyevent(serial, "KEYCODE_F5")
+    assert f5_res["status"] == "unsupported_tier2_keyevent"
+    assert "iwdp_unavailable: RuntimeError" in f5_res["reason"]
+    assert "wda_cmd_r_failed: RuntimeError" in f5_res["reason"]
+    assert "wda_pull_refresh_failed: RuntimeError" in f5_res["reason"]
+    assert secret_path not in f5_res["reason"]
+
+    pgdn_res = await driver.keyevent(serial, "KEYCODE_PAGE_DOWN")
+    assert pgdn_res["reason"] == "wda_swipe_failed: RuntimeError"
+
+    # web_open_and_inspect
+    async def _fake_ws(*_a: Any, **_kw: Any) -> str:
+        return "ws://127.0.0.1:9221/devtools/page/1"
+
+    async def _fail_cmds(*_a: Any, **_kw: Any) -> list[dict[str, Any]]:
+        raise RuntimeError(secret_detail)
+
+    async def _ok_shot(_serial: str) -> bytes:
+        return make_solid_png((20, 40, 60), width=40, height=40)
+
+    monkeypatch.setattr(driver, "_resolve_debugger_ws_url", _fake_ws)
+    monkeypatch.setattr(driver, "_send_inspector_commands", _fail_cmds)
+    monkeypatch.setattr(driver, "take_screenshot", _ok_shot)
+    web_res = await driver.web_open_and_inspect(serial, "https://example.com")
+    nav_err = getattr(web_res, "navigation_error", "") or ""
+    assert "WDA open_url failed: RuntimeError" in nav_err
+    assert "WebKit Inspector failed: RuntimeError" in nav_err
+    assert secret_path not in nav_err
+    assert "secret-blob" not in nav_err
+
+    # open_app and open_deep_link
+    app_res = await driver.open_app(serial, "com.apple.mobilesafari")
+    assert app_res["ok"] is False
+    assert app_res["reason"] == "RuntimeError"
+
+    dl_res = await driver.open_deep_link(serial, "https://example.com/deep")
+    assert dl_res["ok"] is False
+    assert dl_res["error"] == "RuntimeError"
+
+    # Server logs still received raw diagnostics for operators.
+    assert any("secret-blob" in rec.message for rec in caplog.records)
+
+
 

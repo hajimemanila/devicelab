@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import subprocess
 from collections.abc import Sequence
 from enum import StrEnum
 from typing import Any
@@ -249,6 +250,61 @@ def _redact_host_paths(text: str) -> str:
     redacted = _WINDOWS_PATH_RE.sub(REDACTED_PATH_PLACEHOLDER, redacted)
     redacted = _POSIX_HOST_PATH_RE.sub(REDACTED_PATH_PLACEHOLDER, redacted)
     return redacted
+
+
+def format_subprocess_error(exc: OSError | subprocess.SubprocessError) -> str:
+    """Format a subprocess/OS exception without leaking command arrays, host paths, or tokens."""
+    if isinstance(exc, subprocess.TimeoutExpired) and exc.timeout is not None:
+        return f"TimeoutExpired ({exc.timeout}s)"
+    errno = getattr(exc, "errno", None)
+    if isinstance(errno, int) and not isinstance(errno, bool):
+        return f"{type(exc).__name__} (errno={errno})"
+    return type(exc).__name__
+
+
+def format_returncode_error(operation: str, returncode: int) -> str:
+    """Format a non-zero subprocess exit without leaking raw stdout, stderr, paths, or serials."""
+    op = str(operation).strip() or "command"
+    return f"{op} failed (rc={int(returncode)})"
+
+
+def format_safe_exception(
+    exc: BaseException,
+    *,
+    allow_safe_message: bool = False,
+) -> str:
+    """Format an exception without leaking raw subprocess output, host paths, or internals.
+
+    - Subprocess errors and generic OS errors (excluding ``PermissionError``) collapse to
+      ``format_subprocess_error(exc)``.
+    - ``sqlite3.Error`` collapses to its exception class name.
+    - Known validation/permission/key errors (``ValueError``, ``PermissionError``, ``KeyError``)
+      and exceptions with attached ``error_code`` metadata preserve their client-safe message
+      with host paths redacted (falling back to the class name when empty).
+    - Other unexpected exceptions collapse to their class name unless ``allow_safe_message`` is
+      True (in which case ``sanitize_error_message(exc)`` is used).
+    """
+    if isinstance(exc, subprocess.SubprocessError):
+        return format_subprocess_error(exc)
+    if isinstance(exc, sqlite3.Error):
+        return type(exc).__name__
+    if isinstance(exc, PermissionError) and getattr(exc, "errno", None) is None:
+        raw = str(exc).strip()
+        return _redact_host_paths(raw) if raw else type(exc).__name__
+    if isinstance(exc, (ValueError, KeyError)):
+        raw = str(exc).strip()
+        return _redact_host_paths(raw) if raw else type(exc).__name__
+    has_attached_code = isinstance(getattr(exc, "error_code", None), str) and bool(
+        str(getattr(exc, "error_code", "")).strip()
+    )
+    if has_attached_code:
+        raw = str(exc).strip()
+        return _redact_host_paths(raw) if raw else type(exc).__name__
+    if isinstance(exc, OSError):
+        return format_subprocess_error(exc)
+    if allow_safe_message:
+        return sanitize_error_message(exc)
+    return type(exc).__name__
 
 
 def sanitize_error_message(

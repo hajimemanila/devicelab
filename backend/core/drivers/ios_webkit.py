@@ -23,7 +23,14 @@ from typing import Any, Literal
 import websockets
 
 from backend.core.drivers.base import VISUAL_QA_JS, build_qa_issues, is_black_screen
-from backend.core.errors import DeviceLabDriverError, DeviceLabDriverTimeoutError, ErrorCode
+from backend.core.errors import (
+    DeviceLabDriverError,
+    DeviceLabDriverTimeoutError,
+    ErrorCode,
+    format_returncode_error,
+    format_safe_exception,
+    format_subprocess_error,
+)
 from backend.core.models import (
     BBox,
     DeviceFormFactor,
@@ -721,22 +728,29 @@ class IosWebKitDriver:
                         env=env,
                     )
                 except subprocess.TimeoutExpired as exc:
+                    logger.warning("iOS screenshot capture timed out for %s: %s", clean, exc)
                     raise DeviceLabDriverTimeoutError(
                         "iOS screenshot capture timed out",
                         error_code=ErrorCode.DRIVER_SCREENSHOT_FAILED,
                         retryable=True,
                     ) from exc
                 except (FileNotFoundError, OSError) as exc:
+                    logger.warning("iOS screenshot capture failed for %s: %s", clean, exc)
                     raise DeviceLabDriverError(
-                        f"iOS screenshot capture failed: {exc}",
+                        f"iOS screenshot capture failed: {format_subprocess_error(exc)}",
                         error_code=ErrorCode.DRIVER_SCREENSHOT_FAILED,
                         retryable=True,
                     ) from exc
                 if proc.returncode != 0 or not out_path.is_file():
                     stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
-                    detail = f": {stderr_text[:160]}" if stderr_text else ""
+                    logger.warning(
+                        "iOS screenshot capture failed for %s (rc=%s): %s",
+                        clean,
+                        proc.returncode,
+                        stderr_text[:300],
+                    )
                     raise DeviceLabDriverError(
-                        f"iOS screenshot capture failed (rc={proc.returncode}){detail}",
+                        format_returncode_error("iOS screenshot capture", proc.returncode),
                         error_code=ErrorCode.DRIVER_SCREENSHOT_FAILED,
                         retryable=True,
                     )
@@ -982,7 +996,7 @@ class IosWebKitDriver:
         except Exception as exc:
             logger.warning("iOS WDA get_source failed for %s: %s", clean, exc)
             raise DeviceLabDriverError(
-                f"iOS WDA get_source failed: {exc}",
+                f"iOS WDA get_source failed: {format_safe_exception(exc)}",
                 error_code=ErrorCode.DRIVER_WDA_UNAVAILABLE,
                 retryable=True,
             ) from exc
@@ -1175,7 +1189,7 @@ class IosWebKitDriver:
             return {
                 "status": "error",
                 "ok": False,
-                "reason": f"wda_tap_failed: {exc}",
+                "reason": f"wda_tap_failed: {format_safe_exception(exc)}",
             }
         self._invalidate_qa_cache(clean)
         extra = wda_res if isinstance(wda_res, dict) else {}
@@ -1219,7 +1233,7 @@ class IosWebKitDriver:
             return {
                 "status": "error",
                 "ok": False,
-                "reason": f"wda_swipe_failed: {exc}",
+                "reason": f"wda_swipe_failed: {format_safe_exception(exc)}",
             }
         self._invalidate_qa_cache(clean)
         extra = wda_res if isinstance(wda_res, dict) else {}
@@ -1256,7 +1270,7 @@ class IosWebKitDriver:
                 "status": "error",
                 "ok": False,
                 "serial": clean,
-                "reason": f"wda_dismiss_keyboard_failed: {exc}",
+                "reason": f"wda_dismiss_keyboard_failed: {format_safe_exception(exc)}",
             }
         self._invalidate_qa_cache(clean)
         extra = wda_res if isinstance(wda_res, dict) else {}
@@ -1317,7 +1331,7 @@ class IosWebKitDriver:
                 "status": "error",
                 "serial": clean,
                 "action": clean_action,
-                "error": str(exc),
+                "error": format_safe_exception(exc),
             }
         if clean_action in {"accept", "dismiss"}:
             self._invalidate_qa_cache(clean)
@@ -1633,7 +1647,7 @@ class IosWebKitDriver:
                 ws_url = await self._resolve_debugger_ws_url(clean)
             except Exception as exc:
                 logger.warning("iOS iwdp lookup failed for %s: %s", clean, exc)
-                reload_error = f"iwdp_unavailable: {exc}"
+                reload_error = f"iwdp_unavailable: {format_safe_exception(exc)}"
             if ws_url:
                 try:
                     replies = await self._send_inspector_commands(
@@ -1645,7 +1659,13 @@ class IosWebKitDriver:
                             for r in replies
                             if isinstance(r, dict) and "error" in r
                         )
-                        reload_error = f"iwdp_reload_error: {err}"
+                        logger.warning("iOS Page.reload returned error for %s: %s", clean, err)
+                        err_code = err.get("code") if isinstance(err, dict) else None
+                        reload_error = (
+                            f"iwdp_reload_error (code={err_code})"
+                            if isinstance(err_code, int) and not isinstance(err_code, bool)
+                            else "iwdp_reload_error"
+                        )
                     else:
                         self._invalidate_qa_cache(clean)
                         return {
@@ -1656,7 +1676,7 @@ class IosWebKitDriver:
                         }
                 except Exception as exc:
                     logger.warning("iOS Page.reload failed for %s: %s", clean, exc)
-                    reload_error = f"iwdp_reload_failed: {exc}"
+                    reload_error = f"iwdp_reload_failed: {format_safe_exception(exc)}"
             elif reload_error is None:
                 reload_error = "no_webkit_inspector_target"
 
@@ -1682,7 +1702,7 @@ class IosWebKitDriver:
                 cmd_r_error = "wda_cmd_r_unavailable"
             except Exception as exc:
                 logger.warning("iOS WDA Cmd+R failed for %s: %s", clean, exc)
-                cmd_r_error = f"wda_cmd_r_failed: {exc}"
+                cmd_r_error = f"wda_cmd_r_failed: {format_safe_exception(exc)}"
 
             # 3. Fall back to WDA Pull-to-Refresh swipe when iwdp and Cmd+R are unavailable.
             fx, fy, tx, ty = _IOS_PULL_REFRESH_SWIPE_NORM
@@ -1697,7 +1717,8 @@ class IosWebKitDriver:
                 return {
                     "status": "unsupported_tier2_keyevent",
                     "reason": (
-                        f"{reload_error}; {cmd_r_error}; wda_pull_refresh_failed: {exc}"
+                        f"{reload_error}; {cmd_r_error}; "
+                        f"wda_pull_refresh_failed: {format_safe_exception(exc)}"
                     ),
                 }
             self._invalidate_qa_cache(clean)
@@ -1721,7 +1742,7 @@ class IosWebKitDriver:
                 logger.warning("iOS WDA swipe failed for %s (%s): %s", clean, clean_code, exc)
                 return {
                     "status": "unsupported_tier2_keyevent",
-                    "reason": f"wda_swipe_failed: {exc}",
+                    "reason": f"wda_swipe_failed: {format_safe_exception(exc)}",
                 }
             self._invalidate_qa_cache(clean)
             extra = swipe_res if isinstance(swipe_res, dict) else {}
@@ -1854,7 +1875,8 @@ class IosWebKitDriver:
                         "WebKit Inspector post-WDA evaluation failed for %s: %s", clean, exc
                     )
         except Exception as exc:
-            wda_error = f"WDA open_url failed: {exc}"
+            logger.warning("iOS WDA open_url failed for %s: %s", clean, exc)
+            wda_error = f"WDA open_url failed: {format_safe_exception(exc)}"
 
         # 2. Fallback to WebKit Inspector Page.navigate when WDA is unavailable.
         if not navigated:
@@ -1869,7 +1891,12 @@ class IosWebKitDriver:
                     navigated = True
                     navigation_method = "webkit_inspector"
                 except Exception as exc:
-                    navigation_error = f"WebKit Inspector failed: {exc}; {wda_error}"
+                    logger.warning(
+                        "WebKit Inspector navigation failed for %s: %s", clean, exc
+                    )
+                    navigation_error = (
+                        f"WebKit Inspector failed: {format_safe_exception(exc)}; {wda_error}"
+                    )
             else:
                 navigation_error = f"WebKit Inspector target unavailable; {wda_error}"
 
@@ -2037,11 +2064,20 @@ class IosWebKitDriver:
                         clean,
                         exc,
                     )
+        if last_exc is not None:
+            logger.warning(
+                "iOS WDA open_app failed for %s (%s): %s",
+                clean,
+                package_or_bundle_id,
+                last_exc,
+            )
         return {
             "serial": clean,
             "ok": False,
             "supported": True,
-            "reason": str(last_exc) if last_exc is not None else "WDA launch failed",
+            "reason": (
+                format_safe_exception(last_exc) if last_exc is not None else "WDA launch failed"
+            ),
             "package_or_bundle_id": package_or_bundle_id,
         }
 
@@ -2051,11 +2087,12 @@ class IosWebKitDriver:
         try:
             wda = self._get_wda_client(clean)
         except Exception as exc:
+            logger.warning("iOS WDA client lookup failed for %s: %s", clean, exc)
             return {
                 "ok": False,
                 "serial": clean,
                 "uri": safe_uri,
-                "error": str(exc),
+                "error": format_safe_exception(exc),
             }
         if wda is None:
             return {
@@ -2083,11 +2120,12 @@ class IosWebKitDriver:
             else:
                 wda_res = await open_url_fn(safe_uri)
         except Exception as exc:
+            logger.warning("iOS WDA open_deep_link failed for %s: %s", clean, exc)
             return {
                 "ok": False,
                 "serial": clean,
                 "uri": safe_uri,
-                "error": str(exc),
+                "error": format_safe_exception(exc),
             }
         self._invalidate_qa_cache(clean)
         return {

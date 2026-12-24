@@ -317,12 +317,14 @@ async def test_android_adb_driver_failure_and_timeout_handling(
     apps_err = await driver.list_apps("mock-android-01")
     assert apps_err["ok"] is False
     assert apps_err["apps"] == []
-    assert "device offline" in apps_err["error"]
+    assert apps_err["error"] == "adb pm list packages failed (rc=1)"
+    assert "device offline" not in apps_err["error"]
 
     notifs_err = await driver.get_notifications("mock-android-01")
     assert notifs_err["ok"] is False
     assert notifs_err["notifications"] == []
-    assert "device offline" in notifs_err["error"]
+    assert notifs_err["error"] == "adb dumpsys notification failed (rc=1)"
+    assert "device offline" not in notifs_err["error"]
 
     monkey_aborted = await driver.open_app("mock-android-01", "com.devicelab.app")
     assert monkey_aborted["ok"] is False
@@ -365,7 +367,8 @@ async def test_ios_wda_fallback_and_mock_direct_validation() -> None:
     fail_res = await ios_fail.open_app("mock-ios-01", "com.apple.mobilesafari")
     assert fail_res["ok"] is False
     assert fail_res["supported"] is True
-    assert "WDA down" in fail_res["reason"]
+    assert fail_res["reason"] == "RuntimeError"
+    assert "WDA down" not in fail_res["reason"]
 
     mock = MockFleetDriver()
     with pytest.raises(ValueError, match="include_system"):
@@ -545,3 +548,118 @@ async def test_android_list_apps_omits_webapk_metadata_when_absent_or_failed(
     assert res_to["apps"] == [webapk_fail]
     assert res_to["count"] == 1
     assert "webapk_metadata" not in res_to
+
+
+@pytest.mark.asyncio
+async def test_android_adb_driver_sanitizes_screenshot_wifi_forward_and_nonzero_exits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.core.errors import DeviceLabDriverError, DeviceLabDriverTimeoutError, ErrorCode
+
+    host_adb = "/Users/tester/Library/Android/sdk/platform-tools/adb"
+    serial = "mock-android-secret-99"
+    secret_stderr = f"fatal: {host_adb} failed for {serial} token=secret-xyz"
+    driver = AndroidAdbDriver(adb_bin=host_adb)
+
+    # 1. take_screenshot: OSError, TimeoutExpired, non-zero rc
+    def _raise_oserror(*_a: Any, **_kw: Any) -> Any:
+        raise FileNotFoundError(2, f"No such file: {host_adb}", host_adb)
+
+    monkeypatch.setattr(subprocess, "run", _raise_oserror)
+    with pytest.raises(DeviceLabDriverError) as exc_os:
+        await driver.take_screenshot(serial)
+    assert exc_os.value.error_code == ErrorCode.DRIVER_SCREENSHOT_FAILED  # type: ignore[attr-defined]
+    assert exc_os.value.retryable is True  # type: ignore[attr-defined]
+    assert host_adb not in str(exc_os.value)
+    assert serial not in str(exc_os.value)
+    assert "FileNotFoundError (errno=2)" in str(exc_os.value)
+
+    def _raise_timeout(*_a: Any, **_kw: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd=[host_adb, "-s", serial], timeout=15.0)
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    with pytest.raises(DeviceLabDriverTimeoutError) as exc_to:
+        await driver.take_screenshot(serial)
+    assert exc_to.value.error_code == ErrorCode.DRIVER_SCREENSHOT_FAILED  # type: ignore[attr-defined]
+    assert serial not in str(exc_to.value)
+    assert host_adb not in str(exc_to.value)
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **_kw: subprocess.CompletedProcess(
+            a[0], 1, stdout=b"", stderr=secret_stderr.encode()
+        ),
+    )
+    with pytest.raises(DeviceLabDriverError, match=r"screencap failed \(rc=1\)") as exc_rc:
+        await driver.take_screenshot(serial)
+    assert exc_rc.value.error_code == ErrorCode.DRIVER_SCREENSHOT_FAILED  # type: ignore[attr-defined]
+    assert serial not in str(exc_rc.value)
+    assert host_adb not in str(exc_rc.value)
+    assert "secret-xyz" not in str(exc_rc.value)
+
+    # 2. _forward_cdp_port: non-zero rc, OSError
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **_kw: subprocess.CompletedProcess(
+            a[0], 1, stdout="", stderr=secret_stderr
+        ),
+    )
+    with pytest.raises(DeviceLabDriverError, match=r"adb forward failed \(rc=1\)") as exc_fwd:
+        await driver._forward_cdp_port(serial)
+    assert serial not in str(exc_fwd.value)
+    assert "secret-xyz" not in str(exc_fwd.value)
+
+    monkeypatch.setattr(subprocess, "run", _raise_oserror)
+    with pytest.raises(DeviceLabDriverError) as exc_fwd_os:
+        await driver._forward_cdp_port(serial)
+    assert host_adb not in str(exc_fwd_os.value)
+    assert serial not in str(exc_fwd_os.value)
+
+    # 3. enable_wifi_adb: ip addr failure, tcpip failure, connect failure
+    async def _fail_ip(
+        _clean: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 2, stdout="", stderr=secret_stderr)
+
+    monkeypatch.setattr(driver, "_adb", _fail_ip)
+    with pytest.raises(DeviceLabDriverError, match=r"adb ip addr failed \(rc=2\)") as exc_ip:
+        await driver.enable_wifi_adb(serial)
+    assert serial not in str(exc_ip.value)
+    assert "secret-xyz" not in str(exc_ip.value)
+
+    with pytest.raises(DeviceLabDriverError, match=r"adb tcpip failed \(rc=2\)") as exc_tcp:
+        await driver.enable_wifi_adb(serial, host="192.168.1.50", port=5555)
+    assert serial not in str(exc_tcp.value)
+    assert "secret-xyz" not in str(exc_tcp.value)
+
+    async def _ok_adb(
+        _clean: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(driver, "_adb", _ok_adb)
+    monkeypatch.setattr(
+        driver,
+        "_run_adb_global",
+        lambda *a, **_kw: subprocess.CompletedProcess(a, 1, stdout=secret_stderr, stderr=""),
+    )
+    with pytest.raises(DeviceLabDriverError, match=r"adb connect failed \(rc=1\)") as exc_conn:
+        await driver.enable_wifi_adb(serial, host="192.168.1.50", port=5555)
+    assert serial not in str(exc_conn.value)
+    assert "secret-xyz" not in str(exc_conn.value)
+
+    # 4. Non-zero exits in list_apps, open_app, open_deep_link, get_notifications
+    monkeypatch.setattr(driver, "_adb", _fail_ip)
+    for res, field in (
+        (await driver.list_apps(serial), "error"),
+        (await driver.open_app(serial, "com.devicelab.app"), "output"),
+        (await driver.open_deep_link(serial, "myapp://open?token=secret-xyz"), "error"),
+        (await driver.get_notifications(serial), "error"),
+    ):
+        assert res["ok"] is False
+        assert "rc=2" in res[field]
+        assert host_adb not in res[field]
+        assert serial not in res[field]
+        assert "secret-xyz" not in res[field]
