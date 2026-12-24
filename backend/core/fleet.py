@@ -1436,16 +1436,7 @@ class Fleet:
             if self._discovery_inflight is current_task:
                 self._discovery_inflight = None
 
-    async def list_devices(self, *, force_refresh: bool = False) -> list[DeviceInfo]:
-        if (
-            not force_refresh
-            and self._discovery_cache is not None
-            and self._discovery_cache_updated_at is not None
-            and (time.monotonic() - self._discovery_cache_updated_at)
-            < self._discovery_cache_ttl_sec
-        ):
-            return self._materialize_devices(self._discovery_cache)
-
+    async def _refresh_discovery_cache(self) -> list[DeviceInfo]:
         task = self._discovery_inflight
         if task is None or task.done():
             generation = self._discovery_generation
@@ -1455,6 +1446,13 @@ class Fleet:
 
         snapshot = await asyncio.shield(task)
         return self._materialize_devices(snapshot)
+
+    async def list_devices(self, *, force_refresh: bool = False) -> list[DeviceInfo]:
+        if not force_refresh and self._has_fresh_discovery_cache():
+            assert self._discovery_cache is not None
+            return self._materialize_devices(self._discovery_cache)
+
+        return await self._refresh_discovery_cache()
 
     @staticmethod
     def _validate_device_query(serial_or_query: Any) -> str:
@@ -1527,11 +1525,11 @@ class Fleet:
         if not query:
             if not allow_single_fallback:
                 raise ValueError("Invalid device serial")
-            used_warm_cache = self._has_fresh_discovery_cache()
-            if used_warm_cache:
-                devices = await self.list_devices()
+            if self._has_fresh_discovery_cache():
+                assert self._discovery_cache is not None
+                devices = self._materialize_devices(self._discovery_cache)
                 if not devices:
-                    devices = await self.list_devices(force_refresh=True)
+                    devices = await self._refresh_discovery_cache()
             else:
                 devices = self._materialize_devices(await self.driver.list_devices())
             if len(devices) == 1:
@@ -1544,11 +1542,12 @@ class Fleet:
             raise DeviceNotFoundError("", device_candidates=[])
 
         if self._has_fresh_discovery_cache():
-            devices = await self.list_devices()
+            assert self._discovery_cache is not None
+            devices = self._materialize_devices(self._discovery_cache)
             matched = self._match_device_query(query, devices)
             if matched is not None:
                 return validate_serial(matched.serial), None
-            devices = await self.list_devices(force_refresh=True)
+            devices = await self._refresh_discovery_cache()
             matched = self._match_device_query(query, devices)
             if matched is not None:
                 return validate_serial(matched.serial), None
