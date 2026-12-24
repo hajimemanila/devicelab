@@ -374,3 +374,79 @@ async def test_ios_wda_fallback_and_mock_direct_validation() -> None:
         await mock.open_app("mock-android-01", "bad;pkg")
     with pytest.raises(ValueError, match="limit"):
         await mock.get_notifications("mock-android-01", limit=True)  # type: ignore[arg-type]
+
+
+async def test_android_adb_driver_sanitizes_timeout_and_oserror_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host_adb = "/Users/tester/Library/Android/sdk/platform-tools/adb"
+    serial = "mock-android-01"
+    secret_token = "supersecret-token-99"
+    deep_link = f"myapp://callback?token={secret_token}"
+    driver = AndroidAdbDriver(adb_bin=host_adb)
+
+    async def _timeout_adb(
+        clean_serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(
+            cmd=[host_adb, "-s", clean_serial, *args],
+            timeout=timeout,
+        )
+
+    monkeypatch.setattr(driver, "_adb", _timeout_adb)
+
+    apps_to = await driver.list_apps(serial)
+    assert apps_to["ok"] is False
+    assert apps_to["error"] == "TimeoutExpired (15.0s)"
+    assert host_adb not in apps_to["error"]
+    assert serial not in apps_to["error"]
+
+    open_to = await driver.open_app(serial, "com.devicelab.app")
+    assert open_to["ok"] is False
+    assert open_to["returncode"] == -1
+    assert open_to["output"] == "TimeoutExpired (15.0s)"
+    assert host_adb not in open_to["output"]
+    assert serial not in open_to["output"]
+
+    dl_to = await driver.open_deep_link(serial, deep_link)
+    assert dl_to["ok"] is False
+    assert dl_to["error"] == "TimeoutExpired (15.0s)"
+    assert host_adb not in dl_to["error"]
+    assert serial not in dl_to["error"]
+    assert secret_token not in dl_to["error"]
+
+    notif_to = await driver.get_notifications(serial)
+    assert notif_to["ok"] is False
+    assert notif_to["error"] == "TimeoutExpired (15.0s)"
+    assert host_adb not in notif_to["error"]
+    assert serial not in notif_to["error"]
+
+    async def _fnf_adb(
+        _clean_serial: str, *_args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError(2, "No such file or directory", host_adb)
+
+    monkeypatch.setattr(driver, "_adb", _fnf_adb)
+    for res, field in (
+        (await driver.list_apps(serial), "error"),
+        (await driver.open_app(serial, "com.devicelab.app"), "output"),
+        (await driver.open_deep_link(serial, deep_link), "error"),
+        (await driver.get_notifications(serial), "error"),
+    ):
+        assert res["ok"] is False
+        assert res[field] == "FileNotFoundError (errno=2)"
+        assert host_adb not in res[field]
+        assert secret_token not in res[field]
+
+    async def _plain_oserror_adb(
+        _clean_serial: str, *_args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        raise OSError(f"exec failed for {host_adb} with {secret_token}")
+
+    monkeypatch.setattr(driver, "_adb", _plain_oserror_adb)
+    plain_res = await driver.open_deep_link(serial, deep_link)
+    assert plain_res["ok"] is False
+    assert plain_res["error"] == "OSError"
+    assert host_adb not in plain_res["error"]
+    assert secret_token not in plain_res["error"]
+

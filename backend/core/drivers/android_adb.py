@@ -60,6 +60,16 @@ from backend.core.wifi_store import (
 
 logger = logging.getLogger(__name__)
 
+
+def _format_subprocess_error(exc: OSError | subprocess.SubprocessError) -> str:
+    """Format a subprocess/OS exception without leaking command arrays, host paths, or tokens."""
+    if isinstance(exc, subprocess.TimeoutExpired) and exc.timeout is not None:
+        return f"TimeoutExpired ({exc.timeout}s)"
+    errno = getattr(exc, "errno", None)
+    if isinstance(errno, int) and not isinstance(errno, bool):
+        return f"{type(exc).__name__} (errno={errno})"
+    return type(exc).__name__
+
 _PUSH_UPDATE_PACKAGES = frozenset({"com.discord"})
 _OVERVIEW_SCROLL_SWIPE_X_PCT = 50.0
 # (x1_pct, y1_pct, x2_pct, y2_pct, duration_ms)
@@ -1052,12 +1062,7 @@ class AndroidAdbDriver:
             try:
                 res = await self._adb(clean, *cmd, timeout=5.0)
             except (OSError, subprocess.SubprocessError) as exc:
-                if isinstance(exc, subprocess.TimeoutExpired) and exc.timeout is not None:
-                    last_error = f"TimeoutExpired ({exc.timeout}s)"
-                elif isinstance(getattr(exc, "errno", None), int):
-                    last_error = f"{type(exc).__name__} (errno={exc.errno})"
-                else:
-                    last_error = type(exc).__name__
+                last_error = _format_subprocess_error(exc)
                 last_exc = exc
                 continue
             if res.returncode != 0:
@@ -1624,7 +1629,7 @@ class AndroidAdbDriver:
                 "include_system": include_system,
                 "apps": [],
                 "count": 0,
-                "error": str(exc),
+                "error": _format_subprocess_error(exc),
             }
         if res.returncode != 0:
             err = (res.stderr or res.stdout or f"adb exited with {res.returncode}").strip()
@@ -1671,7 +1676,7 @@ class AndroidAdbDriver:
                 "supported": True,
                 "package_or_bundle_id": package_or_bundle_id,
                 "returncode": -1,
-                "output": str(exc),
+                "output": _format_subprocess_error(exc),
             }
         stdout = (res.stdout or "").strip()
         stderr = (res.stderr or "").strip()
@@ -1713,7 +1718,7 @@ class AndroidAdbDriver:
                 "serial": clean,
                 "uri": safe_uri,
                 "driver": "android_adb",
-                "error": str(exc),
+                "error": _format_subprocess_error(exc),
             }
         stdout = (res.stdout or "").strip()
         stderr = (res.stderr or "").strip()
@@ -1752,7 +1757,7 @@ class AndroidAdbDriver:
                 "supported": True,
                 "notifications": [],
                 "count": 0,
-                "error": str(exc),
+                "error": _format_subprocess_error(exc),
             }
         if res.returncode != 0:
             err = (res.stderr or res.stdout or f"adb exited with {res.returncode}").strip()

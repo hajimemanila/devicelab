@@ -66,7 +66,7 @@ def validate_keycode(keycode: str | int) -> str:
 def validate_serial(serial: str) -> str:
     """Validate a device serial to prevent shell injection and path traversal."""
     if not isinstance(serial, str) or not _SERIAL_RE.fullmatch(serial) or ".." in serial:
-        raise ValueError(f"Invalid device serial: {serial!r}")
+        raise ValueError("Invalid device serial")
     return serial
 
 
@@ -99,17 +99,17 @@ MAX_DEEP_LINK_LENGTH = 2048
 def validate_url(url: str) -> str:
     """Validate an HTTP/HTTPS URL with non-empty host and no control characters."""
     if not isinstance(url, str) or not url or any(ord(ch) < 32 for ch in url):
-        raise ValueError(f"Invalid URL: {url!r}")
+        raise ValueError("Invalid URL")
     parsed = urlparse(url.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(f"Only http/https URLs with a host are allowed: {url!r}")
+        raise ValueError("Only http/https URLs with a host are allowed")
     return url.strip()
 
 
 def validate_deep_link(uri: str) -> str:
     """Validate an http(s) or custom-scheme deep link URI without shell metacharacters."""
     if not isinstance(uri, str):
-        raise ValueError(f"Invalid deep link URI: {uri!r}")
+        raise ValueError("Invalid deep link URI")
     cleaned = uri.strip()
     if not cleaned:
         raise ValueError("Invalid deep link URI: must not be empty")
@@ -124,15 +124,15 @@ def validate_deep_link(uri: str) -> str:
     parsed = urlparse(cleaned)
     scheme = parsed.scheme
     if not scheme or not _DEEP_LINK_SCHEME_RE.fullmatch(scheme):
-        raise ValueError(f"Invalid deep link URI scheme: {scheme!r}")
+        raise ValueError("Invalid deep link URI scheme")
     scheme_lower = scheme.lower()
     if scheme_lower in _FORBIDDEN_DEEP_LINK_SCHEMES:
         raise ValueError(f"Forbidden deep link URI scheme: {scheme!r}")
     if scheme_lower in {"http", "https"}:
         if not parsed.netloc:
-            raise ValueError(f"Deep link {scheme} URI requires a host: {cleaned!r}")
+            raise ValueError(f"Deep link {scheme} URI requires a host")
     elif not parsed.netloc and not parsed.path:
-        raise ValueError(f"Custom-scheme deep link URI requires netloc or path: {cleaned!r}")
+        raise ValueError("Custom-scheme deep link URI requires netloc or path")
     return cleaned
 
 
