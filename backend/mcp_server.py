@@ -7,6 +7,7 @@ import asyncio
 import functools
 import logging
 import os
+import sqlite3
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
@@ -933,6 +934,26 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
         )
 
 
+def _format_automation_error(exc: Exception) -> str:
+    """Format an automation tool exception without leaking host paths or internal state."""
+    if isinstance(exc, (KeyError, ValueError)):
+        return str(exc)
+    if isinstance(exc, (OSError, sqlite3.Error)):
+        return type(exc).__name__
+    return type(exc).__name__
+
+
+def _automation_error_response(exc: Exception) -> dict[str, Any]:
+    """Build a sanitized failure response for MCP automation tool handlers."""
+    default_code = (
+        ErrorCode.INVALID_ARGUMENT
+        if isinstance(exc, (KeyError, ValueError))
+        else ErrorCode.INTERNAL_ERROR
+    )
+    rec = recovery_from_exception(exc, default_error_code=default_code)
+    return {"ok": False, "error": _format_automation_error(exc), **rec}
+
+
 def _register_automation_tools(
     _register_tool: _ToolRegistrar,
     automation_runner: Any | None,
@@ -946,7 +967,10 @@ def _register_automation_tools(
                 "Automation runner is not configured",
                 ErrorCode.AUTOMATION_NOT_CONFIGURED,
             )
-        return {"ok": True, **automation_runner.snapshot()}
+        try:
+            return {"ok": True, **automation_runner.snapshot()}
+        except Exception as exc:
+            return _automation_error_response(exc)
 
     @_register_tool(
         "Enable or disable an automation plugin for a specific device serial."
@@ -968,9 +992,8 @@ def _register_automation_tools(
             clean = validate_serial(serial)
             clean_script_id = script_id.strip()
             result = automation_runner.set_enabled(clean, clean_script_id, bool(enabled))
-        except (KeyError, ValueError) as exc:
-            rec = recovery_from_exception(exc, default_error_code=ErrorCode.INVALID_ARGUMENT)
-            return {"ok": False, "error": str(exc), **rec}
+        except Exception as exc:
+            return _automation_error_response(exc)
         return {
             "ok": True,
             "serial": clean,
@@ -994,9 +1017,8 @@ def _register_automation_tools(
             clean = validate_serial(serial)
             clean_script_id = script_id.strip()
             result = await automation_runner.run_script_for_device(clean, clean_script_id)
-        except (KeyError, ValueError) as exc:
-            rec = recovery_from_exception(exc, default_error_code=ErrorCode.INVALID_ARGUMENT)
-            return {"ok": False, "error": str(exc), **rec}
+        except Exception as exc:
+            return _automation_error_response(exc)
         return {
             "ok": True,
             "serial": clean,
@@ -1094,8 +1116,7 @@ def _register_automation_tools(
                 cooldown_sec=cooldown_sec,
             )
         except Exception as exc:
-            rec = recovery_from_exception(exc, default_error_code=ErrorCode.INVALID_ARGUMENT)
-            return {"ok": False, "error": str(exc), **rec}
+            return _automation_error_response(exc)
         return {"ok": True, "watcher": watcher}
 
     @_register_tool(
@@ -1123,8 +1144,7 @@ def _register_automation_tools(
                 serial=clean_serial,
             )
         except Exception as exc:
-            rec = recovery_from_exception(exc, default_error_code=ErrorCode.INVALID_ARGUMENT)
-            return {"ok": False, "error": str(exc), **rec}
+            return _automation_error_response(exc)
         return {"ok": True, **result}
 
     @_register_tool(
@@ -1178,8 +1198,7 @@ def _register_automation_tools(
                 wait_timeout_sec=wait_timeout_sec,
             )
         except Exception as exc:
-            rec = recovery_from_exception(exc, default_error_code=ErrorCode.INVALID_ARGUMENT)
-            return {"ok": False, "error": str(exc), **rec}
+            return _automation_error_response(exc)
         return {"ok": True, **result}
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -1066,6 +1067,110 @@ async def test_mcp_schema_descriptions_enums_bounds_and_typed_models(tmp_path: P
         {"url": "http://localhost:3000/checkout"},
     )
     assert len(vqa_omitted) == 4
+
+
+async def test_mcp_automation_tools_sanitize_internal_errors_and_preserve_client_messages(
+    tmp_path: Path,
+) -> None:
+    _, fleet, _ = make_mcp_stack(tmp_path)
+    state_path = "/Users/host/.devicelab/automations_state.json"
+    db_path = "/Users/host/.devicelab/automations_events.db"
+
+    class _SanitizeErrorRunner:
+        def __init__(self, exc_to_raise: Exception) -> None:
+            self._exc = exc_to_raise
+
+        def snapshot(self) -> dict[str, Any]:
+            raise self._exc
+
+        def set_enabled(self, _serial: str, _script_id: str, _enabled: bool) -> dict[str, Any]:
+            raise self._exc
+
+        async def run_script_for_device(self, _serial: str, _script_id: str) -> dict[str, Any]:
+            raise self._exc
+
+        def arm_watcher(self, **_kwargs: Any) -> dict[str, Any]:
+            raise self._exc
+
+        def disarm_watcher(self, **_kwargs: Any) -> dict[str, Any]:
+            raise self._exc
+
+        async def poll_events(self, **_kwargs: Any) -> dict[str, Any]:
+            raise self._exc
+
+    tool_calls: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("list_automations", {}),
+        (
+            "set_automation_enabled",
+            {"serial": "mock-android-01", "script_id": "demo", "enabled": True},
+        ),
+        ("run_automation_once", {"serial": "mock-android-01", "script_id": "demo"}),
+        (
+            "arm_watcher",
+            {
+                "serials": ["mock-android-01"],
+                "trigger": {"type": "ocr_match", "contains_any": ["OTP"]},
+            },
+        ),
+        ("disarm_watcher", {"watcher_id": "w1"}),
+        ("poll_automation_events", {"since_seq": 0}),
+    )
+
+    for exc, expected_label in (
+        (OSError(f"Permission denied: {state_path}"), "OSError"),
+        (
+            sqlite3.OperationalError(f"unable to open database file: {db_path}"),
+            "OperationalError",
+        ),
+        (RuntimeError(f"corrupt state at {state_path}"), "RuntimeError"),
+    ):
+        mcp_err = mcp_server_module.create_mcp_server(
+            fleet,
+            mcp_server_module.FleetOrchestrator(fleet),
+            AuditBundleGenerator(tmp_path),
+            include_tags={"automation"},
+            automation_runner=_SanitizeErrorRunner(exc),
+        )
+        for tool_name, args in tool_calls:
+            _, res = await mcp_err.call_tool(tool_name, args)
+            assert res["ok"] is False
+            assert res["error"] == expected_label
+            serialized = json.dumps(res)
+            assert state_path not in serialized
+            assert db_path not in serialized
+
+    # Safe client messages for KeyError and ValueError must be preserved
+    mcp_key = mcp_server_module.create_mcp_server(
+        fleet,
+        mcp_server_module.FleetOrchestrator(fleet),
+        AuditBundleGenerator(tmp_path),
+        include_tags={"automation"},
+        automation_runner=_SanitizeErrorRunner(KeyError("Unknown automation script: demo")),
+    )
+    _, key_res = await mcp_key.call_tool(
+        "set_automation_enabled",
+        {"serial": "mock-android-01", "script_id": "demo", "enabled": True},
+    )
+    assert key_res["ok"] is False
+    assert "Unknown automation script" in key_res["error"]
+
+    mcp_val = mcp_server_module.create_mcp_server(
+        fleet,
+        mcp_server_module.FleetOrchestrator(fleet),
+        AuditBundleGenerator(tmp_path),
+        include_tags={"automation"},
+        automation_runner=_SanitizeErrorRunner(ValueError("Unsafe regex pattern rejected")),
+    )
+    _, val_res = await mcp_val.call_tool(
+        "arm_watcher",
+        {
+            "serials": ["mock-android-01"],
+            "trigger": {"type": "ocr_match", "regex": "(a+)+$"},
+        },
+    )
+    assert val_res["ok"] is False
+    assert "Unsafe regex pattern rejected" in val_res["error"]
+
 
 
 

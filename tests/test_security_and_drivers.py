@@ -191,6 +191,49 @@ def test_input_validation_rejects_injection_and_unsafe_urls() -> None:
             validate_url(bad_url)
 
 
+def test_validators_do_not_echo_raw_inputs_or_tokens() -> None:
+    from backend.core.security import validate_deep_link
+
+    secret_serial = "mock-secret-serial;rm -rf /"
+    with pytest.raises(ValueError, match="^Invalid device serial$") as serial_exc:
+        validate_serial(secret_serial)
+    assert "mock-secret-serial" not in str(serial_exc.value)
+
+    secret_token = "tok_secret_value_12345"
+    with pytest.raises(ValueError, match="^Invalid URL$") as url_ctrl_exc:
+        validate_url(f"https://example.com/cb?token={secret_token}\nnext")
+    assert secret_token not in str(url_ctrl_exc.value)
+
+    with pytest.raises(
+        ValueError, match="^Only http/https URLs with a host are allowed$"
+    ) as url_scheme_exc:
+        validate_url(f"ftp://user:secretpass@example.com/?token={secret_token}")
+    assert secret_token not in str(url_scheme_exc.value)
+    assert "secretpass" not in str(url_scheme_exc.value)
+
+    with pytest.raises(ValueError, match="^Invalid deep link URI$") as dl_type_exc:
+        validate_deep_link({"token": secret_token})  # type: ignore[arg-type]
+    assert secret_token not in str(dl_type_exc.value)
+
+    with pytest.raises(ValueError, match="^Invalid deep link URI scheme$") as dl_scheme_exc:
+        validate_deep_link(f"123badscheme://open?token={secret_token}")
+    assert "123badscheme" not in str(dl_scheme_exc.value)
+    assert secret_token not in str(dl_scheme_exc.value)
+
+    with pytest.raises(
+        ValueError, match="^Deep link https URI requires a host$"
+    ) as dl_host_exc:
+        validate_deep_link(f"https://?token={secret_token}")
+    assert secret_token not in str(dl_host_exc.value)
+
+    with pytest.raises(
+        ValueError, match="^Custom-scheme deep link URI requires netloc or path$"
+    ) as dl_custom_exc:
+        validate_deep_link(f"myapp://?token={secret_token}")
+    assert secret_token not in str(dl_custom_exc.value)
+
+
+
 def test_api_auth_and_write_gates(
     api_client: MockApiClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
