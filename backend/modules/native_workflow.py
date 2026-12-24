@@ -241,15 +241,18 @@ def validate_native_workflow_steps(steps: list[dict[str, Any]]) -> list[dict[str
             settle_first = _validate_bool_field(
                 f"steps[{idx}].settle_first", raw.get("settle_first", False)
             )
-            normalized.append(
-                {
-                    "action": "tap_ocr",
-                    "pattern": pattern,
-                    "min_confidence": min_confidence,
-                    "occurrence": occurrence,
-                    "settle_first": settle_first,
-                }
-            )
+            step_out: dict[str, Any] = {
+                "action": "tap_ocr",
+                "pattern": pattern,
+                "min_confidence": min_confidence,
+                "occurrence": occurrence,
+                "settle_first": settle_first,
+            }
+            if "observe_delta" in raw:
+                step_out["observe_delta"] = _validate_bool_field(
+                    f"steps[{idx}].observe_delta", raw["observe_delta"]
+                )
+            normalized.append(step_out)
         elif action == "scroll_to_ocr":
             pattern = _validate_ocr_pattern(idx, action, raw.get("pattern"))
             direction = raw.get("direction", "down")
@@ -316,15 +319,18 @@ def validate_native_workflow_steps(steps: list[dict[str, Any]]) -> list[dict[str
                 raise ValueError(
                     f"Step {idx} (set_picker): order must be 'auto', 'next', or 'previous'"
                 )
-            normalized.append(
-                {
-                    "action": "set_picker",
-                    "target_value": target_value.strip(),
-                    "wheel_index": wheel_index,
-                    "max_steps": max_steps,
-                    "order": order.strip().lower(),
-                }
-            )
+            picker_step_out: dict[str, Any] = {
+                "action": "set_picker",
+                "target_value": target_value.strip(),
+                "wheel_index": wheel_index,
+                "max_steps": max_steps,
+                "order": order.strip().lower(),
+            }
+            if "observe_delta" in raw:
+                picker_step_out["observe_delta"] = _validate_bool_field(
+                    f"steps[{idx}].observe_delta", raw["observe_delta"]
+                )
+            normalized.append(picker_step_out)
         elif action == "swipe_row":
             raw_anchor = raw.get("anchor_text")
             if not isinstance(raw_anchor, str) or not raw_anchor.strip():

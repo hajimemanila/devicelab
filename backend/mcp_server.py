@@ -841,6 +841,15 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
                 description="Settle timeout in seconds when observe_delta is true (0.05 to 60.0).",
             ),
         ] = 2.0,
+        dismiss_keyboard_on_stall: Annotated[
+            bool,
+            Field(
+                description=(
+                    "Dismiss the soft keyboard once and retry the tap when no screen "
+                    "change is detected after tapping."
+                )
+            ),
+        ] = False,
         near_text: Annotated[
             str | None,
             Field(description="Optional nearby anchor text to disambiguate duplicate OCR matches."),
@@ -855,6 +864,7 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
             hitl_on_not_found=hitl_on_not_found,
             observe_delta=observe_delta,
             delta_settle_timeout_sec=delta_settle_timeout_sec,
+            dismiss_keyboard_on_stall=dismiss_keyboard_on_stall,
             near_text=near_text,
         )
 
