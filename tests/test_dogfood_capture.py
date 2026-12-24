@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import signal
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -1346,4 +1348,452 @@ def test_build_agent_trace_payload_rejects_oversized_and_non_regular_files(
     dir_payload = dc._build_agent_trace_payload(trace_json=str(subdir), max_bytes=512)
     assert dir_payload is not None
     assert dir_payload["trace"] == {"parse_error": "not_a_regular_file"}
+
+
+def test_sanitize_text_redacts_wifi_adb_android_serials_credentials_and_host_paths() -> None:
+    github_pat = "github_pat_11ABCDEFG_syntheticTokenValue987654321"
+    google_key = "AIzaSySyntheticGoogleApiKey1234567890"
+    basic_b64 = "dXNlcjpzdXBlcnNlY3JldA=="
+    sample = "\n".join(
+        [
+            "adb connect 192.168.1.42:5555",
+            "url http://127.0.0.1:8801/api/devices/192.168.1.42%3A5555/wda/mjpeg",
+            "usb R5CX123456A and emu emulator-5554",
+            f"pat {github_pat} and gcp {google_key}",
+            "x-api-key: synthetic-x-api-secret-999",
+            f"Authorization: Basic {basic_b64}",
+            f"Basic {basic_b64} vs Basic settings",
+            "Cookie: session_id=abc123; csrf=xyz789",
+            "Set-Cookie: sid=secret999; HttpOnly; Secure",
+            "https://alice:hunter2@example.com/app?token=tok123&api_key=key456&safe=ok",
+            "postgres://admin:dbpass123@db.local:5432/prod",
+            "paths /private/var/mobile/app.log /root/.ssh/id_rsa C:\\Users\\alice\\trace.json",
+            "safe https://example.com/home/dashboard",
+        ]
+    )
+
+    cleaned = dc._sanitize_text(sample)
+
+    for leaked in (
+        "192.168.1.42:5555",
+        "192.168.1.42%3A5555",
+        "R5CX123456A",
+        "emulator-5554",
+        github_pat,
+        google_key,
+        "synthetic-x-api-secret-999",
+        basic_b64,
+        "session_id=abc123",
+        "sid=secret999",
+        "alice:hunter2",
+        "tok123",
+        "key456",
+        "admin:dbpass123",
+        "/private/var",
+        "/root/",
+        "C:\\Users\\alice",
+    ):
+        assert leaked not in cleaned, f"Leaked value remained: {leaked}"
+
+    assert "127.0.0.1:8801" in cleaned
+    assert "...5555" in cleaned
+    assert "...456A" in cleaned
+    assert "...5554" in cleaned
+    assert "x-api-key: [REDACTED]" in cleaned
+    assert "Authorization: Basic [REDACTED]" in cleaned
+    assert "Basic [REDACTED] vs Basic settings" in cleaned
+    assert "Cookie: [REDACTED]" in cleaned
+    assert "Set-Cookie: [REDACTED]" in cleaned
+    assert (
+        "https://[REDACTED]@example.com/app?token=[REDACTED]&api_key=[REDACTED]&safe=ok"
+        in cleaned
+    )
+    assert "postgres://[REDACTED]@db.local:5432/prod" in cleaned
+    assert "<var>/mobile/app.log" in cleaned
+    assert "~/.ssh/id_rsa" in cleaned
+    assert "~\\trace.json" in cleaned
+    assert "https://example.com/home/dashboard" in cleaned
+
+
+def test_sanitize_value_expanded_keys_and_dict_key_redaction_with_collisions() -> None:
+    raw_serial_1 = "MOCK-CUSTOM-SER-1111"
+    raw_serial_2 = "MOCK-CUSTOM-SER-2222"
+    raw = {
+        "serial_number": raw_serial_1,
+        "device_id": "R5CX123456A",
+        "serials": [raw_serial_2, "192.168.1.42:5555"],
+        "dsn": "https://pub@sentry.example.com/1",
+        "sentry_dsn": "https://pub2@sentry.example.com/2",
+        "database_url": "postgres://user:pass@localhost/db",
+        "credentials": {"user": "alice", "pass": "secret"},
+        "session_id": "sess_abcdef123456",
+        "prompt_tokens": 120,
+        "total_tokens": 340,
+        "note": f"mentions {raw_serial_1} and {raw_serial_2}",
+        "by_path": {
+            "/Users/alice/report.json": "first",
+            "/Users/bob/report.json": "second",
+        },
+        "by_key": {
+            "sk-proj-secretKeyOne111": "v1",
+            "sk-proj-secretKeyTwo222": "v2",
+            "00008110-0011223344556677": "ios-entry",
+        },
+    }
+
+    sanitized = dc._sanitize_value(raw)
+    serialized = json.dumps(sanitized)
+
+    for leaked in (
+        raw_serial_1,
+        raw_serial_2,
+        "R5CX123456A",
+        "192.168.1.42:5555",
+        "sentry.example.com",
+        "postgres://user:pass",
+        "sess_abcdef123456",
+        "/Users/alice",
+        "/Users/bob",
+        "sk-proj-secretKeyOne111",
+        "sk-proj-secretKeyTwo222",
+        "00008110-0011223344556677",
+    ):
+        assert leaked not in serialized, f"Leaked value remained: {leaked}"
+
+    assert sanitized["serial_number"] == "...1111"
+    assert sanitized["device_id"] == "...456A"
+    assert sanitized["serials"] == ["...2222", "...5555"]
+    for key in ("dsn", "sentry_dsn", "database_url", "credentials", "session_id"):
+        assert sanitized[key] == "[REDACTED]"
+    assert sanitized["prompt_tokens"] == 120
+    assert sanitized["total_tokens"] == 340
+    assert "...1111" in sanitized["note"] and "...2222" in sanitized["note"]
+    assert sanitized["by_path"] == {
+        "~/report.json": "first",
+        "~/report.json#2": "second",
+    }
+    assert sanitized["by_key"] == {
+        "[REDACTED]": "v1",
+        "[REDACTED]#2": "v2",
+        "...6677": "ios-entry",
+    }
+
+
+def test_cli_stderr_and_resolve_device_mask_raw_selectors_and_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    raw_udid = "00008110-0011223344556677"
+    with pytest.raises(ValueError) as exc_info:
+        dc.resolve_device(_sample_devices(), raw_udid)
+    assert raw_udid not in str(exc_info.value)
+    assert "...6677" in str(exc_info.value)
+
+    # main() sanitizes resolve_device and OSError paths/tokens on stderr
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(tmp_path / "dogfood"))
+    monkeypatch.setattr(dc, "fetch_ephemeral_token", lambda _u: None)
+    monkeypatch.setattr(dc, "fetch_devices", lambda _u, token=None: _sample_devices())
+
+    rc = dc.main(["start", "--device", raw_udid, "--task", "err-check"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert raw_udid not in captured.err
+    assert "...6677" in captured.err
+
+    def _raise_os_error(_u: str, token: str | None = None) -> list[dict[str, Any]]:
+        raise OSError("Cannot open /Users/alice/secret.pem with Bearer tok_secret_abc123")
+
+    monkeypatch.setattr(dc, "fetch_devices", _raise_os_error)
+    rc2 = dc.main(["start", "--device", "AAAA", "--task", "oserr-check"])
+    captured2 = capsys.readouterr()
+    assert rc2 == 1
+    assert "/Users/alice" not in captured2.err
+    assert "tok_secret_abc123" not in captured2.err
+    assert "~/secret.pem" in captured2.err
+    assert "Bearer [REDACTED]" in captured2.err
+
+    # cmd_run() sanitizes wrapped command exception stderr
+    raw_serial = "MOCK-IOS-UDID-0001-AAAA"
+
+    class _FakeRec:
+        pid = 91919
+
+        def poll(self) -> int | None:
+            return 0
+
+        def send_signal(self, _sig: signal.Signals) -> None:
+            pass
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def _fake_launch(cmd: list[str], log_path: Path) -> _FakeRec:
+        Path(cmd[-1]).write_bytes(b"v" * 2048)
+        return _FakeRec()
+
+    def _boom_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError(
+            f"failed on {raw_serial} at /root/private/run.sh with sk-syntheticCmdErr1234"
+        )
+
+    monkeypatch.setattr(dc, "fetch_devices", lambda _u, token=None: _sample_devices())
+    monkeypatch.setattr(dc, "fetch_latest_seq", lambda _u, _s, token=None: 0)
+    monkeypatch.setattr(
+        dc,
+        "fetch_action_history_since",
+        lambda _u, _s, before, token=None: {
+            "serial_masked": "...AAAA",
+            "before_seq": before,
+            "after_seq": before,
+            "count": 0,
+            "failed_count": 0,
+            "max_elapsed_ms": 0,
+            "items": [],
+        },
+    )
+    monkeypatch.setattr(dc, "probe_video_duration_sec", lambda _p: 2.0)
+    monkeypatch.setattr(dc, "_launch_recorder", _fake_launch)
+    monkeypatch.setattr(dc, "FIRST_FRAME_WAIT_TIMEOUT_SEC", 0.0)
+    monkeypatch.setattr(dc.subprocess, "run", _boom_run)
+
+    rc3 = dc.main(["run", "--device", "AAAA", "--task", "cmd-exc", "--", "boom"])
+    captured3 = capsys.readouterr()
+    assert rc3 == 1
+    assert raw_serial not in captured3.err
+    assert "/root/private" not in captured3.err
+    assert "sk-syntheticCmdErr1234" not in captured3.err
+    assert "...AAAA" in captured3.err
+    assert "~/private/run.sh" in captured3.err
+    assert "[REDACTED]" in captured3.err
+
+
+def test_sanitize_task_slug_and_recorder_log_scrubbing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_udid = "00008110-0011223344556677"
+    wifi_serial = "192.168.1.42:5555"
+    slug = dc.sanitize_task_slug(f"audit-{raw_udid}-{wifi_serial}-R5CX123456A")
+    assert raw_udid not in slug
+    assert "192.168.1.42" not in slug
+    assert "R5CX123456A" not in slug
+    assert "6677" in slug
+
+    out_dir = dc._create_output_dir(
+        tmp_path / "dogfood",
+        f"capture-{raw_udid}",
+        serial=raw_udid,
+    )
+    assert raw_udid not in out_dir.name
+    rec_path = out_dir / "recording.mp4"
+    rec_path.write_bytes(b"v" * 2048)
+    log_path = out_dir / "recorder.log"
+    log_path.write_text(
+        "\n".join(
+            [
+                f"Input #0, mpjpeg, from 'http://127.0.0.1:8801/api/devices/{raw_udid}/wda/mjpeg'",
+                "INFO: scrcpy -s 192.168.1.42%3A5555 --record=/Users/alice/out.mp4",
+                "Header Authorization: Bearer secret_rec_tok_999",
+                "frame=   12 fps=4.0 q=28.0 size=128kB",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(dc, "probe_video_duration_sec", lambda _p: 3.0)
+    monkeypatch.setattr(
+        dc,
+        "fetch_action_history_since",
+        lambda _u, _s, before, token=None: {
+            "serial_masked": "...6677",
+            "before_seq": before,
+            "after_seq": before,
+            "count": 0,
+            "failed_count": 0,
+            "max_elapsed_ms": 0,
+            "items": [],
+        },
+    )
+
+    dc._finalize_bundle(
+        out_dir=out_dir,
+        recording_path=rec_path,
+        task=f"capture-{raw_udid}",
+        platform="ios",
+        device_name="TestPhone",
+        serial=raw_udid,
+        started_at="2026-01-01T00:00:00+00:00",
+        before_seq=0,
+        base_url="http://127.0.0.1:8801",
+        token=None,
+    )
+
+    meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
+    assert raw_udid not in meta["task"]
+    scrubbed_log = log_path.read_text(encoding="utf-8")
+    assert raw_udid not in scrubbed_log
+    assert "192.168.1.42" not in scrubbed_log
+    assert "/Users/alice" not in scrubbed_log
+    assert "secret_rec_tok_999" not in scrubbed_log
+    assert "frame=   12 fps=4.0" in scrubbed_log
+    assert "Bearer [REDACTED]" in scrubbed_log
+
+
+def test_build_agent_trace_payload_handles_recursion_error_and_inline_size_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deeply_nested = "[" * 10000 + "]" * 10000
+    payload = dc._build_agent_trace_payload(trace_json=deeply_nested)
+    assert payload is not None
+    assert isinstance(payload["trace"], dict)
+    assert "parse_error" in payload["trace"]
+    assert len(payload["trace"]["parse_error"]) <= 200
+
+    # End-to-end _finalize_bundle still writes meta.json on RecursionError
+    out_dir = tmp_path / "nested-bundle"
+    out_dir.mkdir()
+    rec_path = out_dir / "recording.mp4"
+    rec_path.write_bytes(b"v" * 2048)
+    monkeypatch.setattr(dc, "probe_video_duration_sec", lambda _p: 2.0)
+    monkeypatch.setattr(
+        dc,
+        "fetch_action_history_since",
+        lambda _u, _s, before, token=None: {
+            "serial_masked": "...AAAA",
+            "before_seq": before,
+            "after_seq": before,
+            "count": 0,
+            "failed_count": 0,
+            "max_elapsed_ms": 0,
+            "items": [],
+        },
+    )
+    dc._finalize_bundle(
+        out_dir=out_dir,
+        recording_path=rec_path,
+        task="nested-json",
+        platform="ios",
+        device_name="TestPhone",
+        serial="MOCK-IOS-UDID-0001-AAAA",
+        started_at="2026-01-01T00:00:00+00:00",
+        before_seq=0,
+        base_url="http://127.0.0.1:8801",
+        token=None,
+        trace_json=deeply_nested,
+    )
+    assert (out_dir / "meta.json").exists()
+    trace_doc = json.loads((out_dir / "agent_trace.json").read_text(encoding="utf-8"))
+    assert "parse_error" in trace_doc["trace"]
+
+    # Oversized inline payload rejected BEFORE calling json.loads()
+    huge_inline = json.dumps({"blob": "x" * 2048})
+    monkeypatch.setattr(
+        dc.json,
+        "loads",
+        lambda *_a, **_kw: pytest.fail("json.loads must not be called for oversized inline input"),
+    )
+    capped = dc._build_agent_trace_payload(trace_json=huge_inline, max_bytes=512)
+    assert capped is not None
+    assert capped["trace"]["parse_error"] == "trace_payload_too_large"
+    assert capped["trace"]["max_bytes"] == 512
+    assert capped["trace"]["payload_bytes"] > 512
+
+
+def test_read_bounded_trace_file_uses_o_nonblock_and_rejects_parent_symlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    regular = tmp_path / "regular_trace.json"
+    regular.write_text('{"ok": true}', encoding="utf-8")
+
+    observed_flags: list[int] = []
+    real_open = os.open
+
+    def _spy_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        observed_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(dc.os, "open", _spy_open)
+    raw_text, err = dc._read_bounded_trace_file(str(regular), max_bytes=1024)
+    assert err is None
+    assert raw_text == '{"ok": true}'
+    assert len(observed_flags) == 1
+    expected_nonblock = getattr(os, "O_NONBLOCK", 0)
+    expected_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    assert (observed_flags[0] & expected_nonblock) == expected_nonblock
+    assert (observed_flags[0] & expected_nofollow) == expected_nofollow
+
+    # Symlinked parent directory rejected before os.open
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    secret_file = real_dir / "trace.json"
+    secret_file.write_text('{"secret": "nope"}', encoding="utf-8")
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir)
+
+    observed_flags.clear()
+    raw_parent, err_parent = dc._read_bounded_trace_file(
+        str(link_dir / "trace.json"), max_bytes=1024
+    )
+    assert raw_parent is None
+    assert err_parent == {"parse_error": "symlink_not_allowed"}
+    assert observed_flags == []
+
+    # System root symlink helper allows macOS /var -> private/var, rejects others
+    monkeypatch.setattr(dc.os, "readlink", lambda _p: "private/var")
+    assert dc._is_system_root_symlink(Path("/var")) is True
+    assert dc._is_system_root_symlink(tmp_path / "var") is False
+
+
+def test_write_json_private_creates_file_with_0600_and_o_nofollow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_path = tmp_path / ".active_capture.json"
+    calls: list[tuple[str, Any]] = []
+    real_open = os.open
+    real_fchmod = os.fchmod
+
+    def _spy_open(path: Any, flags: int, mode: int = 0o777) -> int:
+        calls.append(("open", (flags, mode)))
+        return real_open(path, flags, mode)
+
+    def _spy_fchmod(fd: int, mode: int) -> None:
+        calls.append(("fchmod", mode))
+        real_fchmod(fd, mode)
+
+    monkeypatch.setattr(dc.os, "open", _spy_open)
+    monkeypatch.setattr(dc.os, "fchmod", _spy_fchmod)
+
+    dc._write_json(state_path, {"serial": "MOCK-SECRET-1234"}, private=True)
+
+    assert len(calls) == 2
+    assert calls[0][0] == "open"
+    flags_used, mode_used = calls[0][1]
+    assert mode_used == 0o600
+    expected_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    assert (flags_used & expected_nofollow) == expected_nofollow
+    assert calls[1] == ("fchmod", 0o600)
+    assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+    assert json.loads(state_path.read_text(encoding="utf-8")) == {"serial": "MOCK-SECRET-1234"}
+
+    # Refuses to follow a pre-existing symlink when private=True
+    if hasattr(os, "O_NOFOLLOW"):
+        target = tmp_path / "target.json"
+        target.write_text("original", encoding="utf-8")
+        sym = tmp_path / "sym_state.json"
+        sym.symlink_to(target)
+        with pytest.raises(OSError):
+            dc._write_json(sym, {"serial": "MOCK"}, private=True)
+        assert target.read_text(encoding="utf-8") == "original"
+
 
