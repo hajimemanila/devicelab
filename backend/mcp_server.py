@@ -26,6 +26,8 @@ from backend.core.audit_bundle import AuditBundleGenerator
 from backend.core.drivers.composite import CompositeDeviceDriver
 from backend.core.drivers.ios_webkit import IosWebKitDriver
 from backend.core.errors import (
+    AmbiguousDeviceError,
+    DeviceNotFoundError,
     ErrorCode,
     build_error_payload,
     normalize_mcp_result,
@@ -105,7 +107,7 @@ async def _export_audit_bundle(
     clean_url = validate_url(url)
     clean_serials: list[str] | None = None
     if serials:
-        clean_serials = validate_serials(serials)
+        clean_serials = await fleet.resolve_serials(serials)
 
     resolved_baseline_id: str | None = None
     wants_diff = False
@@ -1260,11 +1262,15 @@ def create_mcp_server(
                             result = await fn(*args, **kwargs)
                         except Exception as exc:
                             rec = recovery_from_exception(exc)
+                            extra: dict[str, Any] | None = None
+                            if isinstance(exc, (DeviceNotFoundError, AmbiguousDeviceError)):
+                                extra = {"device_candidates": list(exc.device_candidates)}
                             result = build_error_payload(
                                 sanitize_error_message(exc, redact_internal=True),
                                 rec["error_code"],
                                 retryable=rec["retryable"],
                                 recovery_hint=rec["recovery_hint"],
+                                extra=extra,
                             )
                         return normalize_mcp_result(result, tool_name=tool_name)
 

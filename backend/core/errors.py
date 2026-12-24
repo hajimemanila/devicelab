@@ -44,6 +44,7 @@ class ErrorCode(StrEnum):
     DRIVER_WDA_UNAVAILABLE = "driver_wda_unavailable"
     DRIVER_ACTION_FAILED = "driver_action_failed"
     DEVICE_NOT_FOUND = "device_not_found"
+    AMBIGUOUS_DEVICE = "ambiguous_device"
     INTERNAL_ERROR = "internal_error"
 
 
@@ -66,6 +67,7 @@ _DEFAULT_RETRYABLE: dict[str, bool] = {
     ErrorCode.DRIVER_WDA_UNAVAILABLE: True,
     ErrorCode.DRIVER_ACTION_FAILED: True,
     ErrorCode.DEVICE_NOT_FOUND: True,
+    ErrorCode.AMBIGUOUS_DEVICE: True,
     ErrorCode.INTERNAL_ERROR: False,
 }
 
@@ -130,7 +132,12 @@ _DEFAULT_HINTS: dict[str, str] = {
         "Verify device connectivity and screen state, then retry the action or fall back to OCR."
     ),
     ErrorCode.DEVICE_NOT_FOUND: (
-        "Call list_devices to confirm connected serials and retry with an active device serial."
+        "Inspect device_candidates or call list_devices to confirm connected serials and retry "
+        "with an active device serial."
+    ),
+    ErrorCode.AMBIGUOUS_DEVICE: (
+        "Multiple connected devices matched; pick a canonical serial from device_candidates and "
+        "retry."
     ),
     ErrorCode.INTERNAL_ERROR: (
         "Inspect the error message and server logs, correct the underlying issue, and retry."
@@ -240,6 +247,114 @@ class DeviceLabDriverTimeoutError(TimeoutError):
         attach_recovery_metadata(
             self,
             error_code=error_code,
+            retryable=retryable,
+            recovery_hint=recovery_hint,
+        )
+
+
+def summarize_device_candidates(
+    devices: Sequence[Any],
+    *,
+    limit: int = DEFAULT_CANDIDATE_LIMIT,
+) -> list[dict[str, Any]]:
+    """Return bounded device candidate summaries for device resolution errors."""
+    candidates: list[dict[str, Any]] = []
+    for dev in devices:
+        if len(candidates) >= limit:
+            break
+        if isinstance(dev, dict):
+            serial = str(dev.get("serial") or "").strip()
+            name = str(dev.get("name") or "").strip()
+            platform = str(dev.get("platform") or "").strip()
+            connection_type = dev.get("connection_type")
+            raw_aliases = dev.get("aliases") or []
+            locked = bool(dev.get("locked", False))
+        else:
+            serial = str(getattr(dev, "serial", "") or "").strip()
+            name = str(getattr(dev, "name", "") or "").strip()
+            platform = str(getattr(dev, "platform", "") or "").strip()
+            connection_type = getattr(dev, "connection_type", None)
+            raw_aliases = getattr(dev, "aliases", None) or []
+            locked = bool(getattr(dev, "locked", False))
+        if not serial:
+            continue
+        aliases = [str(a).strip() for a in raw_aliases if str(a or "").strip()]
+        candidates.append(
+            {
+                "serial": serial,
+                "name": name,
+                "platform": platform,
+                "connection_type": connection_type,
+                "aliases": aliases,
+                "locked": locked,
+            }
+        )
+    return candidates
+
+
+class DeviceNotFoundError(KeyError):
+    """KeyError subclass carrying structured recovery metadata and connected device candidates."""
+
+    def __init__(
+        self,
+        query: str = "",
+        *,
+        device_candidates: Sequence[Any] = (),
+        message: str | None = None,
+        retryable: bool | None = None,
+        recovery_hint: str | None = None,
+    ) -> None:
+        self.query = str(query or "")
+        self.device_candidates = summarize_device_candidates(device_candidates)
+        if message is not None:
+            resolved_message = message
+        elif self.query:
+            resolved_message = f"Device not found: {self.query}"
+        else:
+            resolved_message = "Device not found: no connected devices"
+        self.message = resolved_message
+        super().__init__(resolved_message)
+        attach_recovery_metadata(
+            self,
+            error_code=ErrorCode.DEVICE_NOT_FOUND,
+            retryable=retryable,
+            recovery_hint=recovery_hint,
+        )
+
+    def __str__(self) -> str:
+        return self.message
+
+
+class AmbiguousDeviceError(ValueError):
+    """ValueError subclass raised when a device query matches multiple connected devices."""
+
+    def __init__(
+        self,
+        query: str = "",
+        *,
+        device_candidates: Sequence[Any] = (),
+        message: str | None = None,
+        retryable: bool | None = None,
+        recovery_hint: str | None = None,
+    ) -> None:
+        self.query = str(query or "")
+        self.device_candidates = summarize_device_candidates(device_candidates)
+        count = len(self.device_candidates)
+        if message is not None:
+            resolved_message = message
+        elif self.query:
+            resolved_message = (
+                f"Ambiguous device query {self.query!r}: matched {count} connected devices"
+            )
+        else:
+            resolved_message = (
+                f"Ambiguous device target: {count} connected devices; specify a device serial"
+            )
+        self.message = resolved_message
+        super().__init__(resolved_message)
+        attach_recovery_metadata(
+            self,
+            error_code=ErrorCode.AMBIGUOUS_DEVICE,
             retryable=retryable,
             recovery_hint=recovery_hint,
         )
