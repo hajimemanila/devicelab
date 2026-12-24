@@ -7,7 +7,6 @@ import asyncio
 import functools
 import logging
 import os
-import sqlite3
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
@@ -31,6 +30,7 @@ from backend.core.errors import (
     build_error_payload,
     normalize_mcp_result,
     recovery_from_exception,
+    sanitize_error_message,
 )
 from backend.core.fleet import Fleet, enrich_ios_wda_capabilities
 from backend.core.models import (
@@ -159,7 +159,7 @@ def _register_device_tools(
         "List connected devices with OS, browser, viewport, battery, "
         "thermal headroom, and active job."
     )
-    async def list_devices() -> list[dict[str, Any]]:
+    async def list_devices() -> list[dict[str, Any]] | dict[str, Any]:
         return [
             enrich_ios_wda_capabilities(d.model_dump(), enabled=wda_ios_routing)
             for d in await fleet.list_devices()
@@ -206,7 +206,7 @@ def _register_device_tools(
             str | None,
             Field(description="Optional validated XPath filter applied to the UI hierarchy."),
         ] = None,
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, Any]] | dict[str, Any]:
         clean_xpath = validate_xpath(xpath)
         nodes = await fleet.get_ui_tree(serial, xpath=clean_xpath)
         return [n.model_dump(by_alias=True) for n in nodes]
@@ -429,7 +429,7 @@ def _register_qa_tools(
             bool,
             Field(description="Include base64 screenshot payloads in each device result."),
         ] = False,
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, Any]] | dict[str, Any]:
         results = await fleet.web_sync_and_inspect(serials, url, clear_cache=clear_cache)
         exclude = None if include_screenshot else {"screenshot_b64"}
         return [r.model_dump(exclude=exclude) for r in results]
@@ -441,7 +441,7 @@ def _register_qa_tools(
             list[str] | None,
             Field(description="Optional list of target device serials; omit or null for all."),
         ] = None,
-    ) -> dict[str, list[dict[str, Any]]]:
+    ) -> dict[str, Any]:
         mapping = await fleet.run_visual_qa(serials, url)
         return {k: [issue.model_dump() for issue in v] for k, v in mapping.items()}
 
@@ -511,7 +511,7 @@ def _register_fleet_and_workflow_tools(
             str,
             Field(description="Default HTTP(S) target URL for dispatched web verification jobs."),
         ] = "http://localhost:3000/checkout",
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, Any]] | dict[str, Any]:
         jobs = await orchestrator.dispatch(
             instruction, assignments=assignments, target_url=target_url, wait=False
         )
@@ -944,26 +944,6 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
         )
 
 
-def _format_automation_error(exc: Exception) -> str:
-    """Format an automation tool exception without leaking host paths or internal state."""
-    if isinstance(exc, (KeyError, ValueError)):
-        return str(exc)
-    if isinstance(exc, (OSError, sqlite3.Error)):
-        return type(exc).__name__
-    return type(exc).__name__
-
-
-def _automation_error_response(exc: Exception) -> dict[str, Any]:
-    """Build a sanitized failure response for MCP automation tool handlers."""
-    default_code = (
-        ErrorCode.INVALID_ARGUMENT
-        if isinstance(exc, (KeyError, ValueError))
-        else ErrorCode.INTERNAL_ERROR
-    )
-    rec = recovery_from_exception(exc, default_error_code=default_code)
-    return {"ok": False, "error": _format_automation_error(exc), **rec}
-
-
 def _register_automation_tools(
     _register_tool: _ToolRegistrar,
     automation_runner: Any | None,
@@ -977,10 +957,7 @@ def _register_automation_tools(
                 "Automation runner is not configured",
                 ErrorCode.AUTOMATION_NOT_CONFIGURED,
             )
-        try:
-            return {"ok": True, **automation_runner.snapshot()}
-        except Exception as exc:
-            return _automation_error_response(exc)
+        return {"ok": True, **automation_runner.snapshot()}
 
     @_register_tool(
         "Enable or disable an automation plugin for a specific device serial."
@@ -998,12 +975,9 @@ def _register_automation_tools(
                 "Automation runner is not configured",
                 ErrorCode.AUTOMATION_NOT_CONFIGURED,
             )
-        try:
-            clean = validate_serial(serial)
-            clean_script_id = script_id.strip()
-            result = automation_runner.set_enabled(clean, clean_script_id, bool(enabled))
-        except Exception as exc:
-            return _automation_error_response(exc)
+        clean = validate_serial(serial)
+        clean_script_id = script_id.strip()
+        result = automation_runner.set_enabled(clean, clean_script_id, bool(enabled))
         return {
             "ok": True,
             "serial": clean,
@@ -1023,12 +997,9 @@ def _register_automation_tools(
                 "Automation runner is not configured",
                 ErrorCode.AUTOMATION_NOT_CONFIGURED,
             )
-        try:
-            clean = validate_serial(serial)
-            clean_script_id = script_id.strip()
-            result = await automation_runner.run_script_for_device(clean, clean_script_id)
-        except Exception as exc:
-            return _automation_error_response(exc)
+        clean = validate_serial(serial)
+        clean_script_id = script_id.strip()
+        result = await automation_runner.run_script_for_device(clean, clean_script_id)
         return {
             "ok": True,
             "serial": clean,
@@ -1110,23 +1081,20 @@ def _register_automation_tools(
                 "Automation runner is not configured",
                 ErrorCode.AUTOMATION_NOT_CONFIGURED,
             )
-        try:
-            trigger_dict = trigger.model_dump(exclude_none=True)
-            action_dict = action.model_dump(exclude_none=True) if action is not None else None
-            watcher = automation_runner.arm_watcher(
-                serials=serials,
-                trigger=trigger_dict,
-                action=action_dict,
-                name=name,
-                watcher_id=watcher_id,
-                interval_sec=interval_sec,
-                ttl_sec=ttl_sec,
-                one_shot=one_shot,
-                max_fires=max_fires,
-                cooldown_sec=cooldown_sec,
-            )
-        except Exception as exc:
-            return _automation_error_response(exc)
+        trigger_dict = trigger.model_dump(exclude_none=True)
+        action_dict = action.model_dump(exclude_none=True) if action is not None else None
+        watcher = automation_runner.arm_watcher(
+            serials=serials,
+            trigger=trigger_dict,
+            action=action_dict,
+            name=name,
+            watcher_id=watcher_id,
+            interval_sec=interval_sec,
+            ttl_sec=ttl_sec,
+            one_shot=one_shot,
+            max_fires=max_fires,
+            cooldown_sec=cooldown_sec,
+        )
         return {"ok": True, "watcher": watcher}
 
     @_register_tool(
@@ -1147,14 +1115,11 @@ def _register_automation_tools(
                 "Automation runner is not configured",
                 ErrorCode.AUTOMATION_NOT_CONFIGURED,
             )
-        try:
-            clean_serial = validate_serial(serial) if serial is not None else None
-            result = automation_runner.disarm_watcher(
-                watcher_id=watcher_id,
-                serial=clean_serial,
-            )
-        except Exception as exc:
-            return _automation_error_response(exc)
+        clean_serial = validate_serial(serial) if serial is not None else None
+        result = automation_runner.disarm_watcher(
+            watcher_id=watcher_id,
+            serial=clean_serial,
+        )
         return {"ok": True, **result}
 
     @_register_tool(
@@ -1198,17 +1163,14 @@ def _register_automation_tools(
                 "Automation runner is not configured",
                 ErrorCode.AUTOMATION_NOT_CONFIGURED,
             )
-        try:
-            clean_serials = validate_serials(serials) if serials is not None else None
-            result = await automation_runner.poll_events(
-                serials=clean_serials,
-                source_id=source_id,
-                since_seq=since_seq,
-                limit=limit,
-                wait_timeout_sec=wait_timeout_sec,
-            )
-        except Exception as exc:
-            return _automation_error_response(exc)
+        clean_serials = validate_serials(serials) if serials is not None else None
+        result = await automation_runner.poll_events(
+            serials=clean_serials,
+            source_id=source_id,
+            since_seq=since_seq,
+            limit=limit,
+            wait_timeout_sec=wait_timeout_sec,
+        )
         return {"ok": True, **result}
 
 
@@ -1255,7 +1217,16 @@ def create_mcp_server(
                 @functools.wraps(fn)
                 async def _tagged_tool(*args: Any, **kwargs: Any) -> Any:
                     with action_caller_scope("mcp"):
-                        result = await fn(*args, **kwargs)
+                        try:
+                            result = await fn(*args, **kwargs)
+                        except Exception as exc:
+                            rec = recovery_from_exception(exc)
+                            result = build_error_payload(
+                                sanitize_error_message(exc, redact_internal=True),
+                                rec["error_code"],
+                                retryable=rec["retryable"],
+                                recovery_hint=rec["recovery_hint"],
+                            )
                         return normalize_mcp_result(result, tool_name=tool_name)
 
                 mcp.tool(
