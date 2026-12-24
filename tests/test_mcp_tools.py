@@ -953,3 +953,119 @@ async def test_mcp_tool_tags_is_single_source_of_truth(
     assert "hardware_vbus_cycle" not in hw_tools
 
 
+def _contains_untyped_dict_schema(schema: Any) -> bool:
+    if isinstance(schema, dict):
+        if schema.get("additionalProperties") is True:
+            return True
+        return any(_contains_untyped_dict_schema(v) for v in schema.values())
+    if isinstance(schema, list):
+        return any(_contains_untyped_dict_schema(item) for item in schema)
+    return False
+
+
+async def test_mcp_schema_descriptions_enums_bounds_and_typed_models(tmp_path: Path) -> None:
+    _, _, mcp = make_mcp_stack(tmp_path)
+    tools = await mcp.list_tools()
+    assert len(TOOL_TAGS) == 32
+    assert len(tools) == 32
+
+    tools_by_name = {t.name: t for t in tools}
+    total_params = 0
+    missing_descriptions: list[str] = []
+    untyped_dict_tools: list[str] = []
+    required_nullable_serials: list[str] = []
+
+    for tool in tools:
+        schema = tool.inputSchema
+        props = schema.get("properties", {})
+        required = set(schema.get("required", []))
+
+        if _contains_untyped_dict_schema(schema):
+            untyped_dict_tools.append(tool.name)
+
+        for param_name, param_schema in props.items():
+            total_params += 1
+            desc = param_schema.get("description")
+            if not isinstance(desc, str) or not desc.strip():
+                missing_descriptions.append(f"{tool.name}.{param_name}")
+
+            if param_name == "serials" and param_name in required:
+                any_of = param_schema.get("anyOf", [])
+                if any(branch.get("type") == "null" for branch in any_of):
+                    required_nullable_serials.append(f"{tool.name}.{param_name}")
+
+        for def_name, def_schema in (schema.get("$defs") or {}).items():
+            for field_name, field_schema in (def_schema.get("properties") or {}).items():
+                desc = field_schema.get("description")
+                if not isinstance(desc, str) or not desc.strip():
+                    missing_descriptions.append(f"{tool.name}.$defs.{def_name}.{field_name}")
+
+    assert total_params == 130
+    assert missing_descriptions == []
+    assert untyped_dict_tools == []
+    assert required_nullable_serials == []
+
+    # Enum exposure
+    picker_props = tools_by_name["set_picker_value"].inputSchema["properties"]
+    assert picker_props["order"]["enum"] == ["auto", "next", "previous"]
+    assert picker_props["wheel_index"]["minimum"] == 0
+    assert picker_props["wheel_index"]["maximum"] == 10
+    assert picker_props["max_steps"]["minimum"] == 1
+    assert picker_props["max_steps"]["maximum"] == 30
+
+    scroll_props = tools_by_name["scroll_to_ocr_anchor"].inputSchema["properties"]
+    assert scroll_props["direction"]["enum"] == ["down", "up"]
+    assert scroll_props["max_swipes"]["minimum"] == 1
+    assert scroll_props["max_swipes"]["maximum"] == 30
+
+    audit_props = tools_by_name["export_audit_bundle"].inputSchema["properties"]
+    assert audit_props["scope"]["enum"] == ["issues", "all"]
+    assert audit_props["sheet_mode"]["enum"] == ["single", "per_device"]
+
+    # Runtime-matching numeric bounds spot checks
+    wait_props = tools_by_name["wait_for_element"].inputSchema["properties"]
+    assert wait_props["timeout_sec"]["minimum"] == 0.1
+    assert wait_props["timeout_sec"]["maximum"] == 30.0
+    assert wait_props["poll_interval_sec"]["minimum"] == 0.05
+    assert wait_props["poll_interval_sec"]["maximum"] == 5.0
+
+    vbus_props = tools_by_name["hardware_vbus_cycle"].inputSchema["properties"]
+    assert vbus_props["delay_sec"]["minimum"] == 3
+    assert vbus_props["delay_sec"]["maximum"] == 10
+
+    # Structured Pydantic model schemas replace untyped dict[str, Any]
+    batch_schema = tools_by_name["batch_actions"].inputSchema
+    assert "ActionStep" in batch_schema.get("$defs", {})
+    assert "enum" in batch_schema["$defs"]["ActionStep"]["properties"]["action"]
+
+    wf_schema = tools_by_name["run_native_workflow"].inputSchema
+    assert "NativeWorkflowStep" in wf_schema.get("$defs", {})
+    assert "enum" in wf_schema["$defs"]["NativeWorkflowStep"]["properties"]["action"]
+
+    watcher_schema = tools_by_name["arm_watcher"].inputSchema
+    assert "WatcherTrigger" in watcher_schema.get("$defs", {})
+    assert "WatcherAction" in watcher_schema.get("$defs", {})
+    assert "enum" in watcher_schema["$defs"]["WatcherTrigger"]["properties"]["type"]
+    assert "enum" in watcher_schema["$defs"]["WatcherAction"]["properties"]["type"]
+
+    # Optional serials on web_sync_and_inspect and run_visual_qa
+    for tool_name in ("web_sync_and_inspect", "run_visual_qa"):
+        tool_schema = tools_by_name[tool_name].inputSchema
+        assert "serials" not in tool_schema.get("required", [])
+        assert "url" in tool_schema.get("required", [])
+
+    # Omitting serials succeeds at runtime for both QA tools
+    _, sync_omitted = await mcp.call_tool(
+        "web_sync_and_inspect",
+        {"url": "http://localhost:3000/checkout"},
+    )
+    assert len(sync_omitted["result"]) == 4
+
+    _, vqa_omitted = await mcp.call_tool(
+        "run_visual_qa",
+        {"url": "http://localhost:3000/checkout"},
+    )
+    assert len(vqa_omitted) == 4
+
+
+
