@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import json
 import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -42,6 +44,57 @@ ACTIVE_STATE_FILENAME = ".active_capture.json"
 TOKEN_META_RE = re.compile(r'<meta\s+name="devicelab-token"\s+content="([^"]+)"')
 SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 FIRST_FRAME_RE = re.compile(r"frame=\s*[1-9]\d*")
+_MAX_SANITIZE_DEPTH = 32
+_REDACTED = "[REDACTED]"
+_IOS_UDID_RE = re.compile(r"\b(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9A-Fa-f]{40})\b")
+_INLINE_SERIAL_RE = re.compile(
+    r"(?i)\b(serial|udid)(\s*[:=]\s*)([A-Za-z0-9._-]{6,64})\b"
+)
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_SK_API_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b")
+_GH_TOKEN_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{6,}\b")
+_USER_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9._-])/(?:Users|home)/[^/\s\"'`),;\]}]+")
+_VAR_FOLDERS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9._-])(?:/private)?/var/folders(?:/[^/\s\"'`),;\]}]+){0,3}"
+)
+_TMP_PATH_RE = re.compile(r"(?<![A-Za-z0-9._-])(?:/private)?/tmp(?=/|(?![A-Za-z0-9._-]))")
+_KEY_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_SENSITIVE_KEY_EXACT = frozenset(
+    {
+        "secret",
+        "password",
+        "passwd",
+        "passcode",
+        "token",
+        "api_key",
+        "apikey",
+        "authorization",
+        "cookie",
+        "cookies",
+        "otp",
+        "private_key",
+        "access_key",
+    }
+)
+_SENSITIVE_KEY_PARTS = frozenset(
+    {
+        "secret",
+        "password",
+        "passwd",
+        "passcode",
+        "authorization",
+        "cookie",
+        "cookies",
+        "otp",
+    }
+)
+_SENSITIVE_KEY_SUFFIXES = (
+    "_token",
+    "_api_key",
+    "_apikey",
+    "_private_key",
+    "_access_key",
+)
 
 
 def _repo_root() -> Path:
@@ -69,6 +122,113 @@ def mask_serial(serial: str) -> str:
     if len(clean) >= 4:
         return f"...{clean[-4:]}"
     return "..."
+
+
+def _normalize_dict_key(key: Any) -> str:
+    return _KEY_SPLIT_RE.sub("_", str(key).lower()).strip("_")
+
+
+def _is_serial_key(key: Any) -> bool:
+    norm = _normalize_dict_key(key)
+    if not norm or norm == "serial_masked" or norm.endswith("_masked"):
+        return False
+    return norm in {"serial", "udid"} or norm.endswith(("_serial", "_udid"))
+
+
+def _is_sensitive_key(key: Any) -> bool:
+    norm = _normalize_dict_key(key)
+    if not norm:
+        return False
+    if norm in _SENSITIVE_KEY_EXACT or norm.endswith(_SENSITIVE_KEY_SUFFIXES):
+        return True
+    return any(part in _SENSITIVE_KEY_PARTS for part in norm.split("_"))
+
+
+def _collect_known_serials(
+    value: Any,
+    *,
+    serial: str | None = None,
+    _depth: int = 0,
+    _found: set[str] | None = None,
+) -> tuple[str, ...]:
+    found = _found if _found is not None else set()
+    if _depth == 0 and serial:
+        clean = str(serial).strip()
+        if len(clean) >= 4 and not clean.startswith("..."):
+            found.add(clean)
+    if _depth >= _MAX_SANITIZE_DEPTH:
+        return tuple(sorted(found, key=len, reverse=True))
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if _is_serial_key(k) and isinstance(v, str):
+                clean = v.strip()
+                if len(clean) >= 4 and not clean.startswith("..."):
+                    found.add(clean)
+            elif isinstance(v, (dict, list, tuple)):
+                _collect_known_serials(v, _depth=_depth + 1, _found=found)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, (dict, list, tuple)):
+                _collect_known_serials(item, _depth=_depth + 1, _found=found)
+    if _depth == 0:
+        return tuple(sorted(found, key=len, reverse=True))
+    return ()
+
+
+def _sanitize_text(text: str, *, known_serials: tuple[str, ...] = ()) -> str:
+    out = text
+    for raw_serial in known_serials:
+        if raw_serial in out:
+            out = out.replace(raw_serial, mask_serial(raw_serial))
+    out = _IOS_UDID_RE.sub(lambda m: mask_serial(m.group(0)), out)
+    out = _INLINE_SERIAL_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}{mask_serial(m.group(3))}",
+        out,
+    )
+    out = _BEARER_TOKEN_RE.sub(f"Bearer {_REDACTED}", out)
+    out = _SK_API_KEY_RE.sub(_REDACTED, out)
+    out = _GH_TOKEN_RE.sub(_REDACTED, out)
+    out = _USER_HOME_PATH_RE.sub("~", out)
+    out = _VAR_FOLDERS_PATH_RE.sub("<tmp>", out)
+    out = _TMP_PATH_RE.sub("<tmp>", out)
+    return out
+
+
+def _sanitize_value(
+    value: Any,
+    *,
+    serial: str | None = None,
+    known_serials: tuple[str, ...] | None = None,
+    _depth: int = 0,
+) -> Any:
+    serials = (
+        _collect_known_serials(value, serial=serial)
+        if known_serials is None
+        else known_serials
+    )
+    if isinstance(value, str):
+        return _sanitize_text(value, known_serials=serials)
+    if isinstance(value, (list, tuple)):
+        if _depth >= _MAX_SANITIZE_DEPTH:
+            return "<max_depth>"
+        return [
+            _sanitize_value(item, known_serials=serials, _depth=_depth + 1)
+            for item in value
+        ]
+    if isinstance(value, dict):
+        if _depth >= _MAX_SANITIZE_DEPTH:
+            return "<max_depth>"
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if _is_sensitive_key(k):
+                out[k] = None if v is None else _REDACTED
+                continue
+            if _is_serial_key(k) and isinstance(v, str) and v.strip():
+                out[k] = mask_serial(v)
+                continue
+            out[k] = _sanitize_value(v, known_serials=serials, _depth=_depth + 1)
+        return out
+    return value
 
 
 def sanitize_task_slug(task: str) -> str:
@@ -289,7 +449,9 @@ def fetch_action_history_since(
                 continue
             if isinstance(seq_val, int):
                 after_seq = max(after_seq, seq_val)
-            sanitized = dict(entry)
+            sanitized = _sanitize_value(entry, serial=serial)
+            if not isinstance(sanitized, dict):
+                continue
             if "serial" in sanitized:
                 sanitized["serial"] = masked
             items.append(sanitized)
@@ -544,38 +706,102 @@ def _truncate_text(value: str | None, *, max_len: int = 4000) -> str | None:
     return text[:max_len] if len(text) > max_len else text
 
 
+def _read_bounded_trace_file(
+    trace_json: str,
+    *,
+    max_bytes: int,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Read a regular non-symlink trace file up to max_bytes, or return inline text."""
+    if len(trace_json) >= 1024 or "\x00" in trace_json:
+        return trace_json, None
+
+    candidate = Path(trace_json)
+    try:
+        if candidate.is_symlink():
+            return None, {"parse_error": "symlink_not_allowed"}
+    except (OSError, ValueError):
+        return trace_json, None
+
+    try:
+        lstat_res = os.lstat(candidate)
+    except (FileNotFoundError, NotADirectoryError):
+        return trace_json, None
+    except OSError as exc:
+        if exc.errno in (errno.ENAMETOOLONG, errno.EINVAL):
+            return trace_json, None
+        return None, {"parse_error": f"read_failed: {type(exc).__name__}"}
+
+    if stat.S_ISLNK(lstat_res.st_mode):
+        return None, {"parse_error": "symlink_not_allowed"}
+    if not stat.S_ISREG(lstat_res.st_mode):
+        return None, {"parse_error": "not_a_regular_file"}
+    if lstat_res.st_size > max_bytes:
+        return None, {
+            "parse_error": "trace_file_too_large",
+            "file_bytes": lstat_res.st_size,
+            "max_bytes": max_bytes,
+        }
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(candidate, open_flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, {"parse_error": "symlink_not_allowed"}
+        return None, {"parse_error": f"read_failed: {type(exc).__name__}"}
+
+    try:
+        with os.fdopen(fd, "rb") as fp:
+            fstat_res = os.fstat(fp.fileno())
+            if not stat.S_ISREG(fstat_res.st_mode):
+                return None, {"parse_error": "not_a_regular_file"}
+            if fstat_res.st_size > max_bytes:
+                return None, {
+                    "parse_error": "trace_file_too_large",
+                    "file_bytes": fstat_res.st_size,
+                    "max_bytes": max_bytes,
+                }
+            raw_bytes = fp.read(max_bytes + 1)
+    except OSError as exc:
+        return None, {"parse_error": f"read_failed: {type(exc).__name__}"}
+
+    if len(raw_bytes) > max_bytes:
+        return None, {"parse_error": "trace_file_too_large", "max_bytes": max_bytes}
+    return raw_bytes.decode("utf-8", errors="replace"), None
+
+
 def _build_agent_trace_payload(
     *,
     trace_json: str | None = None,
     final_response: str | None = None,
     agent_status: str | None = None,
     max_bytes: int = 256 * 1024,
+    serial: str | None = None,
 ) -> dict[str, Any] | None:
     """Build sanitized bounded agent_trace.json payload if any field is provided."""
     if trace_json is None and final_response is None and agent_status is None:
         return None
     parsed_trace: Any = None
     if trace_json is not None:
-        raw_text: str
-        candidate = Path(trace_json)
-        if len(trace_json) < 1024 and candidate.exists() and candidate.is_file():
-            try:
-                raw_text = candidate.read_text(encoding="utf-8", errors="replace")
-            except OSError as exc:
-                parsed_trace = {"parse_error": f"read_failed: {type(exc).__name__}"}
-                raw_text = ""
+        raw_text, file_error = _read_bounded_trace_file(trace_json, max_bytes=max_bytes)
+        if file_error is not None:
+            parsed_trace = file_error
         else:
-            raw_text = trace_json
-        if parsed_trace is None:
             try:
-                parsed_trace = json.loads(raw_text)
+                parsed_trace = json.loads(raw_text or "")
             except ValueError as exc:
                 parsed_trace = {"parse_error": str(exc)[:200]}
 
-    payload: dict[str, Any] = {
-        "agent_status": _truncate_text(agent_status, max_len=64),
-        "final_response": _truncate_text(final_response, max_len=4000),
+    raw_payload: dict[str, Any] = {
+        "agent_status": agent_status,
+        "final_response": final_response,
         "trace": parsed_trace,
+    }
+    sanitized_payload = _sanitize_value(raw_payload, serial=serial)
+    payload: dict[str, Any] = {
+        "agent_status": _truncate_text(sanitized_payload.get("agent_status"), max_len=64),
+        "final_response": _truncate_text(sanitized_payload.get("final_response"), max_len=4000),
+        "trace": sanitized_payload.get("trace"),
     }
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     if len(encoded) > max_bytes:
@@ -655,7 +881,10 @@ def _finalize_bundle(
     }
     if command_returncode is not None:
         meta["command_returncode"] = int(command_returncode)
-    clean_prompt = _truncate_text(prompt, max_len=4000)
+    sanitized_prompt = (
+        _sanitize_value(prompt, serial=serial) if prompt is not None else None
+    )
+    clean_prompt = _truncate_text(sanitized_prompt, max_len=4000)
     if clean_prompt is not None:
         meta["prompt"] = clean_prompt
 
@@ -663,6 +892,7 @@ def _finalize_bundle(
         trace_json=trace_json,
         final_response=final_response,
         agent_status=agent_status,
+        serial=serial,
     )
     if trace_payload is not None:
         _write_json(out_dir / "agent_trace.json", trace_payload)
@@ -870,7 +1100,10 @@ def cmd_start(
         "recording_path": str(recording_path),
         "base_url": root_url,
     }
-    clean_prompt = _truncate_text(prompt, max_len=4000)
+    sanitized_prompt = (
+        _sanitize_value(prompt, serial=dev["serial"]) if prompt is not None else None
+    )
+    clean_prompt = _truncate_text(sanitized_prompt, max_len=4000)
     if clean_prompt is not None:
         state_payload["prompt"] = clean_prompt
     _write_json(state_path, state_payload, private=True)
