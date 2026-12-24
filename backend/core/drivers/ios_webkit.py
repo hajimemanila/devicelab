@@ -2028,7 +2028,7 @@ class IosWebKitDriver:
         wda = self._resolve_wda_optional(clean)
         if wda is None:
             return {
-                "serial": clean,
+                "serial": f"...{clean[-4:]}" if len(clean) >= 4 else "***",
                 "ok": False,
                 "supported": False,
                 "reason": "WDA client is not configured",
@@ -2039,7 +2039,7 @@ class IosWebKitDriver:
         launchers = [fn for fn in (launch_fn, activate_fn) if callable(fn)]
         if not launchers:
             return {
-                "serial": clean,
+                "serial": f"...{clean[-4:]}" if len(clean) >= 4 else "***",
                 "ok": False,
                 "supported": False,
                 "reason": "WDA client does not support launch_app",
@@ -2072,7 +2072,7 @@ class IosWebKitDriver:
                 last_exc,
             )
         return {
-            "serial": clean,
+            "serial": f"...{clean[-4:]}" if len(clean) >= 4 else "***",
             "ok": False,
             "supported": True,
             "reason": (

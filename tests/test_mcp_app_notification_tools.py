@@ -686,7 +686,8 @@ async def test_android_open_app_failure_returns_structured_recovery_fields(
 
     monkeypatch.setattr(driver, "_adb", _no_activity_adb)
     no_act = await driver.open_app(serial, "com.missing.app")
-    assert no_act["serial"] == serial
+    assert no_act["serial"] == f"...{serial[-4:]}"
+    assert serial not in no_act["serial"]
     assert no_act["ok"] is False
     assert no_act["supported"] is True
     assert no_act["package_or_bundle_id"] == "com.missing.app"

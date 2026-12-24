@@ -1875,7 +1875,7 @@ class AndroidAdbDriver:
             is_timeout = isinstance(exc, subprocess.TimeoutExpired)
             return ensure_recovery_fields(
                 {
-                    "serial": clean,
+                    "serial": f"...{clean[-4:]}" if len(clean) >= 4 else "***",
                     "ok": False,
                     "supported": True,
                     "package_or_bundle_id": package_or_bundle_id,
@@ -1934,7 +1934,7 @@ class AndroidAdbDriver:
             )
         return ensure_recovery_fields(
             {
-                "serial": clean,
+                "serial": f"...{clean[-4:]}" if len(clean) >= 4 else "***",
                 "ok": False,
                 "supported": True,
                 "package_or_bundle_id": package_or_bundle_id,
