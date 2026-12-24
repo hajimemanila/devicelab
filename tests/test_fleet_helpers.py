@@ -353,3 +353,69 @@ def test_parse_and_validate_batch_steps_edge_cases() -> None:
     assert len(parsed) == 4
     assert all(isinstance(step, ActionStep) for step in parsed)
     assert urls == {1: "http://localhost:3000/checkout"}
+
+
+@pytest.mark.asyncio
+async def test_fleet_sanitizes_partial_failure_action_history_and_workflow_errors(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import subprocess
+
+    from backend.core.action_history_store import ActionHistoryStore
+
+    secret_path = "/Users/tester/.devicelab/private.sock"
+    secret_msg = f"boom at {secret_path} token=secret-fleet-99"
+
+    # 1. _attach_partial_failure_payload redacts OS/subprocess details and paths
+    payload: dict[str, Any] = {}
+    _attach_partial_failure_payload(
+        payload,
+        [
+            ("mock-android-01", FileNotFoundError(2, secret_msg, secret_path)),
+            ("mock-ios-01", subprocess.TimeoutExpired(cmd=[secret_path], timeout=9.0)),
+            ("mock-ipad-01", ValueError(f"Bad config {secret_path}")),
+        ],
+    )
+    assert payload["errors"]["mock-android-01"] == "FileNotFoundError (errno=2)"
+    assert payload["errors"]["mock-ios-01"] == "TimeoutExpired (9.0s)"
+    assert secret_path not in payload["errors"]["mock-ipad-01"]
+    assert "Bad config" in payload["errors"]["mock-ipad-01"]
+
+    # 2. _run_with_action_history stores sanitized error while logging raw exception
+    driver = MockFleetDriver()
+    fleet = Fleet(driver=driver, power_driver=driver)
+    store = ActionHistoryStore(db_path=tmp_path / "action_history.db", enabled=True)
+    fleet.configure_action_history(store=store, enabled=True)
+
+    async def _fail_driver_tap(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        raise RuntimeError(secret_msg)
+
+    monkeypatch.setattr(driver, "tap_element", _fail_driver_tap)
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError):
+        await fleet.tap_element("mock-android-01", text="Submit")
+
+    history = store.list_actions(limit=5, order="desc")["items"]
+    assert history
+    assert history[0]["ok"] is False
+    assert history[0]["details"]["error"] == "RuntimeError"
+    assert secret_path not in history[0]["details"]["error"]
+    assert "secret-fleet-99" not in history[0]["details"]["error"]
+    assert any("secret-fleet-99" in rec.message for rec in caplog.records)
+
+    # 3. run_native_workflow sanitizes step exceptions while logging raw exception
+    async def _fail_tap(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        raise OSError(13, secret_msg)
+
+    monkeypatch.setattr(driver, "tap_element", _fail_tap)
+    wf_res = await fleet.run_native_workflow(
+        "mock-android-01",
+        [{"action": "tap_element", "text": "Submit"}],
+        workflow_name="sanitize-wf",
+        hitl_on_failure=False,
+    )
+    assert wf_res["ok"] is False
+    assert wf_res["error"] == "PermissionError (errno=13)"
+    assert secret_path not in wf_res["error"]
+    assert "secret-fleet-99" not in wf_res["error"]

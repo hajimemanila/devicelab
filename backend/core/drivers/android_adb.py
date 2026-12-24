@@ -34,6 +34,13 @@ from backend.core.drivers.base import (
     compress_ui_xml,
     is_black_screen,
 )
+from backend.core.errors import (
+    DeviceLabDriverError,
+    DeviceLabDriverTimeoutError,
+    ErrorCode,
+    format_returncode_error,
+    format_subprocess_error,
+)
 from backend.core.models import (
     ConsoleEntry,
     DeviceFormFactor,
@@ -59,16 +66,6 @@ from backend.core.wifi_store import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _format_subprocess_error(exc: OSError | subprocess.SubprocessError) -> str:
-    """Format a subprocess/OS exception without leaking command arrays, host paths, or tokens."""
-    if isinstance(exc, subprocess.TimeoutExpired) and exc.timeout is not None:
-        return f"TimeoutExpired ({exc.timeout}s)"
-    errno = getattr(exc, "errno", None)
-    if isinstance(errno, int) and not isinstance(errno, bool):
-        return f"{type(exc).__name__} (errno={errno})"
-    return type(exc).__name__
 
 _PUSH_UPDATE_PACKAGES = frozenset({"com.discord"})
 _OVERVIEW_SCROLL_SWIPE_X_PCT = 50.0
@@ -502,17 +499,38 @@ class AndroidAdbDriver:
                 clean, "shell", "ip", "-o", "-4", "addr", "show", timeout=5.0
             )
             if ip_res.returncode != 0:
-                raise RuntimeError(f"Failed to query IPv4 addresses for {clean}")
+                logger.warning(
+                    "Failed to query IPv4 addresses for %s (rc=%s): %s",
+                    clean,
+                    ip_res.returncode,
+                    (ip_res.stderr or ip_res.stdout or "").strip()[:300],
+                )
+                raise DeviceLabDriverError(
+                    format_returncode_error("adb ip addr", ip_res.returncode),
+                    error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                    retryable=True,
+                )
             detected = select_preferred_ipv4(ip_res.stdout)
             if not detected:
-                raise ValueError(f"Could not detect IPv4 address for {clean}")
+                raise ValueError("Could not detect IPv4 address for device")
             target_host = validate_wifi_host(detected)
 
         target = validate_wifi_target(f"{target_host}:{port}")
         tcpip_res = await self._adb(clean, "tcpip", str(port), timeout=5.0)
         if tcpip_res.returncode != 0:
             err = (tcpip_res.stderr or tcpip_res.stdout or "").strip()
-            raise RuntimeError(f"adb tcpip {port} failed for {clean}: {err}")
+            logger.warning(
+                "adb tcpip %s failed for %s (rc=%s): %s",
+                port,
+                clean,
+                tcpip_res.returncode,
+                err[:300],
+            )
+            raise DeviceLabDriverError(
+                format_returncode_error("adb tcpip", tcpip_res.returncode),
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            )
 
         try:
             conn_res = await asyncio.to_thread(
@@ -522,10 +540,32 @@ class AndroidAdbDriver:
                 timeout=self._wifi_connect_timeout_sec,
             )
         except subprocess.TimeoutExpired as exc:
-            raise TimeoutError(f"adb connect {target} timed out") from exc
+            logger.warning("adb connect %s timed out: %s", target, exc)
+            raise DeviceLabDriverTimeoutError(
+                f"adb connect timed out ({format_subprocess_error(exc)})",
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            ) from exc
+        except OSError as exc:
+            logger.warning("adb connect %s failed: %s", target, exc)
+            raise DeviceLabDriverError(
+                f"adb connect failed: {format_subprocess_error(exc)}",
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            ) from exc
         if not _is_adb_connect_success(conn_res):
             err = (conn_res.stdout or conn_res.stderr or "").strip()
-            raise RuntimeError(f"adb connect {target} failed: {err}")
+            logger.warning(
+                "adb connect %s failed (rc=%s): %s",
+                target,
+                conn_res.returncode,
+                err[:300],
+            )
+            raise DeviceLabDriverError(
+                format_returncode_error("adb connect", conn_res.returncode),
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            )
 
         self._wifi_cooldown_until.pop(target, None)
         if hw_serial:
@@ -899,18 +939,45 @@ class AndroidAdbDriver:
                     shell=False,
                 )
             except subprocess.TimeoutExpired as exc:
-                raise TimeoutError(f"screencap timed out for {clean}") from exc
+                logger.warning("Android screencap timed out for %s: %s", clean, exc)
+                raise DeviceLabDriverTimeoutError(
+                    "screencap timed out",
+                    error_code=ErrorCode.DRIVER_SCREENSHOT_FAILED,
+                    retryable=True,
+                ) from exc
+            except OSError as exc:
+                logger.warning("Android screencap failed for %s: %s", clean, exc)
+                raise DeviceLabDriverError(
+                    f"screencap failed: {format_subprocess_error(exc)}",
+                    error_code=ErrorCode.DRIVER_SCREENSHOT_FAILED,
+                    retryable=True,
+                ) from exc
             if proc.returncode != 0:
                 stderr = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
-                detail = f": {stderr}" if stderr else ""
-                raise RuntimeError(
-                    f"screencap failed for {clean} (rc={proc.returncode}){detail}"
+                logger.warning(
+                    "Android screencap failed for %s (rc=%s): %s",
+                    clean,
+                    proc.returncode,
+                    stderr[:300],
+                )
+                raise DeviceLabDriverError(
+                    format_returncode_error("screencap", proc.returncode),
+                    error_code=ErrorCode.DRIVER_SCREENSHOT_FAILED,
+                    retryable=True,
                 )
             data = proc.stdout
             if not data:
-                raise RuntimeError(f"screencap returned empty output for {clean}")
+                raise DeviceLabDriverError(
+                    "screencap returned empty output",
+                    error_code=ErrorCode.DRIVER_SCREENSHOT_FAILED,
+                    retryable=True,
+                )
             if not data.startswith(PNG_MAGIC):
-                raise RuntimeError(f"screencap returned invalid PNG data for {clean}")
+                raise DeviceLabDriverError(
+                    "screencap returned invalid PNG data",
+                    error_code=ErrorCode.DRIVER_SCREENSHOT_FAILED,
+                    retryable=True,
+                )
             return data
 
         return await asyncio.to_thread(_grab)
@@ -1091,7 +1158,7 @@ class AndroidAdbDriver:
             try:
                 res = await self._adb(clean, *cmd, timeout=5.0)
             except (OSError, subprocess.SubprocessError) as exc:
-                last_error = _format_subprocess_error(exc)
+                last_error = format_subprocess_error(exc)
                 last_exc = exc
                 continue
             if res.returncode != 0:
@@ -1436,11 +1503,36 @@ class AndroidAdbDriver:
             return self.cdp_port
 
         cmd = build_cdp_forward_cmd(self.adb_bin, serial)
-        proc = await asyncio.to_thread(
-            subprocess.run, cmd, capture_output=True, text=True, timeout=15.0, shell=False
-        )
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run, cmd, capture_output=True, text=True, timeout=15.0, shell=False
+            )
+        except subprocess.TimeoutExpired as exc:
+            logger.warning("adb forward timed out for %s: %s", serial, exc)
+            raise DeviceLabDriverTimeoutError(
+                f"adb forward timed out ({format_subprocess_error(exc)})",
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            ) from exc
+        except OSError as exc:
+            logger.warning("adb forward failed for %s: %s", serial, exc)
+            raise DeviceLabDriverError(
+                f"adb forward failed: {format_subprocess_error(exc)}",
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            ) from exc
         if proc.returncode != 0:
-            raise RuntimeError(f"adb forward failed for {serial}: {proc.stderr.strip()}")
+            logger.warning(
+                "adb forward failed for %s (rc=%s): %s",
+                serial,
+                proc.returncode,
+                (proc.stderr or "").strip()[:300],
+            )
+            raise DeviceLabDriverError(
+                format_returncode_error("adb forward", proc.returncode),
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            )
         return int(proc.stdout.strip().splitlines()[-1])
 
     async def _wait_cdp_ready(self, local_port: int, timeout_sec: float = 6.0) -> None:
@@ -1665,7 +1757,7 @@ class AndroidAdbDriver:
                 logger.warning(
                     "WebAPK dumpsys lookup skipped for %s: %s",
                     pkg,
-                    _format_subprocess_error(exc),
+                    format_subprocess_error(exc),
                 )
                 continue
             if res.returncode != 0:
@@ -1694,10 +1786,15 @@ class AndroidAdbDriver:
                 "include_system": include_system,
                 "apps": [],
                 "count": 0,
-                "error": _format_subprocess_error(exc),
+                "error": format_subprocess_error(exc),
             }
         if res.returncode != 0:
-            err = (res.stderr or res.stdout or f"adb exited with {res.returncode}").strip()
+            logger.warning(
+                "adb list_apps failed for %s (rc=%s): %s",
+                clean,
+                res.returncode,
+                (res.stderr or res.stdout or "").strip()[:300],
+            )
             return {
                 "serial": clean,
                 "ok": False,
@@ -1705,7 +1802,7 @@ class AndroidAdbDriver:
                 "include_system": include_system,
                 "apps": [],
                 "count": 0,
-                "error": err,
+                "error": format_returncode_error("adb pm list packages", res.returncode),
             }
         apps = parse_pm_list_packages(res.stdout)
         result: dict[str, Any] = {
@@ -1745,7 +1842,7 @@ class AndroidAdbDriver:
                 "supported": True,
                 "package_or_bundle_id": package_or_bundle_id,
                 "returncode": -1,
-                "output": _format_subprocess_error(exc),
+                "output": format_subprocess_error(exc),
             }
         stdout = (res.stdout or "").strip()
         stderr = (res.stderr or "").strip()
@@ -1757,13 +1854,21 @@ class AndroidAdbDriver:
         )
         if ok:
             self._invalidate_qa_cache(clean)
+        else:
+            logger.warning(
+                "adb open_app failed for %s (%s, rc=%s): %s",
+                clean,
+                package_or_bundle_id,
+                res.returncode,
+                (stderr or stdout)[:300],
+            )
         return {
             "serial": clean,
             "ok": ok,
             "supported": True,
             "package_or_bundle_id": package_or_bundle_id,
             "returncode": res.returncode,
-            "output": stdout or stderr,
+            "output": "" if ok else format_returncode_error("adb monkey", res.returncode),
         }
 
     async def open_deep_link(self, serial: str, uri: str) -> dict[str, Any]:
@@ -1787,7 +1892,7 @@ class AndroidAdbDriver:
                 "serial": clean,
                 "uri": safe_uri,
                 "driver": "android_adb",
-                "error": _format_subprocess_error(exc),
+                "error": format_subprocess_error(exc),
             }
         stdout = (res.stdout or "").strip()
         stderr = (res.stderr or "").strip()
@@ -1805,12 +1910,18 @@ class AndroidAdbDriver:
                 "uri": safe_uri,
                 "driver": "android_adb",
             }
+        logger.warning(
+            "adb open_deep_link failed for %s (rc=%s): %s",
+            clean,
+            res.returncode,
+            (stderr or stdout)[:300],
+        )
         return {
             "ok": False,
             "serial": clean,
             "uri": safe_uri,
             "driver": "android_adb",
-            "error": stdout or stderr or f"adb exited with code {res.returncode}",
+            "error": format_returncode_error("adb am start", res.returncode),
         }
 
     async def get_notifications(self, serial: str, *, limit: int = 20) -> dict[str, Any]:
@@ -1826,17 +1937,22 @@ class AndroidAdbDriver:
                 "supported": True,
                 "notifications": [],
                 "count": 0,
-                "error": _format_subprocess_error(exc),
+                "error": format_subprocess_error(exc),
             }
         if res.returncode != 0:
-            err = (res.stderr or res.stdout or f"adb exited with {res.returncode}").strip()
+            logger.warning(
+                "adb get_notifications failed for %s (rc=%s): %s",
+                clean,
+                res.returncode,
+                (res.stderr or res.stdout or "").strip()[:300],
+            )
             return {
                 "serial": clean,
                 "ok": False,
                 "supported": True,
                 "notifications": [],
                 "count": 0,
-                "error": err,
+                "error": format_returncode_error("adb dumpsys notification", res.returncode),
             }
         notifications = parse_dumpsys_notifications(res.stdout, limit=limit)
         return {

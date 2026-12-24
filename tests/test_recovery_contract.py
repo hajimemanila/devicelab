@@ -113,8 +113,11 @@ async def test_ios_driver_take_screenshot_raises_structured_errors_and_keeps_sem
         return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"dvt channel closed")
 
     monkeypatch.setattr("backend.core.drivers.ios_webkit.subprocess.run", _fail_rc)
-    with pytest.raises(DeviceLabDriverError, match="dvt channel closed") as exc_rc:
+    with pytest.raises(
+        DeviceLabDriverError, match=r"iOS screenshot capture failed \(rc=1\)"
+    ) as exc_rc:
         await driver.take_screenshot("mock-ios-01")
+    assert "dvt channel closed" not in str(exc_rc.value)
     assert isinstance(exc_rc.value, RuntimeError)
     assert exc_rc.value.error_code == ErrorCode.DRIVER_SCREENSHOT_FAILED  # type: ignore[attr-defined]
     assert exc_rc.value.retryable is True  # type: ignore[attr-defined]
@@ -471,3 +474,142 @@ async def test_mcp_six_automation_handlers_return_structured_recovery_fields(
         _assert_recovery_contract(
             payload, expected_code=ErrorCode.INVALID_ARGUMENT, expected_retryable=False
         )
+
+
+@pytest.mark.asyncio
+async def test_shared_error_formatters_and_uhubctl_power_driver_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    from backend.core.drivers.uhubctl_power import UhubctlPowerDriver
+    from backend.core.errors import (
+        format_returncode_error,
+        format_safe_exception,
+        format_subprocess_error,
+    )
+
+    secret_path = "/Users/tester/bin/uhubctl"
+    serial = "mock-power-serial-01"
+
+    # 1. Shared formatters
+    assert (
+        format_subprocess_error(subprocess.TimeoutExpired(cmd=[secret_path], timeout=12.0))
+        == "TimeoutExpired (12.0s)"
+    )
+    assert (
+        format_subprocess_error(FileNotFoundError(2, "missing", secret_path))
+        == "FileNotFoundError (errno=2)"
+    )
+    assert format_returncode_error("uhubctl", 3) == "uhubctl failed (rc=3)"
+    assert format_safe_exception(ValueError("")) == "ValueError"
+    assert (
+        format_safe_exception(PermissionError(f"Denied {secret_path}"))
+        == "Denied [redacted-path]"
+    )
+    assert (
+        format_safe_exception(sqlite3.OperationalError(f"db {secret_path}"))
+        == "OperationalError"
+    )
+    assert format_safe_exception(RuntimeError(f"raw {secret_path}")) == "RuntimeError"
+    assert (
+        format_safe_exception(
+            DeviceLabDriverError(
+                "screencap failed (rc=1)", error_code=ErrorCode.DRIVER_SCREENSHOT_FAILED
+            )
+        )
+        == "screencap failed (rc=1)"
+    )
+
+    # 2. UhubctlPowerDriver: write gate, KeyError without serial, timeout/OSError/non-zero rc
+    power = UhubctlPowerDriver(port_map={serial: ("1-1", "2")})
+    monkeypatch.delenv("DEVICELAB_ALLOW_WRITE", raising=False)
+    with pytest.raises(PermissionError, match="DEVICELAB_ALLOW_WRITE=1"):
+        await power.vbus_cycle(serial, delay_sec=3)
+    with pytest.raises(PermissionError, match="DEVICELAB_ALLOW_WRITE=1"):
+        await power.set_charge_limit(serial, enabled=True)
+
+    monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "1")
+    with pytest.raises(KeyError) as exc_key:
+        await power.vbus_cycle("missing-serial-99", delay_sec=3)
+    assert "missing-serial-99" not in str(exc_key.value)
+    assert recovery_from_exception(exc_key.value)["error_code"] == ErrorCode.DEVICE_NOT_FOUND
+
+    seen_shell: list[bool] = []
+
+    def _timeout_run(*_a: Any, **kw: Any) -> Any:
+        seen_shell.append(bool(kw.get("shell")))
+        raise subprocess.TimeoutExpired(cmd=[secret_path, "-l", "1-1"], timeout=18)
+
+    monkeypatch.setattr("backend.core.drivers.uhubctl_power.subprocess.run", _timeout_run)
+    for res in (
+        await power.vbus_cycle(serial, delay_sec=3),
+        await power.set_charge_limit(serial, enabled=True),
+    ):
+        assert res["ok"] is False
+        assert res["status"] == "error"
+        assert res["error"] == "TimeoutExpired (18s)"
+        assert "stdout" not in res
+        assert "stderr" not in res
+        assert secret_path not in res["error"]
+        _assert_recovery_contract(
+            res, expected_code=ErrorCode.DRIVER_ACTION_FAILED, expected_retryable=True
+        )
+    assert seen_shell == [False, False]
+
+    def _missing_bin(*_a: Any, **_kw: Any) -> Any:
+        raise FileNotFoundError(2, f"No such file: {secret_path}", secret_path)
+
+    monkeypatch.setattr("backend.core.drivers.uhubctl_power.subprocess.run", _missing_bin)
+    for res in (
+        await power.vbus_cycle(serial, delay_sec=3),
+        await power.set_charge_limit(serial, enabled=False),
+    ):
+        assert res["ok"] is False
+        assert res["status"] == "error"
+        assert res["error"] == "FileNotFoundError (errno=2)"
+        assert "stdout" not in res
+        assert "stderr" not in res
+        _assert_recovery_contract(
+            res, expected_code=ErrorCode.DRIVER_ACTION_FAILED, expected_retryable=True
+        )
+
+    def _nonzero_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout=f"raw stdout {secret_path}",
+            stderr=f"raw stderr {serial} secret-hub-err",
+        )
+
+    monkeypatch.setattr("backend.core.drivers.uhubctl_power.subprocess.run", _nonzero_run)
+    for res in (
+        await power.vbus_cycle(serial, delay_sec=3),
+        await power.set_charge_limit(serial, enabled=True),
+    ):
+        assert res["ok"] is False
+        assert res["status"] == "error"
+        assert res["returncode"] == 1
+        assert res["error"] == "uhubctl failed (rc=1)"
+        assert "stdout" not in res
+        assert "stderr" not in res
+        assert "secret-hub-err" not in str(res)
+        _assert_recovery_contract(
+            res, expected_code=ErrorCode.DRIVER_ACTION_FAILED, expected_retryable=True
+        )
+
+    def _ok_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="Current status", stderr="")
+
+    monkeypatch.setattr("backend.core.drivers.uhubctl_power.subprocess.run", _ok_run)
+    ok_cycle = await power.vbus_cycle(serial, delay_sec=3)
+    assert ok_cycle["ok"] is True
+    assert ok_cycle["status"] == "ok"
+    assert "stdout" not in ok_cycle
+    assert "stderr" not in ok_cycle
+
+    ok_charge = await power.set_charge_limit(serial, enabled=True)
+    assert ok_charge["ok"] is True
+    assert ok_charge["status"] == "ok"
+    assert "stdout" not in ok_charge
+    assert "stderr" not in ok_charge

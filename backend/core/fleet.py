@@ -47,6 +47,7 @@ from backend.core.errors import (
     ErrorCode,
     attach_recovery_metadata,
     ensure_recovery_fields,
+    format_safe_exception,
     recovery_fields,
     recovery_from_exception,
     sanitize_error_message,
@@ -255,9 +256,11 @@ def _attach_partial_failure_payload(
     payload: dict[str, Any], failed: list[tuple[str, Exception]]
 ) -> dict[str, Any]:
     if failed:
+        for serial, exc in failed:
+            logger.warning("Fleet partial failure for %s: %s", serial, exc)
         payload["failed_serials"] = [serial for serial, _ in failed]
         payload["errors"] = {
-            serial: sanitize_error_message(exc) for serial, exc in failed
+            serial: format_safe_exception(exc, allow_safe_message=True) for serial, exc in failed
         }
     return payload
 
@@ -975,8 +978,9 @@ class Fleet:
             summary = self._build_action_history_summary(action, merged_details, ok=False)
             raise
         except Exception as exc:
+            logger.warning("Action %s failed for %s: %s", action, serial, exc)
             ok = False
-            merged_details["error"] = str(exc)
+            merged_details["error"] = format_safe_exception(exc)
             summary = self._build_action_history_summary(action, merged_details, ok=False)
             raise
         finally:
@@ -2869,7 +2873,9 @@ class Fleet:
             exc: BaseException | None = None,
         ) -> dict[str, Any]:
             sanitized_error = (
-                sanitize_error_message(exc) if exc is not None else sanitize_error_message(error)
+                format_safe_exception(exc, allow_safe_message=True)
+                if exc is not None
+                else sanitize_error_message(error)
             )
             safe_error = redact_otp_text(sanitized_error, otp_secrets)
             remaining_steps = max(0, len(normalized_steps) - (idx + 1))
@@ -3168,7 +3174,19 @@ class Fleet:
                 else:  # pragma: no cover
                     raise ValueError(f"Unsupported action: {action}")
             except Exception as exc:
-                return await _fail_workflow(idx, action, str(exc), exc=exc)
+                logger.warning(
+                    "Native workflow step %d (%s) failed for %s: %s",
+                    idx,
+                    action,
+                    clean,
+                    redact_otp_text(str(exc), otp_secrets),
+                )
+                return await _fail_workflow(
+                    idx,
+                    action,
+                    format_safe_exception(exc, allow_safe_message=True),
+                    exc=exc,
+                )
 
             step_changed = res.get("screen_changed") if isinstance(res, dict) else None
             if isinstance(res, dict) and res.get("circuit_breaker_tripped"):
