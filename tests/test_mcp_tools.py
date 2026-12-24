@@ -18,6 +18,11 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 import backend.mcp_server as mcp_server_module
 from backend.core.audit_bundle import AuditBundleGenerator
+from backend.core.errors import (
+    ErrorCode,
+    recovery_from_exception,
+    sanitize_error_message,
+)
 from backend.core.security import MAX_SERIALS_PER_REQUEST
 from backend.mcp_server import (
     TOOL_TAGS,
@@ -26,6 +31,30 @@ from backend.mcp_server import (
 )
 from tests.conftest import find_free_port, run_asgi_server
 from tests.helpers import make_mcp_stack
+
+
+def _unwrap_mcp_error(payload: dict[str, Any]) -> dict[str, Any]:
+    if "ok" not in payload and isinstance(payload.get("result"), dict):
+        return payload["result"]
+    return payload
+
+
+def _assert_structured_mcp_error(
+    payload: dict[str, Any],
+    *,
+    error_code: str,
+    retryable: bool,
+    error_contains: str | None = None,
+) -> dict[str, Any]:
+    err = _unwrap_mcp_error(payload)
+    assert err["ok"] is False
+    assert err["error_code"] == error_code
+    assert err["retryable"] is retryable
+    assert isinstance(err["recovery_hint"], str) and err["recovery_hint"].strip()
+    assert isinstance(err["error"], str) and err["error"].strip()
+    if error_contains is not None:
+        assert error_contains in err["error"]
+    return err
 
 
 @pytest.mark.parametrize(
@@ -239,23 +268,40 @@ async def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert persisted_json["scope"] == "all"
     assert persisted_json["serials"] == ["mock-ios-01"]
 
-    with pytest.raises(Exception, match="Invalid device serial"):
-        await mcp.call_tool(
-            "export_audit_bundle",
-            {"serials": ["../bad;serial"], "url": "http://localhost:3000/checkout"},
-        )
+    _, bad_serial_res = await mcp.call_tool(
+        "export_audit_bundle",
+        {"serials": ["../bad;serial"], "url": "http://localhost:3000/checkout"},
+    )
+    _assert_structured_mcp_error(
+        bad_serial_res,
+        error_code=ErrorCode.INVALID_ARGUMENT,
+        retryable=False,
+        error_contains="Invalid device serial",
+    )
 
     _, tree = await mcp.call_tool("get_ui_tree", {"serial": "mock-android-01"})
     classes = {n["class"] for n in tree["result"]}
     assert "android.widget.EditText" in classes
 
-    with pytest.raises(Exception, match="Invalid XPath expression"):
-        await mcp.call_tool("get_ui_tree", {"serial": "mock-android-01", "xpath": "["})
-    with pytest.raises(Exception, match="Invalid XPath expression"):
-        await mcp.call_tool(
-            "get_ui_tree",
-            {"serial": "mock-android-01", "xpath": ("./" * 1000) + "node"},
-        )
+    _, bad_xpath_res = await mcp.call_tool(
+        "get_ui_tree", {"serial": "mock-android-01", "xpath": "["}
+    )
+    _assert_structured_mcp_error(
+        bad_xpath_res,
+        error_code=ErrorCode.INVALID_ARGUMENT,
+        retryable=False,
+        error_contains="Invalid XPath expression",
+    )
+    _, long_xpath_res = await mcp.call_tool(
+        "get_ui_tree",
+        {"serial": "mock-android-01", "xpath": ("./" * 1000) + "node"},
+    )
+    _assert_structured_mcp_error(
+        long_xpath_res,
+        error_code=ErrorCode.INVALID_ARGUMENT,
+        retryable=False,
+        error_contains="Invalid XPath expression",
+    )
 
     _, tap_res = await mcp.call_tool(
         "tap_element", {"serial": "mock-android-01", "text": "Pay Now"}
@@ -288,8 +334,15 @@ async def test_mcp_tools_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert len(jobs["result"]) == 4
 
     monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "0")
-    with pytest.raises(Exception, match="DEVICELAB_ALLOW_WRITE"):
-        await mcp.call_tool("hardware_vbus_cycle", {"serial": "mock-android-01", "delay_sec": 3})
+    _, vbus_denied = await mcp.call_tool(
+        "hardware_vbus_cycle", {"serial": "mock-android-01", "delay_sec": 3}
+    )
+    _assert_structured_mcp_error(
+        vbus_denied,
+        error_code=ErrorCode.PERMISSION_DENIED,
+        retryable=False,
+        error_contains="DEVICELAB_ALLOW_WRITE",
+    )
 
     monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", "1")
     _, vbus_res = await mcp.call_tool(
@@ -323,20 +376,28 @@ async def test_mcp_hardware_vbus_cycle_write_gate_boundaries(
     else:
         monkeypatch.setenv("DEVICELAB_ALLOW_WRITE", env_value)
 
-    _, _, mcp = make_mcp_stack(tmp_path)
+    _, fleet, mcp = make_mcp_stack(tmp_path)
     if should_allow:
         _, vbus_res = await mcp.call_tool(
             "hardware_vbus_cycle", {"serial": "mock-android-01", "delay_sec": 3}
         )
         assert vbus_res["status"] == "ok"
     else:
-        with pytest.raises(Exception, match="DEVICELAB_ALLOW_WRITE") as exc_info:
-            await mcp.call_tool(
-                "hardware_vbus_cycle", {"serial": "mock-android-01", "delay_sec": 3}
-            )
-        assert isinstance(exc_info.value, PermissionError) or isinstance(
-            exc_info.value.__cause__, PermissionError
+        _, vbus_denied = await mcp.call_tool(
+            "hardware_vbus_cycle", {"serial": "mock-android-01", "delay_sec": 3}
         )
+        _assert_structured_mcp_error(
+            vbus_denied,
+            error_code=ErrorCode.PERMISSION_DENIED,
+            retryable=False,
+            error_contains="DEVICELAB_ALLOW_WRITE",
+        )
+        # Direct Fleet Python callers still receive PermissionError with recovery metadata.
+        with pytest.raises(PermissionError, match="DEVICELAB_ALLOW_WRITE") as exc_info:
+            await fleet.hardware_vbus_cycle("mock-android-01", delay_sec=3)
+        assert getattr(exc_info.value, "error_code", None) == ErrorCode.PERMISSION_DENIED
+        assert getattr(exc_info.value, "retryable", None) is False
+        assert bool(str(getattr(exc_info.value, "recovery_hint", "")).strip())
 
 
 async def test_mcp_web_sync_and_inspect_omits_screenshot_by_default(
@@ -762,29 +823,44 @@ async def test_mcp_serials_and_batch_actions_bounds(tmp_path: Path) -> None:
         ("run_visual_qa", {"serials": oversized, "url": "http://localhost:3000/checkout"}),
         ("export_audit_bundle", {"serials": oversized, "url": "http://localhost:3000/checkout"}),
     ):
-        with pytest.raises(Exception, match="Too many serials"):
-            await mcp.call_tool(tool_name, args)
+        _, oversized_res = await mcp.call_tool(tool_name, args)
+        _assert_structured_mcp_error(
+            oversized_res,
+            error_code=ErrorCode.INVALID_ARGUMENT,
+            retryable=False,
+            error_contains="Too many serials",
+        )
     assert fleet._locks == {}
 
     # Exceeding step count or cumulative wait rejects before acquiring session lock
-    with pytest.raises(Exception, match="Too many batch steps"):
-        await mcp.call_tool(
-            "batch_actions",
-            {
-                "serial": "mock-android-01",
-                "steps": [{"action": "wait", "seconds": 0.0}] * 120,
-                "return_ui_tree": False,
-            },
-        )
-    with pytest.raises(Exception, match="Total wait duration"):
-        await mcp.call_tool(
-            "batch_actions",
-            {
-                "serial": "mock-android-01",
-                "steps": [{"action": "wait", "seconds": 10.0}] * 4,
-                "return_ui_tree": False,
-            },
-        )
+    _, too_many_steps = await mcp.call_tool(
+        "batch_actions",
+        {
+            "serial": "mock-android-01",
+            "steps": [{"action": "wait", "seconds": 0.0}] * 120,
+            "return_ui_tree": False,
+        },
+    )
+    _assert_structured_mcp_error(
+        too_many_steps,
+        error_code=ErrorCode.INVALID_ARGUMENT,
+        retryable=False,
+        error_contains="Too many batch steps",
+    )
+    _, too_much_wait = await mcp.call_tool(
+        "batch_actions",
+        {
+            "serial": "mock-android-01",
+            "steps": [{"action": "wait", "seconds": 10.0}] * 4,
+            "return_ui_tree": False,
+        },
+    )
+    _assert_structured_mcp_error(
+        too_much_wait,
+        error_code=ErrorCode.INVALID_ARGUMENT,
+        retryable=False,
+        error_contains="Total wait duration",
+    )
     assert fleet._locks == {}
 
     # Deduplicated web_sync_and_inspect runs once per unique serial
@@ -853,7 +929,16 @@ async def test_mcp_streamable_http_rejects_oversized_batch_actions(tmp_path: Pat
         )
         assert call_resp.status_code == 200
         call_data = _parse_mcp_http_response(call_resp)
-        assert call_data["result"]["isError"] is True
+        assert call_data["result"]["isError"] is False
+        structured = call_data["result"].get("structuredContent") or json.loads(
+            call_data["result"]["content"][0]["text"]
+        )
+        _assert_structured_mcp_error(
+            structured,
+            error_code=ErrorCode.INVALID_ARGUMENT,
+            retryable=False,
+            error_contains="Too many batch steps",
+        )
         assert fleet._locks == {}
 
 
@@ -926,16 +1011,26 @@ async def test_mcp_export_audit_bundle_with_baseline_diff(tmp_path: Path) -> Non
 
     # Invalid or missing baseline_bundle_id fails cleanly without creating a new bundle
     existing_dirs = sorted(p.name for p in tmp_path.iterdir())
-    with pytest.raises(Exception, match="Invalid identifier or filename"):
-        await mcp.call_tool(
-            "export_audit_bundle",
-            {"url": checkout_url, "baseline_bundle_id": "../escape"},
-        )
-    with pytest.raises(Exception, match="not found"):
-        await mcp.call_tool(
-            "export_audit_bundle",
-            {"url": checkout_url, "baseline_bundle_id": "bundle-nonexistent"},
-        )
+    _, bad_baseline = await mcp.call_tool(
+        "export_audit_bundle",
+        {"url": checkout_url, "baseline_bundle_id": "../escape"},
+    )
+    _assert_structured_mcp_error(
+        bad_baseline,
+        error_code=ErrorCode.INVALID_ARGUMENT,
+        retryable=False,
+        error_contains="Invalid identifier or filename",
+    )
+    _, missing_baseline = await mcp.call_tool(
+        "export_audit_bundle",
+        {"url": checkout_url, "baseline_bundle_id": "bundle-nonexistent"},
+    )
+    _assert_structured_mcp_error(
+        missing_baseline,
+        error_code=ErrorCode.INVALID_ARGUMENT,
+        retryable=False,
+        error_contains="not found",
+    )
     assert sorted(p.name for p in tmp_path.iterdir()) == existing_dirs
 
 
@@ -1421,6 +1516,208 @@ async def test_android_input_text_safe_checks_exists_before_clear_by_keys(
     )
     assert ok["status"] == "ok"
     assert events == ["exists:2.0", "clear_by_keys:20", "set_text:hello"]
+
+
+async def test_mcp_centralized_error_boundary_across_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, fleet, mcp = make_mcp_stack(tmp_path)
+    assert len(TOOL_TAGS) == 32
+    assert len(await mcp.list_tools()) == 32
+
+    # 1. open_app unsupported alias on Android & unknown serial
+    _, bad_alias = await mcp.call_tool(
+        "open_app", {"serial": "mock-android-01", "package_or_bundle_id": "safari"}
+    )
+    _assert_structured_mcp_error(
+        bad_alias,
+        error_code=ErrorCode.INVALID_ARGUMENT,
+        retryable=False,
+        error_contains="package_or_bundle_id",
+    )
+
+    _, unknown_app_serial = await mcp.call_tool(
+        "open_app", {"serial": "unknown-serial-99", "package_or_bundle_id": "com.example.app"}
+    )
+    _assert_structured_mcp_error(
+        unknown_app_serial,
+        error_code=ErrorCode.DEVICE_NOT_FOUND,
+        retryable=True,
+    )
+
+    # 2. get_screenshot unknown serial
+    _, unknown_shot = await mcp.call_tool("get_screenshot", {"serial": "unknown-serial-99"})
+    _assert_structured_mcp_error(
+        unknown_shot,
+        error_code=ErrorCode.DEVICE_NOT_FOUND,
+        retryable=True,
+    )
+
+    # 3. open_deep_link forbidden scheme
+    _, bad_scheme = await mcp.call_tool(
+        "open_deep_link", {"serial": "mock-android-01", "uri": "javascript:alert(1)"}
+    )
+    _assert_structured_mcp_error(
+        bad_scheme,
+        error_code=ErrorCode.INVALID_ARGUMENT,
+        retryable=False,
+    )
+
+    # 4. wait_for_element missing selector
+    _, missing_selector = await mcp.call_tool(
+        "wait_for_element", {"serial": "mock-android-01"}
+    )
+    _assert_structured_mcp_error(
+        missing_selector,
+        error_code=ErrorCode.INVALID_ARGUMENT,
+        retryable=False,
+    )
+
+    # 5. tap_ocr_text invalid regex
+    _, bad_regex = await mcp.call_tool(
+        "tap_ocr_text", {"serial": "mock-android-01", "pattern": "[unclosed"}
+    )
+    _assert_structured_mcp_error(
+        bad_regex,
+        error_code=ErrorCode.INVALID_ARGUMENT,
+        retryable=False,
+        error_contains="Invalid OCR regex",
+    )
+
+    # 6. Non-dict return-annotated tools return structured error dicts cleanly
+    _, bad_dispatch = await mcp.call_tool(
+        "dispatch_fleet_jobs",
+        {"instruction": "check", "target_url": "file:///etc/passwd"},
+    )
+    _assert_structured_mcp_error(
+        bad_dispatch,
+        error_code=ErrorCode.INVALID_ARGUMENT,
+        retryable=False,
+    )
+
+    async def _broken_list_devices() -> list[Any]:
+        raise OSError("Permission denied: /Users/devuser/.devicelab/secret_key.pem")
+
+    monkeypatch.setattr(driver, "list_devices", _broken_list_devices)
+    _, broken_list = await mcp.call_tool("list_devices", {})
+    err_list = _assert_structured_mcp_error(
+        broken_list,
+        error_code=ErrorCode.INTERNAL_ERROR,
+        retryable=False,
+    )
+    assert err_list["error"] == "OSError"
+    assert "/Users/devuser" not in json.dumps(broken_list)
+
+
+async def test_host_path_redaction_across_mcp_workflow_and_partial_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, fleet, mcp = make_mcp_stack(tmp_path)
+    leaked_path = "/Users/devuser/.devicelab/secret_key.pem"
+    secret_exc = OSError(f"Permission denied: {leaked_path}")
+
+    # 1. Direct MCP tool (get_screenshot)
+    async def _fail_shot(_serial: str) -> bytes:
+        raise secret_exc
+
+    monkeypatch.setattr(driver, "take_screenshot", _fail_shot)
+    _, shot_res = await mcp.call_tool("get_screenshot", {"serial": "mock-android-01"})
+    err_shot = _assert_structured_mcp_error(
+        shot_res,
+        error_code=ErrorCode.INTERNAL_ERROR,
+        retryable=False,
+    )
+    assert err_shot["error"] == "OSError"
+    assert "/Users/devuser" not in json.dumps(shot_res)
+    monkeypatch.undo()
+
+    # 2. run_native_workflow failure payload + step_results
+    async def _fail_tap(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise secret_exc
+
+    monkeypatch.setattr(driver, "tap_element", _fail_tap)
+    _, wf_res = await mcp.call_tool(
+        "run_native_workflow",
+        {
+            "serial": "mock-android-01",
+            "steps": [{"action": "tap_element", "text": "Pay Now"}],
+            "hitl_on_failure": False,
+        },
+    )
+    assert wf_res["ok"] is False
+    assert wf_res["error_code"] == ErrorCode.WORKFLOW_STEP_FAILED
+    assert isinstance(wf_res["retryable"], bool)
+    assert isinstance(wf_res["recovery_hint"], str) and wf_res["recovery_hint"].strip()
+    assert "/Users/devuser" not in json.dumps(wf_res)
+    monkeypatch.undo()
+
+    # 3. Multi-device partial-failure errors map
+    original_inspect = driver.web_open_and_inspect
+    failing_serial = "mock-android-01"
+    healthy_serial = "mock-ios-01"
+
+    async def _flaky_inspect(serial: str, url: str, **kwargs: Any) -> Any:
+        if serial == failing_serial:
+            raise secret_exc
+        return await original_inspect(serial, url, **kwargs)
+
+    monkeypatch.setattr(driver, "web_open_and_inspect", _flaky_inspect)
+    events = fleet.subscribe()
+    try:
+        results = await fleet.web_sync_and_inspect(
+            [healthy_serial, failing_serial], "http://localhost:3000/checkout"
+        )
+    finally:
+        fleet.unsubscribe(events)
+
+    assert [r.serial for r in results] == [healthy_serial]
+    drained = []
+    while not events.empty():
+        drained.append(events.get_nowait())
+    sync_events = [e for e in drained if e["type"] == "qa_sync_completed"]
+    assert len(sync_events) == 1
+    payload = sync_events[0]["payload"]
+    assert payload["failed_serials"] == [failing_serial]
+    assert payload["errors"][failing_serial] == "OSError"
+    assert "/Users/devuser" not in json.dumps(payload)
+
+
+def test_sanitize_error_message_and_recovery_from_exception_contracts() -> None:
+    # POSIX, file://, and Windows paths are stripped while preserving safe context.
+    assert "/Users/devuser" not in sanitize_error_message(
+        PermissionError("Denied opening /Users/devuser/.devicelab/secret_key.pem")
+    )
+    assert "C:\\Users\\devuser" not in sanitize_error_message(
+        ValueError(r"Bad config at C:\Users\devuser\.devicelab\config.json for mock-android-01")
+    )
+    assert "mock-android-01" in sanitize_error_message(
+        ValueError(r"Bad config at C:\Users\devuser\.devicelab\config.json for mock-android-01")
+    )
+    assert "file:///etc/passwd" not in sanitize_error_message(
+        ValueError("Blocked URI file:///etc/passwd")
+    )
+    assert sanitize_error_message(
+        ValueError("Invalid URL http://localhost:3000/checkout for mock-android-01")
+    ) == "Invalid URL http://localhost:3000/checkout for mock-android-01"
+
+    # OSError and sqlite3.Error collapse to exception class name.
+    assert sanitize_error_message(OSError("Permission denied: /var/run/secret.sock")) == "OSError"
+    assert (
+        sanitize_error_message(sqlite3.OperationalError("unable to open /tmp/events.db"))
+        == "OperationalError"
+    )
+
+    # recovery_from_exception explicitly maps FileNotFoundError and OSError.
+    fnf_rec = recovery_from_exception(FileNotFoundError("Audit bundle not found: b1"))
+    assert fnf_rec["error_code"] == ErrorCode.INVALID_ARGUMENT
+    assert fnf_rec["retryable"] is False
+    assert fnf_rec["recovery_hint"].strip()
+
+    os_rec = recovery_from_exception(OSError("I/O error"))
+    assert os_rec["error_code"] == ErrorCode.INTERNAL_ERROR
+    assert os_rec["retryable"] is False
+    assert os_rec["recovery_hint"].strip()
+
 
 
 

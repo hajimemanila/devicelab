@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import re
+import sqlite3
 from collections.abc import Sequence
 from enum import StrEnum
 from typing import Any
 
 DEFAULT_CANDIDATE_LIMIT = 12
+REDACTED_PATH_PLACEHOLDER = "[redacted-path]"
+
+_WINDOWS_PATH_RE = re.compile(
+    r"(?i)(?:\b[a-z]:[\\/][^\s'\"`,;)}\]]+|\\\\[^\s\\'\"`,;)}\]]+\\[^\s'\"`,;)}\]]+)"
+)
+_FILE_URI_RE = re.compile(r"(?i)\bfile://[^\s'\"`,;)}\]]+")
+_POSIX_HOST_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.:/-])/(?:Users|home|private|var|tmp|etc|opt|usr|System|Library|"
+    r"Applications|Volumes|root|proc|sys|dev|run|mnt|media|srv|app|nix|data|bin|sbin|lib|lib64)"
+    r"(?:/[^\s'\"`,;)}\]]*)+"
+)
 
 
 class ErrorCode(StrEnum):
@@ -230,6 +243,52 @@ class DeviceLabDriverTimeoutError(TimeoutError):
         )
 
 
+def _redact_host_paths(text: str) -> str:
+    """Replace POSIX, file://, and Windows absolute filesystem paths in text."""
+    redacted = _FILE_URI_RE.sub(REDACTED_PATH_PLACEHOLDER, text)
+    redacted = _WINDOWS_PATH_RE.sub(REDACTED_PATH_PLACEHOLDER, redacted)
+    redacted = _POSIX_HOST_PATH_RE.sub(REDACTED_PATH_PLACEHOLDER, redacted)
+    return redacted
+
+
+def sanitize_error_message(
+    error_or_exc: BaseException | str,
+    *,
+    redact_internal: bool = False,
+) -> str:
+    """Return a client-safe error message with host filesystem paths redacted.
+
+    - Always redacts ``sqlite3.Error`` and generic ``OSError`` (excluding
+      ``PermissionError``, ``FileNotFoundError``, and ``TimeoutError``) to the
+      exception class name.
+    - When ``redact_internal`` is True (MCP boundary), untyped internal exceptions
+      without attached ``error_code`` metadata are also collapsed to their class
+      name while safe validation/permission/not-found/timeout/driver messages are
+      preserved with host paths stripped.
+    """
+    if isinstance(error_or_exc, BaseException):
+        exc = error_or_exc
+        if isinstance(exc, sqlite3.Error):
+            return type(exc).__name__
+        if isinstance(exc, OSError) and not isinstance(
+            exc, (PermissionError, FileNotFoundError, TimeoutError)
+        ):
+            return type(exc).__name__
+        has_attached_code = isinstance(getattr(exc, "error_code", None), str) and bool(
+            str(getattr(exc, "error_code", "")).strip()
+        )
+        is_client_safe = isinstance(
+            exc, (KeyError, ValueError, PermissionError, FileNotFoundError, TimeoutError)
+        )
+        if redact_internal and not (is_client_safe or has_attached_code):
+            return type(exc).__name__
+        raw = str(exc).strip()
+        if not raw:
+            return type(exc).__name__
+        return _redact_host_paths(raw)
+    return _redact_host_paths(str(error_or_exc))
+
+
 def recovery_from_exception(
     exc: BaseException,
     *,
@@ -253,6 +312,12 @@ def recovery_from_exception(
             retryable=False,
             recovery_hint=default_hint,
         )
+    if isinstance(exc, FileNotFoundError):
+        return recovery_fields(
+            ErrorCode.INVALID_ARGUMENT,
+            retryable=False,
+            recovery_hint=default_hint,
+        )
     if isinstance(exc, ValueError):
         return recovery_fields(
             ErrorCode.INVALID_ARGUMENT,
@@ -271,6 +336,12 @@ def recovery_from_exception(
         return recovery_fields(
             ErrorCode.WAIT_TIMEOUT,
             retryable=True,
+            recovery_hint=default_hint,
+        )
+    if isinstance(exc, OSError):
+        return recovery_fields(
+            default_error_code,
+            retryable=default_retryable_flag,
             recovery_hint=default_hint,
         )
     return recovery_fields(

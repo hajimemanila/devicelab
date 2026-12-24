@@ -49,6 +49,7 @@ from backend.core.errors import (
     ensure_recovery_fields,
     recovery_fields,
     recovery_from_exception,
+    sanitize_error_message,
     summarize_ocr_candidates,
     summarize_ui_candidates,
 )
@@ -256,7 +257,7 @@ def _attach_partial_failure_payload(
     if failed:
         payload["failed_serials"] = [serial for serial, _ in failed]
         payload["errors"] = {
-            serial: str(exc) or type(exc).__name__ for serial, exc in failed
+            serial: sanitize_error_message(exc) for serial, exc in failed
         }
     return payload
 
@@ -2867,7 +2868,10 @@ class Fleet:
             step_res: dict[str, Any] | None = None,
             exc: BaseException | None = None,
         ) -> dict[str, Any]:
-            safe_error = redact_otp_text(error, otp_secrets)
+            sanitized_error = (
+                sanitize_error_message(exc) if exc is not None else sanitize_error_message(error)
+            )
+            safe_error = redact_otp_text(sanitized_error, otp_secrets)
             remaining_steps = max(0, len(normalized_steps) - (idx + 1))
             if exc is not None:
                 rec = recovery_from_exception(
