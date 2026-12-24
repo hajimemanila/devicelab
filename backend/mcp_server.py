@@ -10,11 +10,12 @@ import os
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 import uvicorn
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -25,6 +26,12 @@ from backend.core.audit_bundle import AuditBundleGenerator
 from backend.core.drivers.composite import CompositeDeviceDriver
 from backend.core.drivers.ios_webkit import IosWebKitDriver
 from backend.core.fleet import Fleet, enrich_ios_wda_capabilities
+from backend.core.models import (
+    ActionStep,
+    NativeWorkflowStep,
+    WatcherAction,
+    WatcherTrigger,
+)
 from backend.core.orchestrator import FleetOrchestrator
 from backend.core.runtime import create_fleet_runtime
 from backend.core.security import (
@@ -158,9 +165,15 @@ def _register_device_tools(
         "failed/not_found step with failed_step."
     )
     async def batch_actions(
-        serial: str,
-        steps: list[dict[str, Any]],
-        return_ui_tree: bool = True,
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        steps: Annotated[
+            list[ActionStep],
+            Field(description="Ordered list of deterministic ActionStep objects to execute."),
+        ],
+        return_ui_tree: Annotated[
+            bool,
+            Field(description="Include the compressed post-batch UI hierarchy in the response."),
+        ] = True,
     ) -> dict[str, Any]:
         return await fleet.batch_actions(serial, steps, return_ui_tree=return_ui_tree)
 
@@ -169,15 +182,24 @@ def _register_device_tools(
         "black-screen detection, and optional base64 payload."
     )
     async def get_screenshot(
-        serial: str,
-        include_base64: bool = True,
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        include_base64: Annotated[
+            bool,
+            Field(description="Include base64-encoded PNG image bytes in the response."),
+        ] = True,
     ) -> dict[str, Any]:
         return await fleet.get_screenshot_info(serial, include_base64=include_base64)
 
     @register_tool(
         "Return compressed UI hierarchy preserving empty EditText, Switch, and RadioButton nodes."
     )
-    async def get_ui_tree(serial: str, xpath: str | None = None) -> list[dict[str, Any]]:
+    async def get_ui_tree(
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        xpath: Annotated[
+            str | None,
+            Field(description="Optional validated XPath filter applied to the UI hierarchy."),
+        ] = None,
+    ) -> list[dict[str, Any]]:
         clean_xpath = validate_xpath(xpath)
         nodes = await fleet.get_ui_tree(serial, xpath=clean_xpath)
         return [n.model_dump(by_alias=True) for n in nodes]
@@ -187,13 +209,39 @@ def _register_device_tools(
         "matching element appears or timeout_sec elapses."
     )
     async def wait_for_element(
-        serial: str,
-        text: str | None = None,
-        resource_id: str | None = None,
-        desc: str | None = None,
-        xpath: str | None = None,
-        timeout_sec: float = 10.0,
-        poll_interval_sec: float = 0.5,
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        text: Annotated[
+            str | None,
+            Field(description="Element text selector (exact or substring match)."),
+        ] = None,
+        resource_id: Annotated[
+            str | None,
+            Field(description="UI resource-id selector."),
+        ] = None,
+        desc: Annotated[
+            str | None,
+            Field(description="Accessibility content-desc selector."),
+        ] = None,
+        xpath: Annotated[
+            str | None,
+            Field(description="Optional validated XPath selector."),
+        ] = None,
+        timeout_sec: Annotated[
+            float,
+            Field(
+                ge=0.1,
+                le=30.0,
+                description="Maximum wait timeout in seconds (0.1 to 30.0).",
+            ),
+        ] = 10.0,
+        poll_interval_sec: Annotated[
+            float,
+            Field(
+                ge=0.05,
+                le=5.0,
+                description="Polling interval between UI tree checks in seconds (0.05 to 5.0).",
+            ),
+        ] = 0.5,
     ) -> dict[str, Any]:
         return await fleet.wait_for_element(
             serial,
@@ -212,12 +260,27 @@ def _register_device_tools(
         "and skip a follow-up get_ui_tree."
     )
     async def tap_element(
-        serial: str,
-        text: str | None = None,
-        resource_id: str | None = None,
-        desc: str | None = None,
-        include_post_hint: bool = False,
-        near_text: str | None = None,
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        text: Annotated[
+            str | None,
+            Field(description="Element visible text selector."),
+        ] = None,
+        resource_id: Annotated[
+            str | None,
+            Field(description="Element UI resource-id selector."),
+        ] = None,
+        desc: Annotated[
+            str | None,
+            Field(description="Element accessibility content-desc selector."),
+        ] = None,
+        include_post_hint: Annotated[
+            bool,
+            Field(description="Include lightweight post_hint state receipt after tapping."),
+        ] = False,
+        near_text: Annotated[
+            str | None,
+            Field(description="Anchor text near the target element to disambiguate matches."),
+        ] = None,
     ) -> dict[str, Any]:
         return await fleet.tap_element(
             serial,
@@ -232,10 +295,16 @@ def _register_device_tools(
         "Safely clear via KEYCODE_DEL chunks and enter text with el.set_text()."
     )
     async def input_text_safe(
-        serial: str,
-        text: str,
-        resource_id: str | None = None,
-        clear_first: bool = True,
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        text: Annotated[str, Field(description="Text string to enter into the target input.")],
+        resource_id: Annotated[
+            str | None,
+            Field(description="Optional UI resource-id of the input field to target."),
+        ] = None,
+        clear_first: Annotated[
+            bool,
+            Field(description="Clear existing field text via KEYCODE_DEL chunks before typing."),
+        ] = True,
     ) -> dict[str, Any]:
         return await fleet.input_text_safe(
             serial, text, resource_id=resource_id, clear_first=clear_first
@@ -247,12 +316,32 @@ def _register_device_tools(
         "with current values of all wheels on screen when available."
     )
     async def set_picker_value(
-        serial: str,
-        target_value: str,
-        wheel_index: int = 0,
-        max_steps: int = 15,
-        order: str = "auto",
-        observe_delta: bool = False,
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        target_value: Annotated[str, Field(description="Desired picker wheel value to select.")],
+        wheel_index: Annotated[
+            int,
+            Field(
+                ge=0,
+                le=10,
+                description="Zero-based index of the picker wheel on screen (0 to 10).",
+            ),
+        ] = 0,
+        max_steps: Annotated[
+            int,
+            Field(
+                ge=1,
+                le=30,
+                description="Maximum adjustment increments to reach target_value (1 to 30).",
+            ),
+        ] = 15,
+        order: Annotated[
+            Literal["auto", "next", "previous"],
+            Field(description="Picker stepping direction: auto, next, or previous."),
+        ] = "auto",
+        observe_delta: Annotated[
+            bool,
+            Field(description="Capture post-action screen delta and stall state after adjustment."),
+        ] = False,
     ) -> dict[str, Any]:
         return await fleet.set_picker_value(
             serial,
@@ -267,21 +356,45 @@ def _register_device_tools(
         "Dismiss the on-screen soft keyboard on iOS (WDA) or Android "
         "(ADB, only when IME is shown) to reveal obstructed buttons or form fields."
     )
-    async def dismiss_keyboard(serial: str) -> dict[str, Any]:
+    async def dismiss_keyboard(
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+    ) -> dict[str, Any]:
         return await fleet.set_soft_keyboard(serial, visible=False)
 
 
 def _register_app_and_notification_tools(register_tool: _ToolRegistrar, fleet: Fleet) -> None:
     @register_tool("List installed application packages on an Android device.")
-    async def list_apps(serial: str, include_system: bool = False) -> dict[str, Any]:
+    async def list_apps(
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        include_system: Annotated[
+            bool,
+            Field(description="Include preinstalled system packages in addition to third-party."),
+        ] = False,
+    ) -> dict[str, Any]:
         return await fleet.list_apps(serial, include_system=include_system)
 
     @register_tool("Launch an application by Android package name or iOS bundle ID.")
-    async def open_app(serial: str, package_or_bundle_id: str) -> dict[str, Any]:
+    async def open_app(
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        package_or_bundle_id: Annotated[
+            str,
+            Field(description="Android package name or iOS bundle identifier to launch."),
+        ],
+    ) -> dict[str, Any]:
         return await fleet.open_app(serial, package_or_bundle_id)
 
     @register_tool("Read recent notifications on an Android device via dumpsys.")
-    async def get_notifications(serial: str, limit: int = 20) -> dict[str, Any]:
+    async def get_notifications(
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        limit: Annotated[
+            int,
+            Field(
+                ge=1,
+                le=100,
+                description="Maximum number of recent notifications to return (1 to 100).",
+            ),
+        ] = 20,
+    ) -> dict[str, Any]:
         return await fleet.get_notifications(serial, limit=limit)
 
 
@@ -296,10 +409,19 @@ def _register_qa_tools(
         "default unless include_screenshot=True."
     )
     async def web_sync_and_inspect(
-        serials: list[str] | None,
-        url: str,
-        clear_cache: bool = False,
-        include_screenshot: bool = False,
+        url: Annotated[str, Field(description="Validated HTTP(S) URL to open and inspect.")],
+        serials: Annotated[
+            list[str] | None,
+            Field(description="Optional list of target device serials; omit or null for all."),
+        ] = None,
+        clear_cache: Annotated[
+            bool,
+            Field(description="Bypass and refresh cached inspection results before returning."),
+        ] = False,
+        include_screenshot: Annotated[
+            bool,
+            Field(description="Include base64 screenshot payloads in each device result."),
+        ] = False,
     ) -> list[dict[str, Any]]:
         results = await fleet.web_sync_and_inspect(serials, url, clear_cache=clear_cache)
         exclude = None if include_screenshot else {"screenshot_b64"}
@@ -307,8 +429,11 @@ def _register_qa_tools(
 
     @register_tool("Detect layout overflow and safe-area issues from real-device screenshots.")
     async def run_visual_qa(
-        serials: list[str] | None,
-        url: str,
+        url: Annotated[str, Field(description="Validated HTTP(S) URL to inspect for visual QA.")],
+        serials: Annotated[
+            list[str] | None,
+            Field(description="Optional list of target device serials; omit or null for all."),
+        ] = None,
     ) -> dict[str, list[dict[str, Any]]]:
         mapping = await fleet.run_visual_qa(serials, url)
         return {k: [issue.model_dump() for issue in v] for k, v in mapping.items()}
@@ -319,11 +444,31 @@ def _register_qa_tools(
         "same route) to include a structured regression_diff and diff_md."
     )
     async def export_audit_bundle(
-        scope: Literal["issues", "all"] = "issues",
-        sheet_mode: Literal["single", "per_device"] = "single",
-        url: str = "http://localhost:3000/checkout",
-        serials: list[str] | None = None,
-        baseline_bundle_id: str | None = None,
+        scope: Annotated[
+            Literal["issues", "all"],
+            Field(description="Bundle inclusion scope: issues only or all inspected devices."),
+        ] = "issues",
+        sheet_mode: Annotated[
+            Literal["single", "per_device"],
+            Field(description="Contact-sheet layout mode: single composite or per_device."),
+        ] = "single",
+        url: Annotated[
+            str,
+            Field(description="Validated HTTP(S) URL to audit."),
+        ] = "http://localhost:3000/checkout",
+        serials: Annotated[
+            list[str] | None,
+            Field(description="Optional list of target device serials; omit or null for all."),
+        ] = None,
+        baseline_bundle_id: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional stored bundle ID or 'latest' for the same route "
+                    "to compute a regression diff."
+                )
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         return await _export_audit_bundle(
             fleet,
@@ -343,9 +488,22 @@ def _register_fleet_and_workflow_tools(
 ) -> None:
     @register_tool("Dispatch heterogeneous parallel jobs across the device fleet.")
     async def dispatch_fleet_jobs(
-        instruction: str,
-        assignments: dict[str, str] | None = None,
-        target_url: str = "http://localhost:3000/checkout",
+        instruction: Annotated[
+            str,
+            Field(description="Natural-language task instruction to execute across the fleet."),
+        ],
+        assignments: Annotated[
+            dict[str, str] | None,
+            Field(
+                description=(
+                    "Optional mapping of device serial to device-specific sub-instruction."
+                )
+            ),
+        ] = None,
+        target_url: Annotated[
+            str,
+            Field(description="Default HTTP(S) target URL for dispatched web verification jobs."),
+        ] = "http://localhost:3000/checkout",
     ) -> list[dict[str, Any]]:
         jobs = await orchestrator.dispatch(
             instruction, assignments=assignments, target_url=target_url, wait=False
@@ -355,17 +513,46 @@ def _register_fleet_and_workflow_tools(
     @register_tool(
         "Power-cycle a USB hub port via uhubctl (requires DEVICELAB_ALLOW_WRITE=1)."
     )
-    async def hardware_vbus_cycle(serial: str, delay_sec: int = 3) -> dict[str, Any]:
+    async def hardware_vbus_cycle(
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        delay_sec: Annotated[
+            int,
+            Field(
+                ge=3,
+                le=10,
+                description="Power-off dwell duration in seconds before re-enabling VBUS (3..10).",
+            ),
+        ] = 3,
+    ) -> dict[str, Any]:
         return await fleet.hardware_vbus_cycle(serial, delay_sec=delay_sec)
 
     @register_tool("Filter device notifications by package/query/regex and extract OTP codes.")
     async def triage_notifications(
-        serial: str,
-        package: str | None = None,
-        query: str | None = None,
-        regex: str | None = None,
-        otp_only: bool = False,
-        limit: int = 50,
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        package: Annotated[
+            str | None,
+            Field(description="Optional Android package name filter."),
+        ] = None,
+        query: Annotated[
+            str | None,
+            Field(description="Optional case-insensitive substring query."),
+        ] = None,
+        regex: Annotated[
+            str | None,
+            Field(description="Optional regex pattern to match notification title or body."),
+        ] = None,
+        otp_only: Annotated[
+            bool,
+            Field(description="Return only notifications containing extracted OTP codes."),
+        ] = False,
+        limit: Annotated[
+            int,
+            Field(
+                ge=1,
+                le=100,
+                description="Maximum number of filtered notifications to return (1 to 100).",
+            ),
+        ] = 50,
     ) -> dict[str, Any]:
         return await fleet.triage_notifications(
             serial,
@@ -381,13 +568,39 @@ def _register_fleet_and_workflow_tools(
         "until a matching notification arrives or timeout_s elapses."
     )
     async def wait_for_notification(
-        serial: str,
-        package: str | None = None,
-        query: str | None = None,
-        regex: str | None = None,
-        otp_only: bool = False,
-        timeout_s: float = 10.0,
-        poll_interval_s: float = 0.5,
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        package: Annotated[
+            str | None,
+            Field(description="Optional Android package name filter."),
+        ] = None,
+        query: Annotated[
+            str | None,
+            Field(description="Optional case-insensitive substring query."),
+        ] = None,
+        regex: Annotated[
+            str | None,
+            Field(description="Optional regex pattern to match notification title or body."),
+        ] = None,
+        otp_only: Annotated[
+            bool,
+            Field(description="Match only notifications containing extracted OTP codes."),
+        ] = False,
+        timeout_s: Annotated[
+            float,
+            Field(
+                ge=0.1,
+                le=60.0,
+                description="Maximum wait timeout in seconds (0.1 to 60.0).",
+            ),
+        ] = 10.0,
+        poll_interval_s: Annotated[
+            float,
+            Field(
+                ge=0.05,
+                le=5.0,
+                description="Polling interval between notification checks in seconds (0.05..5.0).",
+            ),
+        ] = 0.5,
     ) -> dict[str, Any]:
         return await fleet.wait_for_notification(
             serial,
@@ -407,14 +620,24 @@ def _register_fleet_and_workflow_tools(
         "timeout."
     )
     async def run_native_workflow(
-        serial: str,
-        steps: list[dict[str, Any]],
-        hitl_on_failure: bool = True,
-        workflow_name: str | None = None,
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        steps: Annotated[
+            list[NativeWorkflowStep],
+            Field(description="Ordered list of 1 to 20 declarative NativeWorkflowStep objects."),
+        ],
+        hitl_on_failure: Annotated[
+            bool,
+            Field(description="Emit cockpit_focus HITL handoff if any step fails or times out."),
+        ] = True,
+        workflow_name: Annotated[
+            str | None,
+            Field(description="Optional human-readable label recorded in workflow results."),
+        ] = None,
     ) -> dict[str, Any]:
+        step_dicts = [step.model_dump(exclude_none=True) for step in steps]
         return await fleet.run_native_workflow(
             serial,
-            steps,
+            step_dicts,
             hitl_on_failure=hitl_on_failure,
             workflow_name=workflow_name,
         )
@@ -422,7 +645,13 @@ def _register_fleet_and_workflow_tools(
     @register_tool(
         "Open a validated http(s) or custom-scheme deep link URI on a device."
     )
-    async def open_deep_link(serial: str, uri: str) -> dict[str, Any]:
+    async def open_deep_link(
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        uri: Annotated[
+            str,
+            Field(description="Validated http(s) or custom-scheme deep link URI to open."),
+        ],
+    ) -> dict[str, Any]:
         return await fleet.open_deep_link(serial, uri)
 
 
@@ -432,12 +661,39 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
         "orientation, dHash, and optional Set-of-Mark PNG."
     )
     async def get_semantic_view(
-        serial: str,
-        min_confidence: float = 0.3,
-        settle_first: bool = False,
-        settle_timeout_sec: float = 3.0,
-        include_som_image: bool = False,
-        som_max_edge: int = 960,
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        min_confidence: Annotated[
+            float,
+            Field(
+                ge=0.0,
+                le=1.0,
+                description="Minimum OCR confidence score to include a text box (0.0 to 1.0).",
+            ),
+        ] = 0.3,
+        settle_first: Annotated[
+            bool,
+            Field(description="Wait for the screen to settle before capturing OCR frame."),
+        ] = False,
+        settle_timeout_sec: Annotated[
+            float,
+            Field(
+                ge=0.05,
+                le=60.0,
+                description="Maximum seconds to wait when settle_first is true (0.05 to 60.0).",
+            ),
+        ] = 3.0,
+        include_som_image: Annotated[
+            bool,
+            Field(description="Include a base64 Set-of-Mark annotated PNG image in the response."),
+        ] = False,
+        som_max_edge: Annotated[
+            int,
+            Field(
+                ge=128,
+                le=2048,
+                description="Maximum pixel edge length for the Set-of-Mark PNG (128 to 2048).",
+            ),
+        ] = 960,
     ) -> dict[str, Any]:
         return await fleet.get_semantic_view(
             serial,
@@ -453,12 +709,39 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
         "the previous lightweight baseline snapshot for this device."
     )
     async def get_screen_delta(
-        serial: str,
-        min_confidence: float = 0.3,
-        settle_first: bool = False,
-        settle_timeout_sec: float = 3.0,
-        update_baseline: bool = True,
-        dhash_threshold: int = 2,
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        min_confidence: Annotated[
+            float,
+            Field(
+                ge=0.0,
+                le=1.0,
+                description="Minimum OCR confidence score to include a text box (0.0 to 1.0).",
+            ),
+        ] = 0.3,
+        settle_first: Annotated[
+            bool,
+            Field(description="Wait for the screen to settle before comparing against baseline."),
+        ] = False,
+        settle_timeout_sec: Annotated[
+            float,
+            Field(
+                ge=0.05,
+                le=60.0,
+                description="Maximum seconds to wait when settle_first is true (0.05 to 60.0).",
+            ),
+        ] = 3.0,
+        update_baseline: Annotated[
+            bool,
+            Field(description="Replace the stored per-device baseline snapshot with this frame."),
+        ] = True,
+        dhash_threshold: Annotated[
+            int,
+            Field(
+                ge=0,
+                le=64,
+                description="Minimum dHash Hamming distance indicating visual change (0 to 64).",
+            ),
+        ] = 2,
     ) -> dict[str, Any]:
         return await fleet.get_screen_delta(
             serial,
@@ -474,10 +757,31 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
         "difference falls below diff_threshold."
     )
     async def wait_for_screen_settled(
-        serial: str,
-        timeout_sec: float = 6.0,
-        poll_interval_sec: float = 0.45,
-        diff_threshold: float = 0.012,
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        timeout_sec: Annotated[
+            float,
+            Field(
+                ge=0.05,
+                le=60.0,
+                description="Maximum wait timeout in seconds (0.05 to 60.0).",
+            ),
+        ] = 6.0,
+        poll_interval_sec: Annotated[
+            float,
+            Field(
+                ge=0.05,
+                le=10.0,
+                description="Interval between screenshot comparisons in seconds (0.05 to 10.0).",
+            ),
+        ] = 0.45,
+        diff_threshold: Annotated[
+            float,
+            Field(
+                ge=0.0,
+                le=1.0,
+                description="Maximum normalized frame difference ratio considered settled (0..1).",
+            ),
+        ] = 0.012,
     ) -> dict[str, Any]:
         return await fleet.wait_for_screen_settled(
             serial,
@@ -491,15 +795,49 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
         "element center."
     )
     async def tap_ocr_text(
-        serial: str,
-        pattern: str,
-        min_confidence: float = 0.3,
-        occurrence: int = 0,
-        settle_first: bool = False,
-        hitl_on_not_found: bool = True,
-        observe_delta: bool = False,
-        delta_settle_timeout_sec: float = 2.0,
-        near_text: str | None = None,
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        pattern: Annotated[
+            str,
+            Field(description="Case-insensitive regex pattern to match against OCR text."),
+        ],
+        min_confidence: Annotated[
+            float,
+            Field(
+                ge=0.0,
+                le=1.0,
+                description="Minimum OCR confidence score to consider a match (0.0 to 1.0).",
+            ),
+        ] = 0.3,
+        occurrence: Annotated[
+            int,
+            Field(
+                description="Zero-based index of the matching OCR box to tap (supports negatives)."
+            ),
+        ] = 0,
+        settle_first: Annotated[
+            bool,
+            Field(description="Wait for the screen to settle before capturing OCR frame."),
+        ] = False,
+        hitl_on_not_found: Annotated[
+            bool,
+            Field(description="Trigger cockpit_focus HITL handoff if no OCR match is found."),
+        ] = True,
+        observe_delta: Annotated[
+            bool,
+            Field(description="Measure post-tap screen delta and update stall circuit breaker."),
+        ] = False,
+        delta_settle_timeout_sec: Annotated[
+            float,
+            Field(
+                ge=0.05,
+                le=60.0,
+                description="Settle timeout in seconds when observe_delta is true (0.05 to 60.0).",
+            ),
+        ] = 2.0,
+        near_text: Annotated[
+            str | None,
+            Field(description="Optional nearby anchor text to disambiguate duplicate OCR matches."),
+        ] = None,
     ) -> dict[str, Any]:
         return await fleet.tap_ocr_text(
             serial,
@@ -518,17 +856,61 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
         "is detected via dHash + OCR text stability)."
     )
     async def scroll_to_ocr_anchor(
-        serial: str,
-        pattern: str,
-        direction: str = "down",
-        max_swipes: int = 8,
-        min_confidence: float = 0.3,
-        occurrence: int = 0,
-        tap_on_match: bool = False,
-        hitl_on_not_found: bool = True,
-        observe_delta: bool = False,
-        delta_settle_timeout_sec: float = 2.0,
-        dismiss_keyboard_on_stall: bool = False,
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        pattern: Annotated[
+            str,
+            Field(description="Case-insensitive regex pattern to search for while scrolling."),
+        ],
+        direction: Annotated[
+            Literal["down", "up"],
+            Field(description="Scroll direction: down or up."),
+        ] = "down",
+        max_swipes: Annotated[
+            int,
+            Field(
+                ge=1,
+                le=30,
+                description="Maximum number of scroll swipes to perform (1 to 30).",
+            ),
+        ] = 8,
+        min_confidence: Annotated[
+            float,
+            Field(
+                ge=0.0,
+                le=1.0,
+                description="Minimum OCR confidence score to consider a match (0.0 to 1.0).",
+            ),
+        ] = 0.3,
+        occurrence: Annotated[
+            int,
+            Field(
+                description="Zero-based index of the matching OCR box (supports negative indexing)."
+            ),
+        ] = 0,
+        tap_on_match: Annotated[
+            bool,
+            Field(description="Tap the matched OCR box center once found."),
+        ] = False,
+        hitl_on_not_found: Annotated[
+            bool,
+            Field(description="Trigger cockpit_focus HITL handoff if anchor is not found."),
+        ] = True,
+        observe_delta: Annotated[
+            bool,
+            Field(description="Measure screen delta and stall state after scrolling/tapping."),
+        ] = False,
+        delta_settle_timeout_sec: Annotated[
+            float,
+            Field(
+                ge=0.05,
+                le=60.0,
+                description="Settle timeout in seconds when observe_delta is true (0.05 to 60.0).",
+            ),
+        ] = 2.0,
+        dismiss_keyboard_on_stall: Annotated[
+            bool,
+            Field(description="Attempt to dismiss the soft keyboard once if scrolling stalls."),
+        ] = False,
     ) -> dict[str, Any]:
         return await fleet.scroll_to_ocr_anchor(
             serial,
@@ -561,7 +943,12 @@ def _register_automation_tools(
         "Enable or disable an automation plugin for a specific device serial."
     )
     async def set_automation_enabled(
-        serial: str, script_id: str, enabled: bool
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        script_id: Annotated[str, Field(description="Registered automation plugin identifier.")],
+        enabled: Annotated[
+            bool,
+            Field(description="True to enable the automation plugin, false to disable it."),
+        ],
     ) -> dict[str, Any]:
         if automation_runner is None:
             return {"ok": False, "error": "Automation runner is not configured"}
@@ -581,7 +968,10 @@ def _register_automation_tools(
     @_register_tool(
         "Run an automation plugin once immediately for a specific device serial."
     )
-    async def run_automation_once(serial: str, script_id: str) -> dict[str, Any]:
+    async def run_automation_once(
+        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        script_id: Annotated[str, Field(description="Registered automation plugin identifier.")],
+    ) -> dict[str, Any]:
         if automation_runner is None:
             return {"ok": False, "error": "Automation runner is not configured"}
         try:
@@ -601,24 +991,80 @@ def _register_automation_tools(
         "Arm a declarative dynamic watcher on one or more device serials."
     )
     async def arm_watcher(
-        serials: list[str],
-        trigger: dict[str, Any],
-        action: dict[str, Any] | None = None,
-        name: str | None = None,
-        watcher_id: str | None = None,
-        interval_sec: float = 5.0,
-        ttl_sec: float = 1800.0,
-        one_shot: bool = True,
-        max_fires: int = 1,
-        cooldown_sec: float = 10.0,
+        serials: Annotated[
+            list[str],
+            Field(description="Non-empty list of target device serials to watch."),
+        ],
+        trigger: Annotated[
+            WatcherTrigger,
+            Field(description="Typed trigger condition specification for the dynamic watcher."),
+        ],
+        action: Annotated[
+            WatcherAction | None,
+            Field(
+                description=(
+                    "Optional typed action to execute when triggered (defaults to emit_only)."
+                )
+            ),
+        ] = None,
+        name: Annotated[
+            str | None,
+            Field(description="Optional human-readable watcher name (max 80 chars)."),
+        ] = None,
+        watcher_id: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional custom watcher ID (1..64 alphanumeric, underscore, or hyphen chars)."
+                )
+            ),
+        ] = None,
+        interval_sec: Annotated[
+            float,
+            Field(
+                ge=1.0,
+                le=3600.0,
+                description="Evaluation interval in seconds (1.0 to 3600.0).",
+            ),
+        ] = 5.0,
+        ttl_sec: Annotated[
+            float,
+            Field(
+                ge=5.0,
+                le=86400.0,
+                description="Watcher time-to-live in seconds before auto-expiry (5.0 to 86400.0).",
+            ),
+        ] = 1800.0,
+        one_shot: Annotated[
+            bool,
+            Field(description="Automatically disarm the watcher after its first trigger."),
+        ] = True,
+        max_fires: Annotated[
+            int,
+            Field(
+                ge=1,
+                le=1000,
+                description="Maximum trigger fires when one_shot is false (1 to 1000).",
+            ),
+        ] = 1,
+        cooldown_sec: Annotated[
+            float,
+            Field(
+                ge=0.0,
+                le=3600.0,
+                description="Minimum cooldown in seconds between repeated fires (0.0 to 3600.0).",
+            ),
+        ] = 10.0,
     ) -> dict[str, Any]:
         if automation_runner is None:
             return {"ok": False, "error": "Automation runner is not configured"}
         try:
+            trigger_dict = trigger.model_dump(exclude_none=True)
+            action_dict = action.model_dump(exclude_none=True) if action is not None else None
             watcher = automation_runner.arm_watcher(
                 serials=serials,
-                trigger=trigger,
-                action=action,
+                trigger=trigger_dict,
+                action=action_dict,
                 name=name,
                 watcher_id=watcher_id,
                 interval_sec=interval_sec,
@@ -635,8 +1081,14 @@ def _register_automation_tools(
         "Disarm a dynamic watcher by watcher_id or detach all watchers from a device serial."
     )
     async def disarm_watcher(
-        watcher_id: str | None = None,
-        serial: str | None = None,
+        watcher_id: Annotated[
+            str | None,
+            Field(description="Watcher ID to remove completely across all serials."),
+        ] = None,
+        serial: Annotated[
+            str | None,
+            Field(description="Device serial to detach from all armed watchers."),
+        ] = None,
     ) -> dict[str, Any]:
         if automation_runner is None:
             return {"ok": False, "error": "Automation runner is not configured"}
@@ -654,11 +1106,37 @@ def _register_automation_tools(
         "Poll automation and watcher events from the shared SQLite WAL event inbox."
     )
     async def poll_automation_events(
-        serials: list[str] | None = None,
-        source_id: str | None = None,
-        since_seq: int = 0,
-        limit: int = 50,
-        wait_timeout_sec: float = 0.0,
+        serials: Annotated[
+            list[str] | None,
+            Field(description="Optional list of device serials to filter events by."),
+        ] = None,
+        source_id: Annotated[
+            str | None,
+            Field(description="Optional watcher ID or automation script ID filter."),
+        ] = None,
+        since_seq: Annotated[
+            int,
+            Field(
+                ge=0,
+                description="Return events with sequence number strictly greater than since_seq.",
+            ),
+        ] = 0,
+        limit: Annotated[
+            int,
+            Field(
+                ge=1,
+                le=200,
+                description="Maximum number of events to return per poll (1 to 200).",
+            ),
+        ] = 50,
+        wait_timeout_sec: Annotated[
+            float,
+            Field(
+                ge=0.0,
+                le=60.0,
+                description="Long-poll wait timeout in seconds (0.0 for immediate, max 60.0).",
+            ),
+        ] = 0.0,
     ) -> dict[str, Any]:
         if automation_runner is None:
             return {"ok": False, "error": "Automation runner is not configured"}
