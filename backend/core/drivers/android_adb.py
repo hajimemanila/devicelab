@@ -975,20 +975,22 @@ class AndroidAdbDriver:
         resource_id: str | None = None,
         clear_first: bool = True,
     ) -> dict[str, Any]:
+        def _find_element() -> tuple[Any, bool]:
+            d = self._connect_u2(serial)
+            el = d(resourceId=resource_id) if resource_id else d(focused=True)
+            return el, bool(el.exists(timeout=2.0))
+
+        el, exists = await asyncio.to_thread(_find_element)
+        if not exists:
+            self._invalidate_qa_cache(serial)
+            return {"status": "not_found", "resource_id": resource_id}
+
         if clear_first:
             await self.clear_by_keys(serial, count=20)
 
-        def _set_text() -> dict[str, Any]:
-            d = self._connect_u2(serial)
-            el = d(resourceId=resource_id) if resource_id else d(focused=True)
-            if not el.exists(timeout=2.0):
-                return {"status": "not_found", "resource_id": resource_id}
-            el.set_text(text)
-            return {"status": "ok", "method": "set_text", "resource_id": resource_id}
-
-        res = await asyncio.to_thread(_set_text)
+        await asyncio.to_thread(el.set_text, text)
         self._invalidate_qa_cache(serial)
-        return res
+        return {"status": "ok", "method": "set_text", "resource_id": resource_id}
 
     async def tap_coordinates(self, serial: str, x_pct: float, y_pct: float) -> dict[str, Any]:
         clean = validate_serial(serial)

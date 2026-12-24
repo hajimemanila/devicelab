@@ -54,7 +54,7 @@ async def test_tap_element_near_text_picks_same_row_switch(
         return {"ok": True, "status": "ok", "x_pct": x_pct, "y_pct": y_pct}
 
     monkeypatch.setattr(fleet.driver, "get_ui_tree", _fake_tree)
-    monkeypatch.setattr(fleet, "tap_coordinates", _fake_tap_coords)
+    monkeypatch.setattr(fleet.driver, "tap_coordinates", _fake_tap_coords)
 
     _, structured = await mcp.call_tool(
         "tap_element",
@@ -100,7 +100,7 @@ async def test_match_ocr_pattern_and_tap_ocr_text_near_text(
         return {"ok": True, "status": "ok"}
 
     monkeypatch.setattr(fleet, "_capture_ocr_frame", _fake_capture)
-    monkeypatch.setattr(fleet, "tap_coordinates", _fake_tap_coords)
+    monkeypatch.setattr(fleet.driver, "tap_coordinates", _fake_tap_coords)
 
     _, structured = await mcp.call_tool(
         "tap_ocr_text",
@@ -226,7 +226,7 @@ async def test_tap_element_near_text_ios_clock_overlap_prefers_switch_and_forwar
         return {"ok": True, "status": "ok", "x_pct": x_pct, "y_pct": y_pct}
 
     monkeypatch.setattr(fleet.driver, "get_ui_tree", _fake_tree)
-    monkeypatch.setattr(fleet, "tap_coordinates", _fake_tap_coords)
+    monkeypatch.setattr(fleet.driver, "tap_coordinates", _fake_tap_coords)
 
     res = await fleet.tap_element(
         serial,

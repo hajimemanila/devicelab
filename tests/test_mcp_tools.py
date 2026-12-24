@@ -1001,7 +1001,7 @@ async def test_mcp_schema_descriptions_enums_bounds_and_typed_models(tmp_path: P
                 if not isinstance(desc, str) or not desc.strip():
                     missing_descriptions.append(f"{tool.name}.$defs.{def_name}.{field_name}")
 
-    assert total_params == 130
+    assert total_params == 131
     assert missing_descriptions == []
     assert untyped_dict_tools == []
     assert required_nullable_serials == []
@@ -1170,6 +1170,258 @@ async def test_mcp_automation_tools_sanitize_internal_errors_and_preserve_client
     )
     assert val_res["ok"] is False
     assert "Unsafe regex pattern rejected" in val_res["error"]
+
+
+async def test_stall_guard_blocks_mutating_actions_and_allows_recovery_and_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.core.fleet import STALL_NO_CHANGE_LIMIT
+
+    driver, fleet, mcp = make_mcp_stack(tmp_path)
+    serial = "mock-ios-01"
+
+    # Trip the stall breaker after STALL_NO_CHANGE_LIMIT consecutive no-change outcomes.
+    for _ in range(STALL_NO_CHANGE_LIMIT):
+        await fleet.record_action_outcome(
+            serial, action_sig="tap_ocr:Continue", screen_changed=False
+        )
+    assert fleet.get_stall_state(serial)["tripped"] is True
+
+    driver_calls: list[str] = []
+
+    async def _fail_if_called(name: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        driver_calls.append(name)
+        return {"ok": True, "status": "ok"}
+
+    monkeypatch.setattr(
+        driver, "tap_coordinates", lambda *a, **kw: _fail_if_called("tap_coordinates", *a, **kw)
+    )
+    monkeypatch.setattr(
+        driver, "tap_element", lambda *a, **kw: _fail_if_called("tap_element", *a, **kw)
+    )
+    monkeypatch.setattr(driver, "swipe", lambda *a, **kw: _fail_if_called("swipe", *a, **kw))
+    monkeypatch.setattr(
+        driver, "set_picker_value", lambda *a, **kw: _fail_if_called("set_picker_value", *a, **kw)
+    )
+
+    guarded_results = [
+        await fleet.tap_ocr_text(serial, "Continue"),
+        await fleet.set_picker_value(serial, "10"),
+        await fleet.scroll_to_ocr_anchor(serial, "Continue"),
+        await fleet.tap_element(serial, text="Continue"),
+        await fleet.tap_coordinates(serial, 50.0, 50.0),
+        await fleet.swipe(serial, 50.0, 70.0, 50.0, 30.0),
+        await fleet.batch_actions(serial, [{"action": "tap", "text": "Continue"}]),
+        await fleet.run_native_workflow(serial, [{"action": "tap_ocr", "pattern": "Continue"}]),
+    ]
+    for res in guarded_results:
+        assert res["ok"] is False
+        assert res["status"] == "stalled"
+        assert res["circuit_breaker_tripped"] is True
+        assert res["stall_state"]["tripped"] is True
+    assert driver_calls == []
+
+    # Read-only calls remain unblocked while tripped.
+    shot = await fleet.get_screenshot_info(serial, include_base64=False)
+    assert shot["byte_length"] > 0
+    tree = await fleet.get_ui_tree(serial)
+    assert isinstance(tree, list)
+    sem = await fleet.get_semantic_view(serial)
+    assert sem["ok"] is True
+
+    # Each recovery action clears the tripped breaker on success.
+    async def _trip() -> None:
+        for _ in range(STALL_NO_CHANGE_LIMIT):
+            await fleet.record_action_outcome(
+                serial, action_sig="tap_ocr:Continue", screen_changed=False
+            )
+        assert fleet.get_stall_state(serial)["tripped"] is True
+
+    # 1. open_app
+    app_res = await fleet.open_app(serial, "com.apple.Preferences")
+    assert app_res.get("ok") is True
+    assert fleet.get_stall_state(serial)["tripped"] is False
+
+    # 2. open_deep_link
+    await _trip()
+    dl_res = await fleet.open_deep_link(serial, "https://example.com/reset")
+    assert dl_res.get("ok") is True
+    assert fleet.get_stall_state(serial)["tripped"] is False
+
+    # 3. set_soft_keyboard
+    await _trip()
+    kbd_res = await fleet.set_soft_keyboard(serial, visible=False)
+    assert kbd_res.get("ok") is not False
+    assert fleet.get_stall_state(serial)["tripped"] is False
+
+    # 4. handle_system_alert
+    await _trip()
+    alert_res = await fleet.handle_system_alert(serial, action="accept", optional=True)
+    assert alert_res["ok"] is True
+    assert fleet.get_stall_state(serial)["tripped"] is False
+
+    # 5. reset_stall=True override on guarded action
+    await _trip()
+    forced = await fleet.tap_coordinates(serial, 50.0, 50.0, reset_stall=True)
+    assert forced["ok"] is True
+    assert driver_calls == ["tap_coordinates"]
+    assert fleet.get_stall_state(serial)["tripped"] is False
+
+    # MCP tool surface remains strictly at 32 tools.
+    assert len(TOOL_TAGS) == 32
+    tools = await mcp.list_tools()
+    assert len(tools) == 32
+
+
+async def test_run_native_workflow_passes_observe_delta_and_halts_on_stall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, fleet, _ = make_mcp_stack(tmp_path)
+    serial = "mock-ios-01"
+    seen_observe_delta: list[tuple[str, bool]] = []
+
+    async def _spy_tap_ocr(
+        target: str, pattern: str, *, observe_delta: bool = False, **kwargs: Any
+    ) -> dict[str, Any]:
+        seen_observe_delta.append(("tap_ocr", observe_delta))
+        if observe_delta:
+            stall = await fleet.record_action_outcome(
+                target, action_sig=f"tap_ocr:{pattern}", screen_changed=False
+            )
+            out: dict[str, Any] = {"ok": True, "screen_changed": False, "stall_state": stall}
+            if stall["circuit_breaker_tripped"]:
+                out["circuit_breaker_tripped"] = True
+            return out
+        return {"ok": True}
+
+    async def _spy_set_picker(
+        target: str, target_value: str, *, observe_delta: bool = False, **kwargs: Any
+    ) -> dict[str, Any]:
+        seen_observe_delta.append(("set_picker", observe_delta))
+        if observe_delta:
+            stall = await fleet.record_action_outcome(
+                target, action_sig=f"set_picker:0:{target_value}", screen_changed=False
+            )
+            out: dict[str, Any] = {"ok": True, "screen_changed": False, "stall_state": stall}
+            if stall["circuit_breaker_tripped"]:
+                out["circuit_breaker_tripped"] = True
+            return out
+        return {"ok": True}
+
+    monkeypatch.setattr(fleet, "tap_ocr_text", _spy_tap_ocr)
+    monkeypatch.setattr(fleet, "set_picker_value", _spy_set_picker)
+
+    # Explicit observe_delta=False is honored.
+    opt_out = await fleet.run_native_workflow(
+        serial,
+        [
+            {"action": "tap_ocr", "pattern": "Next", "observe_delta": False},
+            {"action": "set_picker", "target_value": "10", "observe_delta": False},
+        ],
+        hitl_on_failure=False,
+    )
+    assert opt_out["status"] == "completed"
+    assert seen_observe_delta == [("tap_ocr", False), ("set_picker", False)]
+
+    # Default observe_delta=True detects 3 no-change outcomes and returns status="stalled".
+    seen_observe_delta.clear()
+    stalled_wf = await fleet.run_native_workflow(
+        serial,
+        [
+            {"action": "tap_ocr", "pattern": "Next"},
+            {"action": "set_picker", "target_value": "10"},
+            {"action": "tap_ocr", "pattern": "Next"},
+            {"action": "tap_ocr", "pattern": "NeverReached"},
+        ],
+        hitl_on_failure=False,
+    )
+    assert stalled_wf["ok"] is False
+    assert stalled_wf["status"] == "stalled"
+    assert stalled_wf["circuit_breaker_tripped"] is True
+    assert seen_observe_delta == [("tap_ocr", True), ("set_picker", True), ("tap_ocr", True)]
+
+
+async def test_batch_actions_stops_on_unsupported_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, fleet, _ = make_mcp_stack(tmp_path)
+    serial = "mock-ios-01"
+    tap_calls = 0
+
+    async def _unsupported_picker(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"status": "unsupported_picker", "reason": "Picker unsupported on Android"}
+
+    async def _spy_tap(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal tap_calls
+        tap_calls += 1
+        return {"ok": True, "status": "ok"}
+
+    monkeypatch.setattr(driver, "set_picker_value", _unsupported_picker)
+    monkeypatch.setattr(driver, "tap_element", _spy_tap)
+
+    res = await fleet.batch_actions(
+        serial,
+        [
+            {"action": "set_picker", "target_value": "12"},
+            {"action": "tap", "text": "Save"},
+        ],
+        return_ui_tree=False,
+    )
+    assert res["ok"] is False
+    assert res["status"] == "failed"
+    assert res["failed_step"] == 1
+    assert res["executed"] == 1
+    assert tap_calls == 0
+
+
+async def test_android_input_text_safe_checks_exists_before_clear_by_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.core.drivers.android_adb import AndroidAdbDriver
+
+    driver = AndroidAdbDriver()
+    events: list[str] = []
+
+    class _FakeElement:
+        def __init__(self, should_exist: bool) -> None:
+            self._should_exist = should_exist
+
+        def exists(self, timeout: float = 0.0) -> bool:
+            events.append(f"exists:{timeout}")
+            return self._should_exist
+
+        def set_text(self, value: str) -> None:
+            events.append(f"set_text:{value}")
+
+    class _FakeU2:
+        def __init__(self, should_exist: bool) -> None:
+            self._el = _FakeElement(should_exist)
+
+        def __call__(self, **kwargs: Any) -> _FakeElement:
+            return self._el
+
+    async def _spy_clear(serial: str, count: int = 10) -> None:
+        events.append(f"clear_by_keys:{count}")
+
+    monkeypatch.setattr(driver, "clear_by_keys", _spy_clear)
+
+    # When target does not exist, clear_by_keys MUST NOT be called.
+    monkeypatch.setattr(driver, "_connect_u2", lambda _serial: _FakeU2(False))
+    missing = await driver.input_text_safe(
+        "mock-android-01", "hello", resource_id="com.app:id/input", clear_first=True
+    )
+    assert missing["status"] == "not_found"
+    assert events == ["exists:2.0"]
+
+    # When target exists, exists(timeout=2.0) runs strictly before clear_by_keys and set_text.
+    events.clear()
+    monkeypatch.setattr(driver, "_connect_u2", lambda _serial: _FakeU2(True))
+    ok = await driver.input_text_safe(
+        "mock-android-01", "hello", resource_id="com.app:id/input", clear_first=True
+    )
+    assert ok["status"] == "ok"
+    assert events == ["exists:2.0", "clear_by_keys:20", "set_text:hello"]
+
 
 
 

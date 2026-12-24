@@ -481,7 +481,7 @@ async def test_run_native_workflow_vision_flag_secure_fires_single_hitl(
         events.append((event_type, payload))
 
     monkeypatch.setenv("DEVICELAB_DRIVER", "mock")
-    monkeypatch.setattr(fleet, "take_screenshot", _black_screenshot)
+    monkeypatch.setattr(fleet.driver, "take_screenshot", _black_screenshot)
     monkeypatch.setattr(fleet, "broadcast", _fake_broadcast)
 
     res = await fleet.run_native_workflow(

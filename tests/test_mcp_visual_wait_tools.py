@@ -294,3 +294,170 @@ async def test_wait_for_element_honors_timeout_when_hitl_holds_lock(tmp_path: Pa
     release_hitl.set()
     await asyncio.wait_for(hitl_task, timeout=0.5)
     assert fleet._locks == {}
+
+
+async def test_tap_ocr_text_dismiss_keyboard_on_stall_retries_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.automations.vision_assist import OcrBox
+
+    driver, fleet, mcp = _make_stack(tmp_path)
+    serial = "mock-ios-01"
+    tap_count = 0
+    dismiss_calls = 0
+    delta_calls = 0
+
+    async def _fake_capture(
+        target: str, **kwargs: object
+    ) -> tuple[bool, list[OcrBox], str, int, None]:
+        return (
+            True,
+            [OcrBox(id=1, text="Submit", confidence=0.98, bbox_norm=(0.4, 0.7, 0.6, 0.76))],
+            "portrait",
+            1234,
+            None,
+        )
+
+    async def _spy_tap(target: str, x_pct: float, y_pct: float) -> dict[str, object]:
+        nonlocal tap_count
+        tap_count += 1
+        return {"ok": True, "status": "ok", "x_pct": x_pct, "y_pct": y_pct}
+
+    async def _spy_delta(target: str, **kwargs: object) -> dict[str, object]:
+        nonlocal delta_calls
+        delta_calls += 1
+        # First delta reports no change; after keyboard dismissal, retry produces a screen change.
+        return {"ok": True, "screen_changed": delta_calls >= 2}
+
+    async def _spy_keyboard(target: str, visible: bool | None = None) -> dict[str, object]:
+        nonlocal dismiss_calls
+        if visible is False:
+            dismiss_calls += 1
+        return {"ok": True, "status": "ok", "soft_keyboard_visible": False}
+
+    monkeypatch.setattr(fleet, "_capture_ocr_frame", _fake_capture)
+    monkeypatch.setattr(driver, "tap_coordinates", _spy_tap)
+    monkeypatch.setattr(fleet, "get_screen_delta", _spy_delta)
+    monkeypatch.setattr(fleet, "set_soft_keyboard", _spy_keyboard)
+
+    _, res = await mcp.call_tool(
+        "tap_ocr_text",
+        {
+            "serial": serial,
+            "pattern": "Submit",
+            "observe_delta": True,
+            "dismiss_keyboard_on_stall": True,
+        },
+    )
+    assert res["ok"] is True
+    assert res["keyboard_dismissed"] is True
+    assert res["screen_changed"] is True
+    assert dismiss_calls == 1
+    assert tap_count == 2
+
+
+async def test_scroll_to_ocr_anchor_reports_tap_failure_when_tap_on_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.automations.vision_assist import OcrBox
+
+    driver, fleet, _ = _make_stack(tmp_path)
+    serial = "mock-ios-01"
+
+    async def _fake_capture(
+        target: str, **kwargs: object
+    ) -> tuple[bool, list[OcrBox], str, int, None]:
+        return (
+            True,
+            [OcrBox(id=1, text="Checkout", confidence=0.95, bbox_norm=(0.2, 0.4, 0.8, 0.5))],
+            "portrait",
+            42,
+            None,
+        )
+
+    async def _failing_tap(target: str, x_pct: float, y_pct: float) -> dict[str, object]:
+        return {"ok": False, "status": "unsupported_tap", "reason": "WDA session unavailable"}
+
+    monkeypatch.setattr(fleet, "_capture_ocr_frame", _fake_capture)
+    monkeypatch.setattr(driver, "tap_coordinates", _failing_tap)
+
+    res = await fleet.scroll_to_ocr_anchor(
+        serial, "Checkout", tap_on_match=True, hitl_on_not_found=False
+    )
+    assert res["ok"] is False
+    assert res["found"] is True
+    assert "WDA session unavailable" in res["error"]
+    assert res["tap"]["status"] == "unsupported_tap"
+
+
+async def test_near_text_and_tap_ocr_hold_single_session_lock_across_read_and_tap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from backend.automations.vision_assist import OcrBox
+
+    driver, fleet, _ = _make_stack(tmp_path)
+    serial = "mock-ios-01"
+    session_acquires = 0
+    orig_session = fleet.session
+
+    @asynccontextmanager
+    async def _counting_session(target: str, operation: str = "op"):
+        nonlocal session_acquires
+        session_acquires += 1
+        async with orig_session(target, operation) as sess:
+            yield sess
+
+    monkeypatch.setattr(fleet, "session", _counting_session)
+
+    # 1. _tap_element_near_text: UI tree read + coordinate tap in 1 session lock
+    nodes = [
+        UiNode(
+            ref="r0",
+            **{"class": "XCUIElementTypeApplication"},
+            text="App",
+            bounds="[0,0][400,800]",
+        ),
+        UiNode(
+            ref="a1",
+            **{"class": "XCUIElementTypeStaticText"},
+            text="8:00",
+            bounds="[20,200][150,260]",
+        ),
+        UiNode(
+            ref="b1",
+            **{"class": "XCUIElementTypeSwitch"},
+            text="On",
+            bounds="[300,200][380,260]",
+        ),
+    ]
+
+    async def _fake_tree(target: str, xpath: str | None = None) -> list[UiNode]:
+        return nodes
+
+    monkeypatch.setattr(driver, "get_ui_tree", _fake_tree)
+    near_res = await fleet.tap_element(serial, text="On", near_text="8:00")
+    assert near_res.get("status") == "ok" or near_res.get("ok") is True
+    assert session_acquires == 1
+
+    # 2. _tap_ocr_text_impl: OCR capture + coordinate tap in 1 session lock
+    session_acquires = 0
+
+    async def _fake_capture(
+        target: str, **kwargs: object
+    ) -> tuple[bool, list[OcrBox], str, int, None]:
+        assert kwargs.get("sess") is not None
+        return (
+            True,
+            [OcrBox(id=1, text="Continue", confidence=0.99, bbox_norm=(0.3, 0.5, 0.7, 0.6))],
+            "portrait",
+            99,
+            None,
+        )
+
+    monkeypatch.setattr(fleet, "_capture_ocr_frame", _fake_capture)
+    ocr_res = await fleet.tap_ocr_text(serial, "Continue", hitl_on_not_found=False)
+    assert ocr_res["ok"] is True
+    assert session_acquires == 1
+

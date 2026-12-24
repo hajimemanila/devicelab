@@ -1424,8 +1424,11 @@ class Fleet:
         desc: str | None = None,
         include_post_hint: bool = False,
         near_text: str | None = None,
+        reset_stall: bool = False,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
+        if not isinstance(reset_stall, bool):
+            raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         selector = {
             k: v
             for k, v in (("text", text), ("resource_id", resource_id), ("desc", desc))
@@ -1443,6 +1446,9 @@ class Fleet:
                     "error": "tap_element requires at least one of text, resource_id, or desc",
                     **recovery_fields(ErrorCode.INVALID_ARGUMENT),
                 }
+            stalled = self._check_stall_guard(clean, "tap_element", reset_stall=reset_stall)
+            if stalled is not None:
+                return stalled
             clean_near = (
                 near_text.strip() if isinstance(near_text, str) and near_text.strip() else None
             )
@@ -1543,40 +1549,14 @@ class Fleet:
         include_post_hint: bool = False,
     ) -> dict[str, Any]:
         async with self.session(serial, "tap_element") as sess:
-            nodes = await sess.get_ui_tree()
-        resolved, err = self._resolve_near_text_target(
-            nodes, text=text, resource_id=resource_id, desc=desc, near_text=near_text
-        )
-        if err is not None or resolved is None:
-            return err or {
-                "ok": False,
-                "status": "not_found",
-                "error": "Element not found",
-                **recovery_fields(ErrorCode.ELEMENT_NOT_FOUND),
-            }
-        x_pct, y_pct, selector, matched, anchor_node = resolved
-        src_tok = _active_pulse_source.set("tap_element")
-        em_tok = _pulse_emitted_in_scope.set(False)
-        try:
-            tap_res = await self.tap_coordinates(serial, x_pct, y_pct)
-        finally:
-            _active_pulse_source.reset(src_tok)
-            _pulse_emitted_in_scope.reset(em_tok)
-        out: dict[str, Any] = {
-            **tap_res,
-            "selector": selector,
-            "matched_ref": matched.ref,
-            "matched_text": matched.text,
-            "matched_bounds": matched.bounds,
-            "anchor_ref": anchor_node.ref,
-            "anchor_text": anchor_node.text,
-        }
-        failed, _ = _is_driver_action_failed(tap_res)
-        if include_post_hint and not failed:
-            post_hint = await self._build_near_text_post_hint(serial, len(nodes))
-            if post_hint:
-                out["post_hint"] = post_hint
-        return out
+            return await self._tap_element_near_text_with_session(
+                sess,
+                text=text,
+                resource_id=resource_id,
+                desc=desc,
+                near_text=near_text,
+                include_post_hint=include_post_hint,
+            )
 
     @staticmethod
     def _resolve_near_text_target(
@@ -1811,12 +1791,24 @@ class Fleet:
 
         return await self._run_with_action_history(serial, "input_text_safe", details, _exec)
 
-    async def tap_coordinates(self, serial: str, x_pct: float, y_pct: float) -> dict[str, Any]:
+    async def tap_coordinates(
+        self,
+        serial: str,
+        x_pct: float,
+        y_pct: float,
+        *,
+        reset_stall: bool = False,
+    ) -> dict[str, Any]:
         clean = validate_serial(serial)
+        if not isinstance(reset_stall, bool):
+            raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         clean_x = validate_bounded_float("x_pct", x_pct, minimum=0.0, maximum=100.0)
         clean_y = validate_bounded_float("y_pct", y_pct, minimum=0.0, maximum=100.0)
 
         async def _exec() -> dict[str, Any]:
+            stalled = self._check_stall_guard(clean, "tap_coordinates", reset_stall=reset_stall)
+            if stalled is not None:
+                return stalled
             async with self.session(clean, "tap_coordinates") as sess:
                 res = await sess.tap_coordinates(clean_x, clean_y)
             self.clear_visual_qa_state(clean)
@@ -1851,8 +1843,11 @@ class Fleet:
         duration_ms: int = 250,
         *,
         safe_area: bool = True,
+        reset_stall: bool = False,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
+        if not isinstance(reset_stall, bool):
+            raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         clean_x1 = validate_bounded_float("x1_pct", x1_pct, minimum=0.0, maximum=100.0)
         clean_y1 = validate_bounded_float("y1_pct", y1_pct, minimum=0.0, maximum=100.0)
         clean_x2 = validate_bounded_float("x2_pct", x2_pct, minimum=0.0, maximum=100.0)
@@ -1865,6 +1860,9 @@ class Fleet:
         clean_duration = _validate_bounded_int("duration_ms", duration_ms, minimum=50, maximum=3000)
         _require_driver_method(self.driver, "swipe", "Driver does not support swipe gestures")
         async def _exec() -> dict[str, Any]:
+            stalled = self._check_stall_guard(clean, "swipe", reset_stall=reset_stall)
+            if stalled is not None:
+                return stalled
             async with self.session(clean, "swipe") as sess:
                 res = await sess.swipe(
                     clean_x1, clean_y1, clean_x2, clean_y2, duration_ms=clean_duration
@@ -2040,13 +2038,15 @@ class Fleet:
         base = dict(res) if isinstance(res, dict) else {}
         if base.get("status") == "no_alert":
             if optional:
-                return {
+                out = {
                     "ok": True,
                     "status": "no_alert",
                     "optional": True,
                     "serial": sess.serial,
                     "alert_action": clean_action,
                 }
+                self.reset_stall_tracker(sess.serial)
+                return out
             return {
                 **base,
                 "ok": False,
@@ -2058,7 +2058,40 @@ class Fleet:
         base.setdefault("serial", sess.serial)
         base.setdefault("alert_action", clean_action)
         base["optional"] = bool(optional)
+        failed, _ = _is_driver_action_failed(base)
+        if not failed:
+            self.reset_stall_tracker(sess.serial)
         return base
+
+    async def handle_system_alert(
+        self,
+        serial: str,
+        *,
+        action: Literal["accept", "dismiss"] = "accept",
+        optional: bool = True,
+    ) -> dict[str, Any]:
+        """Handle an active system alert (allowed while stall breaker is tripped)."""
+        clean = validate_serial(serial)
+        clean_action = str(action or "accept").strip().lower()
+        if clean_action not in {"accept", "dismiss"}:
+            raise ValueError(
+                f"Invalid action: {action!r} (expected 'accept' or 'dismiss')"
+            )
+
+        async def _exec() -> dict[str, Any]:
+            async with self.session(clean, "handle_system_alert") as sess:
+                return await self.sess_handle_system_alert(
+                    sess,
+                    alert_action=clean_action,  # type: ignore[arg-type]
+                    optional=optional,
+                )
+
+        return await self._run_with_action_history(
+            clean,
+            "handle_system_alert",
+            {"action": clean_action, "optional": bool(optional)},
+            _exec,
+        )
 
     async def sess_dismiss_keyboard(self, sess: DeviceSession) -> dict[str, Any]:
         """Dismiss the soft keyboard on an already-locked DeviceSession (no broadcast/lock)."""
@@ -2098,6 +2131,9 @@ class Fleet:
                     if cached:
                         cached.soft_keyboard_visible = visible_state
                         self._stale_inspect_screenshots.add(clean)
+            failed, _ = _is_driver_action_failed(res)
+            if not failed:
+                self.reset_stall_tracker(clean)
             await self.broadcast("soft_keyboard_changed", res)
             return res
 
@@ -2195,6 +2231,34 @@ class Fleet:
                 "last_reason": None,
             }
         return dict(cur)
+
+    def _check_stall_guard(
+        self,
+        serial: str,
+        action: str,
+        *,
+        reset_stall: bool = False,
+    ) -> dict[str, Any] | None:
+        clean = validate_serial(serial)
+        if not isinstance(reset_stall, bool):
+            raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
+        if reset_stall:
+            self.reset_stall_tracker(clean)
+            return None
+        stall_state = self.get_stall_state(clean)
+        if stall_state.get("tripped"):
+            return {
+                "ok": False,
+                "status": "stalled",
+                "serial": clean,
+                "action": action,
+                "error": stall_state.get("last_reason") or "Stall circuit breaker tripped",
+                "circuit_breaker_tripped": True,
+                "stall_state": stall_state,
+                "recommended_action": "escalate_hitl_or_change_strategy",
+                **recovery_fields(ErrorCode.STALL_CIRCUIT_BREAKER),
+            }
+        return None
 
     async def record_action_outcome(
         self,
@@ -2365,8 +2429,11 @@ class Fleet:
         max_steps: int = 15,
         order: str = "auto",
         observe_delta: bool = False,
+        reset_stall: bool = False,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
+        if not isinstance(reset_stall, bool):
+            raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         target = str(target_value or "").strip()
         if not target:
             raise ValueError("target_value must be a non-empty string")
@@ -2377,6 +2444,9 @@ class Fleet:
         clean_steps = _validate_bounded_int("max_steps", max_steps, minimum=1, maximum=30)
 
         async def _exec() -> dict[str, Any]:
+            stalled = self._check_stall_guard(clean, "set_picker_value", reset_stall=reset_stall)
+            if stalled is not None:
+                return stalled
             async with self.session(clean, "set_picker_value") as sess:
                 res = await self.sess_set_picker_value(
                     sess,
@@ -2551,9 +2621,12 @@ class Fleet:
         *,
         hitl_on_failure: bool = True,
         workflow_name: str | None = None,
+        reset_stall: bool = False,
     ) -> dict[str, Any]:
         """Run validated native steps sequentially without holding a monolithic lock."""
         clean = validate_serial(serial)
+        if not isinstance(reset_stall, bool):
+            raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         details: dict[str, Any] = {"steps_count": len(steps) if isinstance(steps, list) else 0}
         return await self._run_with_action_history(
             clean,
@@ -2564,6 +2637,7 @@ class Fleet:
                 steps,
                 hitl_on_failure=hitl_on_failure,
                 workflow_name=workflow_name,
+                reset_stall=reset_stall,
             ),
         )
 
@@ -2574,6 +2648,7 @@ class Fleet:
         *,
         hitl_on_failure: bool = True,
         workflow_name: str | None = None,
+        reset_stall: bool = False,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
         if not isinstance(hitl_on_failure, bool):
@@ -2585,6 +2660,19 @@ class Fleet:
                 f"Invalid workflow_name: {workflow_name!r} (must be a string)"
             )
         normalized_steps = validate_native_workflow_steps(steps)
+        stalled = self._check_stall_guard(clean, "run_native_workflow", reset_stall=reset_stall)
+        if stalled is not None:
+            return {
+                **stalled,
+                "workflow_name": workflow_name,
+                "completed_steps": 0,
+                "failed_step_index": 0,
+                "failed_step_number": 1,
+                "remaining_steps": len(normalized_steps),
+                "failed_action": normalized_steps[0]["action"],
+                "hitl_triggered": False,
+                "step_results": [],
+            }
         await self.driver.get_device(clean)
 
         captured_otp: str | None = None
@@ -2807,8 +2895,9 @@ class Fleet:
                         occurrence=step["occurrence"],
                         settle_first=step["settle_first"],
                         hitl_on_not_found=False,
+                        observe_delta=step.get("observe_delta", True),
                     )
-                    if not res.get("ok"):
+                    if not res.get("ok") and not res.get("circuit_breaker_tripped"):
                         return await _fail_workflow(
                             idx,
                             action,
@@ -2826,7 +2915,9 @@ class Fleet:
                         tap_on_match=step["tap_on_match"],
                         hitl_on_not_found=False,
                     )
-                    if not res.get("found"):
+                    if (
+                        not res.get("found") or res.get("ok") is False
+                    ) and not res.get("circuit_breaker_tripped"):
                         if res.get("flag_secure"):
                             reason = str(
                                 res.get("error") or "FLAG_SECURE or black screen detected"
@@ -2849,8 +2940,9 @@ class Fleet:
                         wheel_index=step["wheel_index"],
                         max_steps=step["max_steps"],
                         order=step["order"],
+                        observe_delta=step.get("observe_delta", True),
                     )
-                    if not res.get("ok"):
+                    if not res.get("ok") and not res.get("circuit_breaker_tripped"):
                         return await _fail_workflow(
                             idx,
                             action,
@@ -2970,15 +3062,21 @@ class Fleet:
         serial: str,
         steps: list[ActionStep | dict[str, Any]],
         return_ui_tree: bool = True,
+        *,
+        reset_stall: bool = False,
     ) -> dict[str, Any]:
         """Execute multiple deterministic steps under a single Fleet.session(serial) lock."""
         clean = validate_serial(serial)
+        if not isinstance(reset_stall, bool):
+            raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         details: dict[str, Any] = {"steps_count": len(steps) if isinstance(steps, list) else 0}
         return await self._run_with_action_history(
             clean,
             "batch_actions",
             details,
-            lambda: self._batch_actions_impl(clean, steps, return_ui_tree=return_ui_tree),
+            lambda: self._batch_actions_impl(
+                clean, steps, return_ui_tree=return_ui_tree, reset_stall=reset_stall
+            ),
         )
 
     async def _batch_actions_impl(
@@ -2986,9 +3084,19 @@ class Fleet:
         serial: str,
         steps: list[ActionStep | dict[str, Any]],
         return_ui_tree: bool = True,
+        *,
+        reset_stall: bool = False,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
         parsed_steps, validated_urls = _parse_and_validate_batch_steps(steps)
+        stalled = self._check_stall_guard(clean, "batch_actions", reset_stall=reset_stall)
+        if stalled is not None:
+            return {
+                **stalled,
+                "executed": 0,
+                "results": [],
+                "ui_tree": [],
+            }
         results: list[dict[str, Any]] = []
         pending_kbd_broadcasts: list[dict[str, Any]] = []
         failed_step: int | None = None
@@ -3026,12 +3134,9 @@ class Fleet:
                     out = {"status": "ok", "waited_sec": step.seconds}
                 elif step.action == "dismiss_keyboard":
                     out = await self.sess_dismiss_keyboard(sess)
-                    if not (
-                        isinstance(out, dict)
-                        and (
-                            out.get("status") in {"not_found", "failed", "error"}
-                            or out.get("ok") is False
-                        )
+                    kbd_failed, _ = _is_driver_action_failed(out)
+                    if not kbd_failed and not (
+                        isinstance(out, dict) and out.get("status") == "not_found"
                     ):
                         pending_kbd_broadcasts.append(out)
                 elif step.action == "set_picker":
@@ -3071,10 +3176,8 @@ class Fleet:
                     raise ValueError(f"Unsupported action: {step.action}")
 
                 results.append({"step": idx + 1, "action": step.action, "result": out})
-                if isinstance(out, dict) and (
-                    out.get("status") in {"not_found", "failed", "error"}
-                    or out.get("ok") is False
-                ):
+                step_failed, _ = _is_driver_action_failed(out)
+                if step_failed or (isinstance(out, dict) and out.get("status") == "not_found"):
                     failed_step_index = idx
                     failed_step = idx + 1
                     failed_out = out
@@ -3577,8 +3680,9 @@ class Fleet:
         settle_first: bool = False,
         settle_timeout_sec: float = 3.0,
         trigger_hitl: bool = True,
+        sess: DeviceSession | None = None,
     ) -> tuple[bool, list[OcrBox], str, int, dict[str, Any] | None]:
-        if settle_first:
+        if settle_first and sess is None:
             settle_res = await self.wait_for_screen_settled(
                 serial, timeout_sec=settle_timeout_sec
             )
@@ -3603,7 +3707,11 @@ class Fleet:
                     },
                 )
 
-        png_bytes = await self.take_screenshot(serial)
+        png_bytes = (
+            await sess.take_screenshot()
+            if sess is not None
+            else await self.take_screenshot(serial)
+        )
         if await asyncio.to_thread(is_black_screen, png_bytes):
             err = "FLAG_SECURE or black screen detected"
             if trigger_hitl:
@@ -3754,8 +3862,11 @@ class Fleet:
         delta_settle_timeout_sec: float = 2.0,
         dismiss_keyboard_on_stall: bool = False,
         near_text: str | None = None,
+        reset_stall: bool = False,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
+        if not isinstance(reset_stall, bool):
+            raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         details: dict[str, Any] = {"pattern": pattern}
         if isinstance(near_text, str) and near_text.strip():
             details["near_text"] = near_text.strip()
@@ -3774,6 +3885,7 @@ class Fleet:
                 delta_settle_timeout_sec=delta_settle_timeout_sec,
                 dismiss_keyboard_on_stall=dismiss_keyboard_on_stall,
                 near_text=near_text,
+                reset_stall=reset_stall,
             ),
         )
 
@@ -3790,6 +3902,7 @@ class Fleet:
         delta_settle_timeout_sec: float = 2.0,
         dismiss_keyboard_on_stall: bool = False,
         near_text: str | None = None,
+        reset_stall: bool = False,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
         compiled = _compile_ocr_regex(pattern)
@@ -3802,93 +3915,131 @@ class Fleet:
             minimum=0.05,
             maximum=60.0,
         )
+        stalled = self._check_stall_guard(clean, "tap_ocr_text", reset_stall=reset_stall)
+        if stalled is not None:
+            return stalled
 
-        ok, boxes, orient, dhash_val, err_payload = await self._capture_ocr_frame(
-            clean,
-            min_confidence=clean_conf,
-            source="tap_ocr_text",
-            settle_first=settle_first,
-            trigger_hitl=hitl_on_not_found,
-        )
-        if not ok and err_payload is not None:
-            return err_payload
+        should_check_delta = bool(observe_delta or dismiss_keyboard_on_stall)
 
-        matched = match_ocr_pattern(
-            boxes, compiled, occurrence=occurrence, near_text=near_text
-        )
-        if matched is None:
-            err = f"OCR pattern not found: {pattern!r} (occurrence={occurrence})"
-            if hitl_on_not_found:
-                await self._trigger_vision_hitl(
+        async def _capture_and_tap(*, run_settle: bool) -> dict[str, Any]:
+            if run_settle:
+                settle_res = await self.wait_for_screen_settled(clean, timeout_sec=3.0)
+                if settle_res.get("flag_secure"):
+                    err = str(settle_res.get("error") or "FLAG_SECURE or black screen detected")
+                    if hitl_on_not_found:
+                        await self._trigger_vision_hitl(clean, source="tap_ocr_text", reason=err)
+                    else:
+                        self.mark_status(clean, DeviceStatus.HITL_REQUIRED)
+                    return {
+                        "ok": False,
+                        "serial": clean,
+                        "flag_secure": True,
+                        "hitl_triggered": bool(hitl_on_not_found),
+                        "error": err,
+                        **recovery_fields(ErrorCode.FLAG_SECURE_BLOCKED),
+                    }
+
+            not_found_boxes: list[OcrBox] | None = None
+            async with self.session(clean, "tap_ocr_text") as sess:
+                ok, boxes, orient, dhash_val, err_payload = await self._capture_ocr_frame(
                     clean,
+                    min_confidence=clean_conf,
                     source="tap_ocr_text",
-                    reason=err,
-                    extra={"pattern": pattern},
+                    settle_first=False,
+                    trigger_hitl=hitl_on_not_found,
+                    sess=sess,
                 )
-            visible_candidates, candidate_count = summarize_ocr_candidates(boxes)
-            return {
-                "ok": False,
-                "serial": clean,
-                "error": err,
-                "hitl_triggered": bool(hitl_on_not_found),
-                **recovery_fields(ErrorCode.OCR_TARGET_NOT_FOUND),
-                "visible_candidates": visible_candidates,
-                "candidate_count": candidate_count,
-            }
+                if not ok and err_payload is not None:
+                    return err_payload
 
-        if observe_delta:
-            self._record_vision_snapshot(
-                clean,
-                {
-                    "dhash": f"{dhash_val:016x}",
-                    "width": None,
-                    "height": None,
-                    "orientation": orient,
-                    "boxes": [box.to_dict() for box in boxes],
-                },
-            )
+                matched = match_ocr_pattern(
+                    boxes, compiled, occurrence=occurrence, near_text=near_text
+                )
+                if matched is None:
+                    not_found_boxes = boxes
+                else:
+                    if should_check_delta:
+                        self._record_vision_snapshot(
+                            clean,
+                            {
+                                "dhash": f"{dhash_val:016x}",
+                                "width": None,
+                                "height": None,
+                                "orientation": orient,
+                                "boxes": [box.to_dict() for box in boxes],
+                            },
+                        )
 
-        cx, cy = matched.center_pct
-        src_tok = _active_pulse_source.set("tap_ocr_text")
-        em_tok = _pulse_emitted_in_scope.set(False)
-        try:
-            tap_res = await self.tap_coordinates(clean, cx, cy)
-            emitted = _pulse_emitted_in_scope.get()
-        finally:
-            _active_pulse_source.reset(src_tok)
-            _pulse_emitted_in_scope.reset(em_tok)
-        failed, reason = _is_driver_action_failed(tap_res)
-        if not emitted:
-            await self._emit_action_pulse(
-                clean,
-                kind="tap",
-                source="tap_ocr_text",
-                x_pct=cx,
-                y_pct=cy,
-                ok=not failed,
-            )
-        if failed:
-            tap_status = str((tap_res or {}).get("status") or "").lower()
-            err_code = (
-                ErrorCode.UNSUPPORTED_OPERATION
-                if tap_status.startswith("unsupported")
-                else ErrorCode.DRIVER_ACTION_FAILED
-            )
+                    cx, cy = matched.center_pct
+                    src_tok = _active_pulse_source.set("tap_ocr_text")
+                    em_tok = _pulse_emitted_in_scope.set(False)
+                    try:
+                        tap_res = await sess.tap_coordinates(cx, cy)
+                        self.clear_visual_qa_state(clean)
+                        failed, reason = _is_driver_action_failed(tap_res)
+                        _pulse_emitted_in_scope.set(True)
+                        await self._emit_action_pulse(
+                            clean,
+                            kind="tap",
+                            source="tap_ocr_text",
+                            x_pct=cx,
+                            y_pct=cy,
+                            duration_ms=0,
+                            ok=not failed,
+                        )
+                    finally:
+                        _active_pulse_source.reset(src_tok)
+                        _pulse_emitted_in_scope.reset(em_tok)
+
+            if not_found_boxes is not None:
+                err = f"OCR pattern not found: {pattern!r} (occurrence={occurrence})"
+                if hitl_on_not_found:
+                    await self._trigger_vision_hitl(
+                        clean,
+                        source="tap_ocr_text",
+                        reason=err,
+                        extra={"pattern": pattern},
+                    )
+                visible_candidates, candidate_count = summarize_ocr_candidates(not_found_boxes)
+                return {
+                    "ok": False,
+                    "serial": clean,
+                    "error": err,
+                    "hitl_triggered": bool(hitl_on_not_found),
+                    **recovery_fields(ErrorCode.OCR_TARGET_NOT_FOUND),
+                    "visible_candidates": visible_candidates,
+                    "candidate_count": candidate_count,
+                }
+
+            assert matched is not None
+            if failed:
+                tap_status = str((tap_res or {}).get("status") or "").lower()
+                err_code = (
+                    ErrorCode.UNSUPPORTED_OPERATION
+                    if tap_status.startswith("unsupported")
+                    else ErrorCode.DRIVER_ACTION_FAILED
+                )
+                return {
+                    "ok": False,
+                    "serial": clean,
+                    "error": reason,
+                    "matched": matched.to_dict(),
+                    "tap": tap_res,
+                    **recovery_fields(err_code),
+                }
             return {
-                "ok": False,
+                "ok": True,
                 "serial": clean,
-                "error": reason,
                 "matched": matched.to_dict(),
                 "tap": tap_res,
-                **recovery_fields(err_code),
             }
-        result: dict[str, Any] = {
-            "ok": True,
-            "serial": clean,
-            "matched": matched.to_dict(),
-            "tap": tap_res,
-        }
-        if observe_delta:
+
+        result = await _capture_and_tap(run_settle=settle_first)
+        if not result.get("ok"):
+            return result
+
+        keyboard_dismissed = False
+        if should_check_delta:
             delta_res = await self.get_screen_delta(
                 clean,
                 min_confidence=clean_conf,
@@ -3896,19 +4047,51 @@ class Fleet:
                 settle_timeout_sec=clean_delta_timeout,
                 update_baseline=True,
             )
-            result["delta"] = delta_res
-            if delta_res.get("ok"):
-                changed = bool(delta_res.get("screen_changed"))
-                result["screen_changed"] = changed
-                stall = await self.record_action_outcome(
+            if (
+                dismiss_keyboard_on_stall
+                and delta_res.get("ok")
+                and not delta_res.get("screen_changed")
+            ):
+                keyboard_dismissed = True
+                prev_stall = self._stall_state.get(clean)
+                prev_stall_copy = dict(prev_stall) if prev_stall is not None else None
+                try:
+                    await self.set_soft_keyboard(clean, visible=False)
+                except Exception as exc:
+                    logger.debug("tap_ocr_text dismiss_keyboard_on_stall failed: %s", exc)
+                finally:
+                    if prev_stall_copy is not None:
+                        self._stall_state[clean] = prev_stall_copy
+
+                retry_res = await _capture_and_tap(run_settle=False)
+                retry_res["keyboard_dismissed"] = True
+                if not retry_res.get("ok"):
+                    return retry_res
+                result = retry_res
+                delta_res = await self.get_screen_delta(
                     clean,
-                    action_sig=f"tap_ocr:{pattern}",
-                    screen_changed=changed,
-                    action_ok=True,
+                    min_confidence=clean_conf,
+                    settle_first=True,
+                    settle_timeout_sec=clean_delta_timeout,
+                    update_baseline=True,
                 )
-                result["stall_state"] = stall
-                if stall.get("circuit_breaker_tripped"):
-                    result["circuit_breaker_tripped"] = True
+
+            if keyboard_dismissed:
+                result["keyboard_dismissed"] = True
+            if observe_delta or keyboard_dismissed:
+                result["delta"] = delta_res
+                if delta_res.get("ok"):
+                    changed = bool(delta_res.get("screen_changed"))
+                    result["screen_changed"] = changed
+                    stall = await self.record_action_outcome(
+                        clean,
+                        action_sig=f"tap_ocr:{pattern}",
+                        screen_changed=changed,
+                        action_ok=True,
+                    )
+                    result["stall_state"] = stall
+                    if stall.get("circuit_breaker_tripped"):
+                        result["circuit_breaker_tripped"] = True
         return result
 
     async def scroll_to_ocr_anchor(
@@ -3925,8 +4108,11 @@ class Fleet:
         observe_delta: bool = False,
         delta_settle_timeout_sec: float = 2.0,
         dismiss_keyboard_on_stall: bool = False,
+        reset_stall: bool = False,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
+        if not isinstance(reset_stall, bool):
+            raise ValueError(f"Invalid reset_stall: {reset_stall!r} (must be a boolean)")
         return await self._run_with_action_history(
             clean,
             "scroll_to_ocr_anchor",
@@ -3943,6 +4129,7 @@ class Fleet:
                 observe_delta=observe_delta,
                 delta_settle_timeout_sec=delta_settle_timeout_sec,
                 dismiss_keyboard_on_stall=dismiss_keyboard_on_stall,
+                reset_stall=reset_stall,
             ),
         )
 
@@ -3960,6 +4147,7 @@ class Fleet:
         observe_delta: bool = False,
         delta_settle_timeout_sec: float = 2.0,
         dismiss_keyboard_on_stall: bool = False,
+        reset_stall: bool = False,
     ) -> dict[str, Any]:
         clean = validate_serial(serial)
         compiled = _compile_ocr_regex(pattern)
@@ -3976,6 +4164,9 @@ class Fleet:
             minimum=0.05,
             maximum=60.0,
         )
+        stalled = self._check_stall_guard(clean, "scroll_to_ocr_anchor", reset_stall=reset_stall)
+        if stalled is not None:
+            return {**stalled, "found": False, "swipes": 0}
 
         prev_dhash: int | None = None
         prev_texts: set[str] | None = None
@@ -4028,7 +4219,29 @@ class Fleet:
                     self._record_vision_snapshot(clean, baseline)
                 if tap_on_match:
                     cx, cy = matched.center_pct
-                    result["tap"] = await self.tap_coordinates(clean, cx, cy)
+                    tap_res = await self.tap_coordinates(clean, cx, cy)
+                    result["tap"] = tap_res
+                    tap_failed, tap_reason = _is_driver_action_failed(tap_res)
+                    if tap_failed:
+                        tap_status = str((tap_res or {}).get("status") or "").lower()
+                        err_code = (
+                            ErrorCode.UNSUPPORTED_OPERATION
+                            if tap_status.startswith("unsupported")
+                            else ErrorCode.DRIVER_ACTION_FAILED
+                        )
+                        fail_payload: dict[str, Any] = {
+                            "ok": False,
+                            "found": True,
+                            "serial": clean,
+                            "swipes": swipes_done,
+                            "matched": matched.to_dict(),
+                            "tap": tap_res,
+                            "error": tap_reason,
+                            **recovery_fields(err_code),
+                        }
+                        if keyboard_dismissed:
+                            fail_payload["keyboard_dismissed"] = True
+                        return fail_payload
                 if observe_delta:
                     delta_res = await self.get_screen_delta(
                         clean,
