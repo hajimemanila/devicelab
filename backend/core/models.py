@@ -47,6 +47,12 @@ class DeviceInfo(BaseModel):
     capabilities: list[str] = Field(default_factory=list)
     connection_type: Literal["usb", "wifi"] | None = None
     wifi_target: str | None = None
+    platform: str = ""
+    os_version: str = ""
+    product_type: str | None = None
+    aliases: list[str] = Field(default_factory=list)
+    locked: bool = False
+    lock_holder: str | None = None
 
 
 class UiNode(BaseModel):

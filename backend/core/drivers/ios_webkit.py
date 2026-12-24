@@ -220,8 +220,8 @@ def parse_usbmux_devices(
             continue
         seen.add(serial)
 
-        product_type = str(entry.get("ProductType") or "")
-        device_class = str(entry.get("DeviceClass") or "")
+        product_type = str(entry.get("ProductType") or "").strip()
+        device_class = str(entry.get("DeviceClass") or "").strip()
         version = str(entry.get("ProductVersion") or "").strip()
         device_name = str(entry.get("DeviceName") or "").strip()
 
@@ -229,8 +229,16 @@ def parse_usbmux_devices(
         form_factor = DeviceFormFactor.TABLET if is_ipad else DeviceFormFactor.PHONE
         os_prefix = "iPadOS" if is_ipad else "iOS"
         os_label = f"{os_prefix} {version}" if version else os_prefix
-        name = device_name or product_type or ("iPad" if is_ipad else "iPhone")
+        default_class = "iPad" if is_ipad else "iPhone"
+        name = device_name or product_type or default_class
         width, height = _resolve_logical_viewport(product_type, is_ipad)
+
+        aliases: list[str] = []
+        seen_aliases: set[str] = set()
+        for candidate in (device_name, product_type, device_class, default_class, "ios"):
+            if candidate and candidate.lower() not in seen_aliases:
+                seen_aliases.add(candidate.lower())
+                aliases.append(candidate)
 
         devices.append(
             DeviceInfo(
@@ -247,6 +255,10 @@ def parse_usbmux_devices(
                 adb_reverse=f"proxy :{9221}",
                 current_url=(current_urls or {}).get(serial, "http://localhost:3000/checkout"),
                 capabilities=["visual_qa"],
+                platform="ios",
+                os_version=version,
+                product_type=product_type or None,
+                aliases=aliases,
             )
         )
     return devices
