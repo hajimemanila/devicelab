@@ -310,6 +310,33 @@ def _parse_shizuku_status(res: subprocess.CompletedProcess[str]) -> str:
 
 
 _PACKAGE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,255}\Z")
+_WEBAPK_PREFIX = "org.chromium.webapk."
+_WEBAPK_MAX_LOOKUPS = 16
+_WEBAPK_LOOKUP_TIMEOUT_SEC = 2.5
+_WEBAPK_AUTHORITY_RE = re.compile(r'\bAuthority:\s*"([^"\s]+)"')
+_WEBAPK_HOST_RE = re.compile(r'\bhost:\s*"([^"\s]+)"', re.IGNORECASE)
+_WEBAPK_SCOPE_URL_RE = re.compile(
+    r"(?:org\.chromium\.webapk\.shell_apk\.scope|https?://)[^\s\"']*?(https?://([A-Za-z0-9.-]+(?::\d+)?))",
+    re.IGNORECASE,
+)
+
+
+def parse_webapk_host(dumpsys_output: str) -> str | None:
+    """Extract normalized authority/host from `dumpsys package <webapk_pkg>` output."""
+    text = dumpsys_output or ""
+    for pattern in (_WEBAPK_AUTHORITY_RE, _WEBAPK_HOST_RE):
+        match = pattern.search(text)
+        if match:
+            candidate = match.group(1).strip().lower()
+            if ":" in candidate and candidate.endswith(":wildcard"):
+                candidate = candidate.rsplit(":", 1)[0]
+            candidate = candidate.split(":", 1)[0].strip()
+            if candidate:
+                return candidate
+    url_match = re.search(r"https?://([A-Za-z0-9.-]+)", text)
+    if url_match:
+        return url_match.group(1).strip().lower()
+    return None
 _NOTIF_RECORD_RE = re.compile(r"NotificationRecord\([^)]*\bpkg=([^\s,):]+)")
 _NOTIF_TITLE_RE = re.compile(r"\bandroid\.title=(.+)$")
 _NOTIF_TEXT_RE = re.compile(r"\bandroid\.text=(.+)$")
@@ -1612,6 +1639,42 @@ class AndroidAdbDriver:
         self._recent_qa_cache[clean_serial] = (clean_url, time.monotonic(), list(qa_issues))
         return qa_issues
 
+    async def _resolve_webapk_metadata(
+        self, clean_serial: str, apps: list[str]
+    ) -> dict[str, dict[str, str]]:
+        """Best-effort resolve authority/host metadata for org.chromium.webapk.* packages."""
+        candidates = [
+            pkg
+            for pkg in apps
+            if pkg.startswith(_WEBAPK_PREFIX) and _PACKAGE_ID_RE.fullmatch(pkg)
+        ][:_WEBAPK_MAX_LOOKUPS]
+        if not candidates:
+            return {}
+        resolved: dict[str, dict[str, str]] = {}
+        for pkg in candidates:
+            try:
+                res = await self._adb(
+                    clean_serial,
+                    "shell",
+                    "dumpsys",
+                    "package",
+                    pkg,
+                    timeout=_WEBAPK_LOOKUP_TIMEOUT_SEC,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                logger.warning(
+                    "WebAPK dumpsys lookup skipped for %s: %s",
+                    pkg,
+                    _format_subprocess_error(exc),
+                )
+                continue
+            if res.returncode != 0:
+                continue
+            host = parse_webapk_host(res.stdout)
+            if host:
+                resolved[pkg] = {"host": host, "source": "dumpsys_package"}
+        return resolved
+
     async def list_apps(self, serial: str, *, include_system: bool = False) -> dict[str, Any]:
         clean = validate_serial(serial)
         if not isinstance(include_system, bool):
@@ -1645,7 +1708,7 @@ class AndroidAdbDriver:
                 "error": err,
             }
         apps = parse_pm_list_packages(res.stdout)
-        return {
+        result: dict[str, Any] = {
             "serial": clean,
             "ok": True,
             "supported": True,
@@ -1653,6 +1716,10 @@ class AndroidAdbDriver:
             "apps": apps,
             "count": len(apps),
         }
+        webapk_metadata = await self._resolve_webapk_metadata(clean, apps)
+        if webapk_metadata:
+            result["webapk_metadata"] = webapk_metadata
+        return result
 
     async def open_app(self, serial: str, package_or_bundle_id: str) -> dict[str, Any]:
         clean = validate_serial(serial)

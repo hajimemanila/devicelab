@@ -450,3 +450,98 @@ async def test_android_adb_driver_sanitizes_timeout_and_oserror_messages(
     assert host_adb not in plain_res["error"]
     assert secret_token not in plain_res["error"]
 
+
+
+@pytest.mark.asyncio
+async def test_android_list_apps_resolves_webapk_metadata_best_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = AndroidAdbDriver()
+    webapk_ok = "org.chromium.webapk.ae8820001_v2"
+    webapk_timeout = "org.chromium.webapk.dead00002_v2"
+    normal_pkg = "com.example.app"
+    calls: list[tuple[str, ...]] = []
+
+    async def _fake_adb(
+        _clean_serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if args[:3] == ("shell", "pm", "list"):
+            return subprocess.CompletedProcess(
+                args=list(args),
+                returncode=0,
+                stdout=(
+                    f"package:{normal_pkg}\n"
+                    f"package:{webapk_ok}\n"
+                    f"package:{webapk_timeout}\n"
+                ),
+                stderr="",
+            )
+        if args == ("shell", "dumpsys", "package", webapk_ok):
+            assert timeout <= 3.0
+            return subprocess.CompletedProcess(
+                args=list(args),
+                returncode=0,
+                stdout='          Authority: "x.com:wildcard"\n',
+                stderr="",
+            )
+        if args == ("shell", "dumpsys", "package", webapk_timeout):
+            raise subprocess.TimeoutExpired(cmd=["adb"], timeout=timeout)
+        raise AssertionError(f"Unexpected adb call: {args}")
+
+    monkeypatch.setattr(driver, "_adb", _fake_adb)
+    res = await driver.list_apps("mock-android-01", include_system=False)
+    assert res["ok"] is True
+    assert res["apps"] == sorted([normal_pkg, webapk_ok, webapk_timeout])
+    assert res["count"] == 3
+    assert "known_system_apps" not in res
+    assert "hint" not in res
+    assert res["webapk_metadata"] == {
+        webapk_ok: {"host": "x.com", "source": "dumpsys_package"}
+    }
+
+
+@pytest.mark.asyncio
+async def test_android_list_apps_omits_webapk_metadata_when_absent_or_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = AndroidAdbDriver()
+    webapk_fail = "org.chromium.webapk.fail00001_v2"
+
+    async def _fake_no_webapk(
+        _clean_serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        if args[:3] == ("shell", "pm", "list"):
+            return subprocess.CompletedProcess(
+                args=list(args),
+                returncode=0,
+                stdout="package:com.example.one\n",
+                stderr="",
+            )
+        raise AssertionError(f"Unexpected dumpsys call: {args}")
+
+    monkeypatch.setattr(driver, "_adb", _fake_no_webapk)
+    res_plain = await driver.list_apps("mock-android-01", include_system=False)
+    assert res_plain["ok"] is True
+    assert res_plain["apps"] == ["com.example.one"]
+    assert res_plain["count"] == 1
+    assert "webapk_metadata" not in res_plain
+
+    async def _fake_timeout_webapk(
+        _clean_serial: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        if args[:3] == ("shell", "pm", "list"):
+            return subprocess.CompletedProcess(
+                args=list(args),
+                returncode=0,
+                stdout=f"package:{webapk_fail}\n",
+                stderr="",
+            )
+        raise subprocess.TimeoutExpired(cmd=["adb"], timeout=timeout)
+
+    monkeypatch.setattr(driver, "_adb", _fake_timeout_webapk)
+    res_to = await driver.list_apps("mock-android-01", include_system=False)
+    assert res_to["ok"] is True
+    assert res_to["apps"] == [webapk_fail]
+    assert res_to["count"] == 1
+    assert "webapk_metadata" not in res_to
