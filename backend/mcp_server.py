@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 import uvicorn
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 from pydantic import Field
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
@@ -89,6 +90,67 @@ TOOL_TAGS: dict[str, str] = {
     "disarm_watcher": "automation",
     "poll_automation_events": "automation",
 }
+
+_READ_ONLY_TOOLS: frozenset[str] = frozenset(
+    {
+        "list_devices",
+        "get_screenshot",
+        "get_ui_tree",
+        "wait_for_element",
+        "list_apps",
+        "get_notifications",
+        "triage_notifications",
+        "wait_for_notification",
+        "get_semantic_view",
+        "get_screen_delta",
+        "wait_for_screen_settled",
+        "list_automations",
+        "poll_automation_events",
+    }
+)
+_DESTRUCTIVE_TOOLS: frozenset[str] = frozenset(
+    {
+        "hardware_vbus_cycle",
+        "disarm_watcher",
+        "dispatch_fleet_jobs",
+    }
+)
+_OPEN_WORLD_TOOLS: frozenset[str] = frozenset(
+    {
+        "open_deep_link",
+        "web_sync_and_inspect",
+    }
+)
+
+
+def _build_tool_annotations() -> dict[str, ToolAnnotations]:
+    annotations: dict[str, ToolAnnotations] = {}
+    for name in TOOL_TAGS:
+        if name in _READ_ONLY_TOOLS:
+            annotations[name] = ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            )
+        elif name in _DESTRUCTIVE_TOOLS:
+            annotations[name] = ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=True,
+                idempotentHint=False,
+                openWorldHint=False,
+            )
+        else:
+            annotations[name] = ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=name in _OPEN_WORLD_TOOLS,
+            )
+    return annotations
+
+
+TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = _build_tool_annotations()
 
 
 _ToolRegistrar = Callable[[str], Callable[[Callable[..., Any]], Callable[..., Any]]]
@@ -1325,6 +1387,8 @@ def create_mcp_server(
     port: int = 8802,
     automation_runner: Any | None = None,
     wda_ios_routing: bool | None = None,
+    auth_settings: Any | None = None,
+    auth_server_provider: Any | None = None,
 ) -> FastMCP:
     """Create a FastMCP instance filtered by `--include-tags`."""
     if port < 8801:
@@ -1340,7 +1404,12 @@ def create_mcp_server(
         )
     )
 
-    mcp = FastMCP("devicelab", host=host, port=port)
+    mcp_kwargs: dict[str, Any] = {"host": host, "port": port}
+    if auth_settings is not None:
+        mcp_kwargs["auth"] = auth_settings
+    if auth_server_provider is not None:
+        mcp_kwargs["auth_server_provider"] = auth_server_provider
+    mcp = FastMCP("devicelab", **mcp_kwargs)
 
     def _enabled(tool_name: str) -> bool:
         if not include_tags:
@@ -1377,6 +1446,7 @@ def create_mcp_server(
                 mcp.tool(
                     name=tool_name,
                     description=description,
+                    annotations=TOOL_ANNOTATIONS[tool_name],
                     meta={"tags": [TOOL_TAGS[tool_name]]},
                 )(_tagged_tool)
             return fn
@@ -1470,7 +1540,28 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8802)
     parser.add_argument("--driver", default=None, choices=["mock", "android", "ios", "hybrid"])
+    parser.add_argument("--auth-mode", default="bearer", choices=["bearer", "oauth"])
+    parser.add_argument(
+        "--public-url", default=None, help="Public issuer URL for --auth-mode oauth"
+    )
     args = parser.parse_args(argv)
+
+    auth_settings = None
+    auth_provider = None
+    if args.auth_mode == "oauth":
+        from backend.core.mcp_oauth import (
+            SingleOwnerOAuthProvider,
+            create_oauth_auth_settings,
+            load_oauth_config_from_env,
+        )
+
+        oauth_cfg = load_oauth_config_from_env()
+        issuer_url = (args.public_url or f"http://{args.host}:{args.port}").rstrip("/")
+        auth_settings = create_oauth_auth_settings(
+            issuer_url=issuer_url,
+            resource_server_url=f"{issuer_url}/mcp",
+        )
+        auth_provider = SingleOwnerOAuthProvider(oauth_cfg)
 
     tags = {t.strip() for t in args.include_tags.split(",") if t.strip()} or None
     runtime = create_fleet_runtime(driver_mode=args.driver)
@@ -1488,6 +1579,10 @@ def main(argv: list[str] | None = None) -> None:
         is_ios_fn=_is_ios_device,
         state_path=state_path,
     )
+    extra_server_kwargs: dict[str, Any] = {}
+    if args.auth_mode == "oauth":
+        extra_server_kwargs["auth_settings"] = auth_settings
+        extra_server_kwargs["auth_server_provider"] = auth_provider
     server = create_mcp_server(
         runtime.fleet,
         runtime.orchestrator,
@@ -1496,9 +1591,25 @@ def main(argv: list[str] | None = None) -> None:
         host=args.host,
         port=args.port,
         automation_runner=automation_runner,
+        **extra_server_kwargs,
     )
     if args.transport == "stdio":
         server.run(transport="stdio")
+        return
+
+    if args.auth_mode == "oauth":
+        logger.info(
+            "DeviceLab MCP server ready (transport=%s, auth_mode=oauth, host=%s, port=%d)",
+            args.transport,
+            args.host,
+            args.port,
+        )
+        app = (
+            server.streamable_http_app()
+            if args.transport == "streamable-http"
+            else server.sse_app()
+        )
+        uvicorn.run(app, host=args.host, port=args.port)
         return
 
     token = generate_api_token()
