@@ -1041,6 +1041,21 @@ def _register_automation_tools(
         clean = validate_serial(serial)
         clean_script_id = script_id.strip()
         result = await automation_runner.run_script_for_device(clean, clean_script_id)
+        if isinstance(result, dict):
+            raw_last_error = result.get("last_error")
+            if isinstance(raw_last_error, str) and raw_last_error.strip():
+                safe_error = sanitize_error_message(raw_last_error.strip())
+                safe_state = dict(result)
+                safe_state["last_error"] = safe_error
+                return build_error_payload(
+                    safe_error,
+                    ErrorCode.DRIVER_ACTION_FAILED,
+                    extra={
+                        "serial": clean,
+                        "script_id": clean_script_id,
+                        "state": safe_state,
+                    },
+                )
         return {
             "ok": True,
             "serial": clean,

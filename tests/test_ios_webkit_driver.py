@@ -424,8 +424,9 @@ async def test_ios_driver_get_device_raises_keyerror_for_unknown_serial(
         return []
 
     monkeypatch.setattr(driver, "list_devices", _empty_devices)
-    with pytest.raises(KeyError, match="iOS device not connected: nonexistent-ios-01"):
+    with pytest.raises(KeyError, match="iOS device not connected") as exc_empty:
         await driver.get_device("nonexistent-ios-01")
+    assert "nonexistent-ios-01" not in str(exc_empty.value)
 
     # Connected device resolves, while unknown serial raises KeyError
     sample = json.dumps(
@@ -449,8 +450,9 @@ async def test_ios_driver_get_device_raises_keyerror_for_unknown_serial(
     assert found.serial == "mock-ios-udid-01"
     assert found.name == "Lab iPhone"
 
-    with pytest.raises(KeyError, match="iOS device not connected: nonexistent-ios-02"):
+    with pytest.raises(KeyError, match="iOS device not connected") as exc_missing:
         await driver.get_device("nonexistent-ios-02")
+    assert "nonexistent-ios-02" not in str(exc_missing.value)
 
 
 def test_ios_api_unknown_serial_returns_404_without_state_leak(

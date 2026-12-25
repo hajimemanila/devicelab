@@ -30,6 +30,7 @@ from backend.core.errors import (
     format_returncode_error,
     format_safe_exception,
     format_subprocess_error,
+    sanitize_error_message,
 )
 from backend.core.models import (
     BBox,
@@ -702,7 +703,7 @@ class IosWebKitDriver:
         for dev in await self.list_devices():
             if dev.serial == clean:
                 return dev
-        raise KeyError(f"iOS device not connected: {clean}")
+        raise KeyError("iOS device not connected")
 
     async def take_screenshot(self, serial: str) -> bytes:
         clean = validate_serial(serial)
@@ -1291,8 +1292,8 @@ class IosWebKitDriver:
         }
         if "method" in extra:
             result["method"] = extra["method"]
-        if "error" in extra:
-            result["error"] = extra["error"]
+        if "error" in extra and extra["error"] is not None:
+            result["error"] = sanitize_error_message(extra["error"])
         return result
 
     async def handle_system_alert(

@@ -11,6 +11,8 @@ from typing import Any
 
 DEFAULT_CANDIDATE_LIMIT = 12
 REDACTED_PATH_PLACEHOLDER = "[redacted-path]"
+REDACTED_SECRET_PLACEHOLDER = "[redacted-secret]"
+REDACTED_SERIAL_PLACEHOLDER = "[redacted-serial]"
 
 _WINDOWS_PATH_RE = re.compile(
     r"(?i)(?:\b[a-z]:[\\/][^\s'\"`,;)}\]]+|\\\\[^\s\\'\"`,;)}\]]+\\[^\s'\"`,;)}\]]+)"
@@ -20,6 +22,26 @@ _POSIX_HOST_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_.:/-])/(?:Users|home|private|var|tmp|etc|opt|usr|System|Library|"
     r"Applications|Volumes|root|proc|sys|dev|run|mnt|media|srv|app|nix|data|bin|sbin|lib|lib64)"
     r"(?:/[^\s'\"`,;)}\]]*)+"
+)
+_URL_CREDENTIALS_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/@'\"`,;)}\]]+)@")
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r"(?i)([?&](?:api[_-]?key|(?:access_|refresh_|auth_)?token|(?:client_)?secret|password)=)"
+    r"([^&#\s'\"`,;)}\]]+)"
+)
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]+)")
+_BARE_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b")
+_IOS_UDID_RE = re.compile(r"\b(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9A-Fa-f]{40})\b")
+_ANDROID_MDNS_SERIAL_RE = re.compile(
+    r"\badb-[A-Za-z0-9._-]+\._adb-tls-(?:connect|pairing)\._tcp\b"
+)
+_ANDROID_HARDWARE_SERIAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])"
+    r"(?:"
+    r"(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{8,24}"
+    r"|"
+    r"(?=[0-9A-Fa-f]*\d)(?=[0-9A-Fa-f]*[A-Fa-f])[0-9A-Fa-f]{8,24}"
+    r")"
+    r"(?![A-Za-z0-9_-])(?!(?:\.[A-Za-z0-9_-]))"
 )
 
 
@@ -307,9 +329,9 @@ class DeviceNotFoundError(KeyError):
         self.query = str(query or "")
         self.device_candidates = summarize_device_candidates(device_candidates)
         if message is not None:
-            resolved_message = message
+            resolved_message = _redact_sensitive_text(message)
         elif self.query:
-            resolved_message = f"Device not found: {self.query}"
+            resolved_message = "Device not found"
         else:
             resolved_message = "Device not found: no connected devices"
         self.message = resolved_message
@@ -368,6 +390,19 @@ def _redact_host_paths(text: str) -> str:
     return redacted
 
 
+def _redact_sensitive_text(text: str) -> str:
+    """Strip host paths, tokens, credentials, and raw device hardware serials from text."""
+    redacted = _redact_host_paths(text)
+    redacted = _URL_CREDENTIALS_RE.sub(rf"\1{REDACTED_SECRET_PLACEHOLDER}@", redacted)
+    redacted = _SENSITIVE_QUERY_PARAM_RE.sub(rf"\1{REDACTED_SECRET_PLACEHOLDER}", redacted)
+    redacted = _BEARER_TOKEN_RE.sub(rf"\1{REDACTED_SECRET_PLACEHOLDER}", redacted)
+    redacted = _BARE_JWT_RE.sub(REDACTED_SECRET_PLACEHOLDER, redacted)
+    redacted = _IOS_UDID_RE.sub(REDACTED_SERIAL_PLACEHOLDER, redacted)
+    redacted = _ANDROID_MDNS_SERIAL_RE.sub(REDACTED_SERIAL_PLACEHOLDER, redacted)
+    redacted = _ANDROID_HARDWARE_SERIAL_RE.sub(REDACTED_SERIAL_PLACEHOLDER, redacted)
+    return redacted
+
+
 def format_subprocess_error(exc: OSError | subprocess.SubprocessError) -> str:
     """Format a subprocess/OS exception without leaking command arrays, host paths, or tokens."""
     if isinstance(exc, subprocess.TimeoutExpired) and exc.timeout is not None:
@@ -406,16 +441,16 @@ def format_safe_exception(
         return type(exc).__name__
     if isinstance(exc, PermissionError) and getattr(exc, "errno", None) is None:
         raw = str(exc).strip()
-        return _redact_host_paths(raw) if raw else type(exc).__name__
+        return _redact_sensitive_text(raw) if raw else type(exc).__name__
     if isinstance(exc, (ValueError, KeyError)):
         raw = str(exc).strip()
-        return _redact_host_paths(raw) if raw else type(exc).__name__
+        return _redact_sensitive_text(raw) if raw else type(exc).__name__
     has_attached_code = isinstance(getattr(exc, "error_code", None), str) and bool(
         str(getattr(exc, "error_code", "")).strip()
     )
     if has_attached_code:
         raw = str(exc).strip()
-        return _redact_host_paths(raw) if raw else type(exc).__name__
+        return _redact_sensitive_text(raw) if raw else type(exc).__name__
     if isinstance(exc, OSError):
         return format_subprocess_error(exc)
     if allow_safe_message:
@@ -457,8 +492,8 @@ def sanitize_error_message(
         raw = str(exc).strip()
         if not raw:
             return type(exc).__name__
-        return _redact_host_paths(raw)
-    return _redact_host_paths(str(error_or_exc))
+        return _redact_sensitive_text(raw)
+    return _redact_sensitive_text(str(error_or_exc))
 
 
 def recovery_from_exception(
@@ -626,13 +661,40 @@ def ensure_recovery_fields(
     return out
 
 
+def _sanitize_failure_strings(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of payload with top-level error/reason strings sanitized."""
+    out = dict(payload)
+    for key in ("error", "reason"):
+        value = out.get(key)
+        if isinstance(value, str):
+            out[key] = sanitize_error_message(value)
+    return out
+
+
 def normalize_mcp_result(result: Any, *, tool_name: str = "") -> Any:
     """Light fallback normalizer for MCP tool results."""
     if not isinstance(result, dict):
         return result
     if not is_failure_payload(result):
         return result
-    return ensure_recovery_fields(result, tool_name=tool_name)
+    out = _sanitize_failure_strings(ensure_recovery_fields(result, tool_name=tool_name))
+    raw_results = out.get("results")
+    if isinstance(raw_results, list):
+        sanitized_results: list[Any] = []
+        for item in raw_results:
+            if not isinstance(item, dict):
+                sanitized_results.append(item)
+                continue
+            item_copy = _sanitize_failure_strings(item)
+            nested = item_copy.get("result")
+            if isinstance(nested, dict) and (
+                is_failure_payload(nested)
+                or any(isinstance(nested.get(k), str) for k in ("error", "reason"))
+            ):
+                item_copy["result"] = _sanitize_failure_strings(nested)
+            sanitized_results.append(item_copy)
+        out["results"] = sanitized_results
+    return out
 
 
 def summarize_ui_candidates(

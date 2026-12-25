@@ -613,3 +613,200 @@ async def test_shared_error_formatters_and_uhubctl_power_driver_hardening(
     assert ok_charge["status"] == "ok"
     assert "stdout" not in ok_charge
     assert "stderr" not in ok_charge
+
+
+def test_unified_sensitive_text_redaction_in_core_error_helpers() -> None:
+    from backend.core.errors import (
+        DeviceNotFoundError,
+        format_safe_exception,
+        normalize_mcp_result,
+        sanitize_error_message,
+    )
+
+    sample_jwt = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    ios_udid = "00008130-001234567890001E"
+    legacy_udid = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    android_serial = "R5CW12345AB"
+    hex_serial = "9a8b7c6d5e4f"
+    raw_msg = (
+        f"Failed /Users/tester/secret.pem C:\\Users\\tester\\cfg.json file:///etc/passwd "
+        f"Authorization: Bearer topsecret_tok_99 jwt={sample_jwt} "
+        "https://alice:hunter2@api.example.com/v1"
+        "?api_key=sk_live_1&token=t1&secret=s1&password=p1 "
+        f"ios={ios_udid} legacy={legacy_udid} adb={android_serial} hex={hex_serial} "
+        f"mock-android-01 http://localhost:3000/checkout"
+    )
+
+    for out in (
+        sanitize_error_message(raw_msg),
+        sanitize_error_message(ValueError(raw_msg)),
+        format_safe_exception(ValueError(raw_msg)),
+        format_safe_exception(PermissionError(raw_msg)),
+        format_safe_exception(KeyError(raw_msg)),
+        format_safe_exception(
+            DeviceLabDriverError(raw_msg, error_code=ErrorCode.DRIVER_ACTION_FAILED)
+        ),
+    ):
+        for leaked in (
+            "/Users/tester",
+            "C:\\Users\\tester",
+            "file:///etc/passwd",
+            "topsecret_tok_99",
+            sample_jwt,
+            "alice:hunter2",
+            "sk_live_1",
+            "token=t1",
+            "secret=s1",
+            "password=p1",
+            ios_udid,
+            legacy_udid,
+            android_serial,
+            hex_serial,
+        ):
+            assert leaked not in out
+        assert "mock-android-01" in out
+        assert "http://localhost:3000/checkout" in out
+
+    # DeviceNotFoundError omits raw serials from message while preserving device_candidates.
+    dnf = DeviceNotFoundError(
+        ios_udid,
+        device_candidates=[{"serial": "mock-ios-01", "name": "Mock iPhone", "platform": "ios"}],
+    )
+    assert ios_udid not in str(dnf)
+    assert "device" in str(dnf).lower()
+    assert recovery_from_exception(dnf)["error_code"] == ErrorCode.DEVICE_NOT_FOUND
+    assert dnf.device_candidates[0]["serial"] == "mock-ios-01"
+
+    dnf_custom = DeviceNotFoundError(
+        android_serial,
+        message=f"Device {android_serial} missing at /Users/tester/dev.sock",
+    )
+    assert android_serial not in str(dnf_custom)
+    assert "/Users/tester" not in str(dnf_custom)
+
+    # normalize_mcp_result sanitizes failure dicts + nested batch results, leaving success intact.
+    success_payload = {
+        "ok": True,
+        "bundle_path": "/Users/tester/audit_output/bundle_01",
+    }
+    assert normalize_mcp_result(success_payload, tool_name="export_audit_bundle") == success_payload
+
+    batch_failure = {
+        "ok": False,
+        "status": "failed",
+        "failed_step": 1,
+        "error": f"Step failed at /Users/tester/bin with Bearer secret_xyz on {android_serial}",
+        "reason": f"WDA https://user:pass@127.0.0.1:8100/?token=tok99 failed for {ios_udid}",
+        "results": [
+            {
+                "step": 1,
+                "action": "tap_element",
+                "result": {
+                    "ok": False,
+                    "error": f"Crash at /Users/tester/app jwt={sample_jwt}",
+                    "reason": f"Disconnected {android_serial}",
+                },
+            }
+        ],
+    }
+    normalized = normalize_mcp_result(batch_failure, tool_name="batch_actions")
+    _assert_recovery_contract(normalized, expected_code=ErrorCode.BATCH_STEP_FAILED)
+    serialized = str(normalized)
+    for leaked in (
+        "/Users/tester",
+        "secret_xyz",
+        "user:pass",
+        "tok99",
+        sample_jwt,
+        android_serial,
+        ios_udid,
+    ):
+        assert leaked not in serialized
+
+
+async def test_driver_keyerrors_omit_raw_serials_and_ios_set_soft_keyboard_sanitizes_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.core.drivers.android_adb import AndroidAdbDriver
+    from backend.core.drivers.composite import CompositeDeviceDriver
+    from backend.core.drivers.ios_webkit import IosWebKitDriver
+    from backend.core.drivers.mock_driver import MockFleetDriver
+
+    raw_android = "R5CW12345AB"
+    raw_ios = "00008130-001234567890001E"
+
+    # MockFleetDriver
+    mock_driver = MockFleetDriver()
+    with pytest.raises(KeyError) as exc_mock:
+        await mock_driver.get_device(raw_android)
+    assert raw_android not in str(exc_mock.value)
+    assert recovery_from_exception(exc_mock.value)["error_code"] == ErrorCode.DEVICE_NOT_FOUND
+
+    # CompositeDeviceDriver
+    composite = CompositeDeviceDriver([mock_driver])
+    with pytest.raises(KeyError) as exc_comp:
+        await composite.get_device(raw_android)
+    assert raw_android not in str(exc_comp.value)
+    assert recovery_from_exception(exc_comp.value)["error_code"] == ErrorCode.DEVICE_NOT_FOUND
+
+    # AndroidAdbDriver (get_device, _read_screen_size, _read_display_size)
+    adb_driver = AndroidAdbDriver(adb_bin="adb")
+    monkeypatch.setattr(adb_driver, "_list_adb_devices", lambda: [])
+    with pytest.raises(KeyError) as exc_adb_get:
+        await adb_driver.get_device(raw_android)
+    assert raw_android not in str(exc_adb_get.value)
+    assert recovery_from_exception(exc_adb_get.value)["error_code"] == ErrorCode.DEVICE_NOT_FOUND
+
+    async def _fail_adb(*_a: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args=["adb"], returncode=1, stdout="", stderr="err")
+
+    monkeypatch.setattr(adb_driver, "_adb", _fail_adb)
+    for coro in (
+        adb_driver._read_screen_size(raw_android),
+        adb_driver._read_display_size(raw_android),
+    ):
+        with pytest.raises(KeyError) as exc_adb_size:
+            await coro
+        assert raw_android not in str(exc_adb_size.value)
+        assert (
+            recovery_from_exception(exc_adb_size.value)["error_code"]
+            == ErrorCode.DEVICE_NOT_FOUND
+        )
+
+    # IosWebKitDriver.get_device
+    ios_driver = IosWebKitDriver()
+
+    async def _empty_ios() -> list[Any]:
+        return []
+
+    monkeypatch.setattr(ios_driver, "list_devices", _empty_ios)
+    with pytest.raises(KeyError) as exc_ios:
+        await ios_driver.get_device(raw_ios)
+    assert raw_ios not in str(exc_ios.value)
+    assert recovery_from_exception(exc_ios.value)["error_code"] == ErrorCode.DEVICE_NOT_FOUND
+
+    # IosWebKitDriver.set_soft_keyboard sanitizes raw WDA extra["error"]
+    class _LeakyWda:
+        async def dismiss_keyboard(self) -> dict[str, Any]:
+            return {
+                "ok": False,
+                "dismissed": False,
+                "already_hidden": False,
+                "soft_keyboard_visible": True,
+                "error": (
+                    f"WDA /Users/tester/wda.log Bearer wda_secret_123 "
+                    f"failed for {raw_ios}"
+                ),
+            }
+
+    ios_kbd = IosWebKitDriver(wda_client=_LeakyWda())
+    res = await ios_kbd.set_soft_keyboard(raw_ios, visible=False)
+    assert res["ok"] is False
+    assert "/Users/tester" not in res["error"]
+    assert "wda_secret_123" not in res["error"]
+    assert raw_ios not in res["error"]
+
