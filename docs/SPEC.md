@@ -65,7 +65,7 @@ flowchart LR
   - `origin/main` とローカル整合、保護スコープ（`backend/`, `frontend/`, `tests/`, `scripts/`, `.github/`）非接触。
   - `/api/health` / `/api/devices` で留守番 3 台（`iPhone 12 Pro` / `M1 iPad` / `Xiaomi 15`）の `online_count == 3` 維持。
   - 回復契約・エイリアス解決テスト（`test_recovery_contract.py`, `test_fleet_device_alias_resolution.py`）全 pass。
-  - `scripts/manage_dogfood_backlog.py validate` OK（`docs/dogfood_backlog.jsonl` 整合維持）。
+  - （任意・未追跡ローカル運用ファイル配置時のみ）`scripts/manage_dogfood_backlog.py` と `docs/dogfood_backlog.jsonl` がローカルに存在する場合、`validate` が OK であること（クリーンなクローンではスキップ；詳細ゲートは [`docs/ops/release-and-security-checklist.md`](ops/release-and-security-checklist.md) を参照）。
 - **Stage 2（滞在観測・2026-12-27〜2027-01-02）**:
   - 持ち出し 2 台（`Redmi Note 17 Pro Max` / `Xiaomi Pad mini`）で非破壊観測を実施。
   - `dogfood-jsonl-emitter` 経由で `DF-YYYYMMDD-NNN` の 1 行 JSONL を記録し、機密マスク（末尾 4 桁・相対パス・トークン除外）を徹底。

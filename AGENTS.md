@@ -89,7 +89,7 @@
     - `api_server.py` / `android_adb.py`: Dogfood `/files/*.json`（`meta.json`, `action_history.json`）はサニタイズ済み `JSONResponse`（`attachment`・`16 MiB` 上限・`404`/`413`/`422`）のみ返し生フォールバック禁止・循環 symlink `(OSError, RuntimeError)` 防御・`_MAX_SANITIZE_DEPTH = 32` を維持すること。`android_adb.py` の `_read_foreground_package()` は既定 `raise_on_error=False`（`KEYCODE_F5` 互換）で `handle_system_alert()` のみ `raise_on_error=True`・例外文言にシリアル非含有、テキストフォールバックは `clickable` 必須＋完全一致（`node.enabled` 非参照、OEM 権限ダイアログは現行仕様通り `no_alert`）を維持すること。
 12. **運用ドキュメント委譲と非接触境界**:
     - 公開契約・赤化境界・32 ツール固定・`INS-05`（Hold/P3）・`hermes-pilot-three-node-graph`（凍結）の基準仕様は `docs/SPEC.md` を参照すること。
-    - 端末体制・ヘルス切り分け・Dogfood 台帳運用（`dogfood-jsonl-emitter` → `scripts/manage_dogfood_backlog.py`）・push 前ゲートは `docs/ops/` 配下（`fleet-and-health-runbook.md` / `dogfooding-and-triage-guide.md` / `release-and-security-checklist.md`）を遵守すること。
+    - 端末体制・ヘルス切り分け・Dogfood 台帳運用（`dogfood-jsonl-emitter` → 任意の未追跡ローカル運用ツール `scripts/manage_dogfood_backlog.py`／`docs/dogfood_backlog.jsonl`、クリーン環境では不要）・push 前ゲートは `docs/ops/` 配下（`fleet-and-health-runbook.md` / `dogfooding-and-triage-guide.md` / `release-and-security-checklist.md`）を遵守すること。
     - `backend/core/drivers/ios_webkit.py` のグローバル `asyncio.Semaphore(2)`、`backend/wda_proxy.py`、および `scripts/start_wda.sh` は非接触保護境界として維持すること。
 
 ### 4.2 iOS / WDA ホットプラグハーネス不変条件（`scripts/start_wda.sh`）
