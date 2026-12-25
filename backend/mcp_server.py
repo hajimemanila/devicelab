@@ -1463,6 +1463,47 @@ def create_mcp_server(
     _register_fleet_and_workflow_tools(_register_tool, fleet, orchestrator)
     _register_vision_tools(_register_tool, fleet)
     _register_automation_tools(_register_tool, fleet, automation_runner)
+
+    if auth_server_provider is not None and hasattr(
+        auth_server_provider, "create_approval_challenge"
+    ):
+        from starlette.requests import Request
+        from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+
+        from backend.core.mcp_oauth import approval_response_headers
+
+        @mcp.custom_route("/oauth/approve", methods=["GET", "POST"])
+        async def _oauth_approve(request: Request) -> Any:
+            headers = approval_response_headers()
+            if request.method == "GET":
+                qp = request.query_params
+                try:
+                    _nonce, body = auth_server_provider.create_approval_challenge(
+                        client_id=qp.get("client_id", ""),
+                        redirect_uri=qp.get("redirect_uri", ""),
+                        code_challenge=qp.get("code_challenge", ""),
+                        state=qp.get("state"),
+                        scopes=[s for s in qp.get("scope", "").split() if s],
+                    )
+                except Exception:
+                    return PlainTextResponse(
+                        "Invalid authorization request", status_code=400, headers=headers
+                    )
+                return HTMLResponse(body, status_code=200, headers=headers)
+
+            form = await request.form()
+            status, payload = auth_server_provider.complete_approval_challenge(
+                csrf_nonce=str(form.get("csrf_nonce", "")),
+                operator_token=str(form.get("operator_token", "")),
+            )
+            if status == 302 and "Location" in payload:
+                return RedirectResponse(
+                    url=payload["Location"], status_code=302, headers=headers
+                )
+            return PlainTextResponse(
+                payload.get("error", "Forbidden"), status_code=status, headers=headers
+            )
+
     return mcp
 
 
@@ -1553,10 +1594,12 @@ def main(argv: list[str] | None = None) -> None:
             SingleOwnerOAuthProvider,
             create_oauth_auth_settings,
             load_oauth_config_from_env,
+            validate_oauth_issuer_url,
         )
 
         oauth_cfg = load_oauth_config_from_env()
-        issuer_url = (args.public_url or f"http://{args.host}:{args.port}").rstrip("/")
+        raw_issuer = (args.public_url or f"http://{args.host}:{args.port}").rstrip("/")
+        issuer_url = validate_oauth_issuer_url(raw_issuer)
         auth_settings = create_oauth_auth_settings(
             issuer_url=issuer_url,
             resource_server_url=f"{issuer_url}/mcp",

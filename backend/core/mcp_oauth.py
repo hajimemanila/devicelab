@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import os
 import secrets
 import time
@@ -12,6 +13,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 from mcp.server.auth.provider import (
     AccessToken,
@@ -32,6 +34,65 @@ DEFAULT_REFRESH_TOKEN_TTL_SEC = 86400 * 7
 MAX_REFRESH_TOKENS = 32
 MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_SEC = 60.0
+DEFAULT_APPROVAL_TTL_SEC = 180
+MAX_PENDING_APPROVALS = 32
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+OAUTH_APPROVAL_CSP = (
+    "default-src 'none'; "
+    "style-src 'none'; "
+    "script-src 'none'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'"
+)
+
+
+def approval_response_headers() -> dict[str, str]:
+    """Security headers for the Strict-CSP OAuth approval form."""
+    return {
+        "Content-Security-Policy": OAUTH_APPROVAL_CSP,
+        "X-Frame-Options": "DENY",
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+    }
+
+
+def validate_oauth_issuer_url(
+    url: str, *, allow_http_loopback: bool | None = None
+) -> str:
+    """Enforce HTTPS for OAuth issuer URL, with opt-in HTTP loopback exception."""
+    cleaned = (url or "").strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("OAuth issuer URL must include a valid host")
+    if scheme == "https":
+        return cleaned
+    if scheme == "http":
+        loopback_ok = (
+            allow_http_loopback
+            if allow_http_loopback is not None
+            else os.environ.get("DEVICELAB_OAUTH_ALLOW_HTTP_LOOPBACK", "0").strip() == "1"
+        )
+        if loopback_ok and host in _LOOPBACK_HOSTS:
+            return cleaned
+        raise ValueError(
+            "OAuth --public-url must use https:// "
+            "(set DEVICELAB_OAUTH_ALLOW_HTTP_LOOPBACK=1 for local loopback testing)"
+        )
+    raise ValueError("OAuth issuer URL must use https://")
+
+
+@dataclass(frozen=True)
+class _PendingApproval:
+    client_id: str
+    redirect_uri: str
+    state: str | None
+    code_challenge: str
+    scopes: list[str]
+    expires_at: float
 
 
 @dataclass(frozen=True)
@@ -139,6 +200,7 @@ class SingleOwnerOAuthProvider(
         self._auth_codes: dict[str, AuthorizationCode] = {}
         self._access_tokens: dict[str, AccessToken] = {}
         self._refresh_tokens: OrderedDict[str, RefreshToken] = OrderedDict()
+        self._pending_approvals: OrderedDict[str, _PendingApproval] = OrderedDict()
         self._failed_attempts: int = 0
         self._locked_until: float = 0.0
 
@@ -339,3 +401,87 @@ class SingleOwnerOAuthProvider(
         if isinstance(raw, str):
             self._access_tokens.pop(raw, None)
             self._refresh_tokens.pop(raw, None)
+
+    def create_approval_challenge(
+        self,
+        *,
+        client_id: str,
+        redirect_uri: str,
+        code_challenge: str,
+        state: str | None = None,
+        scopes: list[str] | None = None,
+    ) -> tuple[str, str]:
+        """Issue a single-use CSRF nonce and Strict-CSP HTML approval form."""
+        if not hmac.compare_digest(
+            client_id.encode("utf-8"), self._config.client_id.encode("utf-8")
+        ):
+            raise AuthorizeError(error="unauthorized_client", error_description="Unknown client")
+        if redirect_uri not in self._config.redirect_uris:
+            raise AuthorizeError(
+                error="invalid_request", error_description="Disallowed redirect_uri"
+            )
+        if not code_challenge:
+            raise AuthorizeError(
+                error="invalid_request", error_description="PKCE code_challenge required"
+            )
+        nonce = secrets.token_urlsafe(32)
+        self._pending_approvals[nonce] = _PendingApproval(
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            state=state,
+            code_challenge=code_challenge,
+            scopes=list(scopes or []),
+            expires_at=self._clock() + DEFAULT_APPROVAL_TTL_SEC,
+        )
+        while len(self._pending_approvals) > MAX_PENDING_APPROVALS:
+            self._pending_approvals.popitem(last=False)
+
+        safe_client = html.escape(client_id, quote=True)
+        safe_redirect = html.escape(redirect_uri, quote=True)
+        safe_nonce = html.escape(nonce, quote=True)
+        body = (
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            "<title>DeviceLab OAuth Approval</title></head><body>"
+            "<h1>Approve DeviceLab MCP Access</h1>"
+            f"<p>Client: <code>{safe_client}</code></p>"
+            f"<p>Redirect: <code>{safe_redirect}</code></p>"
+            "<form method='post' action='/oauth/approve'>"
+            f"<input type='hidden' name='csrf_nonce' value='{safe_nonce}'>"
+            "<label>Operator Token: "
+            "<input type='password' name='operator_token' autocomplete='off' required>"
+            "</label>"
+            "<button type='submit'>Approve</button>"
+            "</form></body></html>"
+        )
+        return nonce, body
+
+    def complete_approval_challenge(
+        self, *, csrf_nonce: str, operator_token: str
+    ) -> tuple[int, dict[str, str]]:
+        """Validate CSRF nonce + operator token (with lockout) and mint auth code."""
+        if self._is_locked():
+            return 429, {"error": "Temporarily locked out"}
+        pending = self._pending_approvals.pop(csrf_nonce, None)
+        if pending is None or pending.expires_at < self._clock():
+            self._record_failure()
+            return 403, {"error": "Invalid or expired CSRF nonce"}
+        if not self.verify_operator_token(operator_token):
+            if self._is_locked():
+                return 429, {"error": "Temporarily locked out"}
+            return 403, {"error": "Invalid operator token"}
+
+        now = self._clock()
+        code = secrets.token_urlsafe(32)
+        self._auth_codes[code] = AuthorizationCode(
+            code=code,
+            scopes=list(pending.scopes),
+            expires_at=now + self._auth_code_ttl,
+            client_id=pending.client_id,
+            code_challenge=pending.code_challenge,
+            redirect_uri=AnyUrl(pending.redirect_uri),
+            redirect_uri_provided_explicitly=True,
+            resource=None,
+        )
+        sep = "&" if "?" in pending.redirect_uri else "?"
+        state_part = f"&state={pending.state}" if pending.state else ""
+        return 302, {"Location": f"{pending.redirect_uri}{sep}code={code}{state_part}"}
