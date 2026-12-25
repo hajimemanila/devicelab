@@ -127,8 +127,7 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
 | レイヤー | 推奨構成 | 役割・備考 |
 | :--- | :--- | :--- |
 | **ホスト OS / ADB** | macOS (Apple Silicon) / `adb 37.0.1` | 端末接続管理・`adb reverse` |
-| **Core 自動化 venv** | Python >=3.12 (`~/.venvs/android-auto`) | `adbutils 2.12+`, `uiautomator2 3.10+`, `playwright 1.60+`, `Pillow` |
-| **MCP / API サーバー venv** | Python 3.12 (`~/.venvs/phone-farm-mcp`) | `mcp<2` (FastMCP), `fastapi`, `uvicorn`, `websockets` |
+| **Python 実行環境（`.venv`）** | Python 3.12+（リポジトリ標準 `.venv`、`pyproject.toml` 準拠） | Core 自動化（`adbutils 2.12+`, `uiautomator2 3.10+`, `playwright 1.50+`, `Pillow`）および MCP / API サーバー（`mcp<2`, `fastapi`, `uvicorn`, `websockets`）を統合管理 |
 | **物理電源復旧** | `uhubctl` (`brew install uhubctl`) | **macOS 26+ では `libusb >= 1.0.30` 必須** |
 | **Android ライブ配信ブリッジ** | `ws-scrcpy-web`（ポート `8805`） | 俯瞰グリッド・Live Touch 向け低遅延映像/タッチ中継 |
 | **iOS / iPadOS ブリッジ** | `pymobiledevice3` / `ios-webkit-debug-proxy`（`9221`） / WDA（`8100`） | 非脱獄 iOS 実機の Safari 検証・スクショ・Live Touch 操作 |
