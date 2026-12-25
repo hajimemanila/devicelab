@@ -30,6 +30,7 @@ from backend.core.errors import (
     format_returncode_error,
     format_safe_exception,
     format_subprocess_error,
+    recovery_fields,
     sanitize_error_message,
 )
 from backend.core.models import (
@@ -1163,10 +1164,23 @@ class IosWebKitDriver:
             if focus_res.get("ok") is False or focus_res.get("status") == "not_found":
                 return focus_res
 
-        if callable(exec_fn):
-            await exec_fn(text, clear_first=clear_first)
-        else:
-            await keys_fn(text)
+        try:
+            if callable(exec_fn):
+                await exec_fn(text, clear_first=clear_first)
+            else:
+                await keys_fn(text)
+        except Exception as exc:
+            logger.warning("iOS WDA input_text failed for %s: %s", clean, exc)
+            safe_err = f"wda_input_text_failed: {format_safe_exception(exc)}"
+            return {
+                "status": "error",
+                "ok": False,
+                "serial": clean,
+                "resource_id": resource_id,
+                "error": safe_err,
+                "reason": safe_err,
+                **recovery_fields(ErrorCode.DRIVER_WDA_UNAVAILABLE, retryable=True),
+            }
         self._invalidate_qa_cache(clean)
         return {
             "status": "ok",
@@ -1372,15 +1386,33 @@ class IosWebKitDriver:
             }
 
         scope_fn = getattr(wda, "tree_snapshot_scope", None)
-        async with scope_fn() if callable(scope_fn) else nullcontext():
-            return await self._set_picker_value_in_scope(
-                clean,
-                wda,
-                target,
-                wheel_index=wheel_index,
-                clamped_steps=clamped_steps,
-                clean_order_arg=clean_order_arg,
-            )
+        try:
+            async with scope_fn() if callable(scope_fn) else nullcontext():
+                return await self._set_picker_value_in_scope(
+                    clean,
+                    wda,
+                    target,
+                    wheel_index=wheel_index,
+                    clamped_steps=clamped_steps,
+                    clean_order_arg=clean_order_arg,
+                )
+        except Exception as exc:
+            return self._wda_picker_error(clean, wheel_index, exc)
+
+    def _wda_picker_error(
+        self, serial: str, wheel_index: int, exc: Exception
+    ) -> dict[str, Any]:
+        logger.warning("iOS WDA set_picker_value failed for %s: %s", serial, exc)
+        safe_err = f"wda_picker_failed: {format_safe_exception(exc)}"
+        return {
+            "ok": False,
+            "status": "error",
+            "serial": serial,
+            "wheel_index": wheel_index,
+            "error": safe_err,
+            "reason": safe_err,
+            **recovery_fields(ErrorCode.DRIVER_WDA_UNAVAILABLE, retryable=True),
+        }
 
     async def _set_picker_value_in_scope(
         self,
@@ -1392,7 +1424,10 @@ class IosWebKitDriver:
         clamped_steps: int,
         clean_order_arg: str,
     ) -> dict[str, Any]:
-        wheel_ids = await wda.find_elements("class name", "XCUIElementTypePickerWheel")
+        try:
+            wheel_ids = await wda.find_elements("class name", "XCUIElementTypePickerWheel")
+        except Exception as exc:
+            return self._wda_picker_error(clean, wheel_index, exc)
         if not wheel_ids:
             return {
                 "ok": False,
@@ -1466,7 +1501,10 @@ class IosWebKitDriver:
             except Exception:
                 wheel_center_pct = {}
 
-        initial = await wda.get_element_attribute(eid, "value")
+        try:
+            initial = await wda.get_element_attribute(eid, "value")
+        except Exception as exc:
+            return self._wda_picker_error(clean, wheel_index, exc)
         if _picker_value_matches(initial, target):
             return await _attach_all_wheels(
                 {
@@ -1568,7 +1606,10 @@ class IosWebKitDriver:
                     continue
 
                 steps += 1
-                cur = await wda.get_element_attribute(eid, "value")
+                try:
+                    cur = await wda.get_element_attribute(eid, "value")
+                except Exception as exc:
+                    return self._wda_picker_error(clean, wheel_index, exc)
                 if _picker_value_matches(cur, target):
                     self._invalidate_qa_cache(clean)
                     return await _attach_all_wheels(

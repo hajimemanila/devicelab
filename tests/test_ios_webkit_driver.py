@@ -1056,4 +1056,113 @@ async def test_ios_webkit_driver_sanitizes_errors_across_methods(
     assert any("secret-blob" in rec.message for rec in caplog.records)
 
 
+@pytest.mark.asyncio
+async def test_ios_input_text_and_picker_return_structured_wda_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.core.errors import ErrorCode
+    from backend.wda_proxy import WdaUnavailableError
+
+    # Keep global semaphore concurrency invariant at 2.
+    monkeypatch.delenv("DEVICELAB_IOS_SCREENSHOT_CONCURRENCY", raising=False)
+    assert get_ios_screenshot_concurrency() == 2
+
+    serial = "mock-ios-udid-01"
+    secret_msg = "WDA down at /Users/tester/wda.sock"
+
+    # 1. input_text_safe via execute_input_text
+    class _ExecWdaDown:
+        async def execute_input_text(self, _text: str, *, clear_first: bool = True) -> None:
+            raise WdaUnavailableError(secret_msg)
+
+    res_exec = await IosWebKitDriver(wda_client=_ExecWdaDown()).input_text_safe(  # type: ignore[arg-type]
+        serial, "hello"
+    )
+    assert res_exec["ok"] is False
+    assert res_exec["status"] == "error"
+    assert res_exec["error_code"] == ErrorCode.DRIVER_WDA_UNAVAILABLE
+    assert res_exec["retryable"] is True
+    assert isinstance(res_exec.get("recovery_hint"), str) and res_exec["recovery_hint"].strip()
+    assert "/Users/tester" not in res_exec["error"]
+
+    # 2. input_text_safe via keys fallback
+    class _KeysWdaDown:
+        async def keys(self, _text: str) -> None:
+            raise WdaUnavailableError(secret_msg)
+
+    res_keys = await IosWebKitDriver(wda_client=_KeysWdaDown()).input_text_safe(  # type: ignore[arg-type]
+        serial, "hello"
+    )
+    assert res_keys["ok"] is False
+    assert res_keys["status"] == "error"
+    assert res_keys["error_code"] == ErrorCode.DRIVER_WDA_UNAVAILABLE
+    assert res_keys["retryable"] is True
+    assert isinstance(res_keys.get("recovery_hint"), str) and res_keys["recovery_hint"].strip()
+    assert "/Users/tester" not in res_keys["error"]
+
+    # 3. set_picker_value when find_elements raises WdaUnavailableError
+    class _PickerFindDown:
+        async def find_elements(self, _using: str, _value: str) -> list[str]:
+            raise WdaUnavailableError(secret_msg)
+
+        async def get_element_attribute(self, _eid: str, _name: str) -> str | None:
+            return None
+
+    res_find = await IosWebKitDriver(wda_client=_PickerFindDown()).set_picker_value(  # type: ignore[arg-type]
+        serial, "8"
+    )
+    assert res_find["ok"] is False
+    assert res_find["status"] == "error"
+    assert res_find["error_code"] == ErrorCode.DRIVER_WDA_UNAVAILABLE
+    assert res_find["retryable"] is True
+    assert isinstance(res_find.get("recovery_hint"), str) and res_find["recovery_hint"].strip()
+    assert "/Users/tester" not in res_find["error"]
+
+    # 4. set_picker_value when initial get_element_attribute raises WdaUnavailableError
+    class _PickerInitialAttrDown:
+        async def find_elements(self, _using: str, _value: str) -> list[str]:
+            return ["wheel-0"]
+
+        async def get_element_attribute(self, _eid: str, _name: str) -> str | None:
+            raise WdaUnavailableError(secret_msg)
+
+    res_init = await IosWebKitDriver(wda_client=_PickerInitialAttrDown()).set_picker_value(  # type: ignore[arg-type]
+        serial, "8"
+    )
+    assert res_init["ok"] is False
+    assert res_init["status"] == "error"
+    assert res_init["error_code"] == ErrorCode.DRIVER_WDA_UNAVAILABLE
+    assert res_init["retryable"] is True
+    assert isinstance(res_init.get("recovery_hint"), str) and res_init["recovery_hint"].strip()
+
+    # 5. set_picker_value when post-step get_element_attribute raises WdaUnavailableError
+    class _PickerStepAttrDown:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        async def find_elements(self, _using: str, _value: str) -> list[str]:
+            return ["wheel-0"]
+
+        async def get_element_attribute(self, _eid: str, _name: str) -> str | None:
+            self._calls += 1
+            if self._calls == 1:
+                return "7"
+            raise WdaUnavailableError(secret_msg)
+
+        async def select_picker_wheel_value(
+            self, _eid: str, order: str = "next", offset: float = 0.12
+        ) -> dict[str, Any]:
+            return {"status": "ok"}
+
+    res_step = await IosWebKitDriver(wda_client=_PickerStepAttrDown()).set_picker_value(  # type: ignore[arg-type]
+        serial, "8"
+    )
+    assert res_step["ok"] is False
+    assert res_step["status"] == "error"
+    assert res_step["error_code"] == ErrorCode.DRIVER_WDA_UNAVAILABLE
+    assert res_step["retryable"] is True
+    assert isinstance(res_step.get("recovery_hint"), str) and res_step["recovery_hint"].strip()
+
+
+
 
