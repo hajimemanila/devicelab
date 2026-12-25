@@ -810,3 +810,211 @@ async def test_driver_keyerrors_omit_raw_serials_and_ios_set_soft_keyboard_sanit
     assert "wda_secret_123" not in res["error"]
     assert raw_ios not in res["error"]
 
+
+def test_recovery_from_exception_classifies_wda_unavailable_errors() -> None:
+    from backend.wda_proxy import WdaDeviceNotConfiguredError, WdaUnavailableError
+
+    for exc in (
+        WdaUnavailableError("WDA down"),
+        WdaDeviceNotConfiguredError("UDID missing from WDA map"),
+    ):
+        fields = recovery_from_exception(exc)
+        _assert_recovery_contract(
+            fields,
+            expected_code=ErrorCode.DRIVER_WDA_UNAVAILABLE,
+            expected_retryable=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_android_input_methods_fail_loud_on_adb_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.core.drivers.android_adb import AndroidAdbDriver
+
+    driver = AndroidAdbDriver(adb_bin="adb")
+    serial = "mock-android-01"
+    secret_stderr = "adb: /Users/tester/secret.sock device offline secret-token-xyz"
+
+    async def _screen_size(_serial: str) -> tuple[int, int]:
+        return (1080, 2400)
+
+    async def _fg_pkg(_serial: str, **_kw: Any) -> str | None:
+        return "com.android.chrome"
+
+    monkeypatch.setattr(driver, "_read_screen_size", _screen_size)
+    monkeypatch.setattr(driver, "_read_foreground_package", _fg_pkg)
+
+    async def _fail_rc(
+        _clean: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 1, stdout="", stderr=secret_stderr)
+
+    monkeypatch.setattr(driver, "_adb", _fail_rc)
+
+    for coro in (
+        driver.tap_coordinates(serial, 50.0, 50.0),
+        driver.swipe(serial, 50.0, 70.0, 50.0, 30.0),
+        driver.keyevent(serial, "KEYCODE_BACK"),
+        driver.keyevent(serial, "KEYCODE_F5"),
+        driver.set_scroll(serial, 50),
+        driver.perform_action(serial, "open_notifications"),
+        driver.perform_action(serial, "rotate_toggle"),
+        driver.perform_action(serial, "open_settings"),
+    ):
+        with pytest.raises(DeviceLabDriverError) as exc_info:
+            await coro
+        assert exc_info.value.error_code == ErrorCode.DRIVER_ACTION_FAILED  # type: ignore[attr-defined]
+        assert exc_info.value.retryable is True  # type: ignore[attr-defined]
+        assert "rc=1" in str(exc_info.value)
+        assert "/Users/tester" not in str(exc_info.value)
+        assert "secret-token-xyz" not in str(exc_info.value)
+
+    # KEYCODE_F5 keeps KEYCODE_REFRESH best-effort and succeeds when fallback KEYCODE_F5 returns 0
+    seen_keycodes: list[str] = []
+
+    async def _refresh_fails_f5_ok(
+        _clean: str, *args: str, timeout: float = 15.0
+    ) -> subprocess.CompletedProcess[str]:
+        seen_keycodes.append(args[-1])
+        rc = 1 if args[-1] == "KEYCODE_REFRESH" else 0
+        return subprocess.CompletedProcess(args, rc, stdout="", stderr="")
+
+    monkeypatch.setattr(driver, "_adb", _refresh_fails_f5_ok)
+    f5_res = await driver.keyevent(serial, "KEYCODE_F5")
+    assert f5_res["status"] == "ok"
+    assert seen_keycodes == ["KEYCODE_REFRESH", "KEYCODE_F5"]
+
+    # TimeoutExpired -> DeviceLabDriverTimeoutError; OSError -> DeviceLabDriverError
+    async def _raise_timeout(*_a: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=["adb"], timeout=15.0)
+
+    monkeypatch.setattr(driver, "_adb", _raise_timeout)
+    with pytest.raises(DeviceLabDriverTimeoutError) as exc_to:
+        await driver.tap_coordinates(serial, 50.0, 50.0)
+    assert exc_to.value.error_code == ErrorCode.DRIVER_ACTION_FAILED  # type: ignore[attr-defined]
+    assert exc_to.value.retryable is True  # type: ignore[attr-defined]
+
+    async def _raise_oserror(*_a: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError(2, "No such file", "/Users/tester/adb")
+
+    monkeypatch.setattr(driver, "_adb", _raise_oserror)
+    with pytest.raises(DeviceLabDriverError) as exc_os:
+        await driver.set_scroll(serial, 40)
+    assert exc_os.value.error_code == ErrorCode.DRIVER_ACTION_FAILED  # type: ignore[attr-defined]
+    assert exc_os.value.retryable is True  # type: ignore[attr-defined]
+    assert "/Users/tester" not in str(exc_os.value)
+
+
+@pytest.mark.asyncio
+async def test_android_wifi_cdp_and_cleanup_subprocess_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from backend.core.drivers.android_adb import AndroidAdbDriver
+
+    serial = "mock-android-01"
+    driver = AndroidAdbDriver(adb_bin="adb")
+
+    # 1. enable_wifi_adb guards TimeoutExpired and OSError in _resolve_hw_serial
+    async def _resolve_timeout(_s: str) -> str:
+        raise subprocess.TimeoutExpired(cmd=["adb"], timeout=5.0)
+
+    monkeypatch.setattr(driver, "_resolve_hw_serial", _resolve_timeout)
+    with pytest.raises(DeviceLabDriverTimeoutError) as exc_hw_to:
+        await driver.enable_wifi_adb(serial, host="192.168.1.50", port=5555)
+    assert exc_hw_to.value.error_code == ErrorCode.DRIVER_ACTION_FAILED  # type: ignore[attr-defined]
+    assert exc_hw_to.value.retryable is True  # type: ignore[attr-defined]
+
+    async def _resolve_os(_s: str) -> str:
+        raise OSError(2, "adb missing")
+
+    monkeypatch.setattr(driver, "_resolve_hw_serial", _resolve_os)
+    with pytest.raises(DeviceLabDriverError) as exc_hw_os:
+        await driver.enable_wifi_adb(serial, host="192.168.1.50", port=5555)
+    assert exc_hw_os.value.error_code == ErrorCode.DRIVER_ACTION_FAILED  # type: ignore[attr-defined]
+    assert exc_hw_os.value.retryable is True  # type: ignore[attr-defined]
+
+    # enable_wifi_adb guards TimeoutExpired in ip addr and tcpip via _adb_checked
+    async def _resolve_ok(_s: str) -> str:
+        return serial
+
+    async def _adb_timeout(*_a: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=["adb"], timeout=5.0)
+
+    monkeypatch.setattr(driver, "_resolve_hw_serial", _resolve_ok)
+    monkeypatch.setattr(driver, "_adb", _adb_timeout)
+    with pytest.raises(DeviceLabDriverTimeoutError) as exc_ip_to:
+        await driver.enable_wifi_adb(serial)
+    assert exc_ip_to.value.error_code == ErrorCode.DRIVER_ACTION_FAILED  # type: ignore[attr-defined]
+
+    with pytest.raises(DeviceLabDriverTimeoutError) as exc_tcp_to:
+        await driver.enable_wifi_adb(serial, host="192.168.1.50", port=5555)
+    assert exc_tcp_to.value.error_code == ErrorCode.DRIVER_ACTION_FAILED  # type: ignore[attr-defined]
+
+    # 2. _forward_cdp_port with cdp_port > 0 uses _adb_checked
+    fixed_driver = AndroidAdbDriver(adb_bin="adb", cdp_port=9222)
+
+    async def _adb_rc1(*args: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 1, stdout="", stderr="port in use")
+
+    monkeypatch.setattr(fixed_driver, "_adb", _adb_rc1)
+    with pytest.raises(DeviceLabDriverError, match=r"adb forward failed \(rc=1\)") as exc_fixed:
+        await fixed_driver._forward_cdp_port(serial)
+    assert exc_fixed.value.error_code == ErrorCode.DRIVER_ACTION_FAILED  # type: ignore[attr-defined]
+    assert exc_fixed.value.retryable is True  # type: ignore[attr-defined]
+
+    # _forward_cdp_port with cdp_port == 0 validates empty / non-numeric stdout
+    for bad_stdout in ("", "   \n", "not-a-port\n", "99999\n"):
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda cmd, _out=bad_stdout, **_kw: subprocess.CompletedProcess(
+                cmd, 0, stdout=_out, stderr=""
+            ),
+        )
+        with pytest.raises(DeviceLabDriverError) as exc_bad_out:
+            await driver._forward_cdp_port(serial)
+        assert exc_bad_out.value.error_code == ErrorCode.DRIVER_ACTION_FAILED  # type: ignore[attr-defined]
+        assert exc_bad_out.value.retryable is True  # type: ignore[attr-defined]
+
+    # 3. _cdp_page_session suppresses teardown TimeoutExpired/OSError without masking primary error
+    import sys
+    from types import ModuleType
+
+    fake_pw = ModuleType("playwright")
+    fake_pw_async = ModuleType("playwright.async_api")
+    fake_pw_async.async_playwright = None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright", fake_pw)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_pw_async)
+
+    async def _adb_ok(*args: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    async def _fwd_ok(_s: str) -> int:
+        return 19222
+
+    async def _wait_boom(_port: int, timeout_sec: float = 6.0) -> None:
+        raise RuntimeError("primary cdp session failure")
+
+    monkeypatch.setattr(driver, "_adb", _adb_ok)
+    monkeypatch.setattr(driver, "_forward_cdp_port", _fwd_ok)
+    monkeypatch.setattr(driver, "_wait_cdp_ready", _wait_boom)
+
+    for cleanup_exc in (
+        subprocess.TimeoutExpired(cmd=["adb"], timeout=10.0),
+        OSError(5, "cleanup io error"),
+    ):
+        def _fail_remove(*_a: Any, _exc: Exception = cleanup_exc, **_kw: Any) -> Any:
+            raise _exc
+
+        monkeypatch.setattr(subprocess, "run", _fail_remove)
+        with (
+            caplog.at_level("WARNING"),
+            pytest.raises(RuntimeError, match="primary cdp session failure"),
+        ):
+            async with driver._cdp_page_session(serial, "https://example.com"):
+                pass
+    assert any("adb forward --remove failed" in rec.message for rec in caplog.records)
+
+

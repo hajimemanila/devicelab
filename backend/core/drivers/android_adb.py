@@ -490,46 +490,49 @@ class AndroidAdbDriver:
         clean = validate_serial(serial)
         if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
             raise ValueError(f"Invalid Wi-Fi ADB port: {port!r}")
-        hw_serial = await self._resolve_hw_serial(clean)
+        try:
+            hw_serial = await self._resolve_hw_serial(clean)
+        except subprocess.TimeoutExpired as exc:
+            logger.warning("adb getprop ro.serialno timed out for %s: %s", clean, exc)
+            raise DeviceLabDriverTimeoutError(
+                f"adb getprop timed out ({format_subprocess_error(exc)})",
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            ) from exc
+        except OSError as exc:
+            logger.warning("adb getprop ro.serialno failed for %s: %s", clean, exc)
+            raise DeviceLabDriverError(
+                f"adb getprop failed: {format_subprocess_error(exc)}",
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            ) from exc
         if host is not None and host.strip():
             target_host = validate_wifi_host(host)
         else:
-            ip_res = await self._adb(
-                clean, "shell", "ip", "-o", "-4", "addr", "show", timeout=5.0
+            ip_res = await self._adb_checked(
+                clean,
+                "shell",
+                "ip",
+                "-o",
+                "-4",
+                "addr",
+                "show",
+                operation="adb ip addr",
+                timeout=5.0,
             )
-            if ip_res.returncode != 0:
-                logger.warning(
-                    "Failed to query IPv4 addresses for %s (rc=%s): %s",
-                    clean,
-                    ip_res.returncode,
-                    (ip_res.stderr or ip_res.stdout or "").strip()[:300],
-                )
-                raise DeviceLabDriverError(
-                    format_returncode_error("adb ip addr", ip_res.returncode),
-                    error_code=ErrorCode.DRIVER_ACTION_FAILED,
-                    retryable=True,
-                )
             detected = select_preferred_ipv4(ip_res.stdout)
             if not detected:
                 raise ValueError("Could not detect IPv4 address for device")
             target_host = validate_wifi_host(detected)
 
         target = validate_wifi_target(f"{target_host}:{port}")
-        tcpip_res = await self._adb(clean, "tcpip", str(port), timeout=5.0)
-        if tcpip_res.returncode != 0:
-            err = (tcpip_res.stderr or tcpip_res.stdout or "").strip()
-            logger.warning(
-                "adb tcpip %s failed for %s (rc=%s): %s",
-                port,
-                clean,
-                tcpip_res.returncode,
-                err[:300],
-            )
-            raise DeviceLabDriverError(
-                format_returncode_error("adb tcpip", tcpip_res.returncode),
-                error_code=ErrorCode.DRIVER_ACTION_FAILED,
-                retryable=True,
-            )
+        await self._adb_checked(
+            clean,
+            "tcpip",
+            str(port),
+            operation="adb tcpip",
+            timeout=5.0,
+        )
 
         try:
             conn_res = await asyncio.to_thread(
@@ -722,6 +725,45 @@ class AndroidAdbDriver:
     ) -> subprocess.CompletedProcess[str]:
         async with self._adb_semaphore:
             return await asyncio.to_thread(self._run_adb, serial, *args, timeout=timeout)
+
+    async def _adb_checked(
+        self,
+        serial: str,
+        *args: str,
+        operation: str,
+        timeout: float = 15.0,
+    ) -> subprocess.CompletedProcess[str]:
+        try:
+            res = await self._adb(serial, *args, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            logger.warning("%s timed out for %s: %s", operation, serial, exc)
+            raise DeviceLabDriverTimeoutError(
+                f"{operation} timed out ({format_subprocess_error(exc)})",
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            ) from exc
+        except OSError as exc:
+            logger.warning("%s failed for %s: %s", operation, serial, exc)
+            raise DeviceLabDriverError(
+                f"{operation} failed: {format_subprocess_error(exc)}",
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            ) from exc
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()[:300]
+            logger.warning(
+                "%s failed for %s (rc=%s): %s",
+                operation,
+                serial,
+                res.returncode,
+                detail,
+            )
+            raise DeviceLabDriverError(
+                format_returncode_error(operation, res.returncode),
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            )
+        return res
 
     def _connect_u2(self, serial: str) -> Any:
         import uiautomator2 as u2  # type: ignore[import-not-found]
@@ -1102,7 +1144,9 @@ class AndroidAdbDriver:
         width, height = await self._read_screen_size(clean)
         px = int(width * (max(0.0, min(100.0, x_pct)) / 100.0))
         py = int(height * (max(0.0, min(100.0, y_pct)) / 100.0))
-        await self._adb(clean, "shell", "input", "tap", str(px), str(py))
+        await self._adb_checked(
+            clean, "shell", "input", "tap", str(px), str(py), operation="adb input tap"
+        )
         self._invalidate_qa_cache(clean)
         return {"status": "ok", "serial": clean, "x": px, "y": py}
 
@@ -1123,8 +1167,17 @@ class AndroidAdbDriver:
         x2 = int(width * (max(0.0, min(100.0, x2_pct)) / 100.0))
         y2 = int(height * (max(0.0, min(100.0, y2_pct)) / 100.0))
         clamped_ms = max(50, min(3000, int(duration_ms)))
-        await self._adb(
-            clean, "shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2), str(clamped_ms)
+        await self._adb_checked(
+            clean,
+            "shell",
+            "input",
+            "swipe",
+            str(x1),
+            str(y1),
+            str(x2),
+            str(y2),
+            str(clamped_ms),
+            operation="adb input swipe",
         )
         self._invalidate_qa_cache(clean)
         return {
@@ -1349,7 +1402,14 @@ class AndroidAdbDriver:
                 clean, "shell", "input", "keyevent", "KEYCODE_REFRESH"
             )
             if refresh_res.returncode != 0:
-                await self._adb(clean, "shell", "input", "keyevent", clean_code)
+                await self._adb_checked(
+                    clean,
+                    "shell",
+                    "input",
+                    "keyevent",
+                    clean_code,
+                    operation="adb input keyevent",
+                )
             self._invalidate_qa_cache(clean)
             return {
                 "status": "ok",
@@ -1358,7 +1418,9 @@ class AndroidAdbDriver:
                 "package": pkg,
                 "mode": "keyevent",
             }
-        await self._adb(clean, "shell", "input", "keyevent", clean_code)
+        await self._adb_checked(
+            clean, "shell", "input", "keyevent", clean_code, operation="adb input keyevent"
+        )
         self._invalidate_qa_cache(clean)
         return {"status": "ok", "serial": clean, "keycode": clean_code}
 
@@ -1439,7 +1501,14 @@ class AndroidAdbDriver:
             "close_statusbar": "collapse",
         }
         if clean_action in statusbar_map:
-            await self._adb(clean, "shell", "cmd", "statusbar", statusbar_map[clean_action])
+            await self._adb_checked(
+                clean,
+                "shell",
+                "cmd",
+                "statusbar",
+                statusbar_map[clean_action],
+                operation="adb statusbar",
+            )
             self._invalidate_qa_cache(clean)
             return {"status": "ok", "serial": clean, "action": clean_action}
 
@@ -1452,18 +1521,58 @@ class AndroidAdbDriver:
             return {"status": "ok", "serial": clean, "action": clean_action, **res}
 
         if clean_action == "rotate_toggle":
-            rot_res = await self._adb(clean, "shell", "settings", "get", "system", "user_rotation")
+            rot_res = await self._adb_checked(
+                clean,
+                "shell",
+                "settings",
+                "get",
+                "system",
+                "user_rotation",
+                operation="adb settings get",
+            )
             cur_rot = rot_res.stdout.strip()
             if cur_rot in {"0", "2"}:
-                await self._adb(
-                    clean, "shell", "settings", "put", "system", "accelerometer_rotation", "0"
+                await self._adb_checked(
+                    clean,
+                    "shell",
+                    "settings",
+                    "put",
+                    "system",
+                    "accelerometer_rotation",
+                    "0",
+                    operation="adb settings put",
                 )
-                await self._adb(clean, "shell", "settings", "put", "system", "user_rotation", "1")
+                await self._adb_checked(
+                    clean,
+                    "shell",
+                    "settings",
+                    "put",
+                    "system",
+                    "user_rotation",
+                    "1",
+                    operation="adb settings put",
+                )
                 next_rot, next_accel = 1, 0
             else:
-                await self._adb(clean, "shell", "settings", "put", "system", "user_rotation", "0")
-                await self._adb(
-                    clean, "shell", "settings", "put", "system", "accelerometer_rotation", "1"
+                await self._adb_checked(
+                    clean,
+                    "shell",
+                    "settings",
+                    "put",
+                    "system",
+                    "user_rotation",
+                    "0",
+                    operation="adb settings put",
+                )
+                await self._adb_checked(
+                    clean,
+                    "shell",
+                    "settings",
+                    "put",
+                    "system",
+                    "accelerometer_rotation",
+                    "1",
+                    operation="adb settings put",
                 )
                 next_rot, next_accel = 0, 1
             self._invalidate_qa_cache(clean)
@@ -1476,7 +1585,15 @@ class AndroidAdbDriver:
             }
 
         if clean_action == "open_settings":
-            await self._adb(clean, "shell", "am", "start", "-a", "android.settings.SETTINGS")
+            await self._adb_checked(
+                clean,
+                "shell",
+                "am",
+                "start",
+                "-a",
+                "android.settings.SETTINGS",
+                operation="adb open settings",
+            )
             self._invalidate_qa_cache(clean)
             return {"status": "ok", "serial": clean, "action": clean_action}
 
@@ -1499,17 +1616,29 @@ class AndroidAdbDriver:
     async def set_scroll(self, serial: str, percent: int) -> dict[str, Any]:
         clamped = max(0, min(100, int(percent)))
         y_end = max(300, 1800 - clamped * 12)
-        await self._adb(serial, "shell", "input", "swipe", "540", "1800", "540", str(y_end), "240")
+        await self._adb_checked(
+            serial,
+            "shell",
+            "input",
+            "swipe",
+            "540",
+            "1800",
+            "540",
+            str(y_end),
+            "240",
+            operation="adb input swipe",
+        )
         self._invalidate_qa_cache(serial)
         return {"status": "ok", "serial": serial, "scroll_percent": clamped}
 
     async def _forward_cdp_port(self, serial: str) -> int:
         if self.cdp_port > 0:
-            await self._adb(
+            await self._adb_checked(
                 serial,
                 "forward",
                 f"tcp:{self.cdp_port}",
                 "localabstract:chrome_devtools_remote",
+                operation="adb forward",
             )
             return self.cdp_port
 
@@ -1544,7 +1673,33 @@ class AndroidAdbDriver:
                 error_code=ErrorCode.DRIVER_ACTION_FAILED,
                 retryable=True,
             )
-        return int(proc.stdout.strip().splitlines()[-1])
+        lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+        if not lines:
+            logger.warning("adb forward returned empty stdout for %s", serial)
+            raise DeviceLabDriverError(
+                "adb forward returned empty port output",
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            )
+        try:
+            port = int(lines[-1])
+        except ValueError as exc:
+            logger.warning(
+                "adb forward returned invalid port for %s: %r", serial, lines[-1][:100]
+            )
+            raise DeviceLabDriverError(
+                "adb forward returned invalid port output",
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            ) from exc
+        if port < 1 or port > 65535:
+            logger.warning("adb forward returned out-of-range port for %s: %s", serial, port)
+            raise DeviceLabDriverError(
+                "adb forward returned invalid port output",
+                error_code=ErrorCode.DRIVER_ACTION_FAILED,
+                retryable=True,
+            )
+        return port
 
     async def _wait_cdp_ready(self, local_port: int, timeout_sec: float = 6.0) -> None:
         deadline = time.monotonic() + timeout_sec
@@ -1648,14 +1803,22 @@ class AndroidAdbDriver:
                         await browser.close()
         finally:
             remove_cmd = build_cdp_remove_cmd(self.adb_bin, clean_serial, local_port)
-            await asyncio.to_thread(
-                subprocess.run,
-                remove_cmd,
-                capture_output=True,
-                text=True,
-                timeout=10.0,
-                shell=False,
-            )
+            try:
+                await asyncio.to_thread(
+                    subprocess.run,
+                    remove_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    shell=False,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                logger.warning(
+                    "adb forward --remove failed for %s (port=%s): %s",
+                    clean_serial,
+                    local_port,
+                    format_subprocess_error(exc),
+                )
 
     async def web_open_and_inspect(
         self, serial: str, url: str, clear_cache: bool = False

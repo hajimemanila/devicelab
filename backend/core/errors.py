@@ -496,6 +496,11 @@ def sanitize_error_message(
     return _redact_sensitive_text(str(error_or_exc))
 
 
+def _is_wda_unavailable_error(exc: BaseException) -> bool:
+    """Return True if exc is WdaUnavailableError or a subclass without importing wda_proxy."""
+    return any(cls.__name__ == "WdaUnavailableError" for cls in type(exc).__mro__)
+
+
 def recovery_from_exception(
     exc: BaseException,
     *,
@@ -512,6 +517,12 @@ def recovery_from_exception(
             existing_code.strip(),
             retryable=existing_retryable if isinstance(existing_retryable, bool) else None,
             recovery_hint=existing_hint if isinstance(existing_hint, str) else None,
+        )
+    if _is_wda_unavailable_error(exc):
+        return recovery_fields(
+            ErrorCode.DRIVER_WDA_UNAVAILABLE,
+            retryable=True,
+            recovery_hint=default_hint,
         )
     if isinstance(exc, PermissionError):
         return recovery_fields(
