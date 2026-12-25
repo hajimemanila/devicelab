@@ -1,6 +1,6 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（`d9f49d8` / PR #181 反映済み・`a9c0fb7` Phase 11–12 Hardening Batch 1–7：CI run `51069581354` 全 7 ジョブ `success`／Phase 12 完了：`e3bad50`・`22a691b`・`94b1fc3`［`batch_actions` 11 アクション / `run_native_workflow` 13 アクション・MCP `32` ツール不変］、Phase 11 完了：`de12df8` Action History SQLite WAL・`GET /api/action-history`・`#watchersModal` `Action History` サブタブ、Phase 10 完了：`ca49ff9` / `55088a9`、Phase 9 Batch 1–17、`scripts/start_wda.sh` ホットプラグ監視）の実装および稼働構成に基づく実運用リファレンスです。
+> 本ドキュメントは `main`（MCP **32 ツール / 8 タグ**、`batch_actions` 11 アクション、`run_native_workflow` 13 アクション、Action History SQLite WAL、`ToolAnnotations` 32/32、および現行稼働構成）に基づく実運用リファレンスであり、**全 32 MCP ツールカタログおよび非接触・再起動基準の正本**です。
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
@@ -31,14 +31,9 @@ DeviceLab は、複数の実機（Android / iPhone / iPad）を 1 画面で俯�
   2. `DEVICELAB_WDA_MAP_FILE`（既定 `/tmp/devicelab_wda_map.json`、`os.stat()` の `path` / `st_mtime_ns` / `st_size` 変化検知による無再起動ホットリロード）
   3. いずれかが有効で対象 UDID が欠落している場合は **Fail-Closed**（HTTP `503`、デフォルト `8100` へのフォールバック禁止）。
   4. 両方未設定時のみ `DEVICELAB_WDA_URL`（`http://127.0.0.1:8100`）/`DEVICELAB_WDA_MJPEG_URL`（`http://127.0.0.1:9100`）へフォールバック。
-- **`scripts/start_wda.sh --foreground` の現行契約（Bash 3.2 互換）**：
-  - 5 秒間隔で `idevice_id -l` を監視（接続 0 台時は `{}` を出力してプロセス終了せず待機継続）。
-  - 端末別 DerivedData 分離（`-derivedDataPath "/tmp/devicelab-wda-dd/<udid>"`）により複数 iOS 端末同時起動時のロック競合を回避。
-  - 端末別状態ディレクトリ（`/tmp/devicelab-wda-state/<udid>/`）で PID・ポートスロットを管理し、未使用の最小スロット（`8100+idx` / `9100+idx`）を割当。
-  - 単体子プロセス異常終了時は対象端末のみ `stop_device` → `start_device` で自己修復（正常稼働中の他端末を道連れにしない）。
-  - `/tmp/devicelab_wda_map.json` は一時ファイル（`${WDA_MAP_FILE}.tmp.$$`）から `mv -f` でアトミック置換するため、`com.devicelab.server` の再起動なしで即時反映。
+- **`scripts/start_wda.sh --foreground` のホットプラグ運用契約**：正本は [`docs/ops/fleet-and-health-runbook.md`](ops/fleet-and-health-runbook.md) §5 を参照してください。
 
-### 1.3 非接触対象・保護境界
+### 1.3 非接触対象・保護境界および再起動基準（正本）
 
 以下のファイル・サービス・契約は原則変更禁止です（必要な場合は明示承認・実機検証を必須化）：
 
@@ -46,7 +41,17 @@ DeviceLab は、複数の実機（Android / iPhone / iPad）を 1 画面で俯�
 - `backend/wda_proxy.py`、`scripts/start_wda.sh`、および WDA / iOS 関連 LaunchAgent（`com.devicelab.wda.plist`、`com.devicelab.wda.resign.plist`、`com.devicelab.iwdp.plist`）
 - `com.devicelab.ws-scrcpy.plist` および `ws-scrcpy-web` 連携
 - `.github/workflows/ci.yml`、`tests/conftest.py`
-- `~/.devicelab/wifi_targets.json`（Git 追跡外のローカル状態ファイル）
+- `~/.devicelab/wifi_targets.json`（Git 追跡外のローカル状態ファイル、コミット禁止）およびポート `8799`（アクセス・バインド禁止）
+
+変更範囲ごとの `com.devicelab.server` 再起動要否は以下の表を正本とします：
+
+| 変更範囲 | `com.devicelab.server` 再起動 | 反映確認方法 |
+| --- | --- | --- |
+| `frontend/*`（HTML / CSS / JS）のみ | **不要**（`sw.js` はパススルー配信） | `curl http://127.0.0.1:8801/` 確認＋ブラウザ再読込（`#btnPwaReload`） |
+| `docs/*`、`tests/*`、`README.md`、`SPEC.md` | **不要** | `git status` / 該当テスト実行 |
+| `backend/*`（Python コード） | **必要**（`bootout` → `bootstrap`） | `/api/health` 200＋対象エンドポイント確認 |
+| `~/Library/LaunchAgents/com.devicelab.server.plist` | **必要**（`plutil -lint` 後に `bootout` → `bootstrap`） | `/api/health` 200＋`/api/devices` 確認 |
+| WDA / `ws-scrcpy` / `iwdp` 関連 plist・スクリプト | 対象サービスのみ明示承認の上で再起動（**通常の USB 抜き差し・ポート移動は `com.devicelab.wda` / `com.devicelab.server` ともに再起動不要**） | `/tmp/devicelab_wda_map.json` と `/api/devices/<udid>/wda/status` を Read-Only 確認し、`com.devicelab.server` は原則巻き込まない |
 
 ---
 
@@ -151,8 +156,8 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
     - `WS /ws/events` へ `automation_updated`（最小メタデータ 6 キー：`reason`, `serial`, `source_id`, `event_type`, `latest_event_seq`, `active_watcher_count`、生テキスト非含有）を配信。
   - **Phase 8 iOS WDA / 安全機構契約（`wda_proxy.py` / `ios_webkit.py` / `fleet.py`）**:
     - 再入可能 `tree_snapshot_scope()`：Live Touch 低レイテンシ既定（`snapshotMaxDepth=1`）を常時解除せず、ツリー／要素操作スコープ中のみ `50` へ一時昇格して `finally` で復元（ネスト時は最外殻入退室のみ送信）。
-    - 要素系 HTTP `404`（`no such element` / `stale element reference` 等）では `_is_invalid_session()` が `False` を返し、セッション再生成による UUID 消失を抑止（`b7dcd0c` で `status == 27`・空／非 JSON 404 も `False` 化し、`_is_no_such_alert_payload()` は無条件 404=`True` を廃止、`tree_snapshot_scope()` 入場時例外/`CancelledError` は同期デクリメントでロールバック）。
-  - **Phase 11–12 Hardening 関連契約（`f692d96`〜`a9c0fb7`）**:
+    - 要素系 HTTP `404`（`no such element` / `stale element reference` 等）では `_is_invalid_session()` が `False` を返し、セッション再生成による UUID 消失を抑止（`status == 27`・空／非 JSON 404 も `False` 化し、`_is_no_such_alert_payload()` は無条件 404=`True` を廃止、`tree_snapshot_scope()` 入場時例外/`CancelledError` は同期デクリメントでロールバック）。
+  - **Phase 11–12 Hardening 関連契約**：
     - Dogfood API（`api_server.py`）: `/api/dogfood/bundles/{id}/files/{filename}` の JSON（`meta.json`, `action_history.json`）はサニタイズ済み `JSONResponse`（`Content-Disposition: attachment`・上限 `16 MiB`・`404`/`413`/`422`、生 `FileResponse` フォールバックなし）、循環 symlink は `(OSError, RuntimeError)` 捕捉で安全スキップ、`_MAX_SANITIZE_DEPTH = 32` 超過は `"<max_depth>"` 置換（`recording.mp4` は `FileResponse` / Range `206` 維持）。
     - Dogfood CLI（`scripts/dogfood_capture.py`）: 破損・非 `dict`・必須キー欠損の `.active_capture.json` は削除して固着を防止し、`bool` / 非 `int` PID は `_parse_state_pid` で `0` 化（有効 `dict`＋`bool`/非 `int` PID 単体破損時は `_stop_pid` をスキップして削除）。
     - Android アラート（`android_adb.py`）: `_read_foreground_package()` は既定 `raise_on_error=False`（`KEYCODE_F5` 互換）、`handle_system_alert()` のみ `raise_on_error=True`（全 `dumpsys` 失敗時 `RuntimeError`・例外文言にシリアル非含有）とし、テキストフォールバックは `clickable` 必須＋完全一致のみ。
@@ -162,8 +167,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
     - `com.devicelab.server` 内操作は `"direct"`（即時 `broadcast`）、スタンドアロン `stdio` MCP 操作は `action_pulses.db`（WAL）経由 `"ipc"` → `0.15s` 間隔中継、`DEVICELAB_DRIVER=mock` かつ DB パス未設定時は `"off"`。
     - `ContextVar` で二重発火を抑止。Android `tap_element` は `bounds` 取得成功時はパルス発火（`el.info` 取得失敗時はスキップ、`tap_coordinates` / `tap_ocr_text` / `swipe` は発火）。
     - 描画層は `.card-tap-overlay` と分離した兄弟レイヤー `.action-pulse-layer`（Overview / Fleet タイルおよび iOS Live Touch `.live-touch-wda__viewport`、Android `#liveTouchIframe` 非接触、1 レイヤー上限 6 件、自動破棄）。
-- **Android Overview `F5` リロード統一（`backend/core/drivers/android_adb.py`）**:
-  - `KEYCODE_F5` を Chrome / Firefox 共通の `adb shell input keyevent KEYCODE_REFRESH` へ一本化（非ゼロ終了時のみ `KEYCODE_F5` へフォールバック、`com.discord` の `skipped_push_app` 維持）。
+- **Android / HyperOS 4 / SDK 37 ドライバ規約**：ロック解除・文字入力・UI ツリー圧縮・Chrome CDP・Overview `F5` リロード等の正本は [`AGENTS.md`](../AGENTS.md) §3.2 を参照してください。
 
 ---
 
@@ -258,13 +262,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 
 ### 5.2 サーバー再起動不要の判定基準
 
-| 変更範囲 | `com.devicelab.server` 再起動 | 反映確認方法 |
-| --- | --- | --- |
-| `frontend/*`（HTML / CSS / JS）のみ | **不要**（`sw.js` はパススルー配信） | `curl http://127.0.0.1:8801/` 確認＋ブラウザ再読込（`#btnPwaReload`） |
-| `docs/*`、`tests/*`、`README.md`、`SPEC.md` | **不要** | `git status` / 該当テスト実行 |
-| `backend/*`（Python コード） | **必要**（`bootout` → `bootstrap`） | `/api/health` 200＋対象エンドポイント確認 |
-| `~/Library/LaunchAgents/com.devicelab.server.plist` | **必要**（`plutil -lint` 後に `bootout` → `bootstrap`） | `/api/health` 200＋`/api/devices` 確認 |
-| WDA / `ws-scrcpy` / `iwdp` 関連 plist・スクリプト | 対象サービスのみ明示承認の上で再起動（**通常の USB 抜き差し・ポート移動は `com.devicelab.wda` / `com.devicelab.server` ともに再起動不要**） | `com.devicelab.server` は原則巻き込まない |
+非接触境界および変更範囲ごとの `com.devicelab.server` 再起動要否は、本書 **§1.3（非接触対象・保護境界および再起動基準）** を参照してください。
 
 ### 5.3 標準検証コマンド
 
@@ -274,7 +272,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 node --check frontend/app.js
 
 # 非 UI テスト（実機不要 / MockFleetDriver）
-DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"   # 現行 750 件パス（261 deselected）
+DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q -m "not ui"
 DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workflow.py
 
 # UI 2 層スモーク（ローカル並列）
@@ -297,17 +295,9 @@ DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workfl
 | **`HITL_REQUIRED` 誤判定の切り分け** | 真正の `FLAG_SECURE` / 黒画面（輝度平均 `< 6.0` かつ標準偏差 `< 4.0`）、または Visual QA / `run_native_workflow` 失敗時の遷移。なお通信失敗・空バイト・非 PNG・タイムアウトは Batch B-1 以降 `HITL_REQUIRED` をセットしない設計。 | `/api/devices` の `status` と `/api/devices/<serial>/screenshot` の HTTP ステータスを対比確認：`502`/`504` なら通信／取得エラー、`200` で真っ黒 PNG が返るなら真正の黒画面／`FLAG_SECURE` または端末スリープ。 | 端末ロック解除・保護画面（銀行／認証アプリ等）からの離脱後、画面更新または再検査を実行。コード変更なしで `HITL` が残る場合は対象アプリ表示を確認し、再取得しても再現するか切り分ける。 |
 | **iOS / WDA 切断・未復帰（USB 抜線・ポート移動後）** | ① 5 秒ホットプラグ監視の次回サイクル待ち（`idevice_id -l`）<br>② ケーブル／ハブ／前面ポート給電停止など物理層での切断<br>③ 初回 `DerivedData` ビルド中または子プロセス単体異常 | まず 5 秒以上待機して自動復帰を確認。未復帰なら `/tmp/devicelab_wda_map.json`、`/tmp/devicelab-wda-state/<udid>/`、`/tmp/devicelab-wda-dd/<udid>`、`ioreg -p IOUSB`、`pymobiledevice3 usbmux list` を Read-Only 確認。 | 通常の抜き差しでは `com.devicelab.wda` / `com.devicelab.server` の手動再起動は不要。USB 層に居ない場合はケーブル・ハブ・ポート（給電余裕）を切り分け。USB 層に居るのに WDA が上がらない場合のみ、`com.devicelab.wda` ログ確認の上で明示承認により単体再起動。 |
 
-### 6.2 エスカレーション境界・非接触の再掲
+### 6.2 エスカレーション境界・非接触基準
 
-- **`com.devicelab.server` のみ再起動するケース**（`plutil -lint` → `bootout` → `bootstrap`）：
-  - `backend/` 配下の Python コード変更、または `~/Library/LaunchAgents/com.devicelab.server.plist` の環境変数変更時のみ。
-- **再起動不要なケース**：
-  - `frontend/*`（HTML / CSS / JS）、`docs/*`、`tests/*` の変更（`#btnPwaReload` またはブラウザ再読込で反映）。
-- **原則触らない・巻き込み再起動しない境界**：
-  - `com.devicelab.wda.plist` / `com.devicelab.wda.resign.plist` / `com.devicelab.iwdp.plist` / `com.devicelab.ws-scrcpy.plist`
-  - `backend/core/drivers/ios_webkit.py`、`backend/wda_proxy.py`、`scripts/start_wda.sh`
-  - `~/.devicelab/wifi_targets.json` の Git コミット、およびポート `8799` へのアクセス・バインド
-  - USB の抜き差し・ポート移動では `com.devicelab.wda` / `com.devicelab.server` の再起動は原則不要です。`scripts/start_wda.sh` 自体の不具合・設定変更や USB 層認識後の起動不能時のみ、`/tmp/devicelab_wda_map.json` と `/api/devices/<udid>/wda/status` を Read-Only 確認の上、明示承認がある場合のみ `com.devicelab.wda` 単体を扱います。
+非接触対象・再起動要否・WDA 単体エスカレーション基準は本書 **§1.3（非接触対象・保護境界および再起動基準）** および [`docs/ops/fleet-and-health-runbook.md`](ops/fleet-and-health-runbook.md) を参照してください。
 
 
 ## 7. 基準仕様・運用ランブックへの導線（2026-12-25 時点）

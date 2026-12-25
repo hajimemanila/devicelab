@@ -8,7 +8,7 @@
 
 - **プロダクト**: **DeviceLab** — 自宅の1〜10台の余剰スマホ・タブレット（Android / iPhone / iPad）をAIコーディングと並走するローカル実機検証コックピット（`Web QA`）兼、自然言語指示で複数端末へ並列タスクを振り分けるデバイスフリート基盤（`Fleet Dispatch`）。**モバイル実機向けハイブリッド Computer-Use ハーネス（Physical Device Execution Harness）** として、`Observation` / `Action` / `Guardrails` / `Lifecycle` の 4 層で Raw Computer-Use の弱点を吸収する。
 - **全体アーキテクチャ詳細仕様**: `SPEC.md`（`devicelab_specification_v2.md`、内部設計・実機ガードレール詳細）
-- **公開契約 SSOT**: `docs/SPEC.md`（MCP 32 ツール契約・`ToolAnnotations`・認証/赤化境界・Phase 1〜4 ロードマップ）
+- **公開契約 SSOT**: `docs/SPEC.md`（MCP 32 ツール契約・`ToolAnnotations`・認証/赤化境界・Stage 1〜4 ロードマップ）
 - **UIデザインSSOT**: `.stitch/DESIGN.md`
 
 ---
@@ -79,24 +79,21 @@
    - WDA セッション既定の低レイテンシ設定（`snapshotMaxDepth=1`）は常時解除せず、ツリー／要素操作は必ず再入可能な `tree_snapshot_scope()` 経由で実行し離脱時に `1` へ戻すこと。
    - `_is_invalid_session()` は要素系 HTTP `404`（`no such element` / `stale element reference` 等）でセッションを再生成しないこと。
    - ドライバ層が `ok: False` や `unsupported_*` を返した場合、上位 `Fleet`（`tap_ocr_text` / `scroll_to_ocr_anchor` 等）は握りつぶさず明示失敗（Fail-Loud）を返すこと。
-   - **Phase 8.1（`e839020`）**: `set_picker_value` はアプリ・ロケール固有のハードコードではなく、汎用数値フォーマット正規化候補トライと `current_value` / `format_hint` 返却で収束させること。
+   - **Phase 8.1**: `set_picker_value` はアプリ・ロケール固有のハードコードではなく、汎用数値フォーマット正規化候補トライと `current_value` / `format_hint` 返却で収束させること。
 10. **Phase 8.2（`action_pulse` 視覚パルス＆オーバーレイ隔離）**:
     - `action_pulse` ペイロードは固定 12 キー（`0..100` 座標）のみとし、生テキスト・OCR 文言・OTP を絶対に含めないこと。配信失敗は best-effort で握りつぶし、実機操作結果（`ok` / 戻り値）を壊さないこと。
     - UI オーバーレイ描画は既存の `[data-card-tap-overlay]` や Android `#liveTouchIframe` を破壊せず、独立 `.action-pulse-layer`（`pointer-events: none`、上限 6 件、自動破棄）へ隔離すること。
-11. **Phase 11–12 Hardening 不変条件（`f692d96`〜`a9c0fb7`）**:
+11. **Phase 11–12 Hardening 不変条件**:
     - `ActionHistoryStore` / `ActionPulseStore`: `(st_dev, st_ino)` 追跡に加え `sqlite_master` で主テーブル存在を確認し（Linux `ext4` inode 再利用対策）、`list_actions(since_seq=...)` は `(1 << 63) - 1` 超で `OverflowError` 前に `latest_seq` 保持の空結果を返すこと。
     - `wda_proxy.py` / `fleet.py`: `tree_snapshot_scope()` 入場時例外/`CancelledError` は同期デクリメントで refcount をロールバックし、`_is_no_such_alert_payload()` は無条件 HTTP `404=True` としないこと。`_run_with_action_history()` は `CancelledError` を `ok=False` / `error='cancelled'` 単一行記録し、`dismiss_keyboard` ソフト失敗時は `soft_keyboard_changed` を送信しないこと。
     - `api_server.py` / `android_adb.py`: Dogfood `/files/*.json`（`meta.json`, `action_history.json`）はサニタイズ済み `JSONResponse`（`attachment`・`16 MiB` 上限・`404`/`413`/`422`）のみ返し生フォールバック禁止・循環 symlink `(OSError, RuntimeError)` 防御・`_MAX_SANITIZE_DEPTH = 32` を維持すること。`android_adb.py` の `_read_foreground_package()` は既定 `raise_on_error=False`（`KEYCODE_F5` 互換）で `handle_system_alert()` のみ `raise_on_error=True`・例外文言にシリアル非含有、テキストフォールバックは `clickable` 必須＋完全一致（`node.enabled` 非参照、OEM 権限ダイアログは現行仕様通り `no_alert`）を維持すること。
-12. **PR #197–#200 Hardening ＆ 運用ドキュメント委譲（`42ebd81` / `1751377` / `460230e`）**:
+12. **運用ドキュメント委譲と非接触境界**:
     - 公開契約・赤化境界・32 ツール固定・`INS-05`（Hold/P3）・`hermes-pilot-three-node-graph`（凍結）の基準仕様は `docs/SPEC.md` を参照すること。
     - 端末体制・ヘルス切り分け・Dogfood 台帳運用（`dogfood-jsonl-emitter` → `scripts/manage_dogfood_backlog.py`）・push 前ゲートは `docs/ops/` 配下（`fleet-and-health-runbook.md` / `dogfooding-and-triage-guide.md` / `release-and-security-checklist.md`）を遵守すること。
+    - `backend/core/drivers/ios_webkit.py` のグローバル `asyncio.Semaphore(2)`、`backend/wda_proxy.py`、および `scripts/start_wda.sh` は非接触保護境界として維持すること。
 
 ### 4.2 iOS / WDA ホットプラグハーネス不変条件（`scripts/start_wda.sh`）
-- macOS 標準 `/bin/bash`（**Bash 3.2 互換**）を維持し、`declare -A` 等の Bash 4+ 構文を使用しない。
-- `--foreground` は `5` 秒間隔で `idevice_id -l` を監視し、接続 `0` 台時も終了せず `{}` マップを出力して待機継続する。
-- `xcodebuild` は端末別に `-derivedDataPath "/tmp/devicelab-wda-dd/<udid>"` へ分離する（デフォルト DerivedData 共有によるロック競合防止）。
-- 状態・PID・最小空きポートスロット（`8100+idx` / `9100+idx`）は `/tmp/devicelab-wda-state/<udid>/` で独立管理し、単体異常終了時も稼働中の他端末を道連れ停止せず対象端末のみ再起動する。
-- `/tmp/devicelab_wda_map.json` は一時ファイル（`${WDA_MAP_FILE}.tmp.$$`）経由の `mv -f` アトミック置換で更新し、`backend/wda_proxy.py` が `os.stat()`（`path` / `st_mtime_ns` / `st_size`）で無再起動ホットリロードする。通常の USB 抜き差し・ポート移動では `com.devicelab.wda` / `com.devicelab.server` の手動再起動を要求しない。
+- `scripts/start_wda.sh` は原則非接触対象とする。Bash 3.2 互換・5 秒 USB ホットプラグ監視・端末別 DerivedData 分離・単体自己修復・アトミックマップ更新の正本契約は [`docs/ops/fleet-and-health-runbook.md`](docs/ops/fleet-and-health-runbook.md) §5 を参照すること。
 
 ---
 
@@ -105,7 +102,7 @@
 ```bash
 # バックエンド依存・静的解析・テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 >900 件パス（264 deselected）
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"
 pytest -q tests/test_vision_and_workflow.py   # Phase 5 Vision / Workflow 契約検証
 
 # ローカルサーバー起動（ポート 8801、モックモード例）

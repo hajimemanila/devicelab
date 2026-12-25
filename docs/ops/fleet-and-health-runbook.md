@@ -67,3 +67,14 @@
   2. 明示承認後、`./scripts/restart_service.sh` で `com.devicelab.server` のみを **1 回限り** 再起動する。
 - **復帰後のヘルス再確認**:
   - `GET http://127.0.0.1:8801/api/health` が HTTP `200` を返し、`GET http://127.0.0.1:8801/api/devices` で期待台数（留守番期間 `3` 台）が列挙されることを確認する。
+
+## 5. iOS / WDA ホットプラグ運用契約（`scripts/start_wda.sh`）
+
+複数台の iOS / iPadOS 実機を常時接続で運用するための `scripts/start_wda.sh --foreground` の正本契約です（**原則非接触ファイル**であり、明示承認および実機検証なしに改変しないこと）。
+
+- **macOS 標準 Bash 3.2 互換**: `/bin/bash`（Bash 3.2）互換を維持し、`declare -A` 等の Bash 4+ 構文を使用しない。
+- **USB ホットプラグ監視（5 秒間隔）**: `idevice_id -l` を 5 秒間隔で定期監視し、新規接続は自動起動、切断は対象端末のみ停止する。接続 `0` 台時も終了せず `{}` マップを出力して待機継続する。
+- **端末別 DerivedData 分離**: `xcodebuild` に `-derivedDataPath "/tmp/devicelab-wda-dd/<udid>"` を付与し、複数 iOS 端末同時起動時の DerivedData ロック競合を回避する。
+- **端末独立の状態管理・ポート割当・単体自己修復**: `/tmp/devicelab-wda-state/<udid>/` で PID とポートスロットを独立管理し、未使用の最小スロット（`8100+idx` / `9100+idx`）を割当てる。1 台の子プロセス異常終了時も正常稼働中の他端末を道連れにせず、対象端末のみ `stop_device` → `start_device` で自己修復する。
+- **無再起動ホットリロード**: `/tmp/devicelab_wda_map.json` を一時ファイル（`${WDA_MAP_FILE}.tmp.$$`）経由の `mv -f` アトミック置換で更新し、`backend/wda_proxy.py` が `os.stat()`（`path` / `st_mtime_ns` / `st_size`）変化を検知して即時リロードする。通常の USB 抜き差し・ポート移動で `com.devicelab.wda` / `com.devicelab.server` の手動再起動は不要。
+- **再起動後の確認ポイント**: `com.devicelab.wda` が起動しているにもかかわらず `wda_missing_tails` や `Empty reply from server` が続く場合は、Section 4.1（`AUTH_TRUST_REQUIRED`）に従い `/tmp/devicelab-wda.log` で証明書未信頼を確認し、実機側 **設定 → 一般 → VPNとデバイス管理** で再信頼を行う。

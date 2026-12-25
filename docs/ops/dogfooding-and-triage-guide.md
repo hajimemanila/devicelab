@@ -1,6 +1,6 @@
 # Dogfooding ＆ トリアージ運用ガイド（`docs/ops/dogfooding-and-triage-guide.md`）
 
-> 公開契約・Phase 1〜4 Exit Criteria は [docs/SPEC.md](../SPEC.md)、端末体制・ヘルス切り分けは [fleet-and-health-runbook.md](fleet-and-health-runbook.md) を正本とします。
+> 公開契約・Stage 1〜4 Exit Criteria は [docs/SPEC.md](../SPEC.md)、端末体制・ヘルス切り分けは [fleet-and-health-runbook.md](fleet-and-health-runbook.md) を正本とします。
 
 ## 1. 記録・トリアージの標準フロー
 1. **実機収録**: `scripts/dogfood_capture.py` で動画（`recording.mp4`）・操作履歴（`action_history.json`）・メタ（`meta.json`）・エージェントトレース（`agent_trace.json`）を 1 バンドルへ収録する。
