@@ -44,10 +44,10 @@ from backend.core.models import (
 from backend.core.orchestrator import FleetOrchestrator
 from backend.core.runtime import create_fleet_runtime
 from backend.core.security import (
+    MAX_SERIALS_PER_REQUEST,
     generate_api_token,
     validate_safe_filename,
     validate_serial,
-    validate_serials,
     validate_url,
     validate_xpath,
     verify_bearer_token,
@@ -529,7 +529,9 @@ def _register_fleet_and_workflow_tools(
             dict[str, str] | None,
             Field(
                 description=(
-                    "Optional mapping of device serial to device-specific sub-instruction."
+                    "Optional mapping of target device identifier (canonical serial, "
+                    "friendly name, alias, or 4+ character serial prefix) to "
+                    "device-specific sub-instruction."
                 )
             ),
         ] = None,
@@ -985,8 +987,31 @@ def _register_vision_tools(_register_tool: _ToolRegistrar, fleet: Fleet) -> None
         )
 
 
+async def _resolve_automation_serial_with_offline_fallback(
+    fleet: Fleet,
+    automation_runner: Any,
+    raw_serial: str,
+) -> str:
+    """Resolve a live device alias or accept a validated offline serial with watcher/event state."""
+    try:
+        return await fleet.resolve_serial(raw_serial)
+    except AmbiguousDeviceError:
+        raise
+    except DeviceNotFoundError:
+        try:
+            candidate = validate_serial(raw_serial)
+        except ValueError:
+            candidate = None
+        if candidate is not None:
+            has_known = getattr(automation_runner, "has_known_serial", None)
+            if callable(has_known) and await has_known(candidate):
+                return candidate
+        raise
+
+
 def _register_automation_tools(
     _register_tool: _ToolRegistrar,
+    fleet: Fleet,
     automation_runner: Any | None,
 ) -> None:
     @_register_tool(
@@ -1004,7 +1029,15 @@ def _register_automation_tools(
         "Enable or disable an automation plugin for a specific device serial."
     )
     async def set_automation_enabled(
-        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        serial: Annotated[
+            str,
+            Field(
+                description=(
+                    "Target device identifier (canonical serial, friendly name, "
+                    "alias, or 4+ character serial prefix)."
+                )
+            ),
+        ],
         script_id: Annotated[str, Field(description="Registered automation plugin identifier.")],
         enabled: Annotated[
             bool,
@@ -1016,7 +1049,7 @@ def _register_automation_tools(
                 "Automation runner is not configured",
                 ErrorCode.AUTOMATION_NOT_CONFIGURED,
             )
-        clean = validate_serial(serial)
+        clean = await fleet.resolve_serial(serial)
         clean_script_id = script_id.strip()
         result = automation_runner.set_enabled(clean, clean_script_id, bool(enabled))
         return {
@@ -1030,7 +1063,15 @@ def _register_automation_tools(
         "Run an automation plugin once immediately for a specific device serial."
     )
     async def run_automation_once(
-        serial: Annotated[str, Field(description="Target device serial identifier.")],
+        serial: Annotated[
+            str,
+            Field(
+                description=(
+                    "Target device identifier (canonical serial, friendly name, "
+                    "alias, or 4+ character serial prefix)."
+                )
+            ),
+        ],
         script_id: Annotated[str, Field(description="Registered automation plugin identifier.")],
     ) -> dict[str, Any]:
         if automation_runner is None:
@@ -1038,7 +1079,7 @@ def _register_automation_tools(
                 "Automation runner is not configured",
                 ErrorCode.AUTOMATION_NOT_CONFIGURED,
             )
-        clean = validate_serial(serial)
+        clean = await fleet.resolve_serial(serial)
         clean_script_id = script_id.strip()
         result = await automation_runner.run_script_for_device(clean, clean_script_id)
         if isinstance(result, dict):
@@ -1069,7 +1110,12 @@ def _register_automation_tools(
     async def arm_watcher(
         serials: Annotated[
             list[str],
-            Field(description="Non-empty list of target device serials to watch."),
+            Field(
+                description=(
+                    "Non-empty list of target device identifiers to watch (canonical "
+                    "serials, friendly names, aliases, or 4+ character serial prefixes)."
+                )
+            ),
         ],
         trigger: Annotated[
             WatcherTrigger,
@@ -1137,10 +1183,17 @@ def _register_automation_tools(
                 "Automation runner is not configured",
                 ErrorCode.AUTOMATION_NOT_CONFIGURED,
             )
+        if len(serials) > MAX_SERIALS_PER_REQUEST:
+            raise ValueError(
+                f"Too many serials: {len(serials)} exceeds maximum of {MAX_SERIALS_PER_REQUEST}"
+            )
+        resolved_serials = list(
+            dict.fromkeys([await fleet.resolve_serial(raw) for raw in serials])
+        )
         trigger_dict = trigger.model_dump(exclude_none=True)
         action_dict = action.model_dump(exclude_none=True) if action is not None else None
         watcher = automation_runner.arm_watcher(
-            serials=serials,
+            serials=resolved_serials,
             trigger=trigger_dict,
             action=action_dict,
             name=name,
@@ -1163,7 +1216,12 @@ def _register_automation_tools(
         ] = None,
         serial: Annotated[
             str | None,
-            Field(description="Device serial to detach from all armed watchers."),
+            Field(
+                description=(
+                    "Target device identifier (canonical serial, friendly name, alias, "
+                    "or 4+ character serial prefix) to detach from all armed watchers."
+                )
+            ),
         ] = None,
     ) -> dict[str, Any]:
         if automation_runner is None:
@@ -1171,7 +1229,13 @@ def _register_automation_tools(
                 "Automation runner is not configured",
                 ErrorCode.AUTOMATION_NOT_CONFIGURED,
             )
-        clean_serial = validate_serial(serial) if serial is not None else None
+        clean_serial = (
+            await _resolve_automation_serial_with_offline_fallback(
+                fleet, automation_runner, serial
+            )
+            if serial is not None
+            else None
+        )
         result = automation_runner.disarm_watcher(
             watcher_id=watcher_id,
             serial=clean_serial,
@@ -1184,7 +1248,12 @@ def _register_automation_tools(
     async def poll_automation_events(
         serials: Annotated[
             list[str] | None,
-            Field(description="Optional list of device serials to filter events by."),
+            Field(
+                description=(
+                    "Optional list of device identifiers to filter events by (canonical "
+                    "serials, friendly names, aliases, or 4+ character serial prefixes)."
+                )
+            ),
         ] = None,
         source_id: Annotated[
             str | None,
@@ -1219,7 +1288,23 @@ def _register_automation_tools(
                 "Automation runner is not configured",
                 ErrorCode.AUTOMATION_NOT_CONFIGURED,
             )
-        clean_serials = validate_serials(serials) if serials is not None else None
+        clean_serials: list[str] | None = None
+        if serials is not None:
+            if len(serials) > MAX_SERIALS_PER_REQUEST:
+                raise ValueError(
+                    f"Too many serials: {len(serials)} exceeds maximum of "
+                    f"{MAX_SERIALS_PER_REQUEST}"
+                )
+            clean_serials = list(
+                dict.fromkeys(
+                    [
+                        await _resolve_automation_serial_with_offline_fallback(
+                            fleet, automation_runner, raw
+                        )
+                        for raw in serials
+                    ]
+                )
+            )
         result = await automation_runner.poll_events(
             serials=clean_serials,
             source_id=source_id,
@@ -1307,7 +1392,7 @@ def create_mcp_server(
     _register_qa_tools(_register_tool, fleet, bundle_gen)
     _register_fleet_and_workflow_tools(_register_tool, fleet, orchestrator)
     _register_vision_tools(_register_tool, fleet)
-    _register_automation_tools(_register_tool, automation_runner)
+    _register_automation_tools(_register_tool, fleet, automation_runner)
     return mcp
 
 

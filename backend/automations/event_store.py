@@ -227,6 +227,24 @@ class AutomationEventStore:
             finally:
                 conn.close()
 
+    def has_serial_events(self, serial: str) -> bool:
+        if self._db_path is None:
+            with self._lock:
+                return any(ev.serial == serial for ev in self._mem_events)
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT 1 FROM events WHERE serial = ? LIMIT 1",
+                    (serial,),
+                ).fetchone()
+                return row is not None
+            finally:
+                conn.close()
+
+    async def has_serial_events_async(self, serial: str) -> bool:
+        return await asyncio.to_thread(self.has_serial_events, serial)
+
     def append(
         self,
         *,

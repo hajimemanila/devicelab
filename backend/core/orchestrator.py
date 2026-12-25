@@ -11,7 +11,12 @@ from typing import Any, Literal
 
 from backend.core.fleet import Fleet
 from backend.core.models import DeviceInfo, DeviceStatus, FleetJobState
-from backend.core.security import validate_serial, validate_serials, validate_url
+from backend.core.security import (
+    MAX_SERIALS_PER_REQUEST,
+    validate_serial,
+    validate_serials,
+    validate_url,
+)
 
 _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "hitl_required", "cancelled"})
 
@@ -30,14 +35,24 @@ class FleetOrchestrator:
     def _validate_dispatch_inputs(
         instruction: str,
         assignments: dict[str, str] | None,
+        *,
+        validate_canonical_serials: bool = True,
     ) -> None:
         if not isinstance(instruction, str):
             raise ValueError(f"Invalid instruction: {instruction!r}")
         if assignments is not None:
             if not isinstance(assignments, dict):
                 raise ValueError(f"Invalid assignments: {assignments!r}")
-            validate_serials(list(assignments.keys()))
+            if len(assignments) > MAX_SERIALS_PER_REQUEST:
+                raise ValueError(
+                    f"Too many serials: {len(assignments)} exceeds maximum of "
+                    f"{MAX_SERIALS_PER_REQUEST}"
+                )
+            if validate_canonical_serials:
+                validate_serials(list(assignments.keys()))
             for serial, task_text in assignments.items():
+                if not isinstance(serial, str):
+                    raise ValueError("Invalid device serial")
                 if not isinstance(task_text, str):
                     raise ValueError(
                         f"Invalid assignment instruction for {serial!r}: {task_text!r}"
@@ -326,12 +341,26 @@ class FleetOrchestrator:
         wait: bool = False,
     ) -> list[FleetJobState]:
         clean_url = validate_url(target_url)
-        self._validate_dispatch_inputs(instruction, assignments)
-        if assignments is not None and not assignments:
-            return []
+        self._validate_dispatch_inputs(
+            instruction,
+            assignments,
+            validate_canonical_serials=False,
+        )
+        resolved_assignments: dict[str, str] | None = None
+        if assignments is not None:
+            if not assignments:
+                return []
+            resolved_assignments = {}
+            for raw_key, task_text in assignments.items():
+                canonical = await self.fleet.resolve_serial(raw_key)
+                if canonical in resolved_assignments:
+                    raise ValueError(
+                        f"Duplicate assignment target: multiple keys resolve to {canonical}"
+                    )
+                resolved_assignments[canonical] = task_text
 
         devices = await self.fleet.list_devices()
-        plans = self.plan_assignments(instruction, devices, assignments=assignments)
+        plans = self.plan_assignments(instruction, devices, assignments=resolved_assignments)
         if not plans:
             return []
 

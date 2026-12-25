@@ -407,6 +407,15 @@ class AutomationRunner:
             out.append(spec.to_dict())
         return out
 
+    def has_armed_watcher_for_serial(self, serial: str) -> bool:
+        self._maybe_reload_state()
+        return any(serial in spec.serials for spec in self._watchers.values())
+
+    async def has_known_serial(self, serial: str) -> bool:
+        if self.has_armed_watcher_for_serial(serial):
+            return True
+        return await self._event_store.has_serial_events_async(serial)
+
     async def poll_events(
         self,
         *,
