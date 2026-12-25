@@ -54,24 +54,24 @@ MCP（Model Context Protocol）サーバーは **32 ツール / 8 タグ**（`co
 
 ```mermaid
 flowchart LR
-  S1["Stage 1: ベースライン凍結<br/>〜2026-12-26"]
-  S2["Stage 2: 滞在観測<br/>2026-12-27〜2027-01-02"]
-  S3["Stage 3: INS-05 再評価<br/>2027-01-03〜"]
+  S1["Stage 1: ベースライン凍結<br/>観測前ゲート"]
+  S2["Stage 2: リモート実地観測<br/>非破壊ドッグフーディング"]
+  S3["Stage 3: INS-05 再評価<br/>観測完了後"]
   S4["Stage 4: 次期ループ着手<br/>core 蓄積後"]
   S1 --> S2 --> S3 --> S4
 ```
 
-- **Stage 1（滞在前ベースライン凍結・〜2026-12-26）**:
+- **Stage 1（観測前ベースライン凍結）**:
   - `origin/main` とローカル整合、保護スコープ（`backend/`, `frontend/`, `tests/`, `scripts/`, `.github/`）非接触。
-  - `/api/health` / `/api/devices` で留守番 3 台（`iPhone 12 Pro` / `M1 iPad` / `Xiaomi 15`）の `online_count == 3` 維持。
+  - `/api/health` / `/api/devices` でホスト常時接続フリート（iOS / iPadOS / Android 各ロール）の構成済み `online_count` 維持。
   - 回復契約・エイリアス解決テスト（`test_recovery_contract.py`, `test_fleet_device_alias_resolution.py`）全 pass。
   - （任意・未追跡ローカル運用ファイル配置時のみ）`scripts/manage_dogfood_backlog.py` と `docs/dogfood_backlog.jsonl` がローカルに存在する場合、`validate` が OK であること（クリーンなクローンではスキップ；詳細ゲートは [`docs/ops/release-and-security-checklist.md`](ops/release-and-security-checklist.md) を参照）。
-- **Stage 2（滞在観測・2026-12-27〜2027-01-02）**:
-  - 持ち出し 2 台（`Redmi Note 17 Pro Max` / `Xiaomi Pad mini`）で非破壊観測を実施。
+- **Stage 2（リモート実地観測）**:
+  - ポータブル観測端末（Android スマートフォン／タブレット等）で非破壊観測を実施。
   - `dogfood-jsonl-emitter` 経由で `DF-YYYYMMDD-NNN` の 1 行 JSONL を記録し、機密マスク（末尾 4 桁・相対パス・トークン除外）を徹底。
   - 事象を `core` / `docs` / 端末・環境（または `skill` / `recipe`）へタグ付けして蓄積する。
-- **Stage 3（帰着後 `INS-05` 再評価・2027-01-03〜）**:
-  - **昇格トリガー**: 滞在中に `list_apps`（`webapk_metadata`）の誤認・障害が発生したか、一括スキーマ変更を実施するタイミングのみ昇格。
+- **Stage 3（観測後 `INS-05` 再評価）**:
+  - **昇格トリガー**: 観測フェーズ中に `list_apps`（`webapk_metadata`）の誤認・障害が発生したか、一括スキーマ変更を実施するタイミングのみ昇格。
   - **非昇格基準**: 上記トリガーに該当しなければ `Hold (P3)` 据え置きを維持。
   - **修正時の完了条件**: `len(TOOL_TAGS) == 32` を厳守し、既存契約テスト全 pass。
 - **Stage 4（次期カスタム Stitch Loop 着手ゲート）**:
