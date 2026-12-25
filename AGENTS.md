@@ -86,6 +86,12 @@
     - `ActionHistoryStore` / `ActionPulseStore`: `(st_dev, st_ino)` 追跡に加え `sqlite_master` で主テーブル存在を確認し（Linux `ext4` inode 再利用対策）、`list_actions(since_seq=...)` は `(1 << 63) - 1` 超で `OverflowError` 前に `latest_seq` 保持の空結果を返すこと。
     - `wda_proxy.py` / `fleet.py`: `tree_snapshot_scope()` 入場時例外/`CancelledError` は同期デクリメントで refcount をロールバックし、`_is_no_such_alert_payload()` は無条件 HTTP `404=True` としないこと。`_run_with_action_history()` は `CancelledError` を `ok=False` / `error='cancelled'` 単一行記録し、`dismiss_keyboard` ソフト失敗時は `soft_keyboard_changed` を送信しないこと。
     - `api_server.py` / `android_adb.py`: Dogfood `/files/*.json`（`meta.json`, `action_history.json`）はサニタイズ済み `JSONResponse`（`attachment`・`16 MiB` 上限・`404`/`413`/`422`）のみ返し生フォールバック禁止・循環 symlink `(OSError, RuntimeError)` 防御・`_MAX_SANITIZE_DEPTH = 32` を維持すること。`android_adb.py` の `_read_foreground_package()` は既定 `raise_on_error=False`（`KEYCODE_F5` 互換）で `handle_system_alert()` のみ `raise_on_error=True`・例外文言にシリアル非含有、テキストフォールバックは `clickable` 必須＋完全一致（`node.enabled` 非参照、OEM 権限ダイアログは現行仕様通り `no_alert`）を維持すること。
+12. **PR #197–#200 Hardening ＆ Dogfood 台帳運用契約（`42ebd81` / `1751377` / `460230e`）**:
+    - **PR #197 (`SUG-NEW-01`)**: コアエラー赤化・`DeviceNotFoundError` 硬化・`normalize_mcp_result` 失敗ペイロードサニタイズを維持すること。
+    - **PR #198 (`SUG-NEW-02`, `42ebd81`)**: `scripts/dogfood_capture.py` の赤化拡張・孤児レコーダ回収・`O_NOFOLLOW` 状態読込を維持すること。
+    - **PR #199 (`SUG-NEW-04`, `1751377`)**: 6 ツール横断の `Fleet.resolve_serial` 統一・重複割当ゼロジョブ拒否・`len(TOOL_TAGS) == 32` を維持すること。
+    - **PR #200 (`SUG-NEW-03`, `460230e`)**: `_adb_checked`・MRO ベース WDA エラー分類（`DRIVER_WDA_UNAVAILABLE`）・iOS WDA 例外ガードを維持すること。
+    - **Dogfood 台帳運用**: `dogfood-jsonl-emitter` → `scripts/manage_dogfood_backlog.py`（`validate` / `append` / `set-status`）で `docs/dogfood_backlog.jsonl` の既存行・スキーマ整合を保護すること。`INS-05` は `Hold`（P3）、`hermes-pilot-three-node-graph` は凍結・参照テンプレ（未反映）。
 
 ### 4.2 iOS / WDA ホットプラグハーネス不変条件（`scripts/start_wda.sh`）
 - macOS 標準 `/bin/bash`（**Bash 3.2 互換**）を維持し、`declare -A` 等の Bash 4+ 構文を使用しない。

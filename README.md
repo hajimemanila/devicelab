@@ -125,3 +125,10 @@ DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 ## Documentation
 
 - [現行構成・MCP・接続設定リファレンス（トラブルシュート早見表含む）](docs/CURRENT_ARCHITECTURE_AND_MCP.md)
+- [Dogfooding 運用ガイド（2026-12-27〜2027-01-02 郊外滞在・台帳運用）](docs/dogfooding_guide.md)
+
+### Recent Hardening (PR #197–#200)
+- **PR #197 (`SUG-NEW-01`)**: コアエラー赤化・`DeviceNotFoundError` 硬化・`normalize_mcp_result` 失敗ペイロードサニタイズ。
+- **PR #198 (`SUG-NEW-02`, `42ebd81`)**: `scripts/dogfood_capture.py` の赤化拡張・孤児レコーダ回収・`O_NOFOLLOW` 状態読込。
+- **PR #199 (`SUG-NEW-04`, `1751377`)**: 6 ツール横断の `Fleet.resolve_serial` 統一・重複割当ゼロジョブ拒否・`len(TOOL_TAGS) == 32` 維持。
+- **PR #200 (`SUG-NEW-03`, `460230e`)**: `_adb_checked` 導入・MRO ベース WDA エラー分類（`DRIVER_WDA_UNAVAILABLE`）・iOS WDA 例外ガード。

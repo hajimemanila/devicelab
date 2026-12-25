@@ -13,11 +13,16 @@
   - 持ち出し 2 台が離脱している期間、`/api/health` および `/api/devices` の正常オンライン基準は **3台**（留守番 3 台）となる。過去の **4台** 表示との差分は、持ち出し端末の離脱（および USB 配線状態）を前提に切り分ける。
   - 留守番機の監視観点：iOS/iPadOS 機は WDA 応答・エイリアス解決、Android 機（Xiaomi 15）は ADB 接続状態・`list_apps` 応答を確認する。
 - **常時稼働ホスト**: M4 Mac mini（`~/devicelab`、`com.devicelab.server` 稼働、Tailscale 経由でアクセス）
-- **基準コミット**: `86a138e`（PR #191〜#196 および `open_app` 失敗辞書のシリアルマスク反映済み）
+- **基準コミット**: `7f1eddb`（PR #191〜#200・`86a138e`・`efe695a`・`7f1eddb` 反映済み）
 - **カスタムループ状態**: 新規カスタムループの構築・起動は今回は未着手（滞在中の蓄積後に別バッチで設計・投入）
 
-## 2. 現行ステータス（INS-01〜INS-08 / 関連資産）
-- **INS-01〜INS-08**: 6件 Merged、1件 Drop（`INS-04`）、1件 Hold（`INS-05`）
+## 2. 現行ステータス（PR #197〜#200 / INS-01〜INS-08 / 関連資産）
+- **PR #197〜#200（`SUG-NEW-01`〜`04`）**: すべて Merged
+  - PR #197（`SUG-NEW-01`）: コアエラー赤化・`DeviceNotFoundError` 硬化・`normalize_mcp_result` 失敗ペイロードサニタイズ
+  - PR #198（`SUG-NEW-02`, `42ebd81`）: `scripts/dogfood_capture.py` 赤化拡張・孤児レコーダ回収・`O_NOFOLLOW` 状態読込
+  - PR #199（`SUG-NEW-04`, `1751377`）: 6 ツール横断 `Fleet.resolve_serial` 統一・重複割当ゼロジョブ拒否・`len(TOOL_TAGS) == 32` 維持
+  - PR #200（`SUG-NEW-03`, `460230e`）: `_adb_checked` 導入・MRO ベース WDA エラー分類（`DRIVER_WDA_UNAVAILABLE`）・iOS WDA 例外ガード
+- **INS-01〜INS-08**: 6件 Merged、1件 Drop（`INS-04`）、1件 Hold（`INS-05`, P3 据え置き）
 - **導入済みツール**:
   - `dogfood-jsonl-emitter`（評価結果を `DF-YYYYMMDD-NNN` の 1行 JSONL へ出力）
   - `scripts/manage_dogfood_backlog.py`（`validate` / `append` / `set-status` のアトミック検証・更新）

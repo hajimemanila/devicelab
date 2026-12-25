@@ -312,11 +312,16 @@ DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workfl
 
 ## 7. ドッグフーディング運用ステータス（2026-12-25 時点）
 
-- **最新基準コミット**: `86a138e`（PR #191〜#196 および `open_app` 失敗辞書のシリアルマスク反映済み）
-- **INS-01〜INS-08**: 6件 Merged、1件 Drop（`INS-04`）、1件 Hold（`INS-05`）
+- **最新基準コミット**: `7f1eddb`（PR #191〜#200・`86a138e`・`efe695a`・`7f1eddb` 反映済み）
+  - PR #197（`SUG-NEW-01`）: コアエラー赤化・`DeviceNotFoundError` 硬化・`normalize_mcp_result` 失敗ペイロードサニタイズ
+  - PR #198（`SUG-NEW-02`, `42ebd81`）: `scripts/dogfood_capture.py` 赤化拡張・孤児レコーダ回収・`O_NOFOLLOW` 状態読込
+  - PR #199（`SUG-NEW-04`, `1751377`）: 6 ツール横断 `Fleet.resolve_serial` 統一・重複割当ゼロジョブ拒否・`len(TOOL_TAGS) == 32` 維持
+  - PR #200（`SUG-NEW-03`, `460230e`）: `_adb_checked` 導入・MRO ベース WDA エラー分類（`DRIVER_WDA_UNAVAILABLE`）・iOS WDA 例外ガード
+- **トリアージ状態**: `SUG-NEW-01`〜`04` は Merged、`INS-01`〜`INS-08` は 6 件 Merged / 1 件 Drop（`INS-04`）/ 1 件 Hold（`INS-05`, P3 据え置き）
+- **端末体制（2026-12-27〜2027-01-02）**: 留守番 3 台（`iPhone 12 Pro` / `M1 iPad` / `Xiaomi 15`）＋持ち出し 2 台（`Redmi Note 17 Pro Max` / `Xiaomi Pad mini`）
 - **台帳・検証ツール**:
   - `docs/dogfood_backlog.jsonl`（JSONL 台帳、初期 0 行）
   - `scripts/manage_dogfood_backlog.py`（`validate` / `append` / `set-status` のアトミック操作）
   - `dogfood-jsonl-emitter`（評価スレッドからの 1行 JSONL 出力）
 - **参照テンプレ**: `hermes-pilot-three-node-graph` は **凍結・参照テンプレ（未反映）**
-- **詳細ガイド**: [docs/dogfooding_guide.md](dogfooding_guide.md)（2026-12-27〜2027-01-02 郊外滞在・2台持ち出し運用）
+- **詳細ガイド**: [docs/dogfooding_guide.md](dogfooding_guide.md)（2026-12-27〜2027-01-02 郊外滞在・留守番 3 台／持ち出し 2 台運用）
