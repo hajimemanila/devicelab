@@ -12,4 +12,5 @@
 ## 2. テスト・品質確認（コード変更時）
 - `ruff check backend tests` がエラー 0 件で通過すること。
 - `DEVICELAB_DRIVER=mock pytest -q -m "not ui"` が実機なしで全件パスすること。
-- MCP ツール総数 `len(TOOL_TAGS) == 32` およびポート `8799` 非使用制約を維持していること。
+- MCP ツール総数 `len(TOOL_TAGS) == 32`・`ToolAnnotations` 32/32・ポート `8799` 非使用制約を維持していること。
+- 既定 `--auth-mode bearer`（`WWW-Authenticate: Bearer`）を維持し、OAuth モード（`SingleOwnerOAuthProvider`）で `DEVICELAB_API_TOKEN` を直接 `/mcp` Bearer として通すハイブリッドバイパスが存在しないこと。

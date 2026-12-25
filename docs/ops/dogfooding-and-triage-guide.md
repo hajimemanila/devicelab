@@ -1,5 +1,7 @@
 # Dogfooding ＆ トリアージ運用ガイド（`docs/ops/dogfooding-and-triage-guide.md`）
 
+> 公開契約・Phase 1〜4 Exit Criteria は [docs/SPEC.md](../SPEC.md)、端末体制・ヘルス切り分けは [fleet-and-health-runbook.md](fleet-and-health-runbook.md) を正本とします。
+
 ## 1. 記録・トリアージの標準フロー
 1. **実機収録**: `scripts/dogfood_capture.py` で動画（`recording.mp4`）・操作履歴（`action_history.json`）・メタ（`meta.json`）・エージェントトレース（`agent_trace.json`）を 1 バンドルへ収録する。
 2. **人間目利き（評価スレッド）**: 動画の画面遷移・ログ・最終回答の整合を確認し、不具合や改善点を抽出する。
@@ -15,7 +17,7 @@
 - `recipe`: 成功手順の再現レシピ化（蒸留シード）
 
 ## 3. 台帳保護・`Stitch_PR_Triage` 判定・昇格ルール
-- **マスク規約**: 台帳レコードには生シリアル（末尾 4 桁超）・ホスト絶対パス（`/Users/...`）・トークン・LAN/Tailscale IP を絶対に含めない。
+- **マスク規約・生ログ非対象化**: 台帳レコードには生ログ本文・生シリアル（末尾 4 桁超）・ホスト絶対パス（`/Users/...`）・トークン・LAN/Tailscale IP を絶対に含めない（要約・構造化根拠のみ記録する）。
 - **台帳保護**: `docs/dogfood_backlog.jsonl` の既存行は手動削除・改変せず、必ず `manage_dogfood_backlog.py` 経由で更新する。
 - **`Stitch_PR_Triage` 判定・昇格**:
   - `INS-05` は滞在中に `list_apps` 誤認・障害が発生したか一括スキーマ変更時のみ昇格（それ以外は `Hold / P3` 据え置き）。

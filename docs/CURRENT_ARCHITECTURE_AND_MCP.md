@@ -312,7 +312,8 @@ DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workfl
 
 ## 7. 基準仕様・運用ランブックへの導線（2026-12-25 時点）
 
-- **基準仕様・MCP 契約・ロードマップ**: [docs/SPEC.md](SPEC.md)
+- **公開契約 SSOT・ロードマップ**: [docs/SPEC.md](SPEC.md)（全体アーキテクチャ詳細はルート [SPEC.md](../SPEC.md)）
+  - Phase 13 確定契約: `ToolAnnotations` 32/32（Read-Only 13 / Destructive 3 / Standard 16、`open_deep_link`・`web_sync_and_inspect` は `openWorldHint=True`）、既定 `--auth-mode bearer`（`WWW-Authenticate: Bearer`）、opt-in `--auth-mode oauth`（`SingleOwnerOAuthProvider`: DCR 無効・`redirect_uri` 厳格許可リスト・`hmac.compare_digest`・単回利用 PKCE S256・5回失敗/60秒ロックアウト・refresh rotation 上限 32・`DEVICELAB_API_TOKEN` 直接バイパス禁止）。
 - **端末体制・ヘルス切り分け**: [docs/ops/fleet-and-health-runbook.md](ops/fleet-and-health-runbook.md)
 - **Dogfooding・台帳トリアージ**: [docs/ops/dogfooding-and-triage-guide.md](ops/dogfooding-and-triage-guide.md)（および滞在向け補足 [docs/dogfooding_guide.md](dogfooding_guide.md)）
 - **リリース・セキュリティゲート**: [docs/ops/release-and-security-checklist.md](ops/release-and-security-checklist.md)

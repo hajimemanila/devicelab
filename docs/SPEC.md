@@ -1,6 +1,6 @@
 # DeviceLab 基準仕様（`docs/SPEC.md`）
 
-> 本書は、DeviceLab の全体像・公開契約・安全境界・ロードマップを一般の読者にも理解できる粒度でまとめた基準仕様です（詳細な技術設計正本はルート `SPEC.md`、手順書は `docs/ops/` を参照）。
+> 本書は、DeviceLab の公開契約・安全境界・ロードマップの **公開契約 SSOT** です（全体アーキテクチャ・内部設計詳細はルート [`SPEC.md`](../SPEC.md)、運用手順書は `docs/ops/` を参照）。
 
 ---
 
@@ -32,6 +32,10 @@ MCP（Model Context Protocol）サーバーは **32 ツール / 8 タグ**（`co
 - **機密情報の赤化（マスク）境界**:
   - `DeviceNotFoundError`・`normalize_mcp_result`・`open_app` 失敗辞書・`scripts/dogfood_capture.py` は、生シリアル（末尾 4 桁のみ可）・ホスト絶対パス（`/Users/...`）・Bearer トークン・LAN/Tailscale IP・URL クエリ秘密情報を出力前にマスクします。
   - 変更系 API は起動時 Bearer トークン認証を必須とし、物理電源操作（`DEVICELAB_ALLOW_WRITE`）およびシェル実行（`DEVICELAB_ALLOW_SHELL`）は既定で無効（`0`）です。
+- **Phase 13: `ToolAnnotations` ＆ 認証契約（MCP HTTP）**:
+  - **`ToolAnnotations`（32/32 完全付与）**: Read-Only 13 / Destructive 3（`hardware_vbus_cycle`, `disarm_watcher`, `dispatch_fleet_jobs`）/ Standard 16（`open_deep_link`・`web_sync_and_inspect` は `openWorldHint=True`）。
+  - **既定認証モード**: `--auth-mode bearer`（`WWW-Authenticate: Bearer`）を維持。
+  - **Opt-in OAuth 2.1（`--auth-mode oauth`, `SingleOwnerOAuthProvider`）**: DCR 無効化、`redirect_uri` 厳格許可リスト、`hmac.compare_digest` 検証、単回利用 PKCE S256、5回失敗/60秒ロックアウト、refresh token ローテーション（上限 32）、および `DEVICELAB_API_TOKEN` の `/mcp` 直接バイパス禁止（必須環境変数欠落時は Fail-Fast）。
 
 ---
 

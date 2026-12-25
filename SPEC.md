@@ -4,6 +4,7 @@
 - **改訂日**: 2026-12-22（PR #181 `d9f49d8` 反映・非 UI テスト `750` 件パス／Phase 11–12 Hardening Batch 1–7 完了：`a9c0fb7`、CI run `51069581354` 全 7 ジョブ `success`／Phase 9 Batch 1 `e413212`／Phase 8.3 `817cead`／Phase 8.2 `39c0b68` / `af8b187` / `8266e19`／Phase 8 / 8.1 `ad3b5fc` / `ecb0178` / `1f08c3b` / `e839020`）
 - **ステータス**: Phase 1–12 ＋ Hardening Batch 1–7 ＋ Batch A / B ＋ Automation 基盤完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **32 ツール / 8 タグ**・非 UI テスト 750 件パス）→ 運用・継続改善フェーズ
 - **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
+- **公開契約 SSOT**: [`docs/SPEC.md`](docs/SPEC.md)（MCP 32 ツール契約・`ToolAnnotations` 32/32・`--auth-mode bearer` / opt-in OAuth 2.1・赤化境界・Phase 1〜4 ロードマップ。本書 `SPEC.md` は全体アーキテクチャ・内部設計詳細を担当）
 - **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 32 ツール・接続設定・トラブルシュート早見表）
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
 

@@ -7,7 +7,8 @@
 ## 1. プロジェクト概要とSSOT
 
 - **プロダクト**: **DeviceLab** — 自宅の1〜10台の余剰スマホ・タブレット（Android / iPhone / iPad）をAIコーディングと並走するローカル実機検証コックピット（`Web QA`）兼、自然言語指示で複数端末へ並列タスクを振り分けるデバイスフリート基盤（`Fleet Dispatch`）。**モバイル実機向けハイブリッド Computer-Use ハーネス（Physical Device Execution Harness）** として、`Observation` / `Action` / `Guardrails` / `Lifecycle` の 4 層で Raw Computer-Use の弱点を吸収する。
-- **技術仕様SSOT**: `SPEC.md`（`devicelab_specification_v2.md`）
+- **全体アーキテクチャ詳細仕様**: `SPEC.md`（`devicelab_specification_v2.md`、内部設計・実機ガードレール詳細）
+- **公開契約 SSOT**: `docs/SPEC.md`（MCP 32 ツール契約・`ToolAnnotations`・認証/赤化境界・Phase 1〜4 ロードマップ）
 - **UIデザインSSOT**: `.stitch/DESIGN.md`
 
 ---
@@ -104,7 +105,7 @@
 ```bash
 # バックエンド依存・静的解析・テスト（実機不要 / MockFleetDriver）
 ruff check backend tests
-DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 750 件パス（261 deselected）
+DEVICELAB_DRIVER=mock pytest -q -m "not ui"   # 現行 >900 件パス（264 deselected）
 pytest -q tests/test_vision_and_workflow.py   # Phase 5 Vision / Workflow 契約検証
 
 # ローカルサーバー起動（ポート 8801、モックモード例）
