@@ -19,33 +19,6 @@
 
 実機ドッグフーディングと自動トリアージで弱点を切り分け、**Tests-Only PR で潜在欠陥を顕在化させてから最小差分の外科的修正へ繋ぐ** 自己進化サイクルで品質を維持しています。
 
-```mermaid
-flowchart TB
-  subgraph CYCLE["自己進化ループ（Dogfooding x Stitch Loop x CI）"]
-    direction LR
-    S1["1. 実機ドッグフーディング<br/>& Read-Only 監査"]
-    S2["2. 直列トリアージ<br/>(同一ファイル衝突を排除)"]
-    S3["3. Tests-Only PR<br/>(Stitch Loop 自動生成)"]
-    S4["4. 潜在欠陥の顕在化<br/>(テストが実バグを検知)"]
-    S5["5. 外科的 Hotfix<br/>(最小差分・非接触保護)"]
-    S6["6. CI / 本番反映<br/>& 次ループ基準更新"]
-
-    S1 --> S2 --> S3 --> S4 --> S5 --> S6
-    S6 -->|"新ベースラインで再監査"| S1
-  end
-
-  subgraph TH["Phase 11-12 実証ログ（TH-01 ~ TH-08）"]
-    direction TB
-    T1["Tests-Only PR #174 ~ #181<br/>TH-04 #174: ActionHistoryStore<br/>TH-03 #175: Native Workflow (+395 lines)<br/>TH-02 #176: WDA Proxy<br/>TH-01 #177: Fleet Batch v2<br/>TH-06 #178: Dogfood API<br/>TH-05 #179: Dogfood Capture<br/>TH-07 #180: Android Alert<br/>TH-08 #181: ActionPulseStore"]
-    T2["顕在化した実欠陥 10 件の修正（Batch 1-4）<br/>Batch 1 (f692d96 / 270e973): Store 2件<br/>Batch 2 (b7dcd0c): WDA Proxy 3件<br/>Batch 3 (2b96130): Fleet 2件<br/>Batch 4 (e9d8f46): API Server 3件"]
-    T1 --> T2
-  end
-
-  S3 -.-> T1
-  S5 -.-> T2
-  T2 -->|"Loop 3 へ接続<br/>PR #182 (LP-04) / PR #183 (LP-01)"| S6
-```
-
 | ID | 対象（弱点仮説） | 状態 | Tests-Only PR | 顕在化・関連修正 |
 | --- | --- | --- | --- | --- |
 | TH-01 | Fleet batch actions v2 failure tests | Merged (P1) | PR #177 | Batch 3 (`2b96130`): fleet 欠陥 2 件修正 |
