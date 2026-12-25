@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | **Observation（観測の正規化）** | 毎ステップ生画像を LLM へ送信しトークン消費・誤認識が増大 | 構造化 UI ツリー・dHash 差分（`get_screen_delta`）・Apple Vision OCR 座標 JSON（`get_semantic_view`）で変化量のみを軽量取得 |
 | **Action（操作の決定論化）** | ホーム復帰→起動→探索→タップの多段スクショ往復と遅延、ソフトキーボード誤タップ | `open_deep_link` / `batch_actions`（全 11 アクション）/ `run_native_workflow`（全 13 アクション）/ `tap_ocr_text`・`scroll_to_ocr_anchor`（`observe_delta` 対応）/ `input_text_safe` により 1 コール化・OS 差異吸収 |
-| **Guardrails（安全境界・機密隔離）** | OTP や破壊的操作・危険入力の境界が曖昧 | `{{otp}}` のローカル展開による AI 非露出、`Authorization: Bearer <token>`、`DEVICELAB_ALLOW_WRITE` / `DEVICELAB_ALLOW_SHELL` ゲート、失敗時の単一 HITL 発火 |
+| **Guardrails（安全境界・機密隔離）** | OTP や破壊的操作・危険入力の境界が曖昧 | `{{otp}}` のローカル展開による AI 非露出、`Authorization: Bearer <token>`、`DEVICELAB_ALLOW_WRITE` ゲート（`DEVICELAB_ALLOW_SHELL` は既定 `0` の予約済み環境変数・ホストシェル実行ツールなし）、失敗時の単一 HITL 発火 |
 | **Lifecycle（物理層の隠蔽）** | ケーブル瞬断・WDA 競合・再起動を AI が対処不能 | `scripts/start_wda.sh` の 5 秒 USB ホットプラグ監視、端末別 DerivedData 分離、WDA マップのアトミック更新と無再起動ホットリロード |
 
 ## Self-Evolving Loop (Dogfooding -> Tests-Only PR -> Surgical Fix)
@@ -95,7 +95,7 @@ DEVICELAB_DRIVER=mock pytest -q tests/test_vision_and_workflow.py
 
 - Mutating `/api/*` endpoints (including `POST /api/cockpit/focus`, `POST /api/devices/{serial}/notifications/wait`, and `POST /api/devices/{serial}/native-workflow`) require the startup `Authorization: Bearer <token>` (`DEVICELAB_API_TOKEN` or auto-generated at startup).
 - Hardware power/VBUS operations are disabled by default and require `DEVICELAB_ALLOW_WRITE=1`.
-- Shell execution gates (`DEVICELAB_ALLOW_SHELL`) default to `0`.
+- `DEVICELAB_ALLOW_SHELL` is a reserved environment variable (default `0`; `allow_shell()` in `backend/core/security.py` has zero callers and no host shell execution tool exists).
 - Physical device drivers live exclusively under `backend/core/drivers/` and are isolated from core fleet, audit bundle, MCP, and API layers.
 
 ## Documentation

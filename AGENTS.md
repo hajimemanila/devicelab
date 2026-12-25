@@ -36,7 +36,7 @@
 - **`127.0.0.1:8799` の使用禁止**: 既存サービス `ffp.devserver` が占有しているため干渉禁止。DeviceLab は **`8801` 以降**（API/UI: `8801`、MCP: `8802`）を使用する。
 - **公開リポジトリへの秘匿情報コミット禁止**: `~/.android/adbkey`、`adbkey.pub`、端末の実シリアル（例: `<device-serial>`）、ローカルLAN IP、実機スクリーンショット、`.env` を絶対にコミットしないこと。テストでは常にダミーシリアル（`mock-android-01` 等）を用いる。
 - **コマンドインジェクション防止**: `adb` / `uhubctl` / `scrcpy` の呼び出しに `shell=True` や文字列結合を使ってはならない。必ず引数リスト（`subprocess.run([...], shell=False)`）と入力バリデーションを通すこと。
-- **変更系・シェル系の権限ゲート**: 変更系REST APIは起動時生成の Bearer トークン認証を必須とし、破壊的操作・物理電源操作・シェル実行ツールは `DEVICELAB_ALLOW_WRITE` / `DEVICELAB_ALLOW_SHELL`（デフォルト `0`）の環境変数ゲートで保護すること。
+- **変更系・権限ゲート**: 変更系REST APIは起動時生成の Bearer トークン認証を必須とし、破壊的操作・物理電源操作は `DEVICELAB_ALLOW_WRITE`（デフォルト `0`）の環境変数ゲートで保護すること。なお `DEVICELAB_ALLOW_SHELL` は予約済み環境変数（デフォルト `0`、`backend/core/security.py` の `allow_shell()` は呼び出し元 0 件）であり、現行実装にホストシェル実行ツールは存在しない。
 
 ### 3.2 Android / HyperOS 4 / SDK 37 実装規約（`android_adb.py`）
 - `d.unlock()` は使用禁止（HyperOSで0/5失敗）。`KEYCODE_WAKEUP` + 縦スワイプ2回を使用する。
