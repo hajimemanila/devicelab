@@ -31,6 +31,7 @@ from backend.automations.watchers import (
     validate_and_build_watcher,
     watcher_from_dict,
 )
+from backend.core.errors import format_safe_exception
 from backend.core.models import DeviceStatus
 
 logger = logging.getLogger(__name__)
@@ -579,13 +580,14 @@ class AutomationRunner:
             result = await script.run(ctx)
         except Exception as exc:
             logger.warning("Automation %s failed on %s: %s", script_id, serial, exc)
-            rt.last_error = str(exc)
+            safe_error = format_safe_exception(exc)
+            rt.last_error = safe_error
             await self._event_store.append_async(
                 serial=serial,
                 source_id=script_id,
                 source_kind="plugin",
                 event_type="error",
-                summary=str(exc),
+                summary=safe_error,
                 metric_text=rt.metric_text,
                 details={"script_id": script_id},
                 timestamp=ts,

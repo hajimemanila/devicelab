@@ -359,7 +359,7 @@ class MockFleetDriver:
     def _require_device(self, serial: str) -> DeviceInfo:
         validate_serial(serial)
         if serial not in self._devices:
-            raise KeyError(f"Unknown device serial: {serial}")
+            raise KeyError("Unknown device serial")
         return self._devices[serial]
 
     async def list_devices(self) -> list[DeviceInfo]:

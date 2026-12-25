@@ -551,3 +551,99 @@ def test_mcp_main_injects_passive_automation_runner(
     assert runner._task is None
     assert runner._state_path == tmp_path / "automations_state.json"
     assert captured["transport"] == "stdio"
+
+
+@pytest.mark.asyncio
+async def test_crashing_automation_sanitizes_events_and_run_automation_once_returns_failure(
+    tmp_path: Path,
+) -> None:
+    from backend.core.audit_bundle import AuditBundleGenerator
+    from backend.core.drivers.mock_driver import MockFleetDriver
+    from backend.core.errors import ErrorCode
+    from backend.core.fleet import Fleet
+    from backend.core.orchestrator import FleetOrchestrator
+    from backend.mcp_server import create_mcp_server
+
+    raw_serial = "R5CW12345AB"
+    secret_path = "/Users/devuser/.devicelab/automation_secret.key"
+
+    class _CrashingValueAutomation(BaseAutomation):
+        id = "crash_val"
+        name = "Crash Value"
+        description = "Raises ValueError with secrets"
+        interval_sec = 30.0
+
+        async def run(self, ctx: AutomationContext) -> AutomationResult:
+            raise ValueError(
+                f"Bad token Bearer auto_secret_42 at {secret_path} for {raw_serial}"
+            )
+
+    class _CrashingRuntimeAutomation(BaseAutomation):
+        id = "crash_rt"
+        name = "Crash Runtime"
+        description = "Raises RuntimeError with secrets"
+        interval_sec = 30.0
+
+        async def run(self, ctx: AutomationContext) -> AutomationResult:
+            raise RuntimeError(f"Internal crash at {secret_path} Bearer hidden_tok_99")
+
+    driver = MockFleetDriver()
+    fleet = Fleet(driver)
+    orchestrator = FleetOrchestrator(fleet)
+    bundle_gen = AuditBundleGenerator(tmp_path / "audit")
+
+    class _FakeRuntime:
+        def __init__(self) -> None:
+            self.fleet = fleet
+
+    runner = AutomationRunner(
+        runtime=_FakeRuntime(),
+        preview_cache=OrderedDict(),
+        preview_cache_ttl_fn=lambda: 0.8,
+        is_ios_fn=lambda dev: False,
+        state_path=tmp_path / "crash_automations_state.json",
+        scripts=[_CrashingValueAutomation(), _CrashingRuntimeAutomation()],
+    )
+    mcp_auto = create_mcp_server(
+        fleet,
+        orchestrator,
+        bundle_gen,
+        include_tags={"automation"},
+        automation_runner=runner,
+    )
+
+    _, val_res = await mcp_auto.call_tool(
+        "run_automation_once",
+        {"serial": "mock-android-01", "script_id": "crash_val"},
+    )
+    assert val_res["ok"] is False
+    assert val_res["error_code"] == ErrorCode.DRIVER_ACTION_FAILED
+    assert val_res["retryable"] is True
+    assert val_res["recovery_hint"].strip()
+    assert val_res["state"]["last_error"] == val_res["error"]
+    for leaked in ("/Users/devuser", "auto_secret_42", raw_serial):
+        assert leaked not in json.dumps(val_res)
+
+    _, rt_res = await mcp_auto.call_tool(
+        "run_automation_once",
+        {"serial": "mock-android-01", "script_id": "crash_rt"},
+    )
+    assert rt_res["ok"] is False
+    assert rt_res["error_code"] == ErrorCode.DRIVER_ACTION_FAILED
+    assert rt_res["error"] == "RuntimeError"
+    assert rt_res["state"]["last_error"] == "RuntimeError"
+    assert "/Users/devuser" not in json.dumps(rt_res)
+    assert "hidden_tok_99" not in json.dumps(rt_res)
+
+    _, polled = await mcp_auto.call_tool(
+        "poll_automation_events",
+        {"serial": "mock-android-01", "limit": 10},
+    )
+    assert polled["ok"] is True
+    summaries = [ev["summary"] for ev in polled["events"] if ev["event_type"] == "error"]
+    assert len(summaries) == 2
+    assert "RuntimeError" in summaries
+    dumped_events = json.dumps(polled)
+    for leaked in ("/Users/devuser", "auto_secret_42", "hidden_tok_99", raw_serial):
+        assert leaked not in dumped_events
+

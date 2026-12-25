@@ -364,8 +364,9 @@ async def test_composite_driver_unknown_serial_raises_key_error() -> None:
     )
     composite = CompositeDeviceDriver([android, ios])
 
-    with pytest.raises(KeyError, match="Device not found: unknown-serial-99"):
+    with pytest.raises(KeyError, match="Device not found") as exc_unknown:
         await composite.take_screenshot("unknown-serial-99")
+    assert "unknown-serial-99" not in str(exc_unknown.value)
 
     # Refresh was attempted once for the unknown serial
     assert android.list_calls == 1

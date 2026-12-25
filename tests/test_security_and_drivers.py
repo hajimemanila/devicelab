@@ -639,8 +639,9 @@ async def test_android_adb_get_device_targets_single_serial_and_raises_when_miss
     assert {serial for serial, _ in calls} == {"mock-android-07"}
 
     calls.clear()
-    with pytest.raises(KeyError, match="Android device not connected: mock-android-99"):
+    with pytest.raises(KeyError, match="Android device not connected") as exc_missing:
         await driver.get_device("mock-android-99")
+    assert "mock-android-99" not in str(exc_missing.value)
     assert calls == []
 
 
@@ -702,13 +703,15 @@ async def test_android_adb_tap_and_swipe_issue_two_targeted_calls_only(
     ]
 
     calls.clear()
-    with pytest.raises(KeyError, match="Android device not connected: mock-android-99"):
+    with pytest.raises(KeyError, match="Android device not connected") as exc_tap:
         await driver.tap_coordinates("mock-android-99", 50.0, 50.0)
+    assert "mock-android-99" not in str(exc_tap.value)
     assert calls == [("mock-android-99", ("shell", "wm", "size"))]
 
     calls.clear()
-    with pytest.raises(KeyError, match="Android device not connected: mock-android-99"):
+    with pytest.raises(KeyError, match="Android device not connected") as exc_swipe:
         await driver.swipe("mock-android-99", 50.0, 70.0, 50.0, 30.0)
+    assert "mock-android-99" not in str(exc_swipe.value)
     assert calls == [("mock-android-99", ("shell", "wm", "size"))]
 
 

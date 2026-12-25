@@ -761,7 +761,7 @@ class AndroidAdbDriver:
         clean = validate_serial(serial)
         res = await self._adb(clean, "shell", "wm", "size")
         if res.returncode != 0:
-            raise KeyError(f"Android device not connected: {clean}")
+            raise KeyError("Android device not connected")
         return _parse_screen_size(res.stdout)
 
     async def _read_display_size(self, serial: str) -> tuple[int, int]:
@@ -772,7 +772,7 @@ class AndroidAdbDriver:
             self._adb(clean, "shell", "dumpsys", "window", "displays"),
         )
         if size_res.returncode != 0:
-            raise KeyError(f"Android device not connected: {clean}")
+            raise KeyError("Android device not connected")
         display_out = display_res.stdout if display_res.returncode == 0 else ""
         if not display_out.strip():
             with suppress(OSError, subprocess.SubprocessError):
@@ -901,7 +901,7 @@ class AndroidAdbDriver:
         for dev in raw_devices:
             if dev.serial == clean:
                 return await self._inspect_device(dev)
-        raise KeyError(f"Android device not connected: {clean}")
+        raise KeyError("Android device not connected")
 
     async def unlock(self, serial: str) -> None:
         """Unlock screen using KEYCODE_WAKEUP + 2 vertical swipes (HyperOS safe)."""

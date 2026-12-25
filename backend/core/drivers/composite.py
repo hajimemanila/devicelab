@@ -65,7 +65,7 @@ class CompositeDeviceDriver:
         driver = self._routing.get(serial)
         if driver is not None:
             return driver
-        raise KeyError(f"Device not found: {serial}")
+        raise KeyError("Device not found")
 
     async def get_device(self, serial: str) -> DeviceInfo:
         driver = await self._resolve_driver(serial)

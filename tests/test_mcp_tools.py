@@ -2137,6 +2137,89 @@ def test_stall_circuit_breaker_recovery_hint_mentions_reset_and_recovery_tools()
     assert "handle_alert" in hint
 
 
+async def test_mcp_failure_payloads_sanitize_tap_batch_and_keyboard_without_altering_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, fleet, mcp = make_mcp_stack(tmp_path, include_tags={"fleet", "vision", "native"})
+    serial = "mock-android-01"
+    raw_serial = "R5CW12345AB"
+    ios_udid = "00008130-001234567890001E"
+    sample_jwt = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiI0MiJ9."
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+
+    async def _leaky_tap(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "status": "error",
+            "error": (
+                f"Tap failed at /Users/devuser/wda.sock Bearer tap_secret_99 "
+                f"jwt={sample_jwt} on {raw_serial}"
+            ),
+            "reason": f"Proxy https://admin:pw123@127.0.0.1:8100/?api_key=k99 rejected {ios_udid}",
+        }
+
+    async def _leaky_batch(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "status": "failed",
+            "failed_step": 1,
+            "error": f"Step 1 failed at /Users/devuser/adb.log Bearer batch_tok_88 {raw_serial}",
+            "results": [
+                {
+                    "step": 1,
+                    "action": "tap_element",
+                    "result": {
+                        "ok": False,
+                        "error": f"Nested /Users/devuser/step.log {ios_udid}",
+                        "reason": f"Auth {sample_jwt}",
+                    },
+                }
+            ],
+        }
+
+    async def _leaky_kbd(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "status": "error",
+            "error": f"Keyboard hide failed /Users/devuser/kbd.log Bearer kbd_tok_77 {ios_udid}",
+        }
+
+    monkeypatch.setattr(fleet, "tap_element", _leaky_tap)
+    monkeypatch.setattr(fleet, "batch_actions", _leaky_batch)
+    monkeypatch.setattr(fleet, "set_soft_keyboard", _leaky_kbd)
+
+    _, tap_res = await mcp.call_tool("tap_element", {"serial": serial, "text": "Submit"})
+    _, batch_res = await mcp.call_tool(
+        "batch_actions",
+        {"serial": serial, "steps": [{"action": "tap", "text": "Submit"}]},
+    )
+    _, kbd_res = await mcp.call_tool("dismiss_keyboard", {"serial": serial})
+
+    for payload in (tap_res, batch_res, kbd_res):
+        assert payload["ok"] is False
+        assert payload["error_code"]
+        assert isinstance(payload["retryable"], bool)
+        assert payload["recovery_hint"].strip()
+        dumped = json.dumps(payload)
+        for leaked in (
+            "/Users/devuser",
+            "tap_secret_99",
+            "batch_tok_88",
+            "kbd_tok_77",
+            "admin:pw123",
+            "k99",
+            sample_jwt,
+            raw_serial,
+            ios_udid,
+        ):
+            assert leaked not in dumped
+
+
+
 
 
 

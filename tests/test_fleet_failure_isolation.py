@@ -844,9 +844,10 @@ async def test_composite_fleet_session_lock_cleanup_on_runtime_key_and_list_fail
     _assert_fleet_locks_empty(fleet)
 
     # 2. KeyError before lock allocation (unknown serial) and mid-session (device dropped)
-    with pytest.raises(KeyError, match="Device not found: unknown-composite-99"):
+    with pytest.raises(KeyError, match="Device not found") as exc_unknown:
         async with fleet.session("unknown-composite-99", "test_unknown"):
             pass
+    assert "unknown-composite-99" not in str(exc_unknown.value)
     _assert_fleet_locks_empty(fleet)
 
     async def drop_mid_session(serial: str) -> bytes:
@@ -870,9 +871,10 @@ async def test_composite_fleet_session_lock_cleanup_on_runtime_key_and_list_fail
 
         monkeypatch.setattr(failing_driver, "list_devices", fail_list)
 
-        with pytest.raises(KeyError, match=f"Device not found: {failing_serial}"):
+        with pytest.raises(KeyError, match="Device not found") as exc_cold:
             async with cold_fleet.session(failing_serial, "cold_fail_os"):
                 pass
+        assert failing_serial not in str(exc_cold.value)
         _assert_fleet_locks_empty(cold_fleet)
 
         async with cold_fleet.session(healthy_serial, "cold_healthy_os") as sess:
@@ -889,9 +891,10 @@ async def test_composite_fleet_session_lock_cleanup_on_runtime_key_and_list_fail
     monkeypatch.setattr(dead_android, "list_devices", fail_list_both)
     monkeypatch.setattr(dead_ios, "list_devices", fail_list_both)
 
-    with pytest.raises(KeyError, match="Device not found: mock-android-01"):
+    with pytest.raises(KeyError, match="Device not found") as exc_dead:
         async with dead_fleet.session("mock-android-01", "all_down"):
             pass
+    assert "mock-android-01" not in str(exc_dead.value)
     _assert_fleet_locks_empty(dead_fleet)
 
 
