@@ -102,6 +102,7 @@ DEVICELAB_DRIVER=mock python -m backend.mcp_server --transport streamable-http -
 - **端末別 DerivedData 分離**: `xcodebuild` に `-derivedDataPath "/tmp/devicelab-wda-dd/<udid>"` を付与し、複数 iOS 端末同時起動時のロック競合を回避。
 - **端末独立の状態管理・ポート割当**: `/tmp/devicelab-wda-state/<udid>/` で PID とポートスロットを管理し、未使用の最小スロット（`8100+idx` / `9100+idx`）を割当。1 台の子プロセス異常終了時も正常稼働中の他端末を道連れにせず単体再起動。
 - **無再起動ホットリロード**: マップファイル（`/tmp/devicelab_wda_map.json`）をアトミック置換で更新し、`backend/wda_proxy.py` が `os.stat()` で変化を検知して即時リロード（API サーバー再起動不要）。
+- **再起動後の確認ポイント**: `com.devicelab.wda` が起動しているにもかかわらず `wda_missing_tails` や `Empty reply from server` が続く場合は、`/tmp/devicelab-wda.log` で証明書の未信頼／期限切れ（`Developer App Certificate is not trusted`）を確認し、実機側 **設定 → 一般 → VPNとデバイス管理** で再信頼を行ってください。
 
 ## Checks
 
