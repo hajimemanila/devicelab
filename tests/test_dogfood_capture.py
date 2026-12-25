@@ -1797,3 +1797,277 @@ def test_write_json_private_creates_file_with_0600_and_o_nofollow(
         assert target.read_text(encoding="utf-8") == "original"
 
 
+def test_sanitize_text_and_value_cover_bare_jwt_lower_hex_serial_url_fragment_and_keys() -> None:
+    bare_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMTIzIn0.sig_part-9876-"
+    bearer_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJyb2xlIjoiYWRtaW4ifQ.bearerSig456"
+    lower_serial_1 = "a1b2c3d4e5f60718"
+    lower_serial_2 = "0123456789abcdef"
+    sample = "\n".join(
+        [
+            f"bare token {bare_jwt}.",
+            f"Authorization: Bearer {bearer_jwt}",
+            f"adb -s {lower_serial_1} shell and path /api/devices/{lower_serial_2}/wda/mjpeg",
+            "guards: deadbeef abcdefabcdefabcd 0123456789012345 fedcba9876543210fedcba9876543210",
+            "ffmpeg: frame= 12 fps=4.0 q=28.0 size=128kB yuv420p h264_videotoolbox 0x7f8b1c004a00",
+            "https://example.com/cb#access_token=frag_tok_123&id_token=frag_id_456&state=ok",
+            "https://example.com/app?safe=1#jwt=frag_jwt_789",
+        ]
+    )
+
+    cleaned = dc._sanitize_text(sample)
+
+    for leaked in (
+        bare_jwt,
+        bearer_jwt,
+        lower_serial_1,
+        lower_serial_2,
+        "frag_tok_123",
+        "frag_id_456",
+        "frag_jwt_789",
+    ):
+        assert leaked not in cleaned, f"Leaked value remained: {leaked}"
+
+    assert "bare token [REDACTED]." in cleaned
+    assert "Authorization: Bearer [REDACTED]" in cleaned
+    assert "adb -s ...0718 shell" in cleaned
+    assert "/api/devices/...cdef/wda/mjpeg" in cleaned
+    # False-positive guards stay intact
+    assert "deadbeef" in cleaned
+    assert "abcdefabcdefabcd" in cleaned
+    assert "0123456789012345" in cleaned
+    assert "fedcba9876543210fedcba9876543210" in cleaned
+    assert "frame= 12 fps=4.0 q=28.0 size=128kB yuv420p h264_videotoolbox 0x7f8b1c004a00" in cleaned
+    assert (
+        "https://example.com/cb#access_token=[REDACTED]&id_token=[REDACTED]&state=ok"
+        in cleaned
+    )
+    assert "https://example.com/app?safe=1#jwt=[REDACTED]" in cleaned
+
+    # Sensitive jwt and bearer dict keys (exact and compound)
+    sanitized_dict = dc._sanitize_value(
+        {
+            "jwt": "raw-jwt-value",
+            "bearer": "raw-bearer-value",
+            "user_jwt": "compound-jwt-value",
+            "auth_bearer": "compound-bearer-value",
+            "JWT": "upper-jwt-value",
+            "prompt_tokens": 42,
+            "total_tokens": 99,
+        }
+    )
+    for key in ("jwt", "bearer", "user_jwt", "auth_bearer", "JWT"):
+        assert sanitized_dict[key] == "[REDACTED]"
+    assert sanitized_dict["prompt_tokens"] == 42
+    assert sanitized_dict["total_tokens"] == 99
+
+
+def test_device_name_raw_serial_fallback_sanitized_in_start_and_finalize(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    raw_serial = "a1b2c3d4e5f60718"
+    dogfood_dir = tmp_path / "dogfood-device-name"
+    alive_pids: set[int] = set()
+
+    class _FakeProc:
+        pid = 84848
+
+    def _fake_launch(cmd: list[str], log_path: Path) -> _FakeProc:
+        alive_pids.add(84848)
+        rec_arg = next(p for p in cmd if p.startswith("--record="))
+        Path(rec_arg.split("=", 1)[1]).write_bytes(b"v" * 2048)
+        return _FakeProc()
+
+    fallback_devices = [
+        {"serial": raw_serial, "name": raw_serial, "os": "Android 15"},
+    ]
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(dogfood_dir))
+    monkeypatch.setattr(dc, "fetch_ephemeral_token", lambda _u: None)
+    monkeypatch.setattr(dc, "fetch_devices", lambda _u, token=None: fallback_devices)
+    monkeypatch.setattr(dc, "fetch_latest_seq", lambda _u, _s, token=None: 0)
+    monkeypatch.setattr(
+        dc,
+        "fetch_action_history_since",
+        lambda _u, _s, before, token=None: {
+            "serial_masked": "...0718",
+            "before_seq": before,
+            "after_seq": before,
+            "count": 0,
+            "failed_count": 0,
+            "max_elapsed_ms": 0,
+            "items": [],
+        },
+    )
+    monkeypatch.setattr(dc, "probe_video_duration_sec", lambda _p: 2.0)
+    monkeypatch.setattr(dc, "_launch_recorder", _fake_launch)
+    monkeypatch.setattr(dc, "_is_pid_alive", lambda pid: pid in alive_pids)
+    monkeypatch.setattr(dc, "_stop_pid", lambda pid: alive_pids.discard(pid))
+
+    assert dc.main(["start", "--device", "0718", "--task", "fallback-name"]) == 0
+    start_out = capsys.readouterr().out
+    assert raw_serial not in start_out
+    start_summary = json.loads(start_out)
+    assert start_summary["device_name"] == "...0718"
+
+    state_doc = json.loads((dogfood_dir / ".active_capture.json").read_text(encoding="utf-8"))
+    assert state_doc["device_name"] == "...0718"
+
+    # Also test direct _finalize_bundle with raw serial as device_name
+    assert dc.main(["stop"]) == 0
+    stop_out = capsys.readouterr().out
+    assert raw_serial not in stop_out
+    stop_summary = json.loads(stop_out)
+    assert stop_summary["device_name"] == "...0718"
+    meta_text = Path(stop_summary["meta_path"]).read_text(encoding="utf-8")
+    assert raw_serial not in meta_text
+    assert json.loads(meta_text)["device_name"] == "...0718"
+
+    direct_dir = tmp_path / "direct-bundle"
+    direct_dir.mkdir()
+    direct_rec = direct_dir / "recording.mp4"
+    direct_rec.write_bytes(b"v" * 2048)
+    direct_summary = dc._finalize_bundle(
+        out_dir=direct_dir,
+        recording_path=direct_rec,
+        task="direct-fallback",
+        platform="android",
+        device_name=raw_serial,
+        serial=raw_serial,
+        started_at="2026-01-01T00:00:00+00:00",
+        before_seq=0,
+        base_url="http://127.0.0.1:8801",
+        token=None,
+    )
+    assert direct_summary["device_name"] == "...0718"
+    direct_meta_text = (direct_dir / "meta.json").read_text(encoding="utf-8")
+    assert raw_serial not in direct_meta_text
+    assert json.loads(direct_meta_text)["device_name"] == "...0718"
+
+
+def test_cmd_start_stops_recorder_on_state_write_oserror_and_suppresses_cleanup_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dogfood_dir = tmp_path / "dogfood-write-fail"
+    signals_sent: list[signal.Signals] = []
+
+    class _FakeRecorder:
+        pid = 93939
+
+        def __init__(self, *, fail_cleanup: bool = False) -> None:
+            self._alive = True
+            self._fail_cleanup = fail_cleanup
+
+        def poll(self) -> int | None:
+            if self._fail_cleanup:
+                raise OSError("already exited")
+            return None if self._alive else 0
+
+        def send_signal(self, sig: signal.Signals) -> None:
+            signals_sent.append(sig)
+            self._alive = False
+
+        def terminate(self) -> None:
+            signals_sent.append(signal.SIGTERM)
+            self._alive = False
+
+        def kill(self) -> None:
+            signals_sent.append(signal.SIGKILL)
+            self._alive = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            self._alive = False
+            return 0
+
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(dogfood_dir))
+    monkeypatch.setattr(dc, "fetch_ephemeral_token", lambda _u: None)
+    monkeypatch.setattr(dc, "fetch_devices", lambda _u, token=None: _sample_devices())
+    monkeypatch.setattr(dc, "fetch_latest_seq", lambda _u, _s, token=None: 0)
+    monkeypatch.setattr(
+        dc,
+        "_write_json",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")),
+    )
+
+    # Case 1: active recorder is stopped when _write_json raises OSError
+    active_rec = _FakeRecorder()
+    monkeypatch.setattr(dc, "_launch_recorder", lambda _cmd, _log: active_rec)
+    with pytest.raises(OSError, match="disk full"):
+        dc.cmd_start(device_query="BBBB", task="write-fail", max_seconds=60)
+    assert active_rec._alive is False
+    assert signal.SIGINT in signals_sent
+
+    # Case 2: secondary OSError from already-exited recorder does not mask original write error
+    exited_rec = _FakeRecorder(fail_cleanup=True)
+    monkeypatch.setattr(dc, "_launch_recorder", lambda _cmd, _log: exited_rec)
+    with pytest.raises(OSError, match="disk full"):
+        dc.cmd_start(device_query="BBBB", task="write-fail-2", max_seconds=60)
+
+
+def test_read_private_json_text_and_state_commands_reject_symlinks_and_non_regular_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. _read_private_json_text uses O_NOFOLLOW and reads regular files
+    regular = tmp_path / "regular_state.json"
+    regular.write_text('{"pid": 123}', encoding="utf-8")
+    observed_flags: list[int] = []
+    real_open = os.open
+
+    def _spy_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        observed_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(dc.os, "open", _spy_open)
+    assert dc._read_private_json_text(regular) == '{"pid": 123}'
+    expected_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    assert len(observed_flags) == 1
+    assert (observed_flags[0] & expected_nofollow) == expected_nofollow
+    monkeypatch.setattr(dc.os, "open", real_open)
+
+    # 2. Symlinked .active_capture.json rejected by cmd_start and cmd_stop without reading target
+    dogfood_dir = tmp_path / "dogfood-symlink"
+    dogfood_dir.mkdir()
+    target = tmp_path / "secret_target.json"
+    target_content = json.dumps(
+        {
+            "pid": 12345,
+            "output_dir": str(tmp_path),
+            "recording_path": str(tmp_path / "rec.mp4"),
+        }
+    )
+    target.write_text(target_content, encoding="utf-8")
+    state_link = dogfood_dir / ".active_capture.json"
+    state_link.symlink_to(target)
+
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(dogfood_dir))
+    monkeypatch.setattr(
+        dc,
+        "_launch_recorder",
+        lambda *_a, **_kw: pytest.fail("recorder must not launch when state is a symlink"),
+    )
+
+    with pytest.raises(RuntimeError, match="Refusing symlink or non-regular"):
+        dc.cmd_start(device_query="BBBB", task="symlink-start", max_seconds=60)
+    assert target.exists()
+    assert target.read_text(encoding="utf-8") == target_content
+
+    with pytest.raises(RuntimeError, match="Refusing symlink or non-regular"):
+        dc.cmd_stop()
+    assert target.exists()
+    assert target.read_text(encoding="utf-8") == target_content
+
+    # 3. Non-regular directory at .active_capture.json is also rejected
+    dir_dogfood = tmp_path / "dogfood-dir-state"
+    dir_dogfood.mkdir()
+    (dir_dogfood / ".active_capture.json").mkdir()
+    monkeypatch.setenv("DEVICELAB_DOGFOOD_DIR", str(dir_dogfood))
+
+    with pytest.raises(RuntimeError, match="Refusing symlink or non-regular"):
+        dc.cmd_start(device_query="BBBB", task="dir-start", max_seconds=60)
+    with pytest.raises(RuntimeError, match="Refusing symlink or non-regular"):
+        dc.cmd_stop()
+
+
+

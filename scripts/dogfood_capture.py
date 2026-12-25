@@ -62,12 +62,19 @@ _ANDROID_USB_SERIAL_RE = re.compile(
     r"(?=[A-Z0-9]*\d)"
     r"[A-Z0-9]{8,20}\b"
 )
+_ANDROID_LOWER_HEX_SERIAL_RE = re.compile(
+    r"\b"
+    r"(?=[a-f0-9]{16}\b)"
+    r"(?=[a-f0-9]*[a-f])"
+    r"(?=[a-f0-9]*\d)"
+    r"[a-f0-9]{16}\b"
+)
 _INLINE_SERIAL_RE = re.compile(
     r"(?i)\b(serial(?:_number)?|udid|device_id)(\s*[:=]\s*)([A-Za-z0-9._:%-]{6,64})\b"
 )
 _URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@\"'`]+@)")
 _URL_QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:access_token|refresh_token|id_token|auth_token|token|"
+    r"(?i)([?&#](?:access_token|refresh_token|id_token|auth_token|token|"
     r"api_?key|secret|client_secret|password|passwd|pass|auth|authorization|"
     r"session_?id|cookie|sig|signature|key|jwt)=)"
     r"([^&#\s\"'`),;\]}]+)"
@@ -81,6 +88,11 @@ _BASIC_AUTH_RE = re.compile(
     r"[A-Za-z0-9+/]+={0,2}"
 )
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_BARE_JWT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])"
+    r"eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
+    r"(?![A-Za-z0-9_-])"
+)
 _X_API_KEY_RE = re.compile(r"(?i)\b(x-api-key)(\s*[:=]\s*)([^\s,;\"'&]+)")
 _COOKIE_HEADER_RE = re.compile(r"(?i)\b((?:Set-)?Cookie)(\s*:\s*)([^\r\n\"']+)")
 _SK_API_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b")
@@ -132,6 +144,8 @@ _SENSITIVE_KEY_EXACT = frozenset(
         "credentials",
         "credential",
         "session_id",
+        "jwt",
+        "bearer",
     }
 )
 _SENSITIVE_KEY_PARTS = frozenset(
@@ -147,6 +161,8 @@ _SENSITIVE_KEY_PARTS = frozenset(
         "dsn",
         "credential",
         "credentials",
+        "jwt",
+        "bearer",
     }
 )
 _SENSITIVE_KEY_SUFFIXES = (
@@ -267,6 +283,7 @@ def _sanitize_text(text: str, *, known_serials: tuple[str, ...] = ()) -> str:
     out = _AUTH_BASIC_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", out)
     out = _BASIC_AUTH_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", out)
     out = _BEARER_TOKEN_RE.sub(f"Bearer {_REDACTED}", out)
+    out = _BARE_JWT_RE.sub(_REDACTED, out)
     out = _X_API_KEY_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", out)
     out = _COOKIE_HEADER_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", out)
     out = _SK_API_KEY_RE.sub(_REDACTED, out)
@@ -274,6 +291,7 @@ def _sanitize_text(text: str, *, known_serials: tuple[str, ...] = ()) -> str:
     out = _GITHUB_PAT_RE.sub(_REDACTED, out)
     out = _GOOGLE_API_KEY_RE.sub(_REDACTED, out)
     out = _ANDROID_USB_SERIAL_RE.sub(lambda m: mask_serial(m.group(0)), out)
+    out = _ANDROID_LOWER_HEX_SERIAL_RE.sub(lambda m: mask_serial(m.group(0)), out)
     out = _USER_HOME_PATH_RE.sub("~", out)
     out = _ROOT_HOME_PATH_RE.sub("~", out)
     out = _WIN_USER_HOME_PATH_RE.sub("~", out)
@@ -773,6 +791,28 @@ def _write_json(path: Path, payload: dict[str, Any], *, private: bool = False) -
                 os.close(fd)
 
 
+def _read_private_json_text(path: Path) -> str:
+    if not hasattr(os, "O_NOFOLLOW") and path.is_symlink():
+        raise OSError(errno.ELOOP, "Refusing to follow symlink", str(path))
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "State file is not a regular file", str(path))
+        with os.fdopen(fd, "r", encoding="utf-8") as fp:
+            fd = -1
+            return fp.read()
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 def compute_recording_sync_meta(
     popen_at_epoch: float,
     recording_exited_at_epoch: float,
@@ -1056,7 +1096,7 @@ def _finalize_bundle(
     meta: dict[str, Any] = {
         "task": sanitize_task_slug(task, serial=serial),
         "platform": platform,
-        "device_name": device_name,
+        "device_name": _sanitize_value(device_name, serial=serial),
         "serial_masked": mask_serial(serial),
         "started_at": started_at,
         "ended_at": ended_at,
@@ -1247,10 +1287,18 @@ def cmd_start(
     out_root = output_root if output_root is not None else get_dogfood_root()
     state_path = get_active_state_path(out_root)
 
-    if state_path.exists():
+    if state_path.exists() or state_path.is_symlink():
         try:
-            loaded = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            raw_state_text = _read_private_json_text(state_path)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EINVAL) or state_path.is_symlink():
+                raise RuntimeError(
+                    f"Refusing symlink or non-regular .active_capture.json: {exc}"
+                ) from exc
+            raw_state_text = ""
+        try:
+            loaded = json.loads(raw_state_text) if raw_state_text else {}
+        except ValueError:
             loaded = {}
         existing = loaded if isinstance(loaded, dict) else {}
         existing_pid = _parse_state_pid(existing.get("pid"))
@@ -1278,31 +1326,42 @@ def cmd_start(
     started_at = datetime.now(UTC).isoformat()
     popen_at_epoch = round(time.time(), 3)
     rec_proc = _launch_recorder(rec_cmd, log_path)
-    if dev["platform"] == "ios":
-        _wait_for_first_frame(log_path, rec_proc)
+    try:
+        if dev["platform"] == "ios":
+            _wait_for_first_frame(log_path, rec_proc)
 
-    state_payload: dict[str, Any] = {
-        "pid": int(rec_proc.pid),
-        "task": sanitize_task_slug(task, serial=dev["serial"]),
-        "platform": dev["platform"],
-        "device_name": dev["name"],
-        "serial": dev["serial"],
-        "serial_masked": dev["serial_masked"],
-        "started_at": started_at,
-        "popen_at_epoch": popen_at_epoch,
-        "max_seconds": bounded_sec,
-        "before_seq": int(before_seq),
-        "output_dir": str(out_dir),
-        "recording_path": str(recording_path),
-        "base_url": root_url,
-    }
-    sanitized_prompt = (
-        _sanitize_value(prompt, serial=dev["serial"]) if prompt is not None else None
-    )
-    clean_prompt = _truncate_text(sanitized_prompt, max_len=4000)
-    if clean_prompt is not None:
-        state_payload["prompt"] = clean_prompt
-    _write_json(state_path, state_payload, private=True)
+        sanitized_device_name = _sanitize_value(dev["name"], serial=dev["serial"])
+        state_payload: dict[str, Any] = {
+            "pid": int(rec_proc.pid),
+            "task": sanitize_task_slug(task, serial=dev["serial"]),
+            "platform": dev["platform"],
+            "device_name": sanitized_device_name,
+            "serial": dev["serial"],
+            "serial_masked": dev["serial_masked"],
+            "started_at": started_at,
+            "popen_at_epoch": popen_at_epoch,
+            "max_seconds": bounded_sec,
+            "before_seq": int(before_seq),
+            "output_dir": str(out_dir),
+            "recording_path": str(recording_path),
+            "base_url": root_url,
+        }
+        sanitized_prompt = (
+            _sanitize_value(prompt, serial=dev["serial"]) if prompt is not None else None
+        )
+        clean_prompt = _truncate_text(sanitized_prompt, max_len=4000)
+        if clean_prompt is not None:
+            state_payload["prompt"] = clean_prompt
+        _write_json(state_path, state_payload, private=True)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            if hasattr(rec_proc, "poll") and hasattr(rec_proc, "wait"):
+                _stop_popen(rec_proc)
+            elif hasattr(rec_proc, "terminate"):
+                rec_proc.terminate()
+            elif hasattr(rec_proc, "kill"):
+                rec_proc.kill()
+        raise
 
     return {
         "status": "recording",
@@ -1329,12 +1388,23 @@ def cmd_stop(
 ) -> dict[str, Any]:
     out_root = output_root if output_root is not None else get_dogfood_root()
     state_path = get_active_state_path(out_root)
-    if not state_path.exists():
+    if not state_path.exists() and not state_path.is_symlink():
         raise RuntimeError("No active capture found (.active_capture.json missing)")
 
     try:
-        loaded_state = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        raw_state_text = _read_private_json_text(state_path)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EINVAL) or state_path.is_symlink():
+            raise RuntimeError(
+                f"Refusing symlink or non-regular .active_capture.json: {exc}"
+            ) from exc
+        with contextlib.suppress(OSError):
+            state_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Corrupt .active_capture.json removed: {exc}") from exc
+
+    try:
+        loaded_state = json.loads(raw_state_text)
+    except ValueError as exc:
         with contextlib.suppress(OSError):
             state_path.unlink(missing_ok=True)
         raise RuntimeError(f"Corrupt .active_capture.json removed: {exc}") from exc
