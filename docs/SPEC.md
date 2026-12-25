@@ -44,19 +44,34 @@ MCP（Model Context Protocol）サーバーは **32 ツール / 8 タグ**（`co
 
 ---
 
-## 4. ロードマップ
+## 4. ロードマップとフェーズ別受け入れ基準（Exit Criteria）
 
 ```mermaid
 flowchart LR
-  P1["Phase 1: 硬化完了<br/>PR #197-#200<br/>赤化・エイリアス・WDA分類"]
-  P2["Phase 2: 年末年始リモート観測<br/>2026-12-27〜2027-01-02<br/>持ち出し2台＋留守番3台"]
-  P3["Phase 3: 帰着後トリアージ<br/>INS-05 再評価<br/>蓄積 JSONL から次ループ設計"]
-  P1 --> P2 --> P3
+  P1["Phase 1: ベースライン凍結<br/>〜2026-12-26"]
+  P2["Phase 2: 滞在観測<br/>2026-12-27〜2027-01-02"]
+  P3["Phase 3: INS-05 再評価<br/>2027-01-03〜"]
+  P4["Phase 4: 次期ループ着手<br/>core 蓄積後"]
+  P1 --> P2 --> P3 --> P4
 ```
 
-1. **完了済み（ベースライン）**: PR #197〜#200（`SUG-NEW-01`〜`04`）によるエラー赤化・`dogfood_capture` 硬化・6 ツール横断エイリアス統一・`_adb_checked` / WDA エラー分類。
-2. **進行中（2026-12-27〜2027-01-02）**: 郊外滞在での持ち出し 2 台（Redmi Note 17 Pro Max / Xiaomi Pad mini）による実戦ドッグフーディングと、M4 Mac mini 留守番 3 台（iPhone 12 Pro / M1 iPad / Xiaomi 15）の安定稼働観測。
-3. **次フェーズ（帰着後）**: `docs/dogfood_backlog.jsonl` に蓄積した `status: "open", target: "core"` レコードの再現性確認、`INS-05` の再評価、および新規カスタム改善ループの設計・投入。
+- **Phase 1（滞在前ベースライン凍結・〜2026-12-26）**:
+  - `origin/main` とローカル整合、保護スコープ（`backend/`, `frontend/`, `tests/`, `scripts/`, `.github/`）非接触。
+  - `/api/health` / `/api/devices` で留守番 3 台（`iPhone 12 Pro` / `M1 iPad` / `Xiaomi 15`）の `online_count == 3` 維持。
+  - 回復契約・エイリアス解決テスト（`test_recovery_contract.py`, `test_fleet_device_alias_resolution.py`）全 pass。
+  - `scripts/manage_dogfood_backlog.py validate` OK（`docs/dogfood_backlog.jsonl` 整合維持）。
+- **Phase 2（滞在観測・2026-12-27〜2027-01-02）**:
+  - 持ち出し 2 台（`Redmi Note 17 Pro Max` / `Xiaomi Pad mini`）で非破壊観測を実施。
+  - `dogfood-jsonl-emitter` 経由で `DF-YYYYMMDD-NNN` の 1 行 JSONL を記録し、機密マスク（末尾 4 桁・相対パス・トークン除外）を徹底。
+  - 事象を `core` / `docs` / 端末・環境（または `skill` / `recipe`）へタグ付けして蓄積する。
+- **Phase 3（帰着後 `INS-05` 再評価・2027-01-03〜）**:
+  - **昇格トリガー**: 滞在中に `list_apps`（`webapk_metadata`）の誤認・障害が発生したか、一括スキーマ変更を実施するタイミングのみ昇格。
+  - **非昇格基準**: 上記トリガーに該当しなければ `Hold (P3)` 据え置きを維持。
+  - **修正時の完了条件**: `len(TOOL_TAGS) == 32` を厳守し、既存契約テスト全 pass。
+- **Phase 4（次期カスタム Stitch Loop 着手ゲート）**:
+  - `status: "open", target: "core"` レコードが一定件数蓄積し、再現手順が明文化されていること。
+  - 非接触スコープを明確に分離し、`hermes-pilot-three-node-graph` の凍結を維持すること。
+  - PR 審査・還元は `Stitch_PR_Triage` フローへ統合すること。
 
 ---
 
