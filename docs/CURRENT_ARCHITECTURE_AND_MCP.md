@@ -308,3 +308,15 @@ DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workfl
   - `backend/core/drivers/ios_webkit.py`、`backend/wda_proxy.py`、`scripts/start_wda.sh`
   - `~/.devicelab/wifi_targets.json` の Git コミット、およびポート `8799` へのアクセス・バインド
   - USB の抜き差し・ポート移動では `com.devicelab.wda` / `com.devicelab.server` の再起動は原則不要です。`scripts/start_wda.sh` 自体の不具合・設定変更や USB 層認識後の起動不能時のみ、`/tmp/devicelab_wda_map.json` と `/api/devices/<udid>/wda/status` を Read-Only 確認の上、明示承認がある場合のみ `com.devicelab.wda` 単体を扱います。
+
+
+## 7. ドッグフーディング運用ステータス（2026-12-25 時点）
+
+- **最新基準コミット**: `86a138e`（PR #191〜#196 および `open_app` 失敗辞書のシリアルマスク反映済み）
+- **INS-01〜INS-08**: 6件 Merged、1件 Drop（`INS-04`）、1件 Hold（`INS-05`）
+- **台帳・検証ツール**:
+  - `docs/dogfood_backlog.jsonl`（JSONL 台帳、初期 0 行）
+  - `scripts/manage_dogfood_backlog.py`（`validate` / `append` / `set-status` のアトミック操作）
+  - `dogfood-jsonl-emitter`（評価スレッドからの 1行 JSONL 出力）
+- **参照テンプレ**: `hermes-pilot-three-node-graph` は **凍結・参照テンプレ（未反映）**
+- **詳細ガイド**: [docs/dogfooding_guide.md](dogfooding_guide.md)（2026-12-27〜2027-01-02 郊外滞在・2台持ち出し運用）
