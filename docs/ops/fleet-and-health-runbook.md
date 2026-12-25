@@ -65,6 +65,7 @@
 - **ログ確認と単発復旧**:
   1. `launchctl list` で `com.devicelab.server` の生存・終了コードを確認し、`~/Library/Logs/devicelab.err.log` の末尾を確認する（シリアル・トークン・絶対パスはマスク）。
   2. 明示承認後、`./scripts/restart_service.sh` で `com.devicelab.server` のみを **1 回限り** 再起動する。
+     - `./scripts/restart_service.sh` は `com.devicelab.server` がロード済みなら `launchctl kickstart -k` を実行し、未ロード時のみ `launchctl bootstrap` にフォールバックする。LaunchAgent plist の環境変数を編集した場合は `kickstart -k` では反映されないため、`plutil -lint` 検証後に `launchctl bootout` → `launchctl bootstrap` を実行すること。
 - **復帰後のヘルス再確認**:
   - `GET http://127.0.0.1:8801/api/health` が HTTP `200` を返し、`GET http://127.0.0.1:8801/api/devices` で期待台数（留守番期間 `3` 台）が列挙されることを確認する。
 

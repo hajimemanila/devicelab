@@ -202,7 +202,7 @@ devicelab/
 
 ### 4.2 UHID・物理電源モジュール規約
 - **UHID 補助入力**: `INJECT_EVENTS` をブロックするアプリや IME 入力の補助として `scrcpy --no-video --no-audio -KM`（`/dev/uhid`）をオプション対応する。
-- **物理 Watchdog ＆ 80% 充電制御（ハードウェアモジュール）**: `uhubctl`（`libusb >= 1.0.30`）＋ PPPS 対応 USB ハブ（例: Plugable `USB3-HUB7BC` 等）により、バッテリー残量 >= 80% で VBUS 遮断・<= 50% で再給電、ADB 心拍途絶時に `uhubctl -a cycle -d 3` による復旧、および `adb shell cmd thermalservice headroom 10` による熱監視を行う。
+- **物理 Watchdog ＆ 80% 充電制御（ハードウェアモジュール）**: `uhubctl`（`libusb >= 1.0.30`）＋ PPPS 対応 USB ハブ（例: Plugable `USB3-HUB7BC` 等）により、バッテリー残量 >= 80% で VBUS 遮断・<= 50% で再給電、ADB 心拍途絶時に `uhubctl -l <ppps-hub> -p <port> -a cycle -d 3` による対象ポート限定復旧、および `adb shell cmd thermalservice headroom 10` による熱監視を行う（PPPS 事前確認・`ganged` ハブ除外・明示承認ルールは [`docs/ops/fleet-and-health-runbook.md`](docs/ops/fleet-and-health-runbook.md) §3・§4.3 を参照）。
 
 ### 4.3 iOS / iPadOS（異 OS 統合制御）
 - `pymobiledevice3`（トンネル・スクショ）＋ `ios-webkit-debug-proxy`（WebKit Inspector・ポート `9221`、プロキシ `9222-9232`）および複数 UDID 別ポート分離 WDA（`8100+i` / MJPEG `9100+i`、`/tmp/devicelab_wda_map.json`、`WdaProxyRegistry` の Fail-Closed HTTP `503` ガード）を `IosWebKitDriver` で抽象化し、`CompositeDriver` 経由で Android と共通のインターフェース（俯瞰監視・Live Touch・URL 検証・スクショ）としてコア UI および MCP へ提供する。
