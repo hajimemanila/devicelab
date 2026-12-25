@@ -5,6 +5,13 @@
 - **持ち出し端末（2台のみ）**:
   - **Redmi Note 17 Pro Max**（Android）
   - **Xiaomi Pad mini**（Android）
+- **留守番端末（M4 Mac mini 常時接続・3台）**:
+  - **iPhone 12 Pro**（iOS）
+  - **M1 iPad**（iPadOS）
+  - **Xiaomi 15**（Android）
+- **ヘルス／台数切り分け基準**:
+  - 持ち出し 2 台が離脱している期間、`/api/health` および `/api/devices` の正常オンライン基準は **3台**（留守番 3 台）となる。過去の **4台** 表示との差分は、持ち出し端末の離脱（および USB 配線状態）を前提に切り分ける。
+  - 留守番機の監視観点：iOS/iPadOS 機は WDA 応答・エイリアス解決、Android 機（Xiaomi 15）は ADB 接続状態・`list_apps` 応答を確認する。
 - **常時稼働ホスト**: M4 Mac mini（`~/devicelab`、`com.devicelab.server` 稼働、Tailscale 経由でアクセス）
 - **基準コミット**: `86a138e`（PR #191〜#196 および `open_app` 失敗辞書のシリアルマスク反映済み）
 - **カスタムループ状態**: 新規カスタムループの構築・起動は今回は未着手（滞在中の蓄積後に別バッチで設計・投入）
