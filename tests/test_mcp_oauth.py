@@ -10,9 +10,12 @@ from mcp.server.auth.provider import AuthorizationParams, AuthorizeError, TokenE
 from pydantic import AnyUrl
 
 from backend.core.mcp_oauth import (
+    OAUTH_APPROVAL_CSP,
     OAuthConfig,
     SingleOwnerOAuthProvider,
+    approval_response_headers,
     load_oauth_config_from_env,
+    validate_oauth_issuer_url,
 )
 
 
@@ -125,3 +128,90 @@ async def test_oauth_refresh_rotation_cap_and_lockout() -> None:
     rotated = await provider.exchange_refresh_token(client, rt_latest, [])
     assert rotated.refresh_token != issued[2]
     assert await provider.load_refresh_token(client, issued[2]) is None
+
+
+def test_validate_oauth_issuer_url_https_and_loopback_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DEVICELAB_OAUTH_ALLOW_HTTP_LOOPBACK", raising=False)
+    assert validate_oauth_issuer_url("https://mcp.example.com/") == "https://mcp.example.com"
+
+    with pytest.raises(ValueError, match="https://"):
+        validate_oauth_issuer_url("http://mcp.example.com")
+    with pytest.raises(ValueError, match="https://"):
+        validate_oauth_issuer_url("http://127.0.0.1:8802")
+
+    monkeypatch.setenv("DEVICELAB_OAUTH_ALLOW_HTTP_LOOPBACK", "1")
+    assert validate_oauth_issuer_url("http://127.0.0.1:8802/") == "http://127.0.0.1:8802"
+    assert validate_oauth_issuer_url("http://localhost:8802") == "http://localhost:8802"
+    with pytest.raises(ValueError, match="https://"):
+        validate_oauth_issuer_url("http://192.168.1.10:8802")
+
+
+@pytest.mark.asyncio
+async def test_oauth_strict_csp_approval_form_csrf_and_lockout() -> None:
+    now = [3000.0]
+    provider = SingleOwnerOAuthProvider(_make_config(), clock=lambda: now[0])
+    client = await provider.get_client("devicelab-owner")
+    assert client is not None
+
+    headers = approval_response_headers()
+    assert headers["Content-Security-Policy"] == OAUTH_APPROVAL_CSP
+    assert "script-src 'none'" in headers["Content-Security-Policy"]
+    assert headers["X-Frame-Options"] == "DENY"
+
+    verifier, challenge = _pkce_pair()
+    nonce, body = provider.create_approval_challenge(
+        client_id="devicelab-owner",
+        redirect_uri="https://example.com/oauth/callback",
+        code_challenge=challenge,
+        state="st-1",
+    )
+    assert "<script" not in body.lower()
+    assert f"value='{nonce}'" in body
+
+    # Bad CSRF nonce -> 403
+    st_bad_nonce, _ = provider.complete_approval_challenge(
+        csrf_nonce="wrong-nonce", operator_token="operator-api-token-value"
+    )
+    assert st_bad_nonce == 403
+
+    # Valid CSRF nonce + valid operator token -> 302 with single-use PKCE auth code
+    st_ok, payload_ok = provider.complete_approval_challenge(
+        csrf_nonce=nonce, operator_token="operator-api-token-value"
+    )
+    assert st_ok == 302
+    loc = payload_ok["Location"]
+    assert loc.startswith("https://example.com/oauth/callback?code=")
+    assert "&state=st-1" in loc
+    code_str = loc.split("code=", 1)[1].split("&", 1)[0]
+    code_obj = await provider.load_authorization_code(client, code_str)
+    assert code_obj is not None
+    tok = await provider.exchange_authorization_code(client, code_obj, code_verifier=verifier)
+    assert tok.access_token
+
+    # Reusing the same CSRF nonce fails (403)
+    st_reuse, _ = provider.complete_approval_challenge(
+        csrf_nonce=nonce, operator_token="operator-api-token-value"
+    )
+    assert st_reuse == 403
+
+    # 5 consecutive failures trigger 60s lockout (429)
+    provider._reset_failures()
+    for _ in range(4):
+        n_i, _ = provider.create_approval_challenge(
+            client_id="devicelab-owner",
+            redirect_uri="https://example.com/oauth/callback",
+            code_challenge=challenge,
+        )
+        st_i, _ = provider.complete_approval_challenge(
+            csrf_nonce=n_i, operator_token="wrong-token"
+        )
+        assert st_i == 403
+    n5, _ = provider.create_approval_challenge(
+        client_id="devicelab-owner",
+        redirect_uri="https://example.com/oauth/callback",
+        code_challenge=challenge,
+    )
+    st5, _ = provider.complete_approval_challenge(csrf_nonce=n5, operator_token="wrong-token")
+    assert st5 == 429
