@@ -1,5 +1,7 @@
 # Dogfooding 運用ガイド（2026-12-27〜2027-01-02 郊外滞在向け）
 
+> 基準仕様・ロードマップは [docs/SPEC.md](SPEC.md)、役割別の標準手順は [docs/ops/fleet-and-health-runbook.md](ops/fleet-and-health-runbook.md) / [docs/ops/dogfooding-and-triage-guide.md](ops/dogfooding-and-triage-guide.md) / [docs/ops/release-and-security-checklist.md](ops/release-and-security-checklist.md) を正本とします。
+
 ## 1. 滞在前提・環境構成
 - **期間**: 2026-12-27〜2027-01-02（6泊7日、郊外リモート）
 - **持ち出し端末（2台のみ）**:
