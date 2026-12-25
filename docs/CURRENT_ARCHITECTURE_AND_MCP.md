@@ -1,6 +1,6 @@
 # DeviceLab 現行構成・MCP・接続設定リファレンス
 
-> 本ドキュメントは `main`（MCP **32 ツール / 8 タグ**、`batch_actions` 11 アクション、`run_native_workflow` 13 アクション、Action History SQLite WAL、`ToolAnnotations` 32/32、および現行稼働構成）に基づく実運用リファレンスであり、**全 32 MCP ツールカタログおよび非接触・再起動基準の正本**です。
+> 本ドキュメントは `main`（MCP **32 ツール / 8 タグ**、`batch_actions` 11 アクション、`run_native_workflow` 13 アクション、Action History SQLite WAL、`ToolAnnotations` 32/32、および現行稼働構成）に基づく実運用リファレンスであり、**全 32 MCP ツールカタログ・標準 20 `ErrorCode` リファレンス・非接触／再起動基準の正本**です。
 > 秘匿情報（Bearer トークン・API キー・実シリアル・実 LAN / Tailscale IP）は一切含みません。
 
 ---
@@ -75,7 +75,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 - `vision` / `automation` / `native` タグは完全分離されており、`--include-tags qa,fleet` 指定時には混入しません。
 - `mcp_server.py:main()` は `.start()` を呼ばないパッシブな `AutomationRunner` を注入するため、`api_server.py` と二重のバックグラウンド監視ループは発生しません。
 - HTTP / SSE トランスポートは `BearerAuthMiddleware` により定数時間比較の Bearer トークン検証を必須化（未認証・不正トークンは HTTP `401` / WS `1008`）。
-- 破壊的・電源・シェル系操作は `DEVICELAB_ALLOW_WRITE` / `DEVICELAB_ALLOW_SHELL`（既定 `0`）の環境変数ゲートで保護されます。
+- 破壊的・電源系操作は `DEVICELAB_ALLOW_WRITE`（既定 `0`）の環境変数ゲートで保護されます。なお `DEVICELAB_ALLOW_SHELL` は予約済み環境変数（既定 `0`、`backend/core/security.py` の `allow_shell()` は呼び出し元 0 件）であり、現行実装にホストシェル実行ツールは存在しません。
 
 ### 2.2 登録ツール一覧（全 32 ツール / 8 タグ）
 
@@ -120,7 +120,8 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | --- | --- |
 | `DEVICELAB_DRIVER` | `mock` / `android` / `ios` / `hybrid` |
 | `DEVICELAB_API_TOKEN` | REST API / HTTP MCP 用 Bearer トークン |
-| `DEVICELAB_ALLOW_WRITE` / `DEVICELAB_ALLOW_SHELL` | 書き込み・シェル実行ゲート（既定 `0`） |
+| `DEVICELAB_ALLOW_WRITE` | 書き込み・物理電源操作ゲート（既定 `0`） |
+| `DEVICELAB_ALLOW_SHELL` | 予約済み環境変数（既定 `0`、`backend/core/security.py` の `allow_shell()` は呼び出し元 0 件・ホストシェル実行ツールなし） |
 | `DEVICELAB_OUTPUT_DIR` / `DEVICELAB_MAX_AUDIT_BUNDLES` / `DEVICELAB_MAX_AUDIT_BYTES` | 監査バンドル出力先・保持上限 |
 | `DEVICELAB_SCREENSHOT_CONCURRENCY` / `DEVICELAB_IOS_SCREENSHOT_CONCURRENCY` | スクショ同時取得数上限 |
 | `DEVICELAB_SCRCPY_EMBED_BASE_URL` | `ws-scrcpy-web` 埋め込みベース URL |
@@ -168,6 +169,33 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
     - `ContextVar` で二重発火を抑止。Android `tap_element` は `bounds` 取得成功時はパルス発火（`el.info` 取得失敗時はスキップ、`tap_coordinates` / `tap_ocr_text` / `swipe` は発火）。
     - 描画層は `.card-tap-overlay` と分離した兄弟レイヤー `.action-pulse-layer`（Overview / Fleet タイルおよび iOS Live Touch `.live-touch-wda__viewport`、Android `#liveTouchIframe` 非接触、1 レイヤー上限 6 件、自動破棄）。
 - **Android / HyperOS 4 / SDK 37 ドライバ規約**：ロック解除・文字入力・UI ツリー圧縮・Chrome CDP・Overview `F5` リロード等の正本は [`AGENTS.md`](../AGENTS.md) §3.2 を参照してください。
+
+### 2.5 標準 `ErrorCode` リファレンス（全 20 コード・正本）
+
+Fleet・ドライバ・MCP 失敗応答（`ok: false`）が返す小文字 snake_case のワイヤ `error_code`（正本実装：`backend/core/errors.py` の `ErrorCode` / `_DEFAULT_RETRYABLE` / `_DEFAULT_HINTS`）の全 20 コード一覧です。ハードウェア・WDA 障害の手動切り分けラベル（`AUTH_TRUST_REQUIRED` / `ENUM_LOST` / `API_DOWN`）との対応および実機復旧手順は [`docs/ops/fleet-and-health-runbook.md`](ops/fleet-and-health-runbook.md) §4 を参照してください。
+
+| `error_code`（ワイヤ値） | 既定 `retryable` | リカバリ指針（`_DEFAULT_HINTS` 準拠） |
+| --- | --- | --- |
+| `invalid_argument` | `false` | スキーマに従って不正または欠落したツール引数を修正し、再実行する。 |
+| `permission_denied` | `false` | 書き込み系・ハードウェア電源ツールを呼び出す前に、サーバー側で `DEVICELAB_ALLOW_WRITE=1` を設定する。 |
+| `automation_not_configured` | `false` | Automation ツール呼び出し前に `AutomationRunner` を構成してサーバーを起動する。 |
+| `unsupported_operation` | `false` | 対象プラットフォームでサポートされる代替手段（OCR タップ・Deep Link・既知 Bundle ID 等）を使用する。 |
+| `element_not_found` | `true` | `visible_candidates` を確認し、スクロールして対象を表示するかセレクタを絞り込んで再試行する。 |
+| `anchor_not_found` | `true` | `visible_candidates` で表示中のアンカーラベルを確認するか、スクロール後に `near_text` を再試行する。 |
+| `ocr_target_not_found` | `true` | `visible_candidates` を確認し、OCR 正規表現や `min_confidence` を緩和するかスクロールして再試行する。 |
+| `scroll_end_reached` | `false` | スクロール末端まで対象が見つからなかったため、画面状態を確認するか逆方向へ探索する。 |
+| `wait_timeout` | `true` | `visible_candidates` またはスクショで画面状態を確認し、タイムアウト延長またはセレクタ更新で再試行する。 |
+| `screen_settle_timeout` | `true` | タイムアウト後も画面アニメーションが継続しているため、best-effort で続行するか `timeout_sec` / `diff_threshold` を引き上げて再試行する。 |
+| `flag_secure_blocked` | `false` | アプリが `FLAG_SECURE` 保護画面を表示中のため、HITL（Live Touch）で人間へ引き継ぐ。 |
+| `stall_circuit_breaker` | `false` | 反復操作で画面変化がないため、`open_app` / `open_deep_link` / `dismiss_keyboard` / `handle_alert` で回復するか、`reset_stall=True` で別戦略を再試行する（または HITL へエスカレーション）。 |
+| `workflow_step_failed` | `true` | `failed_step_index`・`failed_step_number`・`remaining_steps` を確認してワークフローを修正または再開する。 |
+| `batch_step_failed` | `true` | `failed_step_index`・`failed_step_number`・`remaining_steps` を確認して残りのバッチ操作を修正または再開する。 |
+| `driver_screenshot_failed` | `true` | USB／端末接続およびスクショ取得ツールを確認したうえでスクショ取得を再試行する。 |
+| `driver_wda_unavailable` | `true` | 対象 iOS 端末の WebDriverAgent 稼働・疎通を確認して再試行する（手順は [`docs/ops/fleet-and-health-runbook.md`](ops/fleet-and-health-runbook.md) §4.2）。 |
+| `driver_action_failed` | `true` | 端末接続と画面状態を確認し、操作を再試行するか OCR へフォールバックする。 |
+| `device_not_found` | `true` | `device_candidates` を確認するか `list_devices` で接続中シリアルを確認し、有効なシリアルで再試行する。 |
+| `ambiguous_device` | `true` | 複数の接続中端末に一致したため、`device_candidates` から正規シリアルを 1 台選んで再試行する。 |
+| `internal_error` | `false` | エラーメッセージとサーバーログを確認し、根本原因を修正してから再試行する。 |
 
 ---
 

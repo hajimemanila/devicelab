@@ -139,7 +139,7 @@ DeviceLab は **2 本柱の Core** と、その上でコア画面・コア状態
   - **`127.0.0.1:8801`**: ダッシュボード UI ＋ WebSocket ＋ REST API
   - **`127.0.0.1:8802`**: MCP Streamable HTTP / SSE
   - 補助ローカルブリッジ（参考・非干渉運用）: `ws-scrcpy-web` (`8805`), WDA (`8100+i` / MJPEG `9100+i`, `/tmp/devicelab_wda_map.json`, `scripts/start_wda.sh` ホットプラグ管理・DerivedData 分離), `ios_webkit_debug_proxy` (`9221`, プロキシ `9222-9232`)
-- **ローカル API 保護**: 変更系 REST API および破壊的・電源・シェル系ツールには起動時生成の **Bearer トークン認証** と環境変数ゲート（`DEVICELAB_ALLOW_WRITE=1`, `DEVICELAB_ALLOW_SHELL=0` デフォルト無効）を必須とする。
+- **ローカル API 保護**: 変更系 REST API および破壊的・電源系ツールには起動時生成の **Bearer トークン認証** と環境変数ゲート（`DEVICELAB_ALLOW_WRITE=1`、既定 `0`）を必須とする。なお `DEVICELAB_ALLOW_SHELL` は予約済み環境変数（既定 `0`、`backend/core/security.py` の `allow_shell()` は呼び出し元 0 件）であり、現行実装にホストシェル実行ツールは存在しない。
 - **コマンドインジェクション防止**: `adb` / `uhubctl` / `scrcpy` の呼び出しに `shell=True` や文字列結合を使用せず、必ず引数リスト（`shell=False`）と入力バリデーションを通す。
 - **公開リポジトリ衛生**: `~/.android/adbkey`、`adbkey.pub`、端末の実シリアル、実機スクショ、ローカル LAN IP、`.env` は `.gitignore` で完全除外し、テストでは常にダミーシリアル（`mock-android-01`, `mock-ios-01` 等）を用いる。
 

@@ -27,11 +27,13 @@ MCP（Model Context Protocol）サーバーは **32 ツール / 8 タグ**（`co
   - 6 ツール横断で端末名・エイリアス・4 文字以上プレフィックスを一貫解決します。
   - 曖昧一致（`ambiguous_device`）や未発見（`device_not_found`）時は、上限付き候補（`device_candidates`）を返して誤操作を防ぎます。重複割当・ゼロ件ジョブは実行前に拒否されます。
 - **エラー分類とリカバリ契約**:
-  - Android ADB 呼び出しは `_adb_checked` で統一検証され、iOS WDA 例外は MRO ベースで `DRIVER_WDA_UNAVAILABLE` 等へ構造化分類されます。
-  - 失敗応答には `ok: false`・`error_code`・`retryable`・`recovery_hint` を付与し、AI が安全にリトライまたは中断判断できるようにします。
+  - Android ADB 呼び出しは `_adb_checked` で統一検証され、iOS WDA 例外は MRO ベースで小文字ワイヤ値 `driver_wda_unavailable` 等へ構造化分類されます（全 20 `ErrorCode`・既定 `retryable`・リカバリ指針の正本は [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](CURRENT_ARCHITECTURE_AND_MCP.md) §2.5 を参照）。
+  - 失敗応答には `ok: false`・`error_code`（小文字 snake_case）・`retryable`・`recovery_hint` を付与し、AI が安全にリトライまたは中断判断できるようにします。
 - **機密情報の赤化（マスク）境界**:
-  - `DeviceNotFoundError`・`normalize_mcp_result`・`open_app` 失敗辞書・`scripts/dogfood_capture.py` は、生シリアル（末尾 4 桁のみ可）・ホスト絶対パス（`/Users/...`）・Bearer トークン・LAN/Tailscale IP・URL クエリ秘密情報を出力前にマスクします。
-  - 変更系 API は起動時 Bearer トークン認証を必須とし、物理電源操作（`DEVICELAB_ALLOW_WRITE`）およびシェル実行（`DEVICELAB_ALLOW_SHELL`）は既定で無効（`0`）です。
+  - `backend/core/errors.py`（`_redact_sensitive_text`、`DeviceNotFoundError`・`normalize_mcp_result`・`open_app` 失敗辞書等で利用）は、ホスト絶対パス（POSIX / Windows / `file://`）を `[redacted-path]` へ、URL ユーザー情報（userinfo）・機密 URL クエリキー・Bearer トークン・生 JWT を `[redacted-secret]` へ、ハードウェアシリアル（iOS UDID / Android mDNS / Android ハードウェアシリアル）を `[redacted-serial]` へ完全置換します（末尾 4 桁は残しません）。IP アドレス用の正規表現は持たないため、裸の LAN / Tailscale IPv4 アドレスは自動マスクしません。
+  - `scripts/dogfood_capture.py` は Wi-Fi ADB ターゲット（`IP:port` 形式、`_WIFI_ADB_SERIAL_RE`）・シリアル・各種トークンをマスクしますが、ポート無しの裸の IPv4 アドレスは自動マスクしません。
+  - 裸の LAN / Tailscale IP やシリアル末尾の露出確認など、公開・共有前の手動差分スキャンは [`docs/ops/release-and-security-checklist.md`](ops/release-and-security-checklist.md) に従います。
+  - 変更系 API は起動時 Bearer トークン認証を必須とし、物理電源操作（`DEVICELAB_ALLOW_WRITE`）は既定で無効（`0`）です。なお `DEVICELAB_ALLOW_SHELL` は予約済み環境変数（既定 `0`、`backend/core/security.py` の `allow_shell()` は呼び出し元 0 件）であり、現行実装にホストシェル実行ツールは存在しません。
 - **Phase 13: `ToolAnnotations` ＆ 認証契約（MCP HTTP）**:
   - **`ToolAnnotations`（32/32 完全付与）**: Read-Only 13 / Destructive 3（`hardware_vbus_cycle`, `disarm_watcher`, `dispatch_fleet_jobs`）/ Standard 16（`open_deep_link`・`web_sync_and_inspect` は `openWorldHint=True`）。
   - **既定認証モード**: `--auth-mode bearer`（`WWW-Authenticate: Bearer`）を維持。
