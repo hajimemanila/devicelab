@@ -37,7 +37,7 @@ MCP（Model Context Protocol）サーバーは **32 ツール / 8 タグ**（`co
 - **Phase 13: `ToolAnnotations` ＆ 認証契約（MCP HTTP）**:
   - **`ToolAnnotations`（32/32 完全付与）**: Read-Only 13 / Destructive 3（`hardware_vbus_cycle`, `disarm_watcher`, `dispatch_fleet_jobs`）/ Standard 16（`open_deep_link`・`web_sync_and_inspect` は `openWorldHint=True`）。
   - **既定認証モード**: `--auth-mode bearer`（`WWW-Authenticate: Bearer`）を維持。
-  - **Opt-in OAuth 2.1（`--auth-mode oauth`, `SingleOwnerOAuthProvider`）**: DCR 無効化、`redirect_uri` 厳格許可リスト、`hmac.compare_digest` 検証、単回利用 PKCE S256、5回失敗/60秒ロックアウト、refresh token ローテーション（上限 32）、および `DEVICELAB_API_TOKEN` の `/mcp` 直接バイパス禁止（必須環境変数欠落時は Fail-Fast）。
+  - **Opt-in OAuth 2.1（`--auth-mode oauth`, `SingleOwnerOAuthProvider`）**: `--public-url` で公開 issuer URL（未指定時は `http://<host>:<port>`）を指定。必須環境変数 4 件（`DEVICELAB_OAUTH_CLIENT_ID`、`DEVICELAB_OAUTH_CLIENT_SECRET`、`DEVICELAB_OAUTH_REDIRECT_URIS`、`DEVICELAB_API_TOKEN`）の欠落時は Fail-Fast。DCR 無効化、`redirect_uri` 厳格許可リスト、`hmac.compare_digest` 検証、単回利用 PKCE S256、5回失敗/60秒ロックアウト、既定 TTL（auth code `120s` / access token `3600s` / refresh token `7d`）、refresh token ローテーション（上限 32）、および `DEVICELAB_API_TOKEN` の `/mcp` 直接バイパス禁止。
 
 ---
 

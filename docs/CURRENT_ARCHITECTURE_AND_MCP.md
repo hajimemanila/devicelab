@@ -65,11 +65,14 @@ DeviceLab は、複数の実機（Android / iPhone / iPad）を 1 画面で俯�
 # stdio モード（ローカルエージェント直接接続）
 DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server --transport stdio
 
-# HTTP / SSE モード（既定 127.0.0.1:8802、Bearer 認証必須）
+# HTTP / SSE モード（既定 127.0.0.1:8802、既定 --auth-mode bearer / opt-in --auth-mode oauth）
 DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
   --transport streamable-http --host 127.0.0.1 --port 8802 \
+  --auth-mode bearer \
   --include-tags qa,fleet,notify,native,vision,automation
 ```
+
+- `--auth-mode` は既定 `bearer`（`WWW-Authenticate: Bearer`）。OAuth 2.1 を有効化する場合は `--auth-mode oauth`（任意で公開 issuer URL を `--public-url` で指定）を使用する。
 
 - `--include-tags` 指定時も `core` タグ（`list_devices`）は常時公開されます。
 - `vision` / `automation` / `native` タグは完全分離されており、`--include-tags qa,fleet` 指定時には混入しません。
@@ -119,7 +122,8 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | 環境変数 | 用途 |
 | --- | --- |
 | `DEVICELAB_DRIVER` | `mock` / `android` / `ios` / `hybrid` |
-| `DEVICELAB_API_TOKEN` | REST API / HTTP MCP 用 Bearer トークン |
+| `DEVICELAB_API_TOKEN` | REST API / HTTP MCP 用 Bearer トークン（`--auth-mode oauth` 時はオペレータ承認トークンとして必須、`/mcp` 直接バイパス不可） |
+| `DEVICELAB_OAUTH_CLIENT_ID` / `DEVICELAB_OAUTH_CLIENT_SECRET` / `DEVICELAB_OAUTH_REDIRECT_URIS` | `--auth-mode oauth`（`SingleOwnerOAuthProvider`）有効化時の必須 OAuth 2.1 クライアント設定（欠落時は Fail-Fast） |
 | `DEVICELAB_ALLOW_WRITE` | 書き込み・物理電源操作ゲート（既定 `0`） |
 | `DEVICELAB_ALLOW_SHELL` | 予約済み環境変数（既定 `0`、`backend/core/security.py` の `allow_shell()` は呼び出し元 0 件・ホストシェル実行ツールなし） |
 | `DEVICELAB_OUTPUT_DIR` / `DEVICELAB_MAX_AUDIT_BUNDLES` / `DEVICELAB_MAX_AUDIT_BYTES` | 監査バンドル出力先・保持上限 |

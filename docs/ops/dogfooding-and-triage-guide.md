@@ -4,7 +4,7 @@
 
 ## 1. 記録・トリアージの標準フロー
 1. **実機収録**: `scripts/dogfood_capture.py` で動画（`recording.mp4`）・操作履歴（`action_history.json`）・メタ（`meta.json`）をローカルバンドルディレクトリへ収録する。トレース入力がある場合は任意の `agent_trace.json` も同ローカルディレクトリへ書き出す。
-   - **HTTP API 境界**: `backend/api_server.py` のファイル配信エンドポイント `/api/dogfood/bundles/{bundle_id}/files/{filename}` が配信するのは `recording.mp4`・`meta.json`・`action_history.json` の 3 ファイルのみ（`_DOGFOOD_ALLOWED_FILES`）。`agent_trace.json` は `/files/{filename}` からは配信されず、ローカルディレクトリ保存（および `GET /api/dogfood/bundles/{bundle_id}` 詳細 JSON 内のサニタイズ済み `agent_trace` フィールド）として扱う。
+   - **HTTP API 境界**: `backend/api_server.py` のファイル配信エンドポイント `/api/dogfood/bundles/{bundle_id}/files/{filename}` が配信するのは `recording.mp4`・`meta.json`・`action_history.json` の 3 ファイルのみ（`_DOGFOOD_ALLOWED_FILES`）。`agent_trace.json` は `/files/{filename}` からは配信されず、ローカルディレクトリ保存（および `GET /api/dogfood/bundles/{bundle_id}/bundle-json` 詳細 JSON 内のサニタイズ済み `agent_trace` フィールド）として扱う。
 2. **人間目利き（評価スレッド）**: 動画の画面遷移・ログ・最終回答の整合を確認し、不具合や改善点を抽出する。
 3. **JSONL 生成（`dogfood-jsonl-emitter`）**: 評価結果を 1 行 1 JSON（ID 形式 `DF-YYYYMMDD-NNN`）へ整形する。
 4. **台帳追記・状態更新（任意の未追跡ローカル運用ツール：`scripts/manage_dogfood_backlog.py`）**:
