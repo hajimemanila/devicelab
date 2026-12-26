@@ -7,7 +7,7 @@
 ## 1. プロジェクト概要とSSOT
 
 - **プロダクト**: **DeviceLab** — 自宅の1〜10台の余剰スマホ・タブレット（Android / iPhone / iPad）をAIコーディングと並走するローカル実機検証コックピット（`Web QA`）兼、自然言語指示で複数端末へ並列タスクを振り分けるデバイスフリート基盤（`Fleet Dispatch`）。**モバイル実機向けハイブリッド Computer-Use ハーネス（Physical Device Execution Harness）** として、`Observation` / `Action` / `Guardrails` / `Lifecycle` の 4 層で Raw Computer-Use の弱点を吸収する。
-- **全体アーキテクチャ詳細仕様**: `SPEC.md`（`devicelab_specification_v2.md`、内部設計・実機ガードレール詳細）
+- **全体アーキテクチャ詳細仕様**: `SPEC.md`（旧名称: `devicelab_specification_v2.md`、内部設計・実機ガードレール詳細）
 - **公開契約 SSOT**: `docs/SPEC.md`（MCP 32 ツール契約・`ToolAnnotations`・認証/赤化境界・Stage 1〜4 ロードマップ）
 - **UIデザインSSOT**: `.stitch/DESIGN.md`
 
