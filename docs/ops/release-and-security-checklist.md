@@ -91,7 +91,8 @@ DEVICELAB_DRIVER=mock pytest -q tests/test_pwa.py
 コード変更時は以下のセキュリティ不変条件が維持されていることを確認します。
 
 - **Strict CSP（`backend/api_server.py`）**: 既定の `Content-Security-Policy` に `script-src 'self'`、`object-src 'none'`、`base-uri 'none'`（および `frame-ancestors 'none'`）が維持されていること。`frontend/index.html` やテンプレートへインライン `<script>` や `onclick` 等のインラインイベント属性を追加せず、すべて `frontend/app.js` の `addEventListener` で結線すること。
+- **OAuth 承認フォーム Strict-CSP（`/oauth/approve`）**: `OAUTH_APPROVAL_CSP`（`default-src 'none'; style-src 'none'; script-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`）、`X-Frame-Options: DENY`、`Cache-Control: no-store`、`Referrer-Policy: no-referrer` の全レスポンス付与、単回利用 `csrf_nonce` の不正／再利用拒否（`403`）、および 5 回失敗/60 秒ロックアウト（`429`）が維持されていること（`tests/test_mcp_oauth.py` で検証）。
 - **サブプロセス安全性（`shell=False`）**: `adb` / `uhubctl` / `scrcpy` 等の外部コマンド呼び出しで `shell=True` や文字列結合を行わず、必ず引数リスト（`shell=False`）を使用すること。
 - **既定権限ゲート（`backend/core/security.py`）**: 破壊的・物理電源操作ゲート `DEVICELAB_ALLOW_WRITE=0` および予約済み環境変数 `DEVICELAB_ALLOW_SHELL=0` の既定無効（fail-closed）を維持すること。
 - **MCP 契約・ポート制約**: MCP ツール総数 `len(TOOL_TAGS) == 32`・`ToolAnnotations` 32/32・ポート `8799` 非使用制約を維持していること。
-- **認証モード境界**: 既定 `--auth-mode bearer`（`WWW-Authenticate: Bearer`）を維持し、OAuth モード（`SingleOwnerOAuthProvider`）で `DEVICELAB_API_TOKEN` を直接 `/mcp` Bearer として通すハイブリッドバイパスが存在しないこと。
+- **認証モード境界・HTTPS Issuer 強制**: 既定 `--auth-mode bearer`（`WWW-Authenticate: Bearer`）を維持し、OAuth モード（`SingleOwnerOAuthProvider`）で `DEVICELAB_API_TOKEN` を直接 `/mcp` Bearer として通すハイブリッドバイパスが存在しないこと。また `validate_oauth_issuer_url` の fail-closed な `https://` 強制（`DEVICELAB_OAUTH_ALLOW_HTTP_LOOPBACK=1` かつループバック `127.0.0.1` / `localhost` / `::1` のみ `http://` 許可、それ以外は `ValueError`）が維持されていること（`tests/test_mcp_oauth.py` で検証）。
