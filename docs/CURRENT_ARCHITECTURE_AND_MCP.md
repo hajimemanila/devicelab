@@ -72,12 +72,12 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
   --include-tags qa,fleet,notify,native,vision,automation
 ```
 
-- `--auth-mode` は既定 `bearer`（`WWW-Authenticate: Bearer`）。OAuth 2.1 を有効化する場合は `--auth-mode oauth`（任意で公開 issuer URL を `--public-url` で指定）を使用する。
+- `--auth-mode` は既定 `bearer`（`WWW-Authenticate: Bearer`）。OAuth 2.1 を有効化する場合は `--auth-mode oauth` を使用し、`https://` の `--public-url` を指定する（ループバック `127.0.0.1` / `localhost` / `::1` での検証時のみ `DEVICELAB_OAUTH_ALLOW_HTTP_LOOPBACK=1` で `http://` を許可、それ以外は起動時に `ValueError` で Fail-Fast）。
 
 - `--include-tags` 指定時も `core` タグ（`list_devices`）は常時公開されます。
 - `vision` / `automation` / `native` タグは完全分離されており、`--include-tags qa,fleet` 指定時には混入しません。
 - `mcp_server.py:main()` は `.start()` を呼ばないパッシブな `AutomationRunner` を注入するため、`api_server.py` と二重のバックグラウンド監視ループは発生しません。
-- HTTP / SSE トランスポートは `BearerAuthMiddleware` により定数時間比較の Bearer トークン検証を必須化（未認証・不正トークンは HTTP `401` / WS `1008`）。
+- HTTP / SSE トランスポートは `--auth-mode bearer` 時に `BearerAuthMiddleware` でラップし、定数時間比較の Bearer トークン検証を必須化（未認証・不正トークンは HTTP `401` / WS `1008`）。一方、`--auth-mode oauth` 時は `BearerAuthMiddleware` を経由せず FastMCP の OAuth 2.1 アプリを直接起動する（`backend/mcp_server.py`）。
 - 破壊的・電源系操作は `DEVICELAB_ALLOW_WRITE`（既定 `0`）の環境変数ゲートで保護されます。なお `DEVICELAB_ALLOW_SHELL` は予約済み環境変数（既定 `0`、`backend/core/security.py` の `allow_shell()` は呼び出し元 0 件）であり、現行実装にホストシェル実行ツールは存在しません。
 
 ### 2.2 登録ツール一覧（全 32 ツール / 8 タグ）
@@ -124,6 +124,7 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
 | `DEVICELAB_DRIVER` | `mock` / `android` / `ios` / `hybrid` |
 | `DEVICELAB_API_TOKEN` | REST API / HTTP MCP 用 Bearer トークン（`--auth-mode oauth` 時はオペレータ承認トークンとして必須、`/mcp` 直接バイパス不可） |
 | `DEVICELAB_OAUTH_CLIENT_ID` / `DEVICELAB_OAUTH_CLIENT_SECRET` / `DEVICELAB_OAUTH_REDIRECT_URIS` | `--auth-mode oauth`（`SingleOwnerOAuthProvider`）有効化時の必須 OAuth 2.1 クライアント設定（欠落時は Fail-Fast） |
+| `DEVICELAB_OAUTH_ALLOW_HTTP_LOOPBACK` | 既定 `0`。`1` 設定時のみ `--auth-mode oauth` の `http://` issuer URL をループバック（`127.0.0.1` / `localhost` / `::1`）限定で許可（非ループバックは常に `https://` 必須） |
 | `DEVICELAB_ALLOW_WRITE` | 書き込み・物理電源操作ゲート（既定 `0`） |
 | `DEVICELAB_ALLOW_SHELL` | 予約済み環境変数（既定 `0`、`backend/core/security.py` の `allow_shell()` は呼び出し元 0 件・ホストシェル実行ツールなし） |
 | `DEVICELAB_OUTPUT_DIR` / `DEVICELAB_MAX_AUDIT_BUNDLES` / `DEVICELAB_MAX_AUDIT_BYTES` | 監査バンドル出力先・保持上限 |
@@ -335,7 +336,7 @@ DEVICELAB_DRIVER=mock .venv/bin/python -m pytest -q tests/test_vision_and_workfl
 ## 7. 基準仕様・運用ランブックへの導線（2026-12-25 時点）
 
 - **公開契約 SSOT・ロードマップ**: [docs/SPEC.md](SPEC.md)（全体アーキテクチャ詳細はルート [SPEC.md](../SPEC.md)）
-  - Phase 13 確定契約: `ToolAnnotations` 32/32（Read-Only 13 / Destructive 3 / Standard 16、`open_deep_link`・`web_sync_and_inspect` は `openWorldHint=True`）、既定 `--auth-mode bearer`（`WWW-Authenticate: Bearer`）、opt-in `--auth-mode oauth`（`SingleOwnerOAuthProvider`: DCR 無効・`redirect_uri` 厳格許可リスト・`hmac.compare_digest`・単回利用 PKCE S256・5回失敗/60秒ロックアウト・refresh rotation 上限 32・`DEVICELAB_API_TOKEN` 直接バイパス禁止）。
+  - Phase 13 確定契約: `ToolAnnotations` 32/32（Read-Only 13 / Destructive 3 / Standard 16、`open_deep_link`・`web_sync_and_inspect` は `openWorldHint=True`）、既定 `--auth-mode bearer`（`WWW-Authenticate: Bearer`）、opt-in `--auth-mode oauth`（`SingleOwnerOAuthProvider`: HTTPS issuer 強制・`/oauth/approve` Strict-CSP 承認フロー・DCR 無効・`redirect_uri` 厳格許可リスト・`hmac.compare_digest`・単回利用 PKCE S256・5回失敗/60秒ロックアウト・refresh rotation 上限 32・`DEVICELAB_API_TOKEN` 直接バイパス禁止；詳細な契約仕様は [docs/SPEC.md](SPEC.md) §2 を参照）。
 - **端末体制・ヘルス切り分け**: [docs/ops/fleet-and-health-runbook.md](ops/fleet-and-health-runbook.md)
 - **Dogfooding・台帳トリアージ**: [docs/ops/dogfooding-and-triage-guide.md](ops/dogfooding-and-triage-guide.md)（および滞在向け補足 [docs/dogfooding_guide.md](dogfooding_guide.md)）
 - **リリース・セキュリティゲート**: [docs/ops/release-and-security-checklist.md](ops/release-and-security-checklist.md)
