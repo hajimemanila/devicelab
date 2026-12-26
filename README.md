@@ -1,6 +1,6 @@
 # DeviceLab
 
-**モバイル実機向けのハイブリッド Computer-Use ハーネス（Physical Device Execution Harness）** です。LLM / エージェントと物理端末（Android・iOS・iPadOS）の間に位置し、**俯瞰・即応 HITL コックピット（Core 1：`Overview`）** と **異 OS・多台数 Callable MCP / Fleet 基盤（Core 2）** を両立します（`Web QA` / `Notify` / `Native` / `Vision` / `Automation` / `Hardware` は明示起動モジュール、Phase 1–9 Batch 1・USB ホットプラグ基盤実装済み）。
+**モバイル実機向けのハイブリッド Computer-Use ハーネス（Physical Device Execution Harness）** です。LLM / エージェントと物理端末（Android・iOS・iPadOS）の間に位置し、**俯瞰・即応 HITL コックピット（Core 1：`Overview`）** と **異 OS・多台数 Callable MCP / Fleet 基盤（Core 2）** を両立します（`Web QA` / `Notify` / `Native` / `Vision` / `Automation` / `Hardware` は明示起動モジュール、Phase 1–13 完了・USB ホットプラグ基盤実装済み）。
 
 > 「AI に毎回スクリーンショットを見せて座標を叩かせる」のではなく、観測の圧縮・決定論的ツール呼び出し・機密隔離・物理層ライフサイクル管理をハーネス側で肩代わりします。
 

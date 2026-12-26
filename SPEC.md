@@ -2,7 +2,7 @@
 
 - **初版作成日**: 2026-12-10
 - **ステータス**: Phase 1–13 完了（USB/Wi-Fi ADB 統合・スクショ安定化・PWA リロード・MCP **32 ツール / 8 タグ**・`run_native_workflow` **13 アクション**・`ToolAnnotations` 32/32）→ 運用・継続改善フェーズ（詳細な変更履歴は `git log` を参照）
-- **ベース知見**: `phone_farm_specification_v1.md`（実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
+- **ベース知見**: `phone_farm_specification_v1.md`（旧名称・リポジトリ外資料、実機 PoC 完了知見）＋ 2026-12-10 Deep Research ＋ 実機運用フィードバック
 - **公開契約 SSOT**: [`docs/SPEC.md`](docs/SPEC.md)（MCP 32 ツール契約・`ToolAnnotations` 32/32・`--auth-mode bearer` / opt-in OAuth 2.1・赤化境界・Stage 1〜4 ロードマップ。本書 `SPEC.md` は全体アーキテクチャ・内部設計詳細を担当）
 - **実運用リファレンス**: [`docs/CURRENT_ARCHITECTURE_AND_MCP.md`](docs/CURRENT_ARCHITECTURE_AND_MCP.md)（稼働サービス・MCP 32 ツール・接続設定・トラブルシュート早見表）
 - **対象リポジトリ**: `devicelab`（公開 GitHub リポジトリ・MIT / Apache-2.0 準拠構成）
@@ -148,16 +148,28 @@ devicelab/
 ├── SPEC.md                          # 本仕様書（SSOT）
 ├── AGENTS.md                        # AI コーディングエージェント憲法・ガードレール
 ├── docs/
-│   └── CURRENT_ARCHITECTURE_AND_MCP.md # 現行構成・MCP・接続設定・トラブルシュート早見表
+│   ├── CURRENT_ARCHITECTURE_AND_MCP.md # 現行構成・MCP・接続設定・トラブルシュート早見表
+│   ├── SPEC.md                      # 公開契約 SSOT（MCP 32 ツール契約・認証/赤化境界・ロードマップ）
+│   ├── dogfooding_guide.md          # Dogfooding 運用ガイド（関連 SSOT への導線ポインタ）
+│   └── ops/
+│       ├── dogfooding-and-triage-guide.md    # Dogfooding 収録・トリアージ・台帳運用ガイド
+│       ├── fleet-and-health-runbook.md       # Fleet 端末体制・ヘルス切り分け・WDA 運用ランブック
+│       └── release-and-security-checklist.md # リリース・Push 前セキュリティチェックリスト
 ├── pyproject.toml                   # Python 3.12 パッケージ・pytest・ruff 設定
 ├── backend/
 │   ├── core/
 │   │   ├── fleet.py                 # Fleet.session(serial) 排他ロック・2.0s 発見キャッシュ・eviction・失敗隔離
 │   │   ├── orchestrator.py          # 並列ジョブ実行・ライフサイクル遷移/所有権ガード
+│   │   ├── action_history_store.py  # クロスプロセス SQLite WAL アクション履歴リングストア
+│   │   ├── action_pulse_store.py    # クロスプロセス UI action_pulse 中継用 SQLite WAL ストア
+│   │   ├── app_aliases.py           # OS 別キュレーション済みアプリエイリアスカタログ
 │   │   ├── audit_bundle.py          # コンタクトシート PNG 生成(Pillow)・MD/JSON 出力
+│   │   ├── errors.py                # Fleet・ドライバ・MCP 共通の構造化エラー／リカバリ契約
+│   │   ├── mcp_oauth.py             # Streamable HTTP MCP 向け単一オーナー Opt-in OAuth 2.1 プロバイダ
 │   │   ├── models.py                # 共通データモデル（connection_type / wifi_target 含む）
 │   │   ├── runtime.py               # ランタイム設定・ドライバ初期化・Wi-Fi ADB 起動時再接続
 │   │   ├── security.py              # Bearer 認証・環境変数ゲート・入力検証
+│   │   ├── validation.py            # 標準ライブラリのみの共通入力バリデーションヘルパー
 │   │   ├── wifi_store.py            # ~/.devicelab/wifi_targets.json アトミック永続ストア・Tailscale IP 優先選択
 │   │   └── drivers/
 │   │       ├── base.py              # DeviceDriver / PowerDriver 抽象プロトコル・PNG_MAGIC
@@ -184,8 +196,10 @@ devicelab/
 │   └── api_server.py                # FastAPI + WebSocket（ポート 8801 配信・UI ホスト・Wi-Fi API）
 ├── frontend/                        # コア俯瞰/HITL UI ＋ モジュールパネル（QA / Fleet / Hardware / Automation）
 ├── scripts/
+│   ├── dogfood_capture.py           # Dogfooding 画面収録・アクション履歴バンドル生成スクリプト
+│   ├── restart_service.sh           # com.devicelab.server LaunchAgent 再起動スクリプト
 │   ├── start_wda.sh                 # iOS / WDA ホットプラグ監視・端末別 DerivedData 分離（Bash 3.2 互換）
-│   └── run_ui_smoke.sh              # 2 層 UI スモークランナー（core: 83件 / qa: 53件）
+│   └── run_ui_smoke.sh              # 2 層 UI スモークランナー（ui_core / ui_qa マーカー並列実行）
 └── tests/                           # MockFleetDriver による全自動テスト群（test_vision_and_workflow.py 含む）
 ```
 
