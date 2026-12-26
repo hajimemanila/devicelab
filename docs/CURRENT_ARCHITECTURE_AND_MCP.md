@@ -72,7 +72,8 @@ DEVICELAB_DRIVER=hybrid .venv/bin/python -m backend.mcp_server \
   --include-tags qa,fleet,notify,native,vision,automation
 ```
 
-- `--auth-mode` は既定 `bearer`（`WWW-Authenticate: Bearer`）。OAuth 2.1 を有効化する場合は `--auth-mode oauth` を使用し、`https://` の `--public-url` を指定する（ループバック `127.0.0.1` / `localhost` / `::1` での検証時のみ `DEVICELAB_OAUTH_ALLOW_HTTP_LOOPBACK=1` で `http://` を許可、それ以外は起動時に `ValueError` で Fail-Fast）。
+- `--auth-mode` は既定 `bearer`（`WWW-Authenticate: Bearer`）。OAuth 2.1 を有効化する場合は `--auth-mode oauth` を使用し、`https://` の `--public-url` を指定する（`validate_oauth_issuer_url` により、ループバック `127.0.0.1` / `localhost` / `::1` での検証時のみ `DEVICELAB_OAUTH_ALLOW_HTTP_LOOPBACK=1` で `http://` を許可、それ以外は起動時に `ValueError` で Fail-Fast）。
+- `--public-url`（例: `https://mcp.example.com`）は `--transport streamable-http` 時に `--auth-mode oauth` と `--auth-mode bearer` の双方で有効であり、`build_transport_security_settings` を通じて FastMCP の DNS リバインディング保護を維持したままリバースプロキシ経由の外部ホストおよびオリジンを許可リストへ追加する（`http` / `https` かつ非空ホストを受理し、IPv6 ホストは `[...]` で囲む。非 `http(s)` スキームやホスト欠落時は `ValueError` で起動時 Fail-Fast）。なお `--auth-mode bearer` で `--public-url` を省略した場合はカスタム `transport_security` オブジェクトを渡さない（`backend/mcp_server.py`）。
 
 - `--include-tags` 指定時も `core` タグ（`list_devices`）は常時公開されます。
 - `vision` / `automation` / `native` タグは完全分離されており、`--include-tags qa,fleet` 指定時には混入しません。
