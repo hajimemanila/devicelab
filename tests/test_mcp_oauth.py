@@ -14,6 +14,7 @@ from backend.core.mcp_oauth import (
     OAuthConfig,
     SingleOwnerOAuthProvider,
     approval_response_headers,
+    build_transport_security_settings,
     load_oauth_config_from_env,
     validate_oauth_issuer_url,
 )
@@ -215,3 +216,23 @@ async def test_oauth_strict_csp_approval_form_csrf_and_lockout() -> None:
     )
     st5, _ = provider.complete_approval_challenge(csrf_nonce=n5, operator_token="wrong-token")
     assert st5 == 429
+
+
+def test_build_transport_security_settings_hosts() -> None:
+    default_cfg = build_transport_security_settings(None)
+    assert default_cfg.enable_dns_rebinding_protection is True
+    assert default_cfg.allowed_hosts == ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+
+    with_port = build_transport_security_settings("https://device.example.com:8443")
+    assert "device.example.com" in with_port.allowed_hosts
+    assert "device.example.com:*" in with_port.allowed_hosts
+    assert "127.0.0.1:*" in with_port.allowed_hosts
+
+    without_port = build_transport_security_settings("https://device.example.com")
+    assert "device.example.com" in without_port.allowed_hosts
+    assert "device.example.com:*" in without_port.allowed_hosts
+
+    with pytest.raises(ValueError, match="public_url"):
+        build_transport_security_settings("not-a-valid-url")
+    with pytest.raises(ValueError, match="public_url"):
+        build_transport_security_settings("ftp://device.example.com")

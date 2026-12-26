@@ -1389,6 +1389,7 @@ def create_mcp_server(
     wda_ios_routing: bool | None = None,
     auth_settings: Any | None = None,
     auth_server_provider: Any | None = None,
+    transport_security: Any | None = None,
 ) -> FastMCP:
     """Create a FastMCP instance filtered by `--include-tags`."""
     if port < 8801:
@@ -1409,6 +1410,8 @@ def create_mcp_server(
         mcp_kwargs["auth"] = auth_settings
     if auth_server_provider is not None:
         mcp_kwargs["auth_server_provider"] = auth_server_provider
+    if transport_security is not None:
+        mcp_kwargs["transport_security"] = transport_security
     mcp = FastMCP("devicelab", **mcp_kwargs)
 
     def _enabled(tool_name: str) -> bool:
@@ -1589,9 +1592,11 @@ def main(argv: list[str] | None = None) -> None:
 
     auth_settings = None
     auth_provider = None
+    transport_security = None
     if args.auth_mode == "oauth":
         from backend.core.mcp_oauth import (
             SingleOwnerOAuthProvider,
+            build_transport_security_settings,
             create_oauth_auth_settings,
             load_oauth_config_from_env,
             validate_oauth_issuer_url,
@@ -1605,6 +1610,12 @@ def main(argv: list[str] | None = None) -> None:
             resource_server_url=f"{issuer_url}/mcp",
         )
         auth_provider = SingleOwnerOAuthProvider(oauth_cfg)
+        if args.transport == "streamable-http":
+            transport_security = build_transport_security_settings(args.public_url)
+    elif args.transport == "streamable-http" and args.public_url:
+        from backend.core.mcp_oauth import build_transport_security_settings
+
+        transport_security = build_transport_security_settings(args.public_url)
 
     tags = {t.strip() for t in args.include_tags.split(",") if t.strip()} or None
     runtime = create_fleet_runtime(driver_mode=args.driver)
@@ -1626,6 +1637,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.auth_mode == "oauth":
         extra_server_kwargs["auth_settings"] = auth_settings
         extra_server_kwargs["auth_server_provider"] = auth_provider
+    if transport_security is not None:
+        extra_server_kwargs["transport_security"] = transport_security
     server = create_mcp_server(
         runtime.fleet,
         runtime.orchestrator,

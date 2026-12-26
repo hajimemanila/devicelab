@@ -25,6 +25,7 @@ from mcp.server.auth.provider import (
     TokenError,
 )
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from pydantic import AnyHttpUrl, AnyUrl
 
@@ -83,6 +84,34 @@ def validate_oauth_issuer_url(
             "(set DEVICELAB_OAUTH_ALLOW_HTTP_LOOPBACK=1 for local loopback testing)"
         )
     raise ValueError("OAuth issuer URL must use https://")
+
+
+def build_transport_security_settings(
+    public_url: str | None = None,
+) -> TransportSecuritySettings:
+    """Build FastMCP TransportSecuritySettings allowing loopback + optional --public-url host."""
+    allowed_hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    allowed_origins = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+
+    if public_url is not None and public_url.strip():
+        parsed = urlparse(public_url.strip())
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        if scheme not in {"http", "https"} or not host:
+            raise ValueError("public_url must be a valid http(s) URL with a host")
+        host_token = f"[{host}]" if ":" in host else host
+        for entry in (host_token, f"{host_token}:*"):
+            if entry not in allowed_hosts:
+                allowed_hosts.append(entry)
+        for origin in (f"{scheme}://{host_token}", f"{scheme}://{host_token}:*"):
+            if origin not in allowed_origins:
+                allowed_origins.append(origin)
+
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
 
 
 @dataclass(frozen=True)
